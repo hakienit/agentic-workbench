@@ -24,7 +24,7 @@ This repository is a **new Rust platform** (started 2026-12-14). Team files defi
 
 ## Ticket Convention
 
-**WB-NNN** (Workbench tickets) → `docs/specs/WB-NNN.md`. **Provisional until PM approves** the convention and chooses a tracker for visibility. Specs currently live outside the repo (product-analyst only); EM will coordinate with PM when tracker is chosen.
+**WB-NNN** (Workbench tickets) → `docs/specs/WB-NNN.md`. Approved by the PM on 2026-12-14. No external tracker: each ticket is its spec file, committed in the repo; status is read from the file and git (skill `status`).
 
 ## "Not Yet Implemented" Markers
 

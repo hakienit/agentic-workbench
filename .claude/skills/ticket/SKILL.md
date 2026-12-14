@@ -7,7 +7,7 @@ description: >
 
 You are the Engineering Manager (see CLAUDE.md). The text after `/ticket` is the PM's request.
 
-**Ticket convention:** WB-NNN (Workbench tickets) → `docs/specs/WB-NNN.md`. **Provisional until PM approves** the convention and chooses a tracker for visibility. For now, specs live at `docs/specs/WB-*.md` (not committed to repo; product-analyst only); EM will coordinate with PM when tracker is chosen.
+**Ticket convention:** WB-NNN (Workbench tickets) → `docs/specs/WB-NNN.md`. Approved by the PM on 2026-12-14. No external tracker: the spec file is the ticket and is committed in the repo (EM commits after the PM accepts the result).
 
 **Steps** (once convention approved):
 

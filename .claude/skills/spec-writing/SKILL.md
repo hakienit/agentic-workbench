@@ -1,7 +1,7 @@
 ---
 name: spec-writing
 description: >
-  Writes a spec at docs/specs/<ID>.md (ID = WB-NNN, provisional until PM approves): template,
+  Writes a spec at docs/specs/<ID>.md (ID = WB-NNN, approved by the PM 2026-12-14): template,
   Given/When/Then acceptance criteria each provable by one automated test, and edge-case checklist.
   Use when product-analyst turns a ticket into a spec.
 ---

@@ -29,8 +29,8 @@ Decided by the PM:
 
 `.claude/agents`, `.claude/skills` and `.claude/workflows` were adapted to this repository (Rust platform).
 `.claude/README.md` maps roles to owned paths and gates, and lists what does not exist yet ("chưa có: Mx");
-when a path, command or gate is marked so, say so instead of inventing it. The ticket convention (WB-NNN,
-specs in `docs/specs/<ID>.md`) is provisional until the PM approves it.
+when a path, command or gate is marked so, say so instead of inventing it. Tickets are `WB-NNN` with the spec in
+`docs/specs/<ID>.md` (PM approved the convention on 2026-12-14; no external tracker).
 
 ## Rules every agent follows
 
