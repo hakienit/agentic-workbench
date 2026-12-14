@@ -1,0 +1,2 @@
+;; variant: global stat() (what draft 1 had). This, not the mach list, is what lets osascript start.
+(allow file-read-metadata)

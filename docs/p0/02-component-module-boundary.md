@@ -132,6 +132,7 @@ Các check CI dạng grep là đề xuất của kiến trúc sư. Chúng rẻ v
   - `AgentFrameworkId` là newtype chuỗi đã kiểm định dạng, không phải enum đóng. Thêm framework không phải sửa `wb-domain` (mục 8.1).
 - **`wb-proto`**
   - Mã sinh từ `proto/`: package kênh node (service gRPC, mục 06) và package IPC giữa daemon và worker. Nội dung IPC: mục 04.
+  - `build.rs` (theo SP-03): sinh mã với `build_transport(false)`, vì RPC `Connect` va chạm với hàm `connect(dst)` mà `tonic-build` sinh khi bật transport (06 §13). Cũng xuất `FileDescriptorSet` nhúng vào binary để `node_gateway` sinh allowlist theo method (08 §10). SP-03 biên dịch proto bằng `protox` (thuần Rust, không cần `protoc`); ticket khung xương chọn `protox` hay `protoc`.
   - Hàm chuyển đổi `TryFrom` giữa proto và `wb-domain`. Không có gì khác.
   - Đặt IPC ở đây vì cả `wb-daemon` lẫn `wb-worker` dùng nó (đề xuất của kiến trúc sư).
 - **`wb-store`**

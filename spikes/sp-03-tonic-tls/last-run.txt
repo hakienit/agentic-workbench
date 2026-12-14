@@ -1,0 +1,80 @@
+    Finished `release` profile [optimized] target(s) in 0.07s
+     Running `target/release/sp-03-tonic-tls`
+
+=== Q1: one port, client auth optional, peer cert in handler ===
+[PASS] Q1 anonymous client reaches Enroll on the shared port: Ok("peer_certs=0 san_node=none ext_node=none")
+[PASS] Q1 node-A cert: handler sees SAN via Request::peer_certs() AND layer extension on every RPC over one connection: ["peer_certs=1 san_node=node-A ext_node=node-A", "peer_certs=1 san_node=node-A ext_node=node-A", "echo-ok"] enroll=peer_certs=1 san_node=node-A ext_node=none
+[NOTE] Q1: Enroll is Access::Anonymous, so the layer injects no NodeIdentity (ext_node=none) even when a cert is presented; peer_certs() still shows it
+[PASS] Q1 node-A cert: bidi Connect stream sees the identity: hello peer_certs=1 san_node=node-A ext_node=node-A
+[PASS] Q1 concurrent node-A and node-B connections each see their own identity: peer_certs=1 san_node=node-A ext_node=node-A | peer_certs=1 san_node=node-B ext_node=node-B
+[PASS] Q1 cert from another CA: refused at TLS (not downgraded to anonymous): stage=first RPC Err("Unknown: transport error <- transport error <- connection error <- received fatal alert: UnknownCA") handler_ran=false
+[PASS] Q1 expired node cert: refused at TLS (not downgraded to anonymous): stage=first RPC Err("Unknown: transport error <- transport error <- connection error <- received fatal alert: CertificateExpired") handler_ran=false
+[PASS] Q1 serverAuth-only EKU cert (the gateway's own kind): refused at TLS (not downgraded to anonymous): stage=first RPC Err("Unknown: transport error <- transport error <- connection error <- received fatal alert: UnsupportedCertificate") handler_ran=false
+[NOTE] Q1: no EKU extension at all: TLS layer ACCEPTED it; stage=- Ok("peer_certs=1 san_node=node-X ext_node=none")
+
+=== Q2: application layer allows only Enroll without a client cert ===
+[NOTE] Q2: descriptor methods: [("/spike.v1.NodeGateway/Enroll", false, Anonymous), ("/spike.v1.NodeGateway/RenewCertificate", false, CertRequired), ("/spike.v1.NodeGateway/Connect", true, CertRequired), ("/spike.v1.NodeGateway/Echo", false, CertRequired)]
+[PASS] Q2 CONTROL (layer off): anonymous Echo succeeds, so the layer is what blocks it: Ok("x")
+[PASS] Q2 anonymous /spike.v1.NodeGateway/Enroll (Anonymous, streaming=false): OK peer_certs=0 san_node=none ext_node=none handler_runs=1
+[PASS] Q2 anonymous /spike.v1.NodeGateway/RenewCertificate (CertRequired, streaming=false): Unauthenticated: client certificate required handler_runs=0
+[PASS] Q2 anonymous /spike.v1.NodeGateway/Connect (CertRequired, streaming=true): Unauthenticated: client certificate required handler_runs=0
+[PASS] Q2 anonymous /spike.v1.NodeGateway/Echo (CertRequired, streaming=false): Unauthenticated: client certificate required handler_runs=0
+[PASS] Q2 descriptor yielded at least one CertRequired method (sanity): 3
+[PASS] Q2 anonymous unknown path /spike.v1.NodeGateway/Nope -> UNAUTHENTICATED (fail closed), no handler: Err("Unauthenticated: client certificate required")
+[PASS] Q2 anonymous unknown path /other.v1.Svc/Enroll -> UNAUTHENTICATED (fail closed), no handler: Err("Unauthenticated: client certificate required")
+[PASS] Q2 anonymous unknown path /spike.v1.NodeGateway/enroll -> UNAUTHENTICATED (fail closed), no handler: Err("Unauthenticated: client certificate required")
+[PASS] Q2 anonymous unknown path /spike.v1.NodeGateway/Enroll/x -> UNAUTHENTICATED (fail closed), no handler: Err("Unauthenticated: client certificate required")
+[PASS] Q2 anonymous unknown path /Enroll -> UNAUTHENTICATED (fail closed), no handler: Err("Unauthenticated: client certificate required")
+[PASS] Q2 authenticated unknown path -> UNIMPLEMENTED (reaches router): Err("Unimplemented: ")
+[PASS] Q2 node cert /spike.v1.NodeGateway/Enroll allowed: Ok("peer_certs=1 san_node=node-A ext_node=none")
+[PASS] Q2 node cert /spike.v1.NodeGateway/RenewCertificate allowed: Ok("peer_certs=1 san_node=node-A ext_node=node-A")
+[PASS] Q2 node cert /spike.v1.NodeGateway/Connect allowed: Ok("hello peer_certs=1 san_node=node-A ext_node=node-A")
+[PASS] Q2 node cert /spike.v1.NodeGateway/Echo allowed: Ok("x")
+[PASS] Q2 valid-chain clientAuth cert without urn:wb:node SAN: Echo refused by the layer: Err("Unauthenticated: client certificate has no node identity")
+[PASS] Q2 same cert on Enroll: allowed (Enroll ignores the cert): Ok("peer_certs=1 san_node=- ext_node=none")
+
+=== Q3: bidi stream, keepalive and long idle ===
+[PASS] Q3 A keepalive 10s/5s: stream survives 35 s idle, server push at 32 s arrives, echo works after: pushed=true echoed=true idle wire bytes up=234 down=279
+[PASS] Q3 A: keepalive actually put bytes on the idle wire (HTTP/2 PING): up=234 down=279
+[PASS] Q3 B no keepalive: stream also survives 35 s idle on loopback (baseline): pushed=true echoed=true idle wire bytes up=0 down=45
+[NOTE] Q3: B idle wire bytes up=0 down=45 (0 means the wire was silent without keepalive)
+    C (client keepalive only) client saw: Some((10.003331875s, "Unknown: h2 protocol error: error reading a body from connection <- error reading a body from connection <- stream closed because of a broken pipe")); server handler saw stream end: None
+    E (server keepalive only) client saw: None; server handler saw stream end: Some(10.042958625s)
+    D (no keepalive)          client saw: None; server handler saw stream end: None
+[PASS] Q3 C client keepalive 5s/5s only, path frozen: client stream errors within interval+timeout (+slack): Some((10.003331875s, "Unknown: h2 protocol error: error reading a body from connection <- error reading a body from connection <- stream closed because of a broken pipe"))
+[PASS] Q3 E server keepalive 5s/5s only, path frozen: server handler sees the stream end within interval+timeout (+slack): Some(10.042958625s)
+[PASS] Q3 D no keepalive anywhere, path frozen: neither side notices within 30 s: client=None server=None
+
+=== Q4: message size limits ===
+[PASS] Q4 defaults: message of exactly 4 MiB (4194304) passes both directions: OK (4194299 bytes)
+[PASS] Q4 defaults: 4 MiB + 1 byte rejected by server decode with OUT_OF_RANGE (not RESOURCE_EXHAUSTED), handler not run: OutOfRange: Error, decoded message length too large: found 4194305 bytes, the limit is: 4194304 bytes
+[PASS] Q4 defaults: server encode is unlimited (5 MiB response went out): OK (5242875 bytes)
+[PASS] Q4 defaults: client decode limit is 4 MiB (5 MiB response refused client-side, OUT_OF_RANGE): OutOfRange: Error, decoded message length too large: found 5242880 bytes, the limit is: 4194304 bytes
+[PASS] Q4 explicit 1 MiB: exactly 1 MiB passes: OK (1048572 bytes)
+[PASS] Q4 explicit 1 MiB: client encode limit makes the unary call fail and the handler never runs: Internal: h2 protocol error: http2 error <- transport error <- http2 error <- stream error sent by user: unexpected internal error encountered
+[NOTE] Q4: client-side encode overflow on a UNARY call surfaces as code Some(Internal), NOT OUT_OF_RANGE (the encoder error aborts the h2 stream)
+[PASS] Q4 explicit 1 MiB: server decode limit refuses 1 MiB + 1 (OUT_OF_RANGE), handler not run: OutOfRange: Error, decoded message length too large: found 1048577 bytes, the limit is: 1048576 bytes
+[PASS] Q4 explicit: server ENCODE limit 1 MiB refuses a 2 MiB response; code seen by client: OutOfRange: Error, encoded message length too large: found 2097152 bytes, the limit is: 1048576 bytes
+[PASS] Q4 explicit: client DECODE limit 1 MiB refuses a 2 MiB response (OUT_OF_RANGE): OutOfRange: Error, decoded message length too large: found 2097152 bytes, the limit is: 1048576 bytes
+    stream: hello=Ok(Some(46)) small=Ok(Some(10)) oversized=Err("OutOfRange: Error, decoded message length too large: found 1048577 bytes, the limit is: 1048576 bytes") after=Ok(None)
+[PASS] Q4 bidi Connect: oversized message ends the stream with OUT_OF_RANGE; earlier small message was delivered: Err("OutOfRange: Error, decoded message length too large: found 1048577 bytes, the limit is: 1048576 bytes")
+[NOTE] Q4: bidi with CLIENT encode limit 1 MiB, oversized message sent: client sees Err("Internal: h2 protocol error: error reading a body from connection <- error reading a body from connection <- stream error sent by user: unexpected internal error encountered")
+[PASS] Q4 bidi Connect: nothing more is delivered after the error: Ok(None)
+
+=== Q5: standard rustls verifier: chain, hostname, EKU ===
+[PASS] Q5 DNS SAN localhost, URL https://localhost: Ok(())
+[PASS] Q5 IP SAN 127.0.0.1, URL https://127.0.0.1: Ok(())
+[PASS] Q5 SAN mismatch (other.example, 10.9.9.9) vs URL 127.0.0.1: Err("transport error <- invalid peer certificate: certificate not valid for name \"127.0.0.1\"; certificate is only valid for DnsName(\"other.example\") or IpAddress(10.9.9.9) <- invalid peer certificate: certificate not valid for name \"127.0.0.1\"; certificate is only valid for DnsName(\"other.example\") or IpAddress(10.9.9.9)")
+[PASS] Q5 IP-only SAN vs URL host localhost: Err("transport error <- invalid peer certificate: certificate not valid for name \"localhost\"; certificate is only valid for IpAddress(127.0.0.1) <- invalid peer certificate: certificate not valid for name \"localhost\"; certificate is only valid for IpAddress(127.0.0.1)")
+[PASS] Q5 right SANs but EKU clientAuth only: Err("transport error <- invalid peer certificate: certificate does not allow extended key usage for server authentication, allows client authentication <- invalid peer certificate: certificate does not allow extended key usage for server authentication, allows client authentication")
+[PASS] Q5 real node cert (urn:wb:node SAN, clientAuth) as server cert: Err("transport error <- invalid peer certificate: certificate does not allow extended key usage for server authentication, allows client authentication <- invalid peer certificate: certificate does not allow extended key usage for server authentication, allows client authentication")
+[NOTE] Q5: right SANs, no EKU extension (record only): ACCEPTED by webpki (absent EKU = any purpose)
+[PASS] Q5 right SANs + serverAuth but signed by another private CA: Err("transport error <- invalid peer certificate: UnknownIssuer <- invalid peer certificate: UnknownIssuer")
+[PASS] Q5 right SANs + serverAuth, expired: Err("transport error <- invalid peer certificate: certificate expired: verification time 1797256585 (UNIX), but certificate is not valid after 1797170185 (86400 seconds ago) <- invalid peer certificate: certificate expired: verification time 1797256585 (UNIX), but certificate is not valid after 1797170185 (86400 seconds ago)")
+
+=== SUMMARY ===
+Q1: PASS (7 checks, 0 failed)
+Q2: PASS (18 checks, 0 failed)
+Q3: PASS (6 checks, 0 failed)
+Q4: PASS (11 checks, 0 failed)
+Q5: PASS (8 checks, 0 failed)

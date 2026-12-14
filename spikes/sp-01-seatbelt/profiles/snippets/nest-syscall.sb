@@ -1,0 +1,3 @@
+;; variant: try to let the sandboxed process call the Sandbox MAC policy (sandbox_init / sandbox-exec) itself
+(allow system-mac-syscall (mac-policy-name "Sandbox"))
+(allow system-mac-syscall)

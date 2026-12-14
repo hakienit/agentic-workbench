@@ -230,7 +230,7 @@ Luật về giá trị secret, xuyên ranh giới (đề xuất của kiến tr�
 | egress proxy | `wb-daemon` | Không có cổng mạng | Loopback hoặc unix socket, chỉ sandbox thấy (mục 04, 08 chốt) | | |
 | IPC daemon và worker | `wb-daemon` | Không có cổng mạng | Mục 04 | | |
 
-Node không mở cổng nào nhận kết nối từ mạng. Tauri không mở cổng nào. P0 không có listener metric riêng: `/metrics` nằm trên listener UI, xác thực bằng bearer token tĩnh (mục `09-error-handling-observability.md` §9). Nếu spike SP-03 của mục 10 cho thấy `tonic` không hỗ trợ client auth tuỳ chọn, bảng này thêm một listener chỉ cho `Enroll` (mục 7, ADR-0014).
+Node không mở cổng nào nhận kết nối từ mạng. Tauri không mở cổng nào. P0 không có listener metric riêng: `/metrics` nằm trên listener UI, xác thực bằng bearer token tĩnh (mục `09-error-handling-observability.md` §9). Spike SP-03 xác minh `tonic` 0.14 hỗ trợ client auth tuỳ chọn (macOS arm64; còn chạy lại trên Linux), nên bảng này không thêm listener chỉ cho `Enroll` (mục 7, ADR-0014). Listener đó chỉ quay lại nếu lần chạy trên Linux cho kết quả khác.
 
 ### 5.4 Repo đi tới node như thế nào (đề xuất của kiến trúc sư)
 
@@ -281,10 +281,11 @@ A thu hẹp ADR-0006 điểm 1 ("bọc bản build của `apps/web`"); quyết �
 3. Trên node, người dùng chạy `wb-daemon enroll` và dán token vào stdin (hoặc `--token-file`); token không bao giờ nằm trong argv (ADR-0017 điểm 6). Daemon sinh khoá riêng tại chỗ và tạo CSR.
 4. Daemon kết nối listener node. Daemon chấp nhận server chỉ khi chuỗi chứng chỉ của server có gốc khớp dấu vân tay trong token, hostname khớp `WB_NODE_GATEWAY_URL` và EKU là `serverAuth` (verifier chuẩn của `rustls`, ADR-0017 điểm 3). Lúc này daemon chưa có chứng chỉ client.
 5. Listener node chấp nhận handshake TLS không có chứng chỉ client (client auth tuỳ chọn ở tầng TLS). Tầng ứng dụng chỉ cho phép RPC enroll khi không có chứng chỉ; mọi RPC khác bị từ chối.
-   - Điều này nới ADR-0002 điểm 2 ("chứng chỉ client bắt buộc"): bắt buộc chuyển từ tầng TLS lên tầng ứng dụng, cho mọi RPC trừ enroll. Một lỗi trong bộ lọc đó mở toàn bộ service cho client không chứng chỉ, nên bộ lọc phải fail closed (mặc định từ chối, chỉ liệt kê enroll) và có test riêng.
-   - **Chưa xác minh** (không có trong research): `tonic` 0.14 hỗ trợ client auth tuỳ chọn và cho handler đọc chứng chỉ peer theo từng request.
-   - Phương án thay nếu không làm được: một listener thứ ba chỉ cho enroll (TLS server, không mTLS), còn listener node giữ mTLS bắt buộc ở tầng TLS.
-   - Quyết định ghi ở ADR-0014 (accepted, điều kiện spike SP-03; PM duyệt 2026-12-14, ĐX-03; nó thu hẹp ADR-0002 điểm 2 mà Q-11 đã duyệt). security-reviewer phải xem bộ lọc RPC.
+   - Điều này nới ADR-0002 điểm 2 ("chứng chỉ client bắt buộc"): bắt buộc chuyển từ tầng TLS lên tầng ứng dụng, cho mọi RPC trừ enroll. Bộ lọc là một tower layer (`Server::layer`), không phải `tonic` interceptor (interceptor không thấy tên method phía server). Một lỗi trong layer đó mở toàn bộ service cho client không chứng chỉ, nên layer phải fail closed (allowlist sinh từ descriptor, so đường dẫn đầy đủ, chỉ có `Enroll`) và có test riêng.
+   - Đã xác minh bởi SP-03 với `tonic` 0.14.10 (`docs/p0/spikes/sp-03-tonic-tls.md`; macOS arm64, còn chạy lại trên Linux): một cổng nhận client có và không có chứng chỉ; handler đọc chứng chỉ peer bằng `Request::peer_certs()`, layer đọc được trước router. Chứng chỉ gắn với kết nối, không với từng request.
+   - "Tuỳ chọn" nghĩa là "không có hoặc hợp lệ": chứng chỉ client sai (CA khác, hết hạn, EKU sai) bị từ chối ở TLS, kể cả khi gọi `Enroll`. Vì vậy `wb-daemon enroll` (gồm `--force`) luôn kết nối KHÔNG kèm identity cũ.
+   - Phương án thay (listener thứ ba chỉ cho enroll) không cần, trừ khi lần chạy trên Linux cho kết quả khác.
+   - Quyết định ghi ở ADR-0014 (accepted, điều kiện spike SP-03: đạt trên macOS arm64, còn chạy lại trên Linux trước khi đóng M0; PM duyệt 2026-12-14, ĐX-03; nó thu hẹp ADR-0002 điểm 2 mà Q-11 đã duyệt). security-reviewer phải xem layer lọc RPC.
 6. Control plane kiểm token (còn hạn, chưa dùng), đánh dấu đã dùng, rồi mới parse CSR, ký (chỉ lấy public key), trả chứng chỉ client và chứng chỉ CA, rồi tạo hàng `ExecutionNode`. Node `shared` ở `pending` tới khi admin kích hoạt (ADR-0017 điểm 5).
 7. Daemon ghi khoá, chứng chỉ và CA vào thư mục dữ liệu (quyền `0600`). Từ đây daemon chạy `wb-daemon run` qua mTLS đầy đủ.
 
@@ -386,7 +387,7 @@ P0 không có tự cập nhật cho daemon hay Tauri.
 ## 11. Đề xuất mới trong mục này (đã gộp vào `00-gaps.md`: ĐX-03, ĐX-04, ĐX-05, ĐX-06, ĐX-07, ĐX-08, ĐX-12, ĐX-37; ADR-0011, ADR-0012, ADR-0014)
 
 - Listener node chỉ hỗ trợ đường TLS passthrough. Edge L7 kết thúc TLS không được hỗ trợ cho daemon trong P0 (mục 4.2). Mục này thu hẹp ghi chú Cloudflare trong ADR-0002.
-- RPC enroll là RPC duy nhất chạy được khi chưa có chứng chỉ client. Daemon tin server ở lần đầu nhờ dấu vân tay CA trong token (mục 7). Đề xuất này nới ADR-0002 điểm 2 (mTLS bắt buộc ở tầng TLS chuyển thành bắt buộc ở tầng ứng dụng); security-reviewer phải xem bộ lọc RPC.
+- RPC enroll là RPC duy nhất chạy được khi chưa có chứng chỉ client. Daemon tin server ở lần đầu nhờ dấu vân tay CA trong token (mục 7). Đề xuất này nới ADR-0002 điểm 2 (mTLS bắt buộc ở tầng TLS chuyển thành bắt buộc ở tầng ứng dụng); security-reviewer phải xem bộ lọc RPC (tower layer, SP-03).
 - Node dùng chung chỉ chạy Linux trong P0 (mục 4.3).
 - Giá trị secret không bao giờ đi qua outbox, event hay spool. Daemon lấy giá trị theo yêu cầu, gắn với lease và `fence` (mục 5.2).
 - Tauri tải UI từ control plane thay vì đóng gói bản build (mục 6.2). Mục này thu hẹp ADR-0006.

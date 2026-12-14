@@ -1,0 +1,3 @@
+;; positive control ONLY (never shipped): open the LaunchServices / Apple Events mach services
+(allow mach-lookup (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.coreservices.appleevents")
+  (global-name "com.apple.lsd.mapdb") (global-name "com.apple.lsd.modifydb") (global-name "com.apple.pboard") (global-name "com.apple.SystemConfiguration.configd"))

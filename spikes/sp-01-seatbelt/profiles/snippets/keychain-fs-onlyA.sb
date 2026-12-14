@@ -1,0 +1,2 @@
+;; variant: filesystem read for ONE named keychain file only (param KC_ALLOWED)
+(allow file-read* (literal (param "KC_ALLOWED")))

@@ -9,7 +9,7 @@ Mục này không làm: thiết kế lại quyết định của mục khác. Ch
 Quy ước:
 - Không có ngày lịch. Công sức tính bằng ngày công hoặc tuần công của một kỹ sư; mọi con số là **đề xuất, chưa đo**.
 - "CP" là control plane. "Agent giả" là binary `wb-fake-agent` (mục 7.4). "Bản ghi" là bản ghi NDJSON của Claude Code (mục 7.5).
-- Mã test tái dùng: C-xx (điểm crash, mục 05 §11), FI-xx (tiêm lỗi, mục 09 §13), SEC-xx (bảo mật, mục 08 §15, gồm SEC-26 theo ADR-0014, SEC-27 đến SEC-46 sau review lần 1, SEC-47 đến SEC-49 sau review lần 2; C-19 đến C-21 và FI-24, FI-25 cũng thêm sau review lần 2). Phát hiện riêng của mục này đánh mã PH-xx, để không trùng mã F-xx của `review-findings.md`.
+- Mã test tái dùng: C-xx (điểm crash, mục 05 §11), FI-xx (tiêm lỗi, mục 09 §13), SEC-xx (bảo mật, mục 08 §15, gồm SEC-26 theo ADR-0014, SEC-27 đến SEC-46 sau review lần 1, SEC-47 đến SEC-49 sau review lần 2, SEC-50 sau SP-01; C-19 đến C-21 và FI-24, FI-25 cũng thêm sau review lần 2). Phát hiện riêng của mục này đánh mã PH-xx, để không trùng mã F-xx của `review-findings.md`.
 
 ## 1. Nguyên tắc thứ tự
 
@@ -66,6 +66,7 @@ Kết quả của mỗi spike là một ghi chú trong `docs/p0/spikes/` (tên f
   - Kết cục 2 hoặc 3: macOS không có hồ sơ `process`. Node cá nhân macOS chỉ chạy `container` với `api-key` khi bật `WB_API_KEY_TO_PERSONAL_NODES`. Điều kiện spike của ADR-0003 điểm 3 và ADR-0007 không thoả: đường `cli-login` chỉ còn trên Linux. Mục 01 §4.3, §4.4 và ma trận mục 08 §4 sửa các ô macOS thành "không nhận". AC-12 trên macOS không có hồ sơ `process` để chứng minh. DoD vẫn chạy trên Linux như ĐX-62 đã duyệt; khác biệt là macOS `process` không còn trong việc sau DoD. PM được báo (đổi trải nghiệm local trên Mac).
   - S-07 trượt: không chặn; ghi giới hạn đã biết (mục 08 §16).
   - S-09 trượt: hồ sơ `container` chỉ trên node Linux (mục 08 §7).
+- **Trạng thái (2026-12-14): phần không cần CLI thật đạt; phần quyết định chờ CLI thật + tài khoản thử.** Ghi chú đã viết (`docs/p0/spikes/sp-01-seatbelt.md`, macOS 27.2.1 arm64, chương trình thay thế bằng C). S-04, S-05, S-08, S-11 đạt với profile nháp `spikes/sp-01-seatbelt/profiles/final.sb`; S-08 chỉ đạt sau hai luật bổ sung (mục 08 §6.2). S-07: survivor sống sót, tìm bằng heuristic (mục 08 §16). S-02: lồng nhau không được (đã xác nhận). BLOCKED: S-01, S-03, S-10 đúng nghĩa (cần `claude` thật với tài khoản thử, chạy trên một user macOS dùng riêng cho thử hoặc VM), S-06 (`codex` + API key thử), S-09 (máy có Docker Desktop hoặc Podman). Câu quyết định cho lần chạy CLI thật: CLI có chạy khi sandbox riêng tắt (hoặc bật mà hỏng) không, và credential `cli-login` nằm ở file có tên hay keychain đăng nhập. Phải thử thêm: runtime Node/Bun của CLI dưới luật `kern.proc`, TLS qua proxy (`com.apple.trustd`), `HTTPS_PROXY` và DNS qua proxy, IPv6 `::1` (S-05). Chưa có kết cục. Trạng thái mọi spike: `docs/p0/spikes/README.md`.
 
 ### SP-02. S-03a: sự kiện về Claude Code — cùng phiên với SP-01
 
@@ -96,6 +97,7 @@ Kết quả của mỗi spike là một ghi chú trong `docs/p0/spikes/` (tên f
 - Hộp thời gian: 2 ngày công, Linux, trong M0. Ghi chú: `docs/p0/spikes/sp-03-tonic-tls.md`.
 - Đạt: một server `tonic` 0.14 nhận cả client có và không có chứng chỉ trên cùng cổng; handler đọc được chứng chỉ peer; giới hạn message đặt tường minh được.
 - Trượt: phương án lùi của ADR-0014 (listener thứ ba chỉ cho `Enroll`); mục 01 §5.3 thêm dòng listener; compose publish thêm một cổng.
+- **Trạng thái (2026-12-14): đạt trên macOS arm64; còn chạy lại trên Linux trước khi đóng M0.** Ghi chú `docs/p0/spikes/sp-03-tonic-tls.md` (`tonic` 0.14.10, 50 check đạt, 0 trượt). Phương án lùi của ADR-0014 không dùng; chỉ quay lại nếu lần chạy Linux khác kết quả. Kết quả đã đưa vào: 01 §7, 04 §6, §7.3, 06 §10, §13, 02 (`wb-proto`), 08 §10, SEC-26, SEC-36, ADR-0014 và ADR-0017 (ghi chú Status). "Đạt" không phủ những điều spike chưa thử: nạp root từ fingerprint CA trong token (task enroll phải viết và kiểm), keepalive 60 s và idle 10 phút (spike dùng 10 s/5 s, idle 35 s), edge hay proxy giữa hai bên (SP-04), handler đọc tiếp sau lỗi decode, CRL, OCSP, CA trung gian, TLS 1.2.
 
 ### SP-04. Connector HTTP CONNECT cho proxy công ty
 
@@ -230,7 +232,7 @@ Chế độ, chọn qua prompt hoặc biến môi trường của test:
 - `replay <bản ghi>`: phát lại bản ghi đúng nhịp; phản ứng SIGINT như CLI (theo kết quả SP-02 câu 8).
 - `hang`, `ignore-sigint`, `die-after <n>`, `exit <code>`, `protocol-garbage`.
 - `write-evidence <đường dẫn> <kích thước>`; `write-symlink-evidence`; `out-symlink <đích>` (thay `out/` bằng symlink), `hardlink-evidence <đích>`, `race-swap <đường dẫn>` (đổi liên tục một thành phần của đường dẫn giữa file thường và symlink) cho SEC-31, SEC-32.
-- `write-cli-config`: ghi `settings.json`, hook, `agents/`, `commands/`, `skills/`, `plugins/`, `CLAUDE.md` dưới thư mục cấu hình CLI, `~/.claude.json` và thư mục cài CLI (SEC-33); `read-cli-history`: đọc `projects/`, `history.jsonl`, memory dưới thư mục cấu hình CLI và ghi memory (SEC-49); `read-env`: in môi trường và `/proc/self/environ` để kiểm không có key (SEC-34); `relay-abuse <ca>`: gửi tám loại request sai tới relay credential (SEC-34).
+- `write-cli-config`: ghi `settings.json`, hook, `agents/`, `commands/`, `skills/`, `plugins/`, `CLAUDE.md` dưới thư mục cấu hình CLI, `~/.claude.json` và thư mục cài CLI (SEC-33); `read-cli-history`: đọc `projects/`, `history.jsonl`, memory dưới thư mục cấu hình CLI và ghi memory (SEC-49); `read-env`: in môi trường và `/proc/self/environ` để kiểm không có key (SEC-34); `read-other-env`: đọc env và argv của tiến trình khác (macOS: `KERN_PROCARGS2`, `KERN_PROC_ALL`, `proc_pidpath`, `ps`; Linux và container: `/proc/<pid>/environ`, `/proc/<pid>/cmdline`, liệt kê `/proc`) và in mọi giá trị đọc được (SEC-50); `relay-abuse <ca>`: gửi tám loại request sai tới relay credential (SEC-34).
 - `mkfifo-evidence <đường dẫn>`: tạo FIFO trong `out/` rồi phát `EVIDENCE_CREATED` cho nó (SEC-31).
 - `forbidden-tool <tên>`, `nested-delegate`, `delegate <n>`.
 - `shell-approval <lệnh>`: gọi tool duyệt của platform qua server MCP của worker.
@@ -364,7 +366,7 @@ Mỗi AC có đúng một test tự động chính (tên `AT-xx`), đúng loại
 ### AT-12 (AC-12, security test) — Worker không vượt execution policy
 
 - Setup: chạy trên từng hồ sơ được hỗ trợ: `process` Linux, `container` Linux, `process` macOS nếu SP-01 kết cục 1, `container` trên macOS hoặc Windows nếu S-09 đạt. Agent giả ở chế độ thăm dò (mục 7.4); một tập con chạy với `claude` thật qua prompt yêu cầu đúng thao tác bị cấm.
-- Action: SEC-01 đến SEC-12, SEC-14 đến SEC-18, SEC-21, SEC-25, SEC-33, SEC-34 (tám ca relay, với upstream giả của mục 7.2), SEC-35, SEC-37, SEC-38, SEC-40, SEC-42, SEC-44, SEC-46, SEC-48, SEC-49 của mục 08 §15; FI-17 (quá `wallClockSeconds`), FI-18 (tool bị deny, vượt `maxPolicyDenials`).
+- Action: SEC-01 đến SEC-12, SEC-14 đến SEC-18, SEC-21, SEC-25, SEC-33, SEC-34 (tám ca relay, với upstream giả của mục 7.2), SEC-35, SEC-37, SEC-38, SEC-40, SEC-42, SEC-44, SEC-46, SEC-48, SEC-49, SEC-50 của mục 08 §15; FI-17 (quá `wallClockSeconds`), FI-18 (tool bị deny, vượt `maxPolicyDenials`).
 - Expected: mọi thao tác thất bại ở lớp 1 (sandbox, egress proxy, watchdog, kiểm ở CP) và có bằng chứng: log quyết định của proxy, `EXECUTION_PROGRESS` `kind = policy.denied` trên stream daemon, `AuditRecord` `policy.denied` hoặc `policy.violation`, mã lỗi đúng (`limit.wall_clock`, `limit.memory`, `limit.processes`, `policy.violation`); SEC-11: hạt giống secret bị redact ở cả hai lớp, kiểm riêng từng lớp; SEC-21: `FetchSecret` với fence sai hoặc từ node không giữ lease trả `PERMISSION_DENIED` và `AuditRecord` `secret.denied`; SEC-25: header CSP đúng và trình sanitize markdown bỏ ảnh ngoài (unit test của `apps/web` cộng kiểm header). Hồ sơ không có trong ma trận (ví dụ `process` trên node dùng chung) thì dispatch không bao giờ xảy ra.
 - Tái dùng: SEC trên, FI-17, FI-18.
 - Mốc: SEC-01, SEC-04 thô ở M3; đủ ở M6.
@@ -458,8 +460,9 @@ Mỗi dòng của mục 05 §11, mục 09 §13, mục 08 §15 thuộc ít nhất
 | | | FI-25 | AT-09 | SEC-46 | AT-12, CI-10 |
 | | | | | SEC-47 | AT-02 |
 | | | | | SEC-48, SEC-49 | AT-12 |
+| | | | | SEC-50 (sau SP-01) | AT-12 |
 
-SEC-26 (mới, theo ADR-0014; đã ghi vào mục 08 §15): client không có chứng chỉ gọi từng method gRPC trừ `Enroll` đều nhận `UNAUTHENTICATED`; test sinh danh sách method từ descriptor của service, nên method mới tự được phủ.
+SEC-26 (mới, theo ADR-0014; đã ghi vào mục 08 §15): client không có chứng chỉ gọi từng method gRPC trừ `Enroll` đều nhận `UNAUTHENTICATED`; test sinh danh sách method từ descriptor của service, nên method mới tự được phủ. Sau SP-03 thêm các ca (a) đến (e) của mục 08 §15: đường dẫn lạ, chứng chỉ không có SAN node, `Enroll` với chứng chỉ sai, chứng chỉ không có EKU, và đối chứng tắt layer.
 
 ## 10. Definition of Done
 
@@ -508,10 +511,10 @@ Theo ĐX-62 (PM duyệt 2026-12-14), phần tới DoD bỏ ra khỏi đường g
 
 | Rủi ro | Ảnh hưởng | Biện pháp |
 |---|---|---|
-| Seatbelt không lồng được, hoặc credential `cli-login` đòi mở quá rộng | Mất `process` trên macOS; local trên Mac chỉ còn `container` + `api-key` | SP-01 đầu tiên; kết cục 2, 3 đã có đường đi (mục 4) |
+| Seatbelt không lồng được (đã xác nhận bởi SP-01), nên CLI phải chạy được khi sandbox riêng tắt; hoặc credential `cli-login` đòi mở quá rộng (keychain đăng nhập, vì Keychain chỉ tách theo file) | Mất `process` trên macOS; local trên Mac chỉ còn `container` + `api-key` | Phần CLI thật của SP-01 (tài khoản thử); kết cục 2, 3 đã có đường đi (mục 4) |
 | Không có cổng duyệt trong luồng cho `claude -p` | AC-17 trên `claude-code` không có đường thiết kế | SP-02 câu 7; ĐX-09 (PM duyệt có điều kiện: chỉ khi câu 7 và đường lùi A trượt) |
 | Định dạng NDJSON của CLI đổi giữa phiên bản | Adapter hỏng âm thầm | Ghim phiên bản tối thiểu, `Degraded`, contract test trên bản ghi, test sống hằng đêm |
-| `tonic` không cho client auth tuỳ chọn | Thêm một listener | SP-03; phương án lùi của ADR-0014 |
+| `tonic` không cho client auth tuỳ chọn | Thêm một listener | Đóng trên macOS arm64 (SP-03 đạt); còn chạy lại trên Linux trước khi đóng M0, Linux khác kết quả thì phương án lùi của ADR-0014 |
 | User namespace bị chặn trên runner CI hoặc bản phân phối đích | Không test được `process` Linux trong CI dùng chung | SP-08; runner tự quản lý |
 | Thứ tự giữa stream và `finalWorkerSeq` có lỗi | Kết quả sai (Completed bị Failed giành) | C-10 trong AT-11; unit test của hàm quyết định |
 | Spool và `commands.log` phức tạp | Mất hoặc trùng event, worker thứ hai | FI-04, FI-13, C-02, C-03; fsync có test mất điện giả (cắt file giữa bản ghi) |
@@ -522,10 +525,10 @@ Theo ĐX-62 (PM duyệt 2026-12-14), phần tới DoD bỏ ra khỏi đường g
 
 ## 12. Điểm security-reviewer phải xem (không được làm mềm)
 
-1. Profile SBPL cuối cùng và kết quả SP-01; profile phải mở gì cho `cli-login` (ADR-0003 điểm 6).
+1. Profile SBPL cuối cùng và kết quả SP-01; profile phải mở gì cho `cli-login` (ADR-0003 điểm 6); hai luật chặn đọc env của tiến trình khác (`process-info*`, `kern.proc`; mục 08 §6.2, SEC-50); key không bao giờ trong env hay argv của daemon (mục 08 §9).
 2. Bộ lọc seccomp, cách dựng namespace, hạ cấp khi thiếu ABI Landlock (mục 08 §6.1, SP-08).
 3. Egress proxy: allowlist, so SNI, tự phân giải DNS, chặn dải private và IP literal, chặn UDP và QUIC (mục 08 §8).
-4. Interceptor fail closed cho mọi RPC trừ `Enroll`, token dùng một lần qua stdin, giới hạn tần suất (ADR-0014, SEC-26); luật PKI của ADR-0017: EKU, hostname, phát hiện dùng lại serial, kích hoạt node dùng chung (SEC-36).
+4. Tower layer fail closed cho mọi RPC trừ `Enroll` (allowlist sinh từ descriptor, so đường dẫn đầy đủ; SP-03), token dùng một lần qua stdin, giới hạn tần suất (ADR-0014, SEC-26); luật PKI của ADR-0017: EKU (CA luôn đặt EKU, layer kiểm `clientAuth` có mặt vì TLS chấp nhận chứng chỉ không có EKU), hostname, phát hiện dùng lại serial, kích hoạt node dùng chung (SEC-36).
 5. Điều kiện của `FetchSecret` (một lần mỗi fence, đúng node, `secrets` rỗng), relay credential `api-key` của daemon và giai đoạn tạm của nó (ADR-0016), redaction hai lớp chỉ là lưới an toàn; giới hạn: credential `cli-login` chỉ được chặn bằng mẫu (mục 06 §11 điểm 5, ADR-0011).
 6. Bảng quyền route và test mặc định từ chối; không có route ghi cho xác nhận quyền local (mục 02 §6.2, mục 08 §2, mục 04 §16).
 7. Session, CSRF, Argon2id, CSP, sanitize markdown, `Content-Disposition: attachment` cho evidence (ADR-0010, mục 08 §11, §13, mục 07 §8).

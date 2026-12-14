@@ -410,7 +410,7 @@ Quyết định:
 - Có `output_schema` thì thêm `--json-schema`; worker kiểm lại result theo schema, sai thì `AgentNoResult`.
 - Prompt qua stdin (luật mục 4.2).
 - Thêm khi S-03a xác nhận (đều **Chưa xác minh**): `--model`, `--max-turns`, cờ cho phép và cấm tool, `--permission-prompt-tool`, cấu hình MCP chỉ từ file của worker và bỏ qua `.mcp.json` của repo, định nghĩa subagent qua dòng lệnh, chọn nguồn settings.
-- Không bật sandbox riêng của Claude Code. Sandbox của platform là ranh giới; cách xử lý lồng nhau theo kết quả spike Seatbelt (ADR-0003 điểm 6).
+- Không bật sandbox riêng của Claude Code. Sandbox của platform là ranh giới; cách xử lý lồng nhau theo kết quả spike Seatbelt (ADR-0003 điểm 6). SP-01 đã xác nhận Seatbelt không lồng được (mục 08 §7), nên sandbox riêng của CLI luôn tắt trong worker; CLI có chạy khi tắt hay không còn chờ phần CLI thật của SP-01.
 
 ### 11.2 Hai chế độ credential (ADR-0007; chuỗi rủi ro ở ADR-0003)
 

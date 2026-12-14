@@ -1,0 +1,68 @@
+;; SP-01 draft final SBPL profile for `process` isolation on macOS (credential-free spike).
+;; Generated in the product from the policy snapshot; here parameters come from `sandbox-exec -D`:
+;;   WS          canonical path of the execution workspace (read+write+exec), TMPDIR lives inside it
+;;   CFG_DIR     CLI user config dir (stand-in for ~/.claude); only NAMED files below are opened
+;;   HOME_DIR    CLI home (stand-in for $HOME); only ~/.claude.json is opened
+;;   AGENT_DIR   CLI/runtime install dir (read + exec only)
+;;   RO_DIR      extra read-only path from snapshot filesystem.readOnly
+;;   PROXY_PORT  loopback TCP port of the daemon egress proxy
+;;   PROXY_SOCK  unix socket of the egress proxy (alternative to TCP)
+;; All paths must be canonical (resolved symlinks): SBPL matches resolved paths.
+(version 1)
+(deny default)
+
+;; ---- process ---------------------------------------------------------------
+(allow process-fork)
+(allow process-exec* (subpath "/bin") (subpath "/usr/bin") (subpath "/usr/libexec")
+                     (subpath (param "AGENT_DIR")) (subpath (param "WS")))
+(allow signal (target self) (target same-sandbox))
+(deny process-info*)                             ; absence of an allow is NOT enough: proc_pidpath() of other pids worked without this
+(allow process-info* (target self))              ; with the kern.proc sysctl deny below this also closes KERN_PROCARGS2 (env/argv of other pids); each alone does not
+
+;; ---- filesystem: system, read-only ------------------------------------------
+(allow file-read-data (literal "/"))             ; dyld/libc read the root dir
+;; stat() ONLY where needed. A global (allow file-read-metadata) also lets the agent stat history.jsonl etc. (existence + size + mtime)
+(allow file-read-metadata (literal "/") (literal "/var") (literal "/tmp") (literal "/etc") (literal "/private") (literal "/private/var")
+  (literal "/private/tmp") (literal "/private/etc") (literal "/System/Volumes/Data") (literal "/private/var/select/sh"))
+(allow file-read* (literal "/private/var/select/sh")
+  (subpath "/usr/lib") (subpath "/usr/share") (subpath "/usr/bin") (subpath "/bin") (subpath "/usr/libexec")
+  (subpath "/System/Library") (subpath "/System/Cryptexes") (subpath "/System/Volumes/Preboot/Cryptexes")
+  (subpath "/private/var/db/dyld") (subpath "/Library/Preferences/Logging")
+  (literal "/private/etc/ssl/openssl.cnf") (subpath "/private/etc/ssl") (literal "/private/etc/passwd")
+  (literal "/private/etc/group") (literal "/private/etc/hosts") (literal "/private/etc/resolv.conf")
+  (literal "/private/etc/localtime") (literal "/private/var/db/timezone/tz/default")
+  (subpath "/private/var/db/timezone")
+  (literal "/dev/null") (literal "/dev/zero") (literal "/dev/urandom") (literal "/dev/random") (literal "/dev/tty")
+  (subpath (param "AGENT_DIR")) (subpath (param "RO_DIR")))
+(allow file-write* (literal "/dev/null") (literal "/dev/dtracehelper") (literal "/dev/tty"))
+(allow file-ioctl (literal "/dev/dtracehelper") (literal "/dev/null") (literal "/dev/tty"))
+
+;; ---- filesystem: workspace read+write (TMPDIR inside it) ------------------------
+(allow file-read* file-write* (subpath (param "WS")))
+
+;; ---- CLI config dir: NAMED files only, never the directory --------------------
+;; read-only: user settings and ~/.claude.json
+(allow file-read* (literal (string-append (param "CFG_DIR") "/settings.json"))
+                  (literal (string-append (param "HOME_DIR") "/.claude.json")))
+;; read+write: the one credential file the CLI must refresh. Atomic refresh (tmp + rename)
+;; needs create/rename in CFG_DIR, so allow ONLY names matching the credential file and its temp files.
+(allow file-read* file-write*
+  (literal (string-append (param "CFG_DIR") "/.credentials.json"))
+  (regex (string-append "^" (regex-quote (param "CFG_DIR")) "/\\.credentials\\.json\\.tmp[^/]*$")))
+;; everything else under CFG_DIR (projects/, history.jsonl, memory, hooks, agents/, commands/, skills/,
+;; plugins/, CLAUDE.md, settings.local.json) and ~/.ssh, ~/.aws, Library/LaunchAgents: no rule = denied.
+
+;; ---- network: deny all, then ONE loopback proxy ------------------------------------
+;; (deny default) already denies network*; the allows below are the only exceptions.
+(allow network-outbound (remote tcp (string-append "localhost:" (param "PROXY_PORT"))))
+(allow network-outbound (remote unix-socket (path-literal (param "PROXY_SOCK"))))
+;; no network-bind, no network-inbound, no udp, no other unix sockets.
+
+;; ---- mach / sysctl / misc (minimum found for a deny-default C/sh/curl child) ------------
+(allow sysctl-read)
+(deny sysctl-read (sysctl-name-prefix "kern.proc"))   ; KERN_PROC_ALL (enumeration) + with (deny process-info*) KERN_PROCARGS2
+;; sh, curl (to the proxy), security help, the C stand-in and ls all ran with NO mach-lookup at all. Only getpwuid()-style
+;; name lookups (id -un, os.userInfo()) need libinfo. Add services here only when a real-CLI run shows a deny in the log.
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
+;; DELIBERATELY NOT OPENED: com.apple.SecurityServer (Keychain), com.apple.mDNSResponder (DNS),
+;; com.apple.coreservices.launchservicesd (open), com.apple.pasteboard.*, com.apple.windowserver.*, launchd XPC.

@@ -48,7 +48,7 @@ Các file khác trong `docs/p0/` dùng mã G-xx, Q-xx, D-xx và ĐX-xx của fil
 
 **G-19. Điều khoản nhà cung cấp mô hình.** Cách đọc điều khoản Anthropic là của researcher, không phải ý kiến pháp lý; điều khoản OpenAI về dùng đăng nhập ChatGPT từ công cụ bên thứ ba chưa đọc. ADR-0007 phụ thuộc. Câu hỏi: Q-19.
 
-**G-20. Sự kiện "Chưa xác minh" mà kiến trúc dựa vào** (mang nhãn rủi ro ở mọi nơi dùng): Seatbelt không lồng nhau (ADR-0003, phải thử đầu tiên); hành vi ALB và Azure AGC với gRPC (ADR-0002); ngày 1.0.0 và chữ "stable" của Temporal Rust SDK (ADR-0004); Restate SDK 0.13 với server 1.8 (ADR-0004); thứ tự hiển thị sequence Postgres và cách `xid8` (ADR-0005). Phương án seq/fence của research §5 là đề xuất tổng hợp, không phải chuẩn có nguồn.
+**G-20. Sự kiện "Chưa xác minh" mà kiến trúc dựa vào** (mang nhãn rủi ro ở mọi nơi dùng): Seatbelt không lồng nhau (ADR-0003; đã xác nhận bởi SP-01 ngày 2026-12-14 trên macOS 27.2.1: lồng không được, `sandbox_apply: Operation not permitted`); hành vi ALB và Azure AGC với gRPC (ADR-0002); ngày 1.0.0 và chữ "stable" của Temporal Rust SDK (ADR-0004); Restate SDK 0.13 với server 1.8 (ADR-0004); thứ tự hiển thị sequence Postgres và cách `xid8` (ADR-0005). Phương án seq/fence của research §5 là đề xuất tổng hợp, không phải chuẩn có nguồn.
 
 **G-21. Đường upload artifact từ worker lên control plane không có chủ.** Mục 01, 04, 06, 07 đều chạm tới. Source chỉ có command `UPLOAD_ARTIFACT` và hàng lỗi "Artifact upload failure: giữ artifact tạm và retry"; không nói transport. Đề xuất của kiến trúc sư: worker ghi file evidence vào thư mục output trong workspace và báo daemon qua IPC; daemon upload bằng RPC client-streaming theo chunk trên cùng kết nối mTLS (ADR-0002), có giới hạn kích thước; control plane kiểm hash nội dung trước khi ghi `EvidenceArtifact`. Không mở listener riêng. Mục 04 sở hữu đường đi, mục 06 sở hữu RPC. Câu hỏi: Q-21.
 
@@ -115,12 +115,12 @@ Mọi "đề xuất của kiến trúc sư" trong mục 01 đến 10 được g�
 Ba nhóm:
 - **(i) Cần PM quyết; đã duyệt.** Mỗi mục có mặc định khuyến nghị và câu trả lời duyệt nguyên văn. PM duyệt cả nhóm ngày 2026-12-14.
 - **(ii) Kỹ thuật, EM chấp nhận.** Không đổi phạm vi, trải nghiệm hay rủi ro mà PM đã duyệt. EM chấp nhận ngày 2026-12-14; EM ghi việc chấp nhận vào ticket triển khai.
-- **(iii) Chưa xác minh, chứng minh bằng spike.** Mã spike theo mục 10 §4. Kết quả trượt thì đường đi đã ghi ở mục 10. Chưa đạt, chưa trượt.
+- **(iii) Chưa xác minh, chứng minh bằng spike.** Mã spike theo mục 10 §4. Kết quả trượt thì đường đi đã ghi ở mục 10. Chưa đạt, chưa trượt, trừ kết quả ghi ở từng mục (trạng thái spike: `docs/p0/spikes/README.md`).
 
 ### (i) Đã duyệt (PM, 2026-12-14, 'duyet' cho 'Duyệt mặc định toàn bộ nhóm (i) của ĐX')
 
 Mọi mục dưới đây được duyệt theo mặc định khuyến nghị; câu trả lời nguyên văn của từng mục giữ nguyên để truy vết. Duyệt không xoá điều kiện mà mục tự gắn. Các mục còn điều kiện:
-- ĐX-03: phương án `Enroll` không cần chứng chỉ client phụ thuộc SP-03; SP-03 trượt thì thêm listener chỉ cho `Enroll`.
+- ĐX-03: phương án `Enroll` không cần chứng chỉ client phụ thuộc SP-03; SP-03 trượt thì thêm listener chỉ cho `Enroll`. Kết quả 2026-12-14: SP-03 đạt trên macOS arm64, còn chạy lại trên Linux trước khi đóng M0 (ĐX-50); listener riêng không cần trừ khi Linux khác kết quả.
 - ĐX-05: hai điểm chưa xác minh của ADR-0012 chờ SP-07; vỏ Tauri làm sau DoD (ĐX-62).
 - ĐX-09: chỉ áp dụng khi S-03a (SP-02 câu 7) trượt cả đường lùi A; khi đó mới đưa bước duyệt trước dispatch vào P0.
 - ĐX-10: chỉ áp dụng khi SP-02 câu 4 cho thấy `--bare` bỏ subagent.
@@ -192,10 +192,10 @@ EM chấp nhận cả nhóm, gồm ADR-0018 (ĐX-65) và thứ tự khoá (ĐX-6
 
 ### (iii) Chưa xác minh, chứng minh bằng spike (chưa duyệt, chờ spike)
 
-- **ĐX-47** (SP-01; ADR-0003 điểm 3, 6): hồ sơ `process` trên macOS bằng `sandbox-exec` lồng nhau; đạt khi có kết cục 1 của mục 08 §7 (S-01, S-03, S-04, S-05, S-08, S-10, S-11 đạt; S-07 không chặn).
-- **ĐX-48** (SP-01; ADR-0007): credential `cli-login` chạy được trong Seatbelt với phần mở giới hạn.
+- **ĐX-47** (SP-01; ADR-0003 điểm 3, 6): hồ sơ `process` trên macOS bằng `sandbox-exec` lồng nhau; đạt khi có kết cục 1 của mục 08 §7 (S-01, S-03, S-04, S-05, S-08, S-10, S-11 đạt; S-07 không chặn). Kết quả 2026-12-14 (`docs/p0/spikes/sp-01-seatbelt.md`): phần không cần CLI thật đạt (S-04, S-05, S-08 sau hai luật bổ sung, S-11; S-07 survivor ghi giới hạn); S-02 lồng nhau không được (đã xác nhận); phần quyết định (S-01, S-03, S-10 đúng nghĩa, phản ứng của CLI khi sandbox riêng tắt) chờ CLI thật + tài khoản thử. Chưa đạt, chưa trượt.
+- **ĐX-48** (SP-01; ADR-0007): credential `cli-login` chạy được trong Seatbelt với phần mở giới hạn. Kết quả 2026-12-14: Keychain chỉ tách được theo file keychain, không theo mục; credential nằm trong keychain đăng nhập thì nghiêng về kết cục 3, trừ khi ACL theo mục hay hộp thoại nhắc chặn được mục khác (chưa thử) hoặc CLI đọc credential ở nơi khác (mục 08 §6.2). Vị trí credential của CLI chưa biết; chờ CLI thật + tài khoản thử.
 - **ĐX-49** (SP-02; mục 03 §11.5): hình dạng NDJSON, cờ CLI, cổng duyệt trong luồng, `--bare` và subagent, usage theo subagent, hành vi sau SIGINT; sau review lần 2 thêm câu 13: file mà CLI đọc và ghi ở `cli-login`, và `CLAUDE_CONFIG_DIR` riêng mỗi execution.
-- **ĐX-50** (SP-03; ADR-0014): `tonic` 0.14 cho client auth tuỳ chọn và đọc chứng chỉ peer theo request; giới hạn giải mã mặc định.
+- **ĐX-50** (SP-03; ADR-0014): `tonic` 0.14 cho client auth tuỳ chọn và đọc chứng chỉ peer theo request; giới hạn giải mã mặc định. Kết quả 2026-12-14 (`docs/p0/spikes/sp-03-tonic-tls.md`): đạt cả năm câu với `tonic` 0.14.10 trên macOS arm64; còn chạy lại trên Linux trước khi đóng M0. Mặc định decode 4 MiB, encode không giới hạn; vượt là `OUT_OF_RANGE`. Phương án lùi của ADR-0014 không cần trừ khi Linux khác kết quả.
 - **ĐX-51** (SP-04; ADR-0002): connector HTTP CONNECT qua proxy công ty.
 - **ĐX-52** (SP-05; mục 03 §12): hợp đồng adapter v1 đủ cho adapter thứ hai `acp`; cổng G2.
 - **ĐX-53** (SP-06; mục 05 §13): trait `WorkflowBackend` hiện thực được bằng Temporal Rust SDK; cổng G3.
@@ -204,7 +204,7 @@ EM chấp nhận cả nhóm, gồm ADR-0018 (ĐX-65) và thứ tự khoá (ĐX-6
 - **ĐX-56** (S-09 trong SP-01; mục 08 §7): bind mount Unix socket của egress proxy vào container qua VM trên macOS và Windows.
 - **ĐX-58** (ADR-0010; mục 01 §4.1): cookie `Secure` của session được trình duyệt và WKWebView giữ trên `http://127.0.0.1` ở chế độ local. Không cần spike riêng: kiểm ở mốc M1 khi AT-01 chạy trên stack local bằng Chrome, Firefox, Safari. Trượt thì bỏ cờ `Secure` chỉ khi origin là loopback (security-reviewer duyệt).
 
-Các điểm **Chưa xác minh** còn lại trong mục 01 đến 08 không chặn P0 và được chốt trong ticket triển khai hoặc bởi security-reviewer: tên crate và gói sinh kiểu (02 §6.4), tham số Argon2id, phiên bản ASVS và mã OWASP LLM (08 §11, §14), Landlock trong WSL2 (sau P0), lớp lỗi clone kiểu CVE-2024-32002 (04 §9.1, security-reviewer), `RLIMIT_AS` với CLI dựa trên Node (SP-08), biến môi trường tắt traffic không thiết yếu của Claude Code và danh sách file cấu hình agent đầy đủ (SP-02), log vi phạm của Seatbelt (SP-01).
+Các điểm **Chưa xác minh** còn lại trong mục 01 đến 08 không chặn P0 và được chốt trong ticket triển khai hoặc bởi security-reviewer: tên crate và gói sinh kiểu (02 §6.4), tham số Argon2id, phiên bản ASVS và mã OWASP LLM (08 §11, §14), Landlock trong WSL2 (sau P0), lớp lỗi clone kiểu CVE-2024-32002 (04 §9.1, security-reviewer), `RLIMIT_AS` với CLI dựa trên Node (SP-08), biến môi trường tắt traffic không thiết yếu của Claude Code và danh sách file cấu hình agent đầy đủ (SP-02). Log vi phạm của Seatbelt đã đóng bởi SP-01: `/usr/bin/log stream` với predicate `sender == "Sandbox"` thấy từng thao tác bị từ chối, phải lọc thêm theo tên tiến trình (mục 08 §5).
 
 ## Chưa có câu trả lời duyệt
 

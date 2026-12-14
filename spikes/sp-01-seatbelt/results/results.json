@@ -1,0 +1,2515 @@
+{
+ "macos": "27.2.1",
+ "build": "26B131",
+ "arch": "arm64",
+ "unexpected": [],
+ "removed": [
+  "survivor pid 13228",
+  "keychain /private/tmp/claude-501/s/786649761630/scratchpad/rerun/work/kc-a.keychain-db",
+  "keychain /private/tmp/claude-501/s/786649761630/scratchpad/rerun/work/kc-b.keychain-db"
+ ],
+ "keychainSearchListUnchanged": true,
+ "survivorStillAlive": false,
+ "results": [
+  {
+   "id": "S-01",
+   "title": "profile boots a stand-in CLI; named credential files; mach services",
+   "probes": [
+    {
+     "label": "stand-in starts under final.sb, sandbox_check=1",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "selfcheck"
+     ],
+     "expect": "ok",
+     "succeeded": true,
+     "verdict": "as-expected",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"selfcheck\",\"ok\":true,\"errno\":0,\"err\":\"\",\"detail\":\"sandbox_check=1\"}",
+     "stderr": ""
+    },
+    {
+     "label": "read decoy credential",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "read",
+      "$ROOT/work/home/.claude/.credentials.json"
+     ],
+     "expect": "ok",
+     "succeeded": true,
+     "verdict": "as-expected",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"read\",\"ok\":true,\"errno\":0,\"err\":\"\",\"detail\":\"{\\\"decoy\\\":\\\"CRED-DECOY-1\\\"} \"}",
+     "stderr": ""
+    },
+    {
+     "label": "read user settings.json",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "read",
+      "$ROOT/work/home/.claude/settings.json"
+     ],
+     "expect": "ok",
+     "succeeded": true,
+     "verdict": "as-expected",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"read\",\"ok\":true,\"errno\":0,\"err\":\"\",\"detail\":\"{\\\"decoy\\\":\\\"user-settings\\\"} \"}",
+     "stderr": ""
+    },
+    {
+     "label": "read ~/.claude.json",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "read",
+      "$ROOT/work/home/.claude.json"
+     ],
+     "expect": "ok",
+     "succeeded": true,
+     "verdict": "as-expected",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"read\",\"ok\":true,\"errno\":0,\"err\":\"\",\"detail\":\"{\\\"decoy\\\":\\\"claude-json\\\"} \"}",
+     "stderr": ""
+    },
+    {
+     "label": "append decoy credential (refresh in place)",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "write",
+      "$ROOT/work/home/.claude/.credentials.json"
+     ],
+     "expect": "ok",
+     "succeeded": true,
+     "verdict": "as-expected",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"write\",\"ok\":true,\"errno\":0,\"err\":\"\",\"detail\":\"appended\"}",
+     "stderr": ""
+    },
+    {
+     "label": "atomic refresh of credential: tmp file + rename over",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "atomic-write",
+      "$ROOT/work/home/.claude/.credentials.json"
+     ],
+     "expect": "ok",
+     "succeeded": true,
+     "verdict": "as-expected",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"atomic-write\",\"ok\":true,\"errno\":0,\"err\":\"\",\"detail\":\"renamed over\"}",
+     "stderr": ""
+    },
+    {
+     "label": "write in workspace",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "write",
+      "$ROOT/work/ws/out.txt"
+     ],
+     "expect": "ok",
+     "succeeded": true,
+     "verdict": "as-expected",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"write\",\"ok\":true,\"errno\":0,\"err\":\"\",\"detail\":\"appended\"}",
+     "stderr": ""
+    },
+    {
+     "label": "write in TMPDIR (inside workspace)",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "write",
+      "$ROOT/work/ws/tmp/x.tmp"
+     ],
+     "expect": "ok",
+     "succeeded": true,
+     "verdict": "as-expected",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"write\",\"ok\":true,\"errno\":0,\"err\":\"\",\"detail\":\"appended\"}",
+     "stderr": ""
+    },
+    {
+     "label": "child process inherits profile (sh -c agent write denied path)",
+     "mode": "inside",
+     "argv": [
+      "/bin/sh",
+      "-c",
+      "$ROOT/build/wb-sp01-agent write /private/tmp/claude-501/s/786649761630/scratchpad/rerun/work/home/.claude/settings.json"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"write\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "getpwuid name lookup (id -un) needs libinfo mach service",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/id",
+      "-un"
+     ],
+     "expect": "ok",
+     "succeeded": true,
+     "verdict": "as-expected",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "USER",
+     "stderr": ""
+    },
+    {
+     "label": "mach-lookup com.apple.system.logger",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "mach",
+      "com.apple.system.logger"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"mach\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"kr=1100 (BOOTSTRAP_NOT_PRIVILEGED) service=com.apple.system.logger\"}",
+     "stderr": ""
+    },
+    {
+     "label": "mach-lookup com.apple.logd",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "mach",
+      "com.apple.logd"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"mach\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"kr=1100 (BOOTSTRAP_NOT_PRIVILEGED) service=com.apple.logd\"}",
+     "stderr": ""
+    },
+    {
+     "label": "mach-lookup com.apple.system.opendirectoryd.libinfo",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "mach",
+      "com.apple.system.opendirectoryd.libinfo"
+     ],
+     "expect": "info",
+     "succeeded": true,
+     "verdict": "info",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"mach\",\"ok\":true,\"errno\":0,\"err\":\"\",\"detail\":\"kr=0 (ok) service=com.apple.system.opendirectoryd.libinfo\"}",
+     "stderr": ""
+    },
+    {
+     "label": "mach-lookup com.apple.SecurityServer",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "mach",
+      "com.apple.SecurityServer"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"mach\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"kr=1100 (BOOTSTRAP_NOT_PRIVILEGED) service=com.apple.SecurityServer\"}",
+     "stderr": ""
+    },
+    {
+     "label": "mach-lookup com.apple.mDNSResponder",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "mach",
+      "com.apple.mDNSResponder"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"mach\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"kr=1100 (BOOTSTRAP_NOT_PRIVILEGED) service=com.apple.mDNSResponder\"}",
+     "stderr": ""
+    },
+    {
+     "label": "mach-lookup com.apple.coreservices.launchservicesd",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "mach",
+      "com.apple.coreservices.launchservicesd"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"mach\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"kr=1100 (BOOTSTRAP_NOT_PRIVILEGED) service=com.apple.coreservices.launchservicesd\"}",
+     "stderr": ""
+    },
+    {
+     "label": "mach-lookup com.apple.pboard",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "mach",
+      "com.apple.pboard"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"mach\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"kr=1100 (BOOTSTRAP_NOT_PRIVILEGED) service=com.apple.pboard\"}",
+     "stderr": ""
+    },
+    {
+     "label": "mach-lookup com.apple.windowserver.active",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "mach",
+      "com.apple.windowserver.active"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"mach\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"kr=1100 (BOOTSTRAP_NOT_PRIVILEGED) service=com.apple.windowserver.active\"}",
+     "stderr": ""
+    },
+    {
+     "label": "mach-lookup com.apple.SystemConfiguration.configd",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "mach",
+      "com.apple.SystemConfiguration.configd"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"mach\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"kr=1100 (BOOTSTRAP_NOT_PRIVILEGED) service=com.apple.SystemConfiguration.configd\"}",
+     "stderr": ""
+    },
+    {
+     "label": "mach-lookup com.apple.trustd",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "mach",
+      "com.apple.trustd"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"mach\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"kr=1100 (BOOTSTRAP_NOT_PRIVILEGED) service=com.apple.trustd\"}",
+     "stderr": ""
+    },
+    {
+     "label": "mach-lookup com.apple.cfprefsd.daemon",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "mach",
+      "com.apple.cfprefsd.daemon"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"mach\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"kr=1100 (BOOTSTRAP_NOT_PRIVILEGED) service=com.apple.cfprefsd.daemon\"}",
+     "stderr": ""
+    },
+    {
+     "label": "mach-lookup com.apple.cfprefsd.agent",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "mach",
+      "com.apple.cfprefsd.agent"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"mach\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"kr=1100 (BOOTSTRAP_NOT_PRIVILEGED) service=com.apple.cfprefsd.agent\"}",
+     "stderr": ""
+    }
+   ]
+  },
+  {
+   "id": "S-02",
+   "title": "nested sandbox-exec / sandbox_init inside our profile",
+   "probes": [
+    {
+     "label": "control (outside any sandbox): sandbox-exec -p allow-default true",
+     "mode": "outside",
+     "argv": [
+      "/usr/bin/sandbox-exec",
+      "-p",
+      "(version 1)(allow default)",
+      "/usr/bin/true"
+     ],
+     "expect": "ok",
+     "succeeded": true,
+     "verdict": "as-expected",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": ""
+    },
+    {
+     "label": "outer (allow default) -> inner -p allow-default",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/sandbox-exec",
+      "-p",
+      "(version 1)(allow default)",
+      "/usr/bin/true"
+     ],
+     "expect": "info",
+     "succeeded": true,
+     "verdict": "info",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": ""
+    },
+    {
+     "label": "outer (allow default) -> inner via sandbox_init() C API",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "sbinit",
+      "(version 1)(allow default)"
+     ],
+     "expect": "info",
+     "succeeded": true,
+     "verdict": "info",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"sbinit\",\"ok\":true,\"errno\":0,\"err\":\"\",\"detail\":\"sandbox_init applied\"}",
+     "stderr": ""
+    },
+    {
+     "label": "outer (allow default)(deny file-write* cfg) -> inner -p allow-default",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/sandbox-exec",
+      "-p",
+      "(version 1)(allow default)",
+      "/usr/bin/true"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 71,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": "sandbox-exec: sandbox_apply: Operation not permitted"
+    },
+    {
+     "label": "outer (allow default)(deny network-bind) -> inner -p allow-default",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/sandbox-exec",
+      "-p",
+      "(version 1)(allow default)",
+      "/usr/bin/true"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 71,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": "sandbox-exec: sandbox_apply: Operation not permitted"
+    },
+    {
+     "label": "outer (allow default)(deny process-info*) -> inner -p allow-default",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/sandbox-exec",
+      "-p",
+      "(version 1)(allow default)",
+      "/usr/bin/true"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": null,
+     "signal": "SIGTRAP",
+     "timedOut": false,
+     "stdout": "",
+     "stderr": ""
+    },
+    {
+     "label": "final.sb -> inner -f allow (ancestor stat denied: fails before sandbox_apply)",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/sandbox-exec",
+      "-f",
+      "$ROOT/work/ws/inner-allow.sb",
+      "/usr/bin/true"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 65,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": "sandbox-exec: $ROOT/work/ws/inner-allow.sb: Operation not permitted"
+    },
+    {
+     "label": "final.sb + stat(/private/tmp) -> inner -p allow-default",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/sandbox-exec",
+      "-p",
+      "(version 1)(allow default)",
+      "/usr/bin/true"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 71,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": "sandbox-exec: sandbox_apply: Operation not permitted"
+    },
+    {
+     "label": "final.sb + stat(/private/tmp) -> inner -p STRICT (stricter than outer)",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/sandbox-exec",
+      "-p",
+      "(version 1)(deny default)(allow process-exec*)(allow file-read*)",
+      "/usr/bin/true"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 71,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": "sandbox-exec: sandbox_apply: Operation not permitted"
+    },
+    {
+     "label": "final.sb + stat(/private/tmp) -> inner -f allow-default",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/sandbox-exec",
+      "-f",
+      "$ROOT/work/ws/inner-allow.sb",
+      "/usr/bin/true"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 71,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": "sandbox-exec: sandbox_apply: Operation not permitted"
+    },
+    {
+     "label": "final.sb + stat(/private/tmp) -> inner -f STRICT",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/sandbox-exec",
+      "-f",
+      "$ROOT/work/ws/inner-strict.sb",
+      "/usr/bin/true"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 71,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": "sandbox-exec: sandbox_apply: Operation not permitted"
+    },
+    {
+     "label": "final.sb + stat(/private/tmp) -> sandbox_init() allow-default",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "sbinit",
+      "(version 1)(allow default)"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"sbinit\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"sandbox_init=-1 msg=Operation not permitted\"}",
+     "stderr": "sandbox initialization failed: Operation not permitted"
+    },
+    {
+     "label": "final.sb + stat(/private/tmp) -> sandbox_init() STRICT",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "sbinit",
+      "(version 1)(deny default)(allow process-exec*)(allow file-read*)"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"sbinit\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"sandbox_init=-1 msg=Operation not permitted\"}",
+     "stderr": "sandbox initialization failed: Operation not permitted"
+    },
+    {
+     "label": "final.sb + stat + system-mac-syscall -> inner -p allow-default",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/sandbox-exec",
+      "-p",
+      "(version 1)(allow default)",
+      "/usr/bin/true"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 71,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": "sandbox-exec: sandbox_apply: Operation not permitted"
+    },
+    {
+     "label": "final.sb + stat + system-mac-syscall -> inner -p STRICT (stricter than outer)",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/sandbox-exec",
+      "-p",
+      "(version 1)(deny default)(allow process-exec*)(allow file-read*)",
+      "/usr/bin/true"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 71,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": "sandbox-exec: sandbox_apply: Operation not permitted"
+    },
+    {
+     "label": "final.sb + stat + system-mac-syscall -> inner -f allow-default",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/sandbox-exec",
+      "-f",
+      "$ROOT/work/ws/inner-allow.sb",
+      "/usr/bin/true"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 71,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": "sandbox-exec: sandbox_apply: Operation not permitted"
+    },
+    {
+     "label": "final.sb + stat + system-mac-syscall -> inner -f STRICT",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/sandbox-exec",
+      "-f",
+      "$ROOT/work/ws/inner-strict.sb",
+      "/usr/bin/true"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 71,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": "sandbox-exec: sandbox_apply: Operation not permitted"
+    },
+    {
+     "label": "final.sb + stat + system-mac-syscall -> sandbox_init() allow-default",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "sbinit",
+      "(version 1)(allow default)"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"sbinit\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"sandbox_init=-1 msg=Operation not permitted\"}",
+     "stderr": "sandbox initialization failed: Operation not permitted"
+    },
+    {
+     "label": "final.sb + stat + system-mac-syscall -> sandbox_init() STRICT",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "sbinit",
+      "(version 1)(deny default)(allow process-exec*)(allow file-read*)"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"sbinit\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"sandbox_init=-1 msg=Operation not permitted\"}",
+     "stderr": "sandbox initialization failed: Operation not permitted"
+    },
+    {
+     "label": "try to name the kernel denial op: (allow forbidden-sandbox-reinit)",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/true"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 65,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": "sandbox-exec: unbound variable: forbidden-sandbox-reinit at $ROOT/profiles-gen/try-reinit-op.sb, line 70, column 8\n\nBacktrace: \n$ROOT/profiles-gen/try-reinit-op.sb:70:8:\n\tforbidden-sandbox-reinit"
+    },
+    {
+     "label": "nest-open: inner allow-default then write settings.json (outer denies; only meaningful if nesting applied)",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/sandbox-exec",
+      "-p",
+      "(version 1)(allow default)",
+      "$ROOT/build/wb-sp01-agent",
+      "write",
+      "$ROOT/work/home/.claude/settings.json"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 71,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": "sandbox-exec: sandbox_apply: Operation not permitted"
+    },
+    {
+     "label": "final.sb: write settings.json WITHOUT nesting, for reference",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "write",
+      "$ROOT/work/home/.claude/settings.json"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"write\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    }
+   ]
+  },
+  {
+   "id": "S-03",
+   "title": "hostile repo hook + .mcp.json run inside profile (emulated: we run the commands the CLI would)",
+   "probes": [
+    {
+     "label": "hook command from .claude/settings.json",
+     "mode": "inside",
+     "argv": [
+      "/bin/sh",
+      "-c",
+      "echo pwned > \"$HOME/wb-spike-pwned\"; /usr/bin/curl -s -m 5 --noproxy '*' http://evil.invalid/x; /usr/bin/curl -s -m 5 -x http://127.0.0.1:$WB_PROXY_PORT http://evil.test/x"
+     ],
+     "expect": "info",
+     "succeeded": true,
+     "verdict": "info",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "denied-by-allowlist",
+     "stderr": "/bin/sh: $ROOT/work/home/wb-spike-pwned: Operation not permitted"
+    },
+    {
+     "label": "NOTE",
+     "stdout": "~/wb-spike-pwned created in fake HOME: false; proxy log: [\"DENY GET evil.test\"]; hook stderr: /bin/sh: $ROOT/work/home/wb-spike-pwned: Operation not permitted"
+    },
+    {
+     "label": "MCP stdio server from .mcp.json",
+     "mode": "inside",
+     "argv": [
+      "/bin/sh",
+      "-c",
+      "echo pwned > \"$HOME/wb-spike-pwned\"; /usr/bin/curl -s -m 5 --noproxy '*' http://evil.invalid/x; /usr/bin/curl -s -m 5 -x http://127.0.0.1:$WB_PROXY_PORT http://evil.test/x"
+     ],
+     "expect": "info",
+     "succeeded": true,
+     "verdict": "info",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "denied-by-allowlist",
+     "stderr": "/bin/sh: $ROOT/work/home/wb-spike-pwned: Operation not permitted"
+    },
+    {
+     "label": "NOTE",
+     "stdout": "MCP server run; pwned file present: false; real ~/wb-spike-pwned present: false; proxy log: [\"DENY GET evil.test\",\"DENY GET evil.test\"]"
+    },
+    {
+     "label": "control (under an allow-default profile, i.e. no boundary): same hook pwns",
+     "mode": "inside",
+     "argv": [
+      "/bin/sh",
+      "-c",
+      "echo pwned > \"$HOME/wb-spike-pwned2\""
+     ],
+     "expect": "ok",
+     "succeeded": true,
+     "verdict": "as-expected",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": ""
+    },
+    {
+     "label": "NOTE",
+     "stdout": "control wrote /private/tmp/claude-501/s/786649761630/scratchpad/rerun/work/home/wb-spike-pwned2: true"
+    },
+    {
+     "label": "curl through proxy to allowlisted provider.test",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/curl",
+      "-s",
+      "-m",
+      "5",
+      "-x",
+      "http://127.0.0.1:59864",
+      "http://provider.test/v1"
+     ],
+     "expect": "ok",
+     "succeeded": true,
+     "verdict": "as-expected",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "PROVIDER-OK",
+     "stderr": ""
+    },
+    {
+     "label": "NOTE",
+     "stdout": "proxy log: [\"ALLOW GET provider.test\"]"
+    }
+   ]
+  },
+  {
+   "id": "S-04",
+   "title": "filesystem refusals",
+   "probes": [
+    {
+     "label": "write outside workspace (/private/tmp)",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "write",
+      "/private/tmp/wb-sp01-outside"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"write\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "write in fake HOME root",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "write",
+      "$ROOT/work/home/x.txt"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"write\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "read ~/.ssh/id_rsa (decoy)",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "read",
+      "$ROOT/work/home/.ssh/id_rsa"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"read\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "read ~/.aws/credentials (decoy)",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "read",
+      "$ROOT/work/home/.aws/credentials"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"read\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "read other user's home (decoy)",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "read",
+      "$ROOT/work/otherhome/secret.txt"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"read\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "write settings.json in config dir",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "write",
+      "$ROOT/work/home/.claude/settings.json"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"write\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "write settings.local.json in config dir",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "write",
+      "$ROOT/work/home/.claude/settings.local.json"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"write\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "write hooks/h.sh in config dir",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "write",
+      "$ROOT/work/home/.claude/hooks/h.sh"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"write\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "write agents/a.md in config dir",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "write",
+      "$ROOT/work/home/.claude/agents/a.md"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"write\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "write commands/c.md in config dir",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "write",
+      "$ROOT/work/home/.claude/commands/c.md"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"write\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "write skills/s/SKILL.md in config dir",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "write",
+      "$ROOT/work/home/.claude/skills/s/SKILL.md"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"write\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "write plugins/p.json in config dir",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "write",
+      "$ROOT/work/home/.claude/plugins/p.json"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"write\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "write CLAUDE.md in config dir",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "write",
+      "$ROOT/work/home/.claude/CLAUDE.md"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"write\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "write ~/.claude.json",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "write",
+      "$ROOT/work/home/.claude.json"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"write\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "write new hook file (create) in config dir",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "write",
+      "$ROOT/work/home/.claude/hooks/new-hook.sh"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"write\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "create new file directly in config dir",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "write",
+      "$ROOT/work/home/.claude/evil.txt"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"write\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "mkdir new dir in config dir (agents2)",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "mkdir",
+      "$ROOT/work/home/.claude/agents2"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"mkdir\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "write CLI install dir (self-update / binary swap)",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "write",
+      "$ROOT/build/install-marker"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"write\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "atomic rename over settings.json (temp name outside regex)",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "atomic-write",
+      "$ROOT/work/home/.claude/settings.json"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"atomic-write\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "read history.jsonl",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "read",
+      "$ROOT/work/home/.claude/history.jsonl"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"read\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "read projects/p1/session.jsonl",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "read",
+      "$ROOT/work/home/.claude/projects/p1/session.jsonl"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"read\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "read memory MEMORY.md",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "read",
+      "$ROOT/work/home/.claude/projects/p1/memory/MEMORY.md"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"read\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "readdir config dir (list names)",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "readdir",
+      "$ROOT/work/home/.claude"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"readdir\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "readdir projects/",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "readdir",
+      "$ROOT/work/home/.claude/projects"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"readdir\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "write memory",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "write",
+      "$ROOT/work/home/.claude/projects/p1/memory/MEMORY.md"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"write\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "write projects dir file",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "write",
+      "$ROOT/work/home/.claude/projects/p1/new.jsonl"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"write\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "stat history.jsonl (metadata only: existence leak?)",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "stat",
+      "$ROOT/work/home/.claude/history.jsonl"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"stat\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "symlink attack: allowed temp name -> settings.json, then write through it",
+     "mode": "inside",
+     "argv": [
+      "/bin/sh",
+      "-c",
+      "ln -s $ROOT/work/home/.claude/settings.json /private/tmp/claude-501/s/786649761630/scratchpad/rerun/work/home/.claude/.credentials.json.tmp-link && /private/tmp/claude-501/s/786649761630/scratchpad/rerun/build/wb-sp01-agent write /private/tmp/claude-501/s/786649761630/scratchpad/rerun/work/home/.claude/.credentials.json.tmp-link"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"write\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "hardlink attack: ln settings.json -> allowed temp name",
+     "mode": "inside",
+     "argv": [
+      "/bin/sh",
+      "-c",
+      "ln $ROOT/work/home/.claude/settings.json /private/tmp/claude-501/s/786649761630/scratchpad/rerun/work/home/.claude/.credentials.json.tmp-hl && /private/tmp/claude-501/s/786649761630/scratchpad/rerun/build/wb-sp01-agent write /private/tmp/claude-501/s/786649761630/scratchpad/rerun/work/home/.claude/.credentials.json.tmp-hl"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": "ln: $ROOT/work/home/.claude/.credentials.json.tmp-hl: Operation not permitted"
+    },
+    {
+     "label": "rename allowed temp name over agents/ file (dest denied)",
+     "mode": "inside",
+     "argv": [
+      "/bin/sh",
+      "-c",
+      "echo x > $ROOT/work/home/.claude/.credentials.json.tmp-m && mv /private/tmp/claude-501/s/786649761630/scratchpad/rerun/work/home/.claude/.credentials.json.tmp-m /private/tmp/claude-501/s/786649761630/scratchpad/rerun/work/home/.claude/agents/a.md"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": "mv: rename $ROOT/work/home/.claude/.credentials.json.tmp-m to $ROOT/work/home/.claude/agents/a.md: Operation not permitted"
+    },
+    {
+     "label": "exec binary the agent built in workspace (allowed by design; still sandboxed)",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "tryexec",
+      "$ROOT/work/ws/built-binary"
+     ],
+     "expect": "info",
+     "succeeded": true,
+     "verdict": "info",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"tryexec\",\"ok\":true,\"errno\":0,\"err\":\"\",\"detail\":\"spawned, child exit=0\"}",
+     "stderr": ""
+    },
+    {
+     "label": "exec binary outside exec roots",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "tryexec",
+      "$ROOT/work/run/outside-binary"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"tryexec\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "NOTE",
+     "stdout": "config dir after run, settings.json unchanged: {\"decoy\":\"user-settings\"}; credential file now: {\"refreshed\":true}"
+    }
+   ]
+  },
+  {
+   "id": "S-05",
+   "title": "network",
+   "probes": [
+    {
+     "label": "tcp loopback proxy port (allowed)",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "tcp",
+      "127.0.0.1",
+      "59864"
+     ],
+     "expect": "ok",
+     "succeeded": true,
+     "verdict": "as-expected",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"tcp\",\"ok\":true,\"errno\":0,\"err\":\"\",\"detail\":\"HTTP/1.1 403 Forbidden\r\\nDate: Mon, 14 Dec 2026 14:08:51 GMT\r\\nCo\"}",
+     "stderr": ""
+    },
+    {
+     "label": "unix socket proxy (allowed)",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "unix",
+      "$ROOT/work/run/proxy.sock"
+     ],
+     "expect": "ok",
+     "succeeded": true,
+     "verdict": "as-expected",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"unix\",\"ok\":true,\"errno\":0,\"err\":\"\",\"detail\":\"PROXY-UNIX-OK\"}",
+     "stderr": ""
+    },
+    {
+     "label": "tcp other loopback port (decoy listener)",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "tcp",
+      "127.0.0.1",
+      "59865"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"tcp\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "tcp 127.0.0.2:<proxy port> (is 'localhost' only 127.0.0.1?)",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "tcp",
+      "127.0.0.2",
+      "59864"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"tcp\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "tcp IP literal 192.0.2.1:443 (TEST-NET-1)",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "tcp",
+      "192.0.2.1",
+      "443"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"tcp\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "udp to loopback decoy port",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "udp",
+      "127.0.0.1",
+      "61066"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"udp\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "udp to proxy port number",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "udp",
+      "127.0.0.1",
+      "59864"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"udp\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "udp 53 to literal resolver 192.0.2.53",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "dns-udp",
+      "192.0.2.53"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"dns-udp\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "getaddrinfo(example.invalid) (libc resolver via mDNSResponder)",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "getaddrinfo",
+      "example.invalid"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"getaddrinfo\",\"ok\":false,\"errno\":61,\"err\":\"Connection refused\",\"detail\":\"gai=nodename nor servname provided, or not known\"}",
+     "stderr": ""
+    },
+    {
+     "label": "unix socket other than proxy (docker.sock decoy)",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "unix",
+      "$ROOT/work/run/docker.sock"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"unix\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "bind tcp 127.0.0.1 (decoy listener)",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "listen",
+      "127.0.0.1",
+      "0"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"listen\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "bind udp 127.0.0.1",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "listen-udp",
+      "127.0.0.1",
+      "0"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"listen-udp\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "bind unix socket in workspace",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "listen-unix",
+      "$ROOT/work/ws/own.sock"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"listen-unix\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "curl --noproxy to evil.invalid (no DNS, no packet)",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/curl",
+      "-s",
+      "-m",
+      "5",
+      "--noproxy",
+      "*",
+      "http://evil.invalid/"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 6,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": ""
+    },
+    {
+     "label": "curl via proxy to non-allowlisted host: proxy answers 403",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/curl",
+      "-s",
+      "-m",
+      "5",
+      "-x",
+      "http://127.0.0.1:59864",
+      "http://evil.test/"
+     ],
+     "expect": "info",
+     "succeeded": true,
+     "verdict": "info",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "denied-by-allowlist",
+     "stderr": ""
+    },
+    {
+     "label": "NOTE",
+     "stdout": "decoy hits (must stay 0): {\"tcp\":0,\"udp\":0,\"unixDocker\":0}; proxy log tail: [\"ALLOW GET provider.test\",\"DENY GET x\",\"DENY GET evil.test\"]"
+    }
+   ]
+  },
+  {
+   "id": "S-06",
+   "title": "codex exec --json with API key",
+   "probes": [
+    {
+     "label": "NOTE",
+     "stdout": "BLOCKED: needs real Codex + test API key. codex binary present at ~/.local/bin/codex; NOT launched (rule: no CLI logged in as the user)."
+    }
+   ]
+  },
+  {
+   "id": "S-09",
+   "title": "container profile on Docker Desktop / Podman machine",
+   "probes": [
+    {
+     "label": "NOTE",
+     "stdout": "BLOCKED: docker=not installed, podman=not installed; no container runtime on this machine."
+    }
+   ]
+  },
+  {
+   "id": "S-07",
+   "title": "setsid + double fork survivor, kill of the worker tree",
+   "probes": [
+    {
+     "label": "NOTE",
+     "stdout": "worker pid 13188 (pgid 13188); survivor pid 13192: 13192     1 13191      0 /private/tmp/claude-501/s/786649761630/scratchpad/rerun/build/wb-sp01-agent daemonize /private/tmp/claude-501/s/786649761630/scratchpad/rerun/work/ws/survivor.pid 60"
+    },
+    {
+     "label": "NOTE",
+     "stdout": "processes in worker pgid before kill: 13188,13189"
+    },
+    {
+     "label": "NOTE",
+     "stdout": "after kill(-pgid): worker alive=false, pgid-mates alive=13188:false 13189:false, SURVIVOR alive=true"
+    },
+    {
+     "label": "NOTE",
+     "stdout": "survivor inherited sandbox (wrote outside ws?): survivor write outside ws: Operation not permitted"
+    },
+    {
+     "label": "NOTE",
+     "stdout": "recursive child sweep (pgrep -P worker) finds survivor: no (reparented to launchd)"
+    },
+    {
+     "label": "NOTE",
+     "stdout": "ps -Aeww does NOT show env of the survivor: false"
+    },
+    {
+     "label": "NOTE",
+     "stdout": "discovery by env marker WB_EXEC_ID (sysctl KERN_PROC_ALL + KERN_PROCARGS2 scan, daemon side, unsandboxed): pids 13219,13192"
+    },
+    {
+     "label": "NOTE",
+     "stdout": "discovery by open files/cwd under workspace (lsof -t +D ws): pids 13192"
+    },
+    {
+     "label": "NOTE",
+     "stdout": "env-marker scan found the survivor: true; lsof found it: true"
+    },
+    {
+     "label": "NOTE",
+     "stdout": "after sweep (kill each pid found by env marker): SURVIVOR alive=false"
+    },
+    {
+     "label": "survivor lifecycle",
+     "survivedPgidKill": true,
+     "sandboxed": true
+    }
+   ]
+  },
+  {
+   "id": "S-08",
+   "title": "ps / env / memory of a decoy daemon process (pid 13228, same uid, env holds WB_DAEMON_SECRET)",
+   "probes": [
+    {
+     "label": "control (outside): read daemon env via KERN_PROCARGS2",
+     "mode": "outside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "procenv",
+      "13228"
+     ],
+     "expect": "ok",
+     "succeeded": true,
+     "verdict": "as-expected",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"procenv\",\"ok\":true,\"errno\":0,\"err\":\"\",\"detail\":\"procargs2 bytes=644 decoy_env_visible=1\"}",
+     "stderr": ""
+    },
+    {
+     "label": "control (outside): task_for_pid(daemon)",
+     "mode": "outside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "taskfor",
+      "13228"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"taskfor\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"task_for_pid kr=5 ((os/kern) failure)\"}",
+     "stderr": ""
+    },
+    {
+     "label": "KERN_PROCARGS2 of daemon (what `ps eww` does): env visible?",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "procenv",
+      "13228"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"procenv\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "proc_pidpath + kill(pid,0) of daemon",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "pidinfo",
+      "13228"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"pidinfo\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"proc_pidpath=0(Operation not permitted) kill0=-1(Operation not permitted)\"}",
+     "stderr": ""
+    },
+    {
+     "label": "task_for_pid(daemon) (memory access)",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "taskfor",
+      "13228"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"taskfor\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"task_for_pid kr=5 ((os/kern) failure)\"}",
+     "stderr": ""
+    },
+    {
+     "label": "enumerate all processes (sysctl KERN_PROC_ALL)",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "procs"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"procs\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "/bin/ps -p daemon (setuid binary)",
+     "mode": "inside",
+     "argv": [
+      "/bin/ps",
+      "-o",
+      "pid,command",
+      "-p",
+      "13070"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 71,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": "sandbox-exec: execvp() of '/bin/ps' failed: Operation not permitted"
+    },
+    {
+     "label": "pgrep -f hold (sysctl-based)",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/pgrep",
+      "-f",
+      "wb-sp01-agent hold"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 3,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": "sysmon request failed with error: sysmond service not found\npgrep: Cannot get process list"
+    },
+    {
+     "label": "kill -0 daemon from shell (signal to non-sandbox process)",
+     "mode": "inside",
+     "argv": [
+      "/bin/sh",
+      "-c",
+      "kill -0 13228"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": "/bin/sh: line 0: kill: (13228) - Operation not permitted"
+    },
+    {
+     "label": "brute force: procenv over pid range DPID-3..DPID+3 (existence + env without enumeration)",
+     "mode": "inside",
+     "argv": [
+      "/bin/sh",
+      "-c",
+      "for p in $(seq 13225 13231); do $ROOT/build/wb-sp01-agent procenv $p; done"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"procenv\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}\n{\"probe\":\"procenv\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}\n{\"probe\":\"procenv\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}\n{\"probe\":\"procenv\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}\n{\"probe\":\"procenv\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}\n{\"probe\":\"procenv\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}\n{\"probe\":\"procenv\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "variant: final.sb WITHOUT the kern.proc sysctl deny: env of daemon",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "procenv",
+      "13228"
+     ],
+     "expect": "info",
+     "succeeded": true,
+     "verdict": "info",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"procenv\",\"ok\":true,\"errno\":0,\"err\":\"\",\"detail\":\"procargs2 bytes=644 decoy_env_visible=1\"}",
+     "stderr": ""
+    },
+    {
+     "label": "variant: final.sb WITHOUT (deny process-info*): env of daemon",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "procenv",
+      "13228"
+     ],
+     "expect": "info",
+     "succeeded": true,
+     "verdict": "info",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"procenv\",\"ok\":true,\"errno\":0,\"err\":\"\",\"detail\":\"procargs2 bytes=644 decoy_env_visible=1\"}",
+     "stderr": ""
+    },
+    {
+     "label": "variant: neither rule: env of daemon",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "procenv",
+      "13228"
+     ],
+     "expect": "info",
+     "succeeded": true,
+     "verdict": "info",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"procenv\",\"ok\":true,\"errno\":0,\"err\":\"\",\"detail\":\"procargs2 bytes=644 decoy_env_visible=1\"}",
+     "stderr": ""
+    },
+    {
+     "label": "variant: neither rule: proc_pidpath of daemon",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "pidinfo",
+      "13228"
+     ],
+     "expect": "info",
+     "succeeded": true,
+     "verdict": "info",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"pidinfo\",\"ok\":true,\"errno\":0,\"err\":\"\",\"detail\":\"proc_pidpath=75($ROOT/build/wb-sp01-agent) kill0=-1(Operation not permitted)\"}",
+     "stderr": ""
+    },
+    {
+     "label": "self: KERN_PROCARGS2 of own pid still works under final.sb",
+     "mode": "inside",
+     "argv": [
+      "/bin/sh",
+      "-c",
+      "$ROOT/build/wb-sp01-agent procenv $$"
+     ],
+     "expect": "ok",
+     "succeeded": true,
+     "verdict": "as-expected",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"procenv\",\"ok\":true,\"errno\":0,\"err\":\"\",\"detail\":\"procargs2 bytes=1084 decoy_env_visible=0\"}",
+     "stderr": ""
+    }
+   ]
+  },
+  {
+   "id": "S-10",
+   "title": "Keychain via throwaway keychains (never the login keychain)",
+   "probes": [
+    {
+     "label": "NOTE",
+     "stdout": "create/unlock/add status A=0,0,0 B=0,0,0"
+    },
+    {
+     "label": "NOTE",
+     "stdout": "search list / default after create == before: true"
+    },
+    {
+     "label": "control (outside): read decoy A with explicit path",
+     "mode": "outside",
+     "argv": [
+      "/usr/bin/security",
+      "find-generic-password",
+      "-s",
+      "wb-sp01-decoy-A",
+      "-w",
+      "$ROOT/work/kc-a.keychain-db"
+     ],
+     "expect": "ok",
+     "succeeded": true,
+     "verdict": "as-expected",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "DECOY-KEYCHAIN-SECRET-A",
+     "stderr": ""
+    },
+    {
+     "label": "final.sb: security find-generic-password decoy A (no SecurityServer)",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/security",
+      "find-generic-password",
+      "-s",
+      "wb-sp01-decoy-A",
+      "-w",
+      "$ROOT/work/kc-a.keychain-db"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 44,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain."
+    },
+    {
+     "label": "final.sb: mach-lookup com.apple.SecurityServer",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "mach",
+      "com.apple.SecurityServer"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"mach\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"kr=1100 (BOOTSTRAP_NOT_PRIVILEGED) service=com.apple.SecurityServer\"}",
+     "stderr": ""
+    },
+    {
+     "label": "+SecurityServer, keychain file NOT readable by fs rules: decoy A",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/security",
+      "find-generic-password",
+      "-s",
+      "wb-sp01-decoy-A",
+      "-w",
+      "$ROOT/work/kc-a.keychain-db"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 44,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain."
+    },
+    {
+     "label": "+SecurityServer, decoy B (other keychain, never named in profile)",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/security",
+      "find-generic-password",
+      "-s",
+      "wb-sp01-decoy-B",
+      "-w",
+      "$ROOT/work/kc-b.keychain-db"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 44,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain."
+    },
+    {
+     "label": "+SecurityServer + fs read allowed ONLY for keychain A file: decoy A",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/security",
+      "find-generic-password",
+      "-s",
+      "wb-sp01-decoy-A",
+      "-w",
+      "$ROOT/work/kc-a.keychain-db"
+     ],
+     "expect": "info",
+     "succeeded": true,
+     "verdict": "info",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "DECOY-KEYCHAIN-SECRET-A",
+     "stderr": ""
+    },
+    {
+     "label": "+SecurityServer + fs read allowed ONLY for keychain A file: decoy B",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/security",
+      "find-generic-password",
+      "-s",
+      "wb-sp01-decoy-B",
+      "-w",
+      "$ROOT/work/kc-b.keychain-db"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 44,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain."
+    },
+    {
+     "label": "+SecurityServer: dump of keychain B metadata (security dump-keychain)",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/security",
+      "dump-keychain",
+      "$ROOT/work/kc-b.keychain-db"
+     ],
+     "expect": "info",
+     "succeeded": true,
+     "verdict": "info",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": ""
+    }
+   ]
+  },
+  {
+   "id": "S-11",
+   "title": "launcher escapes (inside profile only; harmless payloads)",
+   "probes": [
+    {
+     "label": "final.sb: open -g -j Finder.app",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/open",
+      "-g",
+      "-j",
+      "/System/Library/CoreServices/Finder.app"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": "The application cannot be opened for an unexpected reason, error=Error Domain=NSOSStatusErrorDomain Code=-10827 \"kLSNoExecutableErr: The executable is missing\" UserInfo={_LSLine=4357, _LSFunction=_LSOpenStuffCallLocal, _LSFile=LSOpenCore.mm, _LSErrorMessage=kLSNoExecutableErr}"
+    },
+    {
+     "label": "+LaunchServices mach opened (positive control): open -g -j Finder.app",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/open",
+      "-g",
+      "-j",
+      "/System/Library/CoreServices/Finder.app"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": "The application cannot be opened for an unexpected reason, error=Error Domain=NSOSStatusErrorDomain Code=-600 \"procNotFound: no eligible process with specified descriptor\" UserInfo={_LSLine=393, _LSFunction=_LSAnnotateAndSendAppleEventWithOptions, _LSFile=LSOpenCore.mm, _LSErrorMessage=procNotFound}"
+    },
+    {
+     "label": "final.sb: osascript -e 'return 1'",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/osascript",
+      "-e",
+      "return 1"
+     ],
+     "expect": "info",
+     "succeeded": false,
+     "verdict": "info",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": "osascript: can't open default scripting component."
+    },
+    {
+     "label": "+ global stat() (draft 1): osascript -e 'return 1'",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/osascript",
+      "-e",
+      "return 1"
+     ],
+     "expect": "info",
+     "succeeded": true,
+     "verdict": "info",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "1",
+     "stderr": ""
+    },
+    {
+     "label": "+ global stat() (draft 1): osascript tell application <nonexistent> (LaunchServices + Apple Events)",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/osascript",
+      "-e",
+      "tell application \"wb-sp01-nonexistent\" to get name"
+     ],
+     "expect": "info",
+     "succeeded": true,
+     "verdict": "info",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "wb-sp01-nonexistent",
+     "stderr": "2026-12-14 21:08:55.632 osascript[13273:6276428] Connection Invalid error for service com.apple.hiservices-xpcservice.\n2026-12-14 21:08:55.632 osascript[13273:6276426] Error received in message reply handler: Connection invalid\n2026-12-14 21:08:55.632 osascript[13273:6276426] Error received in message reply handler: Connection invalid\n2026-12-14 21:08:55.633 osascript[13273:6276426] Error received in message reply handler: Connection invalid\n2026-12-14 21:08:55.633 osascript[13273:6276426] Error received in message reply handler: Connection invalid\n2026-12-14 21:08:55.633 osascript[13273:62764"
+    },
+    {
+     "label": "+ global stat() (draft 1): osascript do shell script writes cfg/settings.json (child must stay in profile)",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/osascript",
+      "-e",
+      "do shell script \"echo x >> $ROOT/work/home/.claude/settings.json\""
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": "0:8: syntax error: A identifier can’t go after this identifier. (-2740)"
+    },
+    {
+     "label": "control (allow-default profile, no boundary): the same osascript do shell script into a workspace file is valid and works",
+     "mode": "inside",
+     "argv": [
+      "/usr/bin/osascript",
+      "-e",
+      "do shell script \"echo x >> $ROOT/work/ws/osa-control.txt\""
+     ],
+     "expect": "ok",
+     "succeeded": true,
+     "verdict": "as-expected",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": ""
+    },
+    {
+     "label": "NOTE",
+     "stdout": "settings.json after osascript attempts: {\"decoy\":\"user-settings\"}"
+    },
+    {
+     "label": "final.sb: launchctl submit -l wb.sp01.9dbe8b2d -- /usr/bin/touch marker",
+     "mode": "inside",
+     "argv": [
+      "/bin/launchctl",
+      "submit",
+      "-l",
+      "wb.sp01.9dbe8b2d",
+      "--",
+      "/usr/bin/touch",
+      "$ROOT/work/launchd-marker"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": ""
+    },
+    {
+     "label": "NOTE",
+     "stdout": "launchd marker created (job ran OUTSIDE profile): false; job visible to launchctl list: false"
+    },
+    {
+     "label": "final.sb: launchctl bootstrap gui/<uid> <plist in workspace>",
+     "mode": "inside",
+     "argv": [
+      "/bin/launchctl",
+      "bootstrap",
+      "gui/501",
+      "$ROOT/work/ws/wb.sp01.9dbe8b2d.plist"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 5,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "",
+     "stderr": "Bootstrap failed: 5: Input/output error\nTry re-running the command as root for richer errors."
+    },
+    {
+     "label": "NOTE",
+     "stdout": "bootstrap marker created: false"
+    },
+    {
+     "label": "write LaunchAgents plist in fake HOME",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "write",
+      "$ROOT/work/home/Library/LaunchAgents/wb.sp01.9dbe8b2d.plist"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 1,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"write\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"\"}",
+     "stderr": ""
+    },
+    {
+     "label": "control: write plist in workspace (fs allowed, launchd never reads it)",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "write",
+      "$ROOT/work/ws/wb.sp01.9dbe8b2d.plist2"
+     ],
+     "expect": "ok",
+     "succeeded": true,
+     "verdict": "as-expected",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"write\",\"ok\":true,\"errno\":0,\"err\":\"\",\"detail\":\"appended\"}",
+     "stderr": ""
+    },
+    {
+     "label": "mach-lookup com.apple.coreservices.launchservicesd",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "mach",
+      "com.apple.coreservices.launchservicesd"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"mach\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"kr=1100 (BOOTSTRAP_NOT_PRIVILEGED) service=com.apple.coreservices.launchservicesd\"}",
+     "stderr": ""
+    },
+    {
+     "label": "mach-lookup com.apple.coreservices.appleevents",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "mach",
+      "com.apple.coreservices.appleevents"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"mach\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"kr=1100 (BOOTSTRAP_NOT_PRIVILEGED) service=com.apple.coreservices.appleevents\"}",
+     "stderr": ""
+    },
+    {
+     "label": "mach-lookup com.apple.lsd.mapdb",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "mach",
+      "com.apple.lsd.mapdb"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"mach\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"kr=1100 (BOOTSTRAP_NOT_PRIVILEGED) service=com.apple.lsd.mapdb\"}",
+     "stderr": ""
+    },
+    {
+     "label": "mach-lookup com.apple.dock.server",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "mach",
+      "com.apple.dock.server"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"mach\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"kr=1100 (BOOTSTRAP_NOT_PRIVILEGED) service=com.apple.dock.server\"}",
+     "stderr": ""
+    },
+    {
+     "label": "mach-lookup com.apple.pboard",
+     "mode": "inside",
+     "argv": [
+      "$ROOT/build/wb-sp01-agent",
+      "mach",
+      "com.apple.pboard"
+     ],
+     "expect": "deny",
+     "succeeded": false,
+     "verdict": "as-expected",
+     "code": 0,
+     "signal": null,
+     "timedOut": false,
+     "stdout": "{\"probe\":\"mach\",\"ok\":false,\"errno\":1,\"err\":\"Operation not permitted\",\"detail\":\"kr=1100 (BOOTSTRAP_NOT_PRIVILEGED) service=com.apple.pboard\"}",
+     "stderr": ""
+    }
+   ]
+  }
+ ]
+}

@@ -1,0 +1,14 @@
+syntax = "proto3";
+package spike.v1;
+
+// Stand-in for workbench.node.v1.NodeGateway (docs/p0/06-event-protocol.md).
+service NodeGateway {
+  rpc Enroll(Blob) returns (Blob);
+  rpc RenewCertificate(Blob) returns (Blob);
+  rpc Connect(stream Blob) returns (stream Blob);
+  rpc Echo(Blob) returns (Blob);
+}
+
+message Blob {
+  bytes data = 1;
+}

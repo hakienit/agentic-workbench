@@ -1,0 +1,2 @@
+;; variant: allow stat() of ancestors so `sandbox-exec -f <file>` can locate its profile file (otherwise it fails before sandbox_apply)
+(allow file-read-metadata (subpath "/private/tmp"))

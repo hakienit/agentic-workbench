@@ -1,0 +1,2 @@
+;; variant: open the Keychain daemon (service-level; cannot be narrowed per item)
+(allow mach-lookup (global-name "com.apple.SecurityServer"))

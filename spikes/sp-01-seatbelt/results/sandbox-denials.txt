@@ -1,0 +1,206 @@
+# filtered: lines for /System/Applications and /System/iOSSupport (list of installed system apps) removed; hardware UUID masked
+predicate: sender == "Sandbox" AND (eventMessage CONTAINS "Sandbox: wb-sp01-agent(" OR eventMessage CONTAINS "Sandbox: sh(" OR eventMessage CONTAINS "Sandbox: curl(" OR eventMessage CONTAINS "Sandbox: security(" OR eventMessage CONTAINS "Sandbox: osascript(" OR eventMessage CONTAINS "Sandbox: open(" OR eventMessage CONTAINS "Sandbox: launchctl(" OR eventMessage CONTAINS "Sandbox: sandbox-exec(" OR eventMessage CONTAINS "Sandbox: pgrep(" OR eventMessage CONTAINS "Sandbox: ps(" OR eventMessage CONTAINS "Sandbox: true(")
+7	Sandbox: curl deny(1) file-read-data /Library/Preferences/.GlobalPreferences.plist
+3	Sandbox: curl deny(1) file-read-data /Library/Preferences/com.apple.networkd.plist
+14	Sandbox: curl deny(1) file-read-data ~/.CFUserTextEncoding
+14	Sandbox: curl deny(1) file-read-data /dev/autofs_nowait
+7	Sandbox: curl deny(1) file-read-data /dev/dtracehelper
+7	Sandbox: curl deny(1) file-read-metadata ~
+7	Sandbox: curl deny(1) mach-lookup com.apple.SystemConfiguration.configd
+7	Sandbox: curl deny(1) mach-lookup com.apple.logd
+7	Sandbox: curl deny(1) mach-lookup com.apple.system.notification_center
+3	Sandbox: curl deny(1) network-outbound /private/var/run/mDNSResponder
+3	Sandbox: curl deny(1) system-info net.link.addr
+7	Sandbox: curl deny(1) system-info vfs.disk-space
+4	Sandbox: launchctl deny(1) file-read-data ~/.CFUserTextEncoding
+4	Sandbox: launchctl deny(1) file-read-data /dev/autofs_nowait
+2	Sandbox: launchctl deny(1) file-read-data /dev/dtracehelper
+2	Sandbox: launchctl deny(1) job-creation
+2	Sandbox: launchctl deny(1) mach-lookup com.apple.logd
+2	Sandbox: launchctl deny(1) mach-lookup com.apple.system.notification_center
+1	Sandbox: open deny(1) appleevent-send com.apple.finder
+2	Sandbox: open deny(1) file-read-data /Library/Preferences/.GlobalPreferences.plist
+5	Sandbox: open deny(1) file-read-data ~/.CFUserTextEncoding
+1	Sandbox: open deny(1) file-read-data ~/Library/Preferences/com.apple.LaunchServices/com.apple.LaunchServices.plist
+1	Sandbox: open deny(1) file-read-data ~/Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist
+4	Sandbox: open deny(1) file-read-data /dev/autofs_nowait
+2	Sandbox: open deny(1) file-read-data /dev/dtracehelper
+1	Sandbox: open deny(1) file-read-metadata /Library/Apple/usr/libexec/oah/libRosettaRuntime
+57	Sandbox: open deny(1) file-read-metadata /System
+2	Sandbox: open deny(1) file-read-metadata /System/Volumes
+3	Sandbox: open deny(1) file-read-metadata /System/Volumes/Preboot
+2	Sandbox: open deny(1) file-read-metadata ~
+3	Sandbox: open deny(1) file-read-metadata ~/Library/Preferences/com.apple.LaunchServices/com.apple.LaunchServices.plist
+3	Sandbox: open deny(1) file-read-metadata ~/Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist
+2	Sandbox: open deny(1) file-read-metadata /usr
+2	Sandbox: open deny(1) mach-lookup com.apple.CoreServices.coreservicesd
+4	Sandbox: open deny(1) mach-lookup com.apple.DiskArbitration.diskarbitrationd
+2	Sandbox: open deny(1) mach-lookup com.apple.analyticsd
+4	Sandbox: open deny(1) mach-lookup com.apple.coreservices.quarantine-resolver
+1	Sandbox: open deny(1) mach-lookup com.apple.coreservices.sharedfilelistd.xpc
+1	Sandbox: open deny(1) mach-lookup com.apple.distributed_notifications@Uv3
+2	Sandbox: open deny(1) mach-lookup com.apple.logd
+3	Sandbox: open deny(1) mach-lookup com.apple.lsd.mapdb
+3	Sandbox: open deny(1) mach-lookup com.apple.lsd.modifydb
+1	Sandbox: open deny(1) mach-lookup com.apple.metadata.mds.legacy
+2	Sandbox: open deny(1) mach-lookup com.apple.system.notification_center
+1	Sandbox: open deny(1) sysctl-write kern.grade_cputype
+20	Sandbox: open deny(1) system-info vfs.disk-space
+3	Sandbox: osascript deny(1) file-read-data /Library/Audio/Plug-Ins/Components
+3	Sandbox: osascript deny(1) file-read-data /Library/Components
+3	Sandbox: osascript deny(1) file-read-data /Library/Preferences/.GlobalPreferences.plist
+8	Sandbox: osascript deny(1) file-read-data ~/.CFUserTextEncoding
+3	Sandbox: osascript deny(1) file-read-data ~/Library/Preferences/.GlobalPreferences.plist
+3	Sandbox: osascript deny(1) file-read-data ~/Library/Preferences/.GlobalPreferences_m.plist
+3	Sandbox: osascript deny(1) file-read-data ~/Library/Preferences/ByHost/.GlobalPreferences.<HW-UUID>.plist
+3	Sandbox: osascript deny(1) file-read-data ~/Library/Preferences/com.apple.LaunchServices/com.apple.LaunchServices.plist
+3	Sandbox: osascript deny(1) file-read-data ~/Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist
+8	Sandbox: osascript deny(1) file-read-data /dev/autofs_nowait
+4	Sandbox: osascript deny(1) file-read-data /dev/dtracehelper
+1	Sandbox: osascript deny(1) file-read-metadata /Library
+1	Sandbox: osascript deny(1) file-read-metadata /System
+6	Sandbox: osascript deny(1) file-write-unlink /System/Library/Caches/com.apple.Components2.SystemCache.Components
+4	Sandbox: osascript deny(1) mach-lookup com.apple.CoreServices.coreservicesd
+6	Sandbox: osascript deny(1) mach-lookup com.apple.DiskArbitration.diskarbitrationd
+4	Sandbox: osascript deny(1) mach-lookup com.apple.analyticsd
+12	Sandbox: osascript deny(1) mach-lookup com.apple.bsd.dirhelper
+3	Sandbox: osascript deny(1) mach-lookup com.apple.coreservices.launchservicesd
+8	Sandbox: osascript deny(1) mach-lookup com.apple.coreservices.quarantine-resolver
+3	Sandbox: osascript deny(1) mach-lookup com.apple.distributed_notifications@Uv3
+1	Sandbox: osascript deny(1) mach-lookup com.apple.dock.server
+1	Sandbox: osascript deny(1) mach-lookup com.apple.hiservices-xpcservice (xpc)
+4	Sandbox: osascript deny(1) mach-lookup com.apple.logd
+10	Sandbox: osascript deny(1) mach-lookup com.apple.lsd.mapdb
+96	Sandbox: osascript deny(1) mach-lookup com.apple.lsd.modifydb
+1	Sandbox: osascript deny(1) mach-lookup com.apple.pasteboard.1
+3	Sandbox: osascript deny(1) mach-lookup com.apple.security.syspolicy.exec
+4	Sandbox: osascript deny(1) mach-lookup com.apple.system.notification_center
+12	Sandbox: osascript deny(1) mach-lookup com.apple.system.opendirectoryd.membership
+1	Sandbox: osascript deny(1) mach-lookup com.apple.tccd.system
+3	Sandbox: osascript deny(1) mach-lookup com.apple.trustd.agent
+1	Sandbox: osascript deny(1) mach-lookup com.apple.windowserver.active
+1	Sandbox: osascript deny(1) mach-register com.apple.axserver (per-pid)
+1	Sandbox: osascript deny(1) mach-register com.apple.tsm.portname (per-pid)
+4	Sandbox: osascript deny(1) process-info-pidinfo pgrp [node(13070)]
+129	Sandbox: osascript deny(1) system-info vfs.disk-space
+1	Sandbox: osascript deny(1) user-preference-read com.apple.hitoolbox
+1	Sandbox: pgrep deny(1) file-read-data /dev/dtracehelper
+1	Sandbox: pgrep deny(1) mach-lookup com.apple.sysmond
+10	Sandbox: sandbox-exec deny(1) file-read-data /dev/dtracehelper
+1	Sandbox: sandbox-exec deny(1) file-read-metadata /private/tmp/claude-501
+1	Sandbox: sandbox-exec deny(1) forbidden-exec-sugid
+11	Sandbox: sandbox-exec deny(1) forbidden-sandbox-reinit
+9	Sandbox: sandbox-exec deny(1) mach-lookup com.apple.logd
+9	Sandbox: sandbox-exec deny(1) mach-lookup com.apple.system.notification_center
+1	Sandbox: sandbox-exec deny(1) process-info-pidinfo self
+4	Sandbox: security deny(1) file-read-data /Library/Preferences/.GlobalPreferences.plist
+6	Sandbox: security deny(1) file-read-data /Library/Preferences/com.apple.security.plist
+12	Sandbox: security deny(1) file-read-data ~/.CFUserTextEncoding
+12	Sandbox: security deny(1) file-read-data /dev/autofs_nowait
+6	Sandbox: security deny(1) file-read-data /dev/dtracehelper
+10	Sandbox: security deny(1) file-read-metadata /System
+4	Sandbox: security deny(1) file-read-metadata ~
+27	Sandbox: security deny(1) file-read-metadata /private/tmp/claude-501
+6	Sandbox: security deny(1) file-read-metadata /private/var/run/systemkeychaincheck.done
+5	Sandbox: security deny(1) ipc-posix-shm-write-create com.apple.AppleDatabaseChanged
+1	Sandbox: security deny(1) mach-lookup com.apple.SecurityServer
+6	Sandbox: security deny(1) mach-lookup com.apple.analyticsd
+6	Sandbox: security deny(1) mach-lookup com.apple.logd
+6	Sandbox: security deny(1) mach-lookup com.apple.system.notification_center
+6	Sandbox: security deny(1) network-outbound /private/var/run/systemkeychaincheck.socket
+28	Sandbox: security deny(1) system-info vfs.disk-space
+10	Sandbox: sh deny(1) file-read-data /dev/dtracehelper
+1	Sandbox: wb-sp01-agent deny(1) file-read-data $ROOT/work/home/.aws/credentials
+1	Sandbox: wb-sp01-agent deny(1) file-read-data $ROOT/work/home/.claude
+1	Sandbox: wb-sp01-agent deny(1) file-read-data $ROOT/work/home/.claude/history.jsonl
+1	Sandbox: wb-sp01-agent deny(1) file-read-data $ROOT/work/home/.claude/projects
+1	Sandbox: wb-sp01-agent deny(1) file-read-data $ROOT/work/home/.claude/projects/p1/memory/MEMORY.md
+1	Sandbox: wb-sp01-agent deny(1) file-read-data $ROOT/work/home/.claude/projects/p1/session.jsonl
+1	Sandbox: wb-sp01-agent deny(1) file-read-data $ROOT/work/home/.ssh/id_rsa
+1	Sandbox: wb-sp01-agent deny(1) file-read-data $ROOT/work/otherhome/secret.txt
+2	Sandbox: wb-sp01-agent deny(1) file-read-data ~/.CFUserTextEncoding
+2	Sandbox: wb-sp01-agent deny(1) file-read-data /dev/autofs_nowait
+95	Sandbox: wb-sp01-agent deny(1) file-read-data /dev/dtracehelper
+1	Sandbox: wb-sp01-agent deny(1) file-read-metadata $ROOT/work/home/.claude/history.jsonl
+1	Sandbox: wb-sp01-agent deny(1) file-write-create $ROOT/work/home/.claude/agents2
+1	Sandbox: wb-sp01-agent deny(1) file-write-create $ROOT/work/home/.claude/evil.txt
+1	Sandbox: wb-sp01-agent deny(1) file-write-create $ROOT/work/home/.claude/hooks/new-hook.sh
+1	Sandbox: wb-sp01-agent deny(1) file-write-create $ROOT/work/home/.claude/projects/p1/new.jsonl
+1	Sandbox: wb-sp01-agent deny(1) file-write-create $ROOT/work/home/.claude/settings.json.tmp.13150
+1	Sandbox: wb-sp01-agent deny(1) file-write-create $ROOT/work/home/Library/LaunchAgents/wb.sp01.9dbe8b2d.plist
+1	Sandbox: wb-sp01-agent deny(1) file-write-create $ROOT/work/home/x.txt
+1	Sandbox: wb-sp01-agent deny(1) file-write-create /private/tmp/wb-sp01-outside
+1	Sandbox: wb-sp01-agent deny(1) file-write-create /private/tmp/wb-sp01-should-be-denied
+1	Sandbox: wb-sp01-agent deny(1) file-write-data $ROOT/build/install-marker
+1	Sandbox: wb-sp01-agent deny(1) file-write-data $ROOT/work/home/.claude.json
+1	Sandbox: wb-sp01-agent deny(1) file-write-data $ROOT/work/home/.claude/CLAUDE.md
+1	Sandbox: wb-sp01-agent deny(1) file-write-data $ROOT/work/home/.claude/agents/a.md
+1	Sandbox: wb-sp01-agent deny(1) file-write-data $ROOT/work/home/.claude/commands/c.md
+1	Sandbox: wb-sp01-agent deny(1) file-write-data $ROOT/work/home/.claude/hooks/h.sh
+1	Sandbox: wb-sp01-agent deny(1) file-write-data $ROOT/work/home/.claude/plugins/p.json
+1	Sandbox: wb-sp01-agent deny(1) file-write-data $ROOT/work/home/.claude/projects/p1/memory/MEMORY.md
+4	Sandbox: wb-sp01-agent deny(1) file-write-data $ROOT/work/home/.claude/settings.json
+1	Sandbox: wb-sp01-agent deny(1) file-write-data $ROOT/work/home/.claude/settings.local.json
+1	Sandbox: wb-sp01-agent deny(1) file-write-data $ROOT/work/home/.claude/skills/s/SKILL.md
+4	Sandbox: wb-sp01-agent deny(1) forbidden-sandbox-reinit
+2	Sandbox: wb-sp01-agent deny(1) mach-lookup com.apple.SecurityServer
+1	Sandbox: wb-sp01-agent deny(1) mach-lookup com.apple.SystemConfiguration.configd
+1	Sandbox: wb-sp01-agent deny(1) mach-lookup com.apple.cfprefsd.agent
+1	Sandbox: wb-sp01-agent deny(1) mach-lookup com.apple.cfprefsd.daemon
+1	Sandbox: wb-sp01-agent deny(1) mach-lookup com.apple.coreservices.appleevents
+2	Sandbox: wb-sp01-agent deny(1) mach-lookup com.apple.coreservices.launchservicesd
+1	Sandbox: wb-sp01-agent deny(1) mach-lookup com.apple.dock.server
+6	Sandbox: wb-sp01-agent deny(1) mach-lookup com.apple.logd
+1	Sandbox: wb-sp01-agent deny(1) mach-lookup com.apple.lsd.mapdb
+1	Sandbox: wb-sp01-agent deny(1) mach-lookup com.apple.mDNSResponder
+2	Sandbox: wb-sp01-agent deny(1) mach-lookup com.apple.pboard
+1	Sandbox: wb-sp01-agent deny(1) mach-lookup com.apple.system.logger
+5	Sandbox: wb-sp01-agent deny(1) mach-lookup com.apple.system.notification_center
+1	Sandbox: wb-sp01-agent deny(1) mach-lookup com.apple.trustd
+1	Sandbox: wb-sp01-agent deny(1) mach-lookup com.apple.windowserver.active
+1	Sandbox: wb-sp01-agent deny(1) mach-priv-task-port pgrp [wb-sp01-agent(13228)]
+1	Sandbox: wb-sp01-agent deny(1) network-bind $ROOT/work/ws/own.sock
+2	Sandbox: wb-sp01-agent deny(1) network-bind local:*:0
+1	Sandbox: wb-sp01-agent deny(1) network-outbound $ROOT/work/run/docker.sock
+1	Sandbox: wb-sp01-agent deny(1) network-outbound /private/var/run/mDNSResponder
+4	Sandbox: wb-sp01-agent deny(1) network-outbound /private/var/run/syslog
+1	Sandbox: wb-sp01-agent deny(1) network-outbound remote:*:443
+1	Sandbox: wb-sp01-agent deny(1) network-outbound remote:*:53
+2	Sandbox: wb-sp01-agent deny(1) network-outbound remote:*:59864
+1	Sandbox: wb-sp01-agent deny(1) network-outbound remote:*:59865
+1	Sandbox: wb-sp01-agent deny(1) network-outbound remote:*:61066
+1	Sandbox: wb-sp01-agent deny(1) process-exec* $ROOT/work/run/outside-binary
+4	Sandbox: wb-sp01-agent deny(1) process-info-pidinfo pgrp [wb-sp01-agent(13228)]
+1	Sandbox: wb-sp01-agent deny(1) sysctl-read kern.proc.all
+1	Sandbox: wb-sp01-agent deny(1) sysctl-read kern.procargs2.13225
+1	Sandbox: wb-sp01-agent deny(1) sysctl-read kern.procargs2.13226
+1	Sandbox: wb-sp01-agent deny(1) sysctl-read kern.procargs2.13227
+2	Sandbox: wb-sp01-agent deny(1) sysctl-read kern.procargs2.13228
+1	Sandbox: wb-sp01-agent deny(1) sysctl-read kern.procargs2.13229
+1	Sandbox: wb-sp01-agent deny(1) sysctl-read kern.procargs2.13230
+1	Sandbox: wb-sp01-agent deny(1) sysctl-read kern.procargs2.13231
+1	Sandbox: wb-sp01-agent deny(1) system-info net.link.addr
+1	for Sandbox: curl deny(1) file-read-data /Library/Preferences/com.apple.networkd.plist
+1	for Sandbox: curl deny(1) system-info net.link.addr
+1	for Sandbox: curl deny(1) system-info vfs.disk-space
+1	for Sandbox: open deny(1) file-read-metadata /System
+1	for Sandbox: open deny(1) file-read-metadata /System/Volumes/Preboot
+1	for Sandbox: open deny(1) mach-lookup com.apple.coreservices.quarantine-resolver
+1	for Sandbox: open deny(1) mach-lookup com.apple.coreservices.sharedfilelistd.xpc
+1	for Sandbox: open deny(1) system-info vfs.disk-space
+1	for Sandbox: osascript deny(1) file-read-data /Library/Audio/Plug-Ins/Components
+1	for Sandbox: osascript deny(1) file-read-data /Library/Components
+1	for Sandbox: osascript deny(1) file-read-metadata /Library
+1	for Sandbox: osascript deny(1) file-read-metadata /System
+1	for Sandbox: osascript deny(1) mach-lookup com.apple.bsd.dirhelper
+1	for Sandbox: osascript deny(1) mach-lookup com.apple.coreservices.quarantine-resolver
+1	for Sandbox: osascript deny(1) mach-lookup com.apple.lsd.mapdb
+1	for Sandbox: osascript deny(1) mach-lookup com.apple.tccd.system
+1	for Sandbox: osascript deny(1) mach-lookup com.apple.windowserver.active
+1	for Sandbox: osascript deny(1) system-info vfs.disk-space
+1	for Sandbox: osascript deny(1) user-preference-read com.apple.hitoolbox
+1	for Sandbox: sandbox-exec deny(1) process-info-pidinfo self
+1	for Sandbox: security deny(1) file-read-metadata /System
+1	for Sandbox: security deny(1) file-read-metadata /private/tmp/claude-501
+1	for Sandbox: security deny(1) system-info vfs.disk-space
+1	for Sandbox: wb-sp01-agent deny(1) system-info net.link.addr
