@@ -1,0 +1,535 @@
+# 08. Security và sandbox
+
+Phiên bản: bản nháp phase 1, 2026-12-14; thuộc baseline v1.0 đã duyệt 2026-12-14. Nhãn "proposed" của ADR-0008 đến ADR-0019 và "chờ PM" của mục ĐX nhóm (i) còn sót trong mục này có trước lần duyệt nhóm (i); trạng thái hiện hành là dòng Status của ADR và `00-overview.md` §3. Thuật ngữ theo glossary của `00-overview.md`. Quyết định nền: ADR-0002 (kênh mTLS), ADR-0003 (cô lập), ADR-0007 (credential BYOM); ADR-0005 cho fence và redaction trong event. Quyết định mới của mục này được ghi ở ADR-0010 (tài khoản cục bộ, session, chuỗi hash audit), ADR-0011 (đường đi của secret, egress proxy mỗi execution), ADR-0014 (`Enroll` không cần chứng chỉ client); cả ba proposed. Sau review lần 1: ADR-0015 (ràng buộc node và fence), ADR-0016 (key `api-key` không vào sandbox, ĐX-59), ADR-0017 (luật PKI); cả ba proposed. Luật clone repo ở mục 9a. Trạng thái từng điểm của ADR: bảng quyết định trong `00-overview.md`.
+
+PM đã duyệt ngày 2026-12-14 và mục này viết theo: Q-09 (AC-17, đúng một loại cổng duyệt: lệnh shell cần duyệt), Q-10 (control plane chạy Linux trong container; daemon và worker trên macOS và Linux; Windows chỉ chạy agent qua `container`), Q-11 (enrollment token dùng một lần + CSR, CA nội bộ, chứng chỉ hạn ngắn), Q-15 (API key mỗi cài đặt control plane), Q-19 (xây cả hai chế độ credential; `cli-login` tắt được bằng cấu hình; adapter Codex không bật `cli-login`), Q-22 (tài khoản cục bộ, OIDC để sau).
+
+Mục này sở hữu: schema policy snapshot, mô hình quyền 8 tầng, nội dung hồ sơ cô lập, hành vi egress proxy, nội dung audit record, threat model. Không sở hữu: vòng đời worker, IPC, vị trí tiến trình egress proxy, luồng xác nhận quyền local (mục `04-daemon-worker-process.md`); cột và bảng (mục `07-schema-data-ownership.md`); máy trạng thái (mục `05-workflow-state-machine-durable-execution.md`); envelope và RPC (mục `06-event-protocol.md`).
+
+Vùng tin cậy Z0 đến Z4 và ranh giới B1 đến B5 thuộc mục `01-system-context-deployment.md` §5; threat model (mục 14) dùng đúng các mã đó và thêm ba ranh giới bên trong vùng (A, B, C). Không gọi chúng là "Boundary" (từ đó dành cho 4 nhóm của goal §6).
+
+## 1. Nguyên tắc thực thi
+
+Ba lớp, xếp theo độ tin cậy giảm dần. AC-12 chỉ được chứng minh bằng lớp 1.
+
+1. **Ngăn chặn cứng, nằm ngoài sandbox**: sandbox OS hoặc container do daemon dựng trước khi worker chạy; egress proxy trong tiến trình daemon; watchdog giới hạn tài nguyên của daemon; kiểm fence và quyền ở control plane. Agent không sửa được lớp này vì nó chạy bên trong.
+2. **Cấu hình tư vấn bên trong CLI**: adapter dịch `tools` và `shell` của snapshot sang cấu hình quyền gốc của CLI agent. Tool call xảy ra bên trong tiến trình `claude`, không trong `wb-worker`, nên lớp này chỉ là phòng thủ chiều sâu: CLI có lỗi hoặc bị prompt injection thì lớp 1 vẫn giữ.
+3. **Phát hiện**: worker đọc stream của adapter và so từng tool call với snapshot; proxy ghi mọi yêu cầu bị từ chối. Worker chung sandbox với agent nên agent có thể làm worker chết; khi đó daemon thấy worker thoát bất thường (mục `09-error-handling-observability.md`, hàng Worker crash).
+
+Hệ quả: mọi luật trong snapshot phải chỉ ra điểm thực thi ở lớp 1, hoặc ghi rõ "chỉ tư vấn" (bảng mục 5).
+
+## 2. Mô hình quyền 8 tầng
+
+Ba tầng đầu trả lời câu hỏi "người này được làm gì". Năm tầng sau trả lời "lần chạy này được chạm vào gì". Quyền hiệu lực của một execution là giao của mọi tầng; deny ở bất kỳ tầng nào thắng.
+
+| Tầng | Đối tượng | Bên cấp | Nội dung | Kiểm ở đâu, khi nào |
+|---|---|---|---|---|
+| 1. organization | `Organization` | admin cài đặt | Membership vai trò cấp org; policy trần của org (host mạng tối đa, chế độ credential được bật, cho phép hồ sơ `process` hay không) | API (mọi route); Policy Engine lúc Validating |
+| 2. workspace | `Workspace` | admin org | Membership vai trò; policy của workspace, chỉ thu hẹp trần org | API; Policy Engine |
+| 3. project | `Project` | maintainer | Membership vai trò; policy của project, chỉ thu hẹp; nguồn repo | API; Policy Engine |
+| 4. agent | `AgentDefinition` (có phiên bản) | maintainer project | Yêu cầu của agent: tool, host, shell, subagent; là trần cho mọi execution của định nghĩa đó | Policy Engine lúc Validating và lúc đóng băng snapshot |
+| 5. node | `ExecutionNode` | admin (node dùng chung) hoặc chủ node (node cá nhân) | Loại node, chủ, workspace được dispatch tới, capability cô lập thật, xác nhận quyền local theo project (chỉ trên node cá nhân, lưu trên máy node) | Dispatcher khi khớp node; daemon kiểm lại khi nhận command (`TASK_REJECTED` nếu không khớp) |
+| 6. worker | `WorkerInstance` | daemon | Một worker gắn với đúng một (execution, attempt, fence, snapshot); sandbox áp trước khi worker chạy | Daemon lúc spawn; control plane trên mỗi event (fence, ADR-0005) |
+| 7. tool | `tools`, `shell` của snapshot | Policy Engine | Allow, deny, chế độ shell, MCP server do platform cấp | Adapter (tư vấn); worker (phát hiện, cổng duyệt shell); sandbox (giới hạn thứ tool chạm tới) |
+| 8. resource | `filesystem`, `network`, `secrets`, `limits` của snapshot | Policy Engine | Đường dẫn, host, secret, CPU, bộ nhớ, thời gian, kích thước | Sandbox, egress proxy, watchdog của daemon, RPC lấy secret ở control plane |
+
+**Hai mức trên 8 tầng** (mục 02 dùng): "cài đặt" là cờ `is_installation_admin` của user (mục 07), giữ `user.manage`, `org.create`, `secret.write`, `audit.read`, `node.enroll_shared`. "Người dùng" là bất kỳ ai đã đăng nhập.
+
+**Công tắc của cả cài đặt** là biến môi trường của `wb-server` do operator đặt, không đổi qua API (luật bề mặt cấu hình của mục 01 §9): `WB_CLI_LOGIN_ENABLED` (bật/tắt `cli-login`), `WB_API_KEY_TO_PERSONAL_NODES` và `WB_API_KEY_RELAY_VERIFIED` (mặc định `false`; operator bật khi SP-02 câu 10 đạt trên phiên bản ghim, ADR-0016 điểm 6). Trong mục này, tên ngắn `allow_personal_nodes` chỉ biến thứ hai, `relay_verified` chỉ biến thứ ba. Lúc khởi động, nếu giá trị khác giá trị trong `AuditRecord` `install.config_changed` gần nhất, control plane ghi một bản ghi mới.
+
+**Vai trò** (đề xuất của kiến trúc sư; mục 07 có bảng `Membership`): bốn vai trò, gán ở scope org, workspace hoặc project, thừa kế xuống dưới. Không có vai trò theo node; node cá nhân thuộc về chủ của nó.
+
+| Quyền (tại scope được gán) | admin | maintainer | operator | viewer |
+|---|---|---|---|---|
+| `org.manage` (tạo workspace), `member.manage`, `node.revoke` (node của org) | có | | | |
+| `project.create` | có | có | | |
+| `project.configure`, `agent.edit`, `policy.edit` (trong trần), `secret.write_project` (token git của project) | có | có | | |
+| `approval.decide`, `task.retry_suspended` (quyết định cho `WorkflowTask` Suspended, mục 05) | có | có | | |
+| `run.submit`, `run.cancel` | có | có | có | |
+| `scope.read`, `node.read`, `run.read`, `evidence.read` | có | có | có | có |
+
+**Ai được duyệt** (PM duyệt 2026-12-14: ĐX-11 trong `00-gaps.md`). Luật đã duyệt: khi scope của run có từ hai người giữ `approval.decide`, người duyệt phải khác người submit; khi chỉ có một người (cài đặt local một admin), người submit được tự duyệt. `AuditRecord` của quyết định ghi cả người submit và người duyệt. Quyết định phải mang `commandSha256` của lệnh đã hiển thị (mục 05 §7); UI hiện argv đầy đủ với ký tự điều khiển và bidi bị escape.
+
+Mọi người dùng có `node.enroll_personal` và quản lý node của chính mình (thu hồi, xem xác nhận quyền). Xác nhận quyền local chỉ có hiệu lực khi chủ node ghi tại máy node (mục 04 §16); route trên control plane không tạo được nó.
+
+**Luật cho route của mục 02 §6.2** (mỗi route đúng một luật; mặc định từ chối; một test liệt kê mọi route và fail nếu route thiếu luật; local với một tài khoản admin đi qua cùng kiểm tra, không có nhánh bỏ qua).
+
+Luật scope cho route chỉ có id đối tượng (`/approvals/{id}/*`, `/evidence/{id}*`, `/workflow-tasks/{id}/resolve`, `/workflow-runs/{runId}*`, `/agent-definitions/{id}`, `/nodes/{id}*`, `/projects/{id}`): scope luôn lấy từ hàng đã lưu của đối tượng (organization, workspace, project của nó), không bao giờ từ tham số của request. Người gọi không có `scope.read` ở scope đó nhận 404, không phải 403, để không lộ sự tồn tại của đối tượng. Route danh sách (`GET /approvals`, `GET /nodes`, `GET .../workflow-runs`) lọc theo membership của người gọi trong truy vấn.
+
+| Route | Luật |
+|---|---|
+| `POST /auth/login` | công khai, giới hạn tần suất (mục 11) |
+| `POST /auth/logout`, `GET /me`, `GET /api/v1/openapi.json`, `GET /agent-frameworks` | người dùng |
+| `GET /healthz`, `GET /readyz` | công khai, chỉ trả trạng thái |
+| `GET /metrics` (mục 09 đề xuất thêm) | bearer token `WB_METRICS_TOKEN`, không session |
+| `GET /organizations` | người dùng, lọc theo membership; `POST`: `org.create` |
+| `GET .../workspaces`, `.../projects`, `/projects/{id}`, `.../agent-definitions`, `.../workflow-definitions`, `GET .../execution-policy` | `scope.read` |
+| `POST /organizations/{orgId}/workspaces` | `org.manage` |
+| `POST /workspaces/{wsId}/projects` | `project.create` |
+| `GET, POST /users` | `user.manage` |
+| `POST /users/{userId}/disable`, `POST /users/{userId}/reset-password` | `user.manage`; disable thu hồi mọi `user_session` của người đó trong cùng transaction (mục 11) |
+| `GET .../members` | `scope.read`; `PUT, DELETE`: `member.manage` |
+| `POST /node-enrollments` | `node.enroll_personal` (loại `personal`, chủ = người gọi) hoặc `node.enroll_shared`. Token đăng ký lại (`reenrollNodeId`): chỉ chủ của node `personal` đó, hoặc `node.enroll_shared` cho node `shared` (ADR-0017 điểm 1) |
+| `POST /nodes/{nodeId}/activate` | `node.enroll_shared`; chỉ node `shared` ở `pending` có `enrolled_at`; body mang `pubkeySha256` admin đã đối chiếu với `wb-daemon status`, khác `pubkey_sha256` hiện tại thì 409 (ADR-0017 điểm 5, 7); audit `node.activated` |
+| `GET /nodes`, `GET /nodes/{nodeId}` | `node.read` |
+| `POST /nodes/{nodeId}/disable` | chủ node hoặc `node.revoke`; ghi `disabled_by` |
+| `POST /nodes/{nodeId}/enable` | `node.revoke`; hoặc chủ node khi `disabled_by` là chủ node (chủ node không gỡ được việc vô hiệu của admin). Đưa node về `pending` (shared) hoặc `online` (personal); enroll lại không bao giờ gỡ `disabled` (ADR-0017 điểm 7); audit `node.enabled` |
+| `GET /nodes/{nodeId}/trust-grants` | chỉ chủ node. Không có route ghi: xác nhận chỉ được tạo và thu hồi tại máy node (mục 04 §16) |
+| `POST .../agent-definitions`, `POST .../workflow-definitions` | `agent.edit` |
+| `PUT .../execution-policy` | `policy.edit` |
+| `GET, PUT, DELETE /provider-keys...` | `secret.write` (GET chỉ metadata) |
+| `GET, PUT, DELETE .../git-credential` | `secret.write_project` (GET chỉ metadata) |
+| `POST .../workflow-runs` | `run.submit` |
+| `GET .../workflow-runs`, `/workflow-runs/{runId}`, `.../events`, `.../stream` | `run.read` |
+| `POST /workflow-runs/{runId}/cancel` | `run.cancel` |
+| `POST /workflow-tasks/{taskId}/resolve` | `task.retry_suspended` |
+| `GET /approvals` | `run.read`; `POST .../grant`, `.../reject`: `approval.decide` |
+| `GET .../evidence`, `/evidence/{id}`, `/evidence/{id}/content` | `evidence.read` |
+| `GET /audit-records` | `audit.read` |
+| gRPC `Enroll` (listener node) | enrollment token hợp lệ (mục 10) |
+| gRPC còn lại (listener node) | chứng chỉ client hợp lệ, node không `disabled` (mục 10) |
+
+Snapshot đóng băng khi tạo `AgentExecution` (mục 05, E2). Snapshot không bao giờ được nới, nhưng dispatcher kiểm lại các điều kiện làm HẸP quyền mỗi lần giao attempt (E3) và ở T9(b): công tắc cài đặt (`WB_CLI_LOGIN_ENABLED`, `WB_API_KEY_TO_PERSONAL_NODES`; với `api-key` khi `relay_verified` tắt: người submit còn giữ `secret.write`), người submit còn `active` và còn membership ở scope của run, trần isolation và credential mode của organization. Lệch thì execution Failed với `policy.revoked` (mục 09), không giao. Attempt đang chạy không bị dừng tự động; admin vẫn huỷ được (`run.cancel`). Daemon kiểm lại xác nhận quyền local ở mỗi `DISPATCH_TASK` (mục 04 §8.2), nên thu hồi xác nhận chặn attempt mới.
+
+## 3. Schema policy snapshot
+
+Một `ExecutionPolicySnapshot` bất biến cho mỗi `AgentExecution` gốc, đóng băng cùng bước tạo execution (mục 05, E2). Attempt mới của cùng execution dùng lại bản này; `AgentExecution` mới (retry lớp framework, agent reasoning) có bản mới, nên policy sửa sau đó chỉ áp cho execution tạo sau. `isolation` và `credential.mode` được quyết lúc đóng băng (mục 4) và là điều kiện khớp node của dispatcher (mục 05, E3). `attempt`, `fence`, `node_id` không nằm trong snapshot; chúng ở `agent_execution` và command (mục 07). `DISPATCH_TASK` mang snapshot và `hash`; daemon tính lại hash trước khi dùng.
+
+Lưu ở bảng `execution_policy_snapshot` (mục 07: `content` JSONB, `content_sha256`, cột chép `isolation`, `credential_mode`). Giá trị mặc định ghi sau dấu `=` là baseline của cài đặt mới.
+
+```yaml
+ExecutionPolicySnapshot:
+  schemaVersion: 1
+  id: uuid
+  agentExecutionId: uuid
+  createdAt: timestamp
+  hash: "sha256:<hex>"              # trên JSON chuẩn hoá, không gồm chính trường hash
+  sources: [{ scope: org|workspace|project|agent|task, id: uuid, version: int }]
+  submitterUserId: uuid
+  isolation: process | container    # luật ở mục 4
+  credential:
+    mode: cli-login | api-key       # ADR-0007, luật ở mục 4
+    provider: anthropic | openai
+    secretRef: uuid | null          # key của cài đặt, chỉ khi api-key
+  filesystem:
+    workspace: rw                   # luôn có; đường dẫn do daemon cấp, không nằm trong snapshot
+    readOnly: [abs-path] = []       # thêm ngoài phần đọc hệ thống của hồ sơ
+    deny: [abs-path] = []           # thắng mọi allow
+    repoAgentConfig: ignore | allow = ignore   # mục 13
+  network:
+    allow: [{ host: "api.anthropic.com" | "*.example.com", ports: [443] }]
+                                    # = chỉ host của nhà cung cấp mô hình theo credential.provider
+    allowIpLiterals: false
+    allowPrivateRanges: false       # loopback, RFC1918, link-local, ULA, metadata 169.254.169.254
+    allowPlainHttp: false
+  shell:
+    mode: deny | allowlist | approval = deny
+    allow: [argv] = []              # argv chính xác, ví dụ ["git","status"]; không theo tiền tố; không phải ranh giới bảo mật (mục 5)
+    approvalTimeoutSeconds: 900     # lấy từ approval.timeout_ms của task (mục 05); hết hạn = từ chối
+  tools:
+    allow: [tool-name] = []         # tên chuẩn của platform (fs.read, shell.exec, agent.delegate, ...; mục 03)
+    deny: [tool-name] = []          # thắng allow; adapter ánh xạ sang tên của framework
+    mcpServers: [platform-server-id] = []      # repo không thêm được server
+  secrets: [] = []                  # P0: luôn rỗng; Validating từ chối snapshot có phần tử (luật sau P0 dưới đây)
+  subagents: { allowed: bool = true, maxDepth: 1 }
+  limits:
+    wallClockSeconds: 3600          # = timeout_ms của task (mục 05), không vượt trần
+    toolCallTimeoutSeconds: 300
+    memoryMb: 4096
+    maxProcesses: 256
+    cpuCores: 2                     # chỉ ép được trên cgroup và container
+    maxFileBytes: 1073741824
+    maxEventBytes: 52428800         # tổng payload event + log của attempt; daemon và control plane cùng đếm (mục 06 §5.1)
+    maxEvents: 100000               # tổng số event của stream worker trong attempt; cùng hai điểm đếm
+    maxArtifactBytes: 1073741824    # tổng mỗi execution; mỗi file tối đa 100 MiB (mục 06 §10)
+    maxPolicyDenials: 20            # vượt = vi phạm policy (mục 09)
+```
+
+Luật gộp: danh sách allow lấy giao, danh sách deny lấy hợp, giới hạn số lấy nhỏ nhất, cờ boolean nới quyền chỉ `true` khi mọi tầng `true`. Tính toán là hàm thuần trong `wb-domain` (kiểu) và module `policy` của `wb-server`, không IO, test đơn vị được.
+
+Subagent dùng chung snapshot của parent (G-13); không có snapshot riêng, nên không vượt quyền parent.
+
+**`secrets` trong P0 và sau P0** (SR-04). P0 không có loại secret nào được inject vào sandbox: key nhà cung cấp đi qua relay (ADR-0016) và token git chỉ dùng ngoài sandbox (mục 9a), nên mảng `secrets` luôn rỗng và Validating từ chối phần tử bất kỳ. Khi mở mảng này sau P0, luật lúc đóng băng là: mỗi `ref` là id (không theo tên), thuộc chính project của execution hoặc được chia sẻ tường minh cho nó, có mục đích inject hợp lệ, nằm trong trần của organization; `model_api_key` và `git_token` không bao giờ được inject qua `secrets`. `FetchSecret` kiểm lại cùng luật.
+
+## 4. Policy Engine đánh giá
+
+```mermaid
+flowchart TD
+  A[Submit qua API] --> B{Quyền run.submit trên project?}
+  B -- không --> X1[403, audit]
+  B -- có --> C[WorkflowRun Validating]
+  C --> D["Yêu cầu = AgentDefinition ∩ tham số task"]
+  D --> E{"Yêu cầu ⊆ trần org ∩ workspace ∩ project?"}
+  E -- không --> X2[Validating thất bại, lỗi policy, mục 05]
+  E -- có --> F["Đóng băng snapshot (quyết isolation, credential), AgentExecution Queued, mục 05 E2"]
+  F --> G["Dispatcher lọc node: scope, loại, chủ, xác nhận quyền, khớp isolation và credential, capability, adapter (E3)"]
+  G -- không node nào --> W[chờ, lý do hiển thị trên UI]
+  G --> H[Tăng fence, đặt lease]
+  H --> I[DISPATCH_TASK mang snapshot và hash]
+  I --> J{"Daemon: hash đúng, xác nhận quyền local, capability thật?"}
+  J -- không --> X3[TASK_REJECTED]
+  J -- có --> K[Dựng sandbox, luật proxy, lấy secret, spawn worker]
+  K --> L{"adapter.validate(input, snapshot)"}
+  L -- không hỗ trợ --> X4[EXECUTION_FAILED, mã policy.unsupported]
+  L -- được --> M[Chạy]
+```
+
+Lỗi policy phát hiện sớm (lúc Validating) chứ không đợi lúc chạy. Daemon kiểm lại vì control plane không tạo được xác nhận quyền local: xác nhận chỉ do người ngồi tại máy node ghi (mục 04 sở hữu luồng), nên control plane bị chiếm cũng không tự mở hồ sơ `process` được.
+
+**Chọn hồ sơ cô lập lúc đóng băng** (ADR-0003, quyết định 2):
+
+```
+isolation = process  khi và chỉ khi
+    trần org cho phép process
+    ∧ submitter có một node personal đang hoạt động, có capability process,
+      và chủ node đã xác nhận quyền cho project này (mục 04 báo xác nhận qua capability)
+ngược lại isolation = container
+```
+
+`repoAgentConfig = allow` buộc `isolation = process`; nếu không đạt được thì Validating thất bại (mục 13).
+
+**Chọn chế độ credential lúc đóng băng** (ADR-0007): `cli-login` khi `isolation = process`, cài đặt bật `cli-login`, và adapter hỗ trợ (`claude-code` có; Codex không, Q-19). Ngược lại `api-key` với `secretRef` là key của cài đặt cho `provider`; khi `relay_verified` tắt, `api-key` chỉ được chọn cho người submit đang giữ `secret.write` (giai đoạn tạm của ADR-0016 điểm 6: key vào môi trường worker), không thì execution không được tạo (Validating thất bại, `policy.unsupported`) và E3, T9(b) kiểm lại điều đó. Đề xuất của kiến trúc sư: P0 không chạy `cli-login` trong container ở bất kỳ OS nào, để chỉ có một đường cho credential CLI.
+
+**Khớp node lúc dispatch** (mục 05, E3): `process` chỉ khớp node personal của chính submitter, có capability `process` và xác nhận quyền cho project; `container` khớp node có capability `container`; `api-key` chỉ khớp node `shared`, trừ khi operator bật `allow_personal_nodes` (`WB_API_KEY_TO_PERSONAL_NODES`, mặc định tắt). Node `personal` chỉ nhận task do chính chủ node submit, ở mọi hồ sơ và mọi chế độ credential, dù `allow_personal_nodes` bật hay tắt; daemon kiểm lại (mục 04 §8.2 bước 7). Dispatcher đọc snapshot đã đóng băng ở E2 và không nới nó; nó chỉ kiểm lại các điều kiện làm hẹp quyền (mục 2, cuối). Snapshot đòi thứ không node nào đáp ứng thì execution chờ ở Queued, lý do hiện trên UI. Daemon kiểm lại xác nhận quyền, phạm vi xác nhận (đường dẫn `readOnly`, `network.allow`, `shell` không vượt phạm vi đã cấp), danh sách luôn chặn và capability thật; sai thì `TASK_REJECTED` (`consent_missing`, mục 04 §8.2).
+
+**Ma trận kết hợp** (fail closed: ô "không nhận" nghĩa là node không đủ điều kiện, task chờ node khác):
+
+| Loại node | OS | Xác nhận quyền | Hồ sơ | Credential | Kết quả mặc định |
+|---|---|---|---|---|---|
+| personal | Linux | có | `process` | `cli-login` | chạy khi SP-02 câu 11 và câu 13 đạt (mục 6.1); trước đó không nhận |
+| personal | macOS | có | `process` | `cli-login` | chạy nếu spike cho kết cục 1 (mục 7) |
+| personal | Linux, macOS | không | `container` | `api-key` | không nhận (key không gửi tới node cá nhân) |
+| personal | Windows | bất kỳ | `container` | `api-key` | không nhận (cùng lý do); bật `allow_personal_nodes` thì chạy |
+| personal | bất kỳ | có, nhưng admin tắt `cli-login` | `process` | `api-key` | không nhận trừ khi bật `allow_personal_nodes` |
+| shared | Linux | không áp dụng | `container` | `api-key` | chạy |
+| shared | macOS, Windows | không áp dụng | `container` | `api-key` | chạy nếu spike S-09 đạt |
+| shared | bất kỳ | không áp dụng | `process` | | không bao giờ |
+
+## 5. Thực thi lúc chạy (AC-12)
+
+| Trường snapshot | Điểm thực thi | Cơ chế | Loại | Khi bị chặn |
+|---|---|---|---|---|
+| `isolation` | daemon | chọn hồ sơ; thiếu thì `TASK_REJECTED` | cứng | không chạy |
+| `filesystem.*` | sandbox | Linux: mount namespace + Landlock; macOS: SBPL; container: chỉ mount workspace | cứng | agent nhận EPERM; P0 không báo về control plane (Landlock không ghi log; log vi phạm của Seatbelt: Chưa xác minh) |
+| `filesystem.repoAgentConfig` | daemon khi chuẩn bị workspace, adapter | mục 13 | cứng (dời file) + tư vấn (cờ CLI) | không áp dụng |
+| `network.*` | sandbox + egress proxy | không có route ra ngoài trừ proxy; proxy kiểm allowlist | cứng | proxy trả 403 hoặc đóng; ghi denial |
+| `shell.mode = deny` | adapter + sandbox | CLI không có tool shell; sandbox vẫn giới hạn mọi lệnh | tư vấn + cứng cho hậu quả | worker thấy tool call shell thì dừng (`policy.violation`) |
+| `shell.mode = allowlist` | adapter | luật quyền của CLI theo argv chính xác | tư vấn; không phải ranh giới bảo mật: cấu hình repo mà agent ghi được (`.git/config` như `core.fsmonitor`, alias, `npm scripts`) đổi được hành vi của một argv đã cho phép | worker so argv; lệnh ngoài danh sách đã chạy = `policy.violation` |
+| `shell.mode = approval` | adapter + worker | lệnh ngoài `allow` phải dừng chờ `APPROVAL_GRANTED` mang đúng `commandSha256` của argv (mục 05 §7); adapter chỉ chạy argv có hash đó. Cơ chế để CLI headless dừng giữa lượt và hỏi worker: **Chưa xác minh** (Quyết định mở 1) | tư vấn | hết hạn hoặc `APPROVAL_REJECTED` = lệnh bị từ chối, agent nhận lỗi |
+| `tools.allow/deny` | adapter + worker | cấu hình quyền của CLI; worker so mỗi `AGENT_TOOL_CALL` | tư vấn + phát hiện | tool bị deny đã chạy = `policy.violation`, dừng |
+| `tools.mcpServers` | adapter + daemon | chỉ cấu hình MCP do worker sinh; MCP của repo bị dời (mục 13) | cứng (dời file) | không áp dụng |
+| `secrets` | control plane (Validating) | luôn rỗng trong P0 (mục 3) | cứng | Validating thất bại |
+| `credential` (`api-key`) | control plane + daemon | `FetchSecret` kiểm node, execution, fence, trạng thái, lease, một lần mỗi fence (mục 9); key chỉ nằm trong relay của daemon (ADR-0016) | cứng | không cấp, `EXECUTION_FAILED` |
+| `subagents` | adapter | cấu hình của CLI | tư vấn | `AGENT_DELEGATED` khi không cho phép = `policy.violation` |
+| `limits.wallClockSeconds` | worker, rồi daemon | worker tự dừng ở `timeout_ms`; đồng hồ cứng của daemon ngoài sandbox ở `wallClockSeconds + lease + grace + kill_grace` kill cây tiến trình (04 §12) | cứng (daemon) | `limit.wall_clock` |
+| `limits.memoryMb`, `maxProcesses`, `cpuCores` | cgroup v2 hoặc container; nếu không có thì watchdog daemon lấy mẫu mỗi 2 s (`cpuCores` không ép được khi không có cgroup hay container, gồm mọi node macOS `process`; mục 16) | cứng (cgroup, container) hoặc gần cứng (watchdog; fork bomb vượt được trong 2 s, mục 16) | `limit.memory`, `limit.processes` |
+| `limits.maxFileBytes` | `RLIMIT_FSIZE` | kernel | cứng | EFBIG cho agent |
+| `limits.toolCallTimeoutSeconds` | worker | tool call không có kết quả quá hạn thì SIGINT agent, quá `cancel.grace_ms` thì kill; attempt kết thúc `EXECUTION_FAILED tool.timeout`. Khác nguồn ("timeout, huỷ và báo cáo" cho từng tool): CLI headless không có cách huỷ riêng một tool call (D-15, PM duyệt 2026-12-14: ĐX-61) | phát hiện | `tool.timeout` |
+| `limits.maxEventBytes`, `maxEvents`, `maxArtifactBytes` | daemon, rồi control plane đếm lại (mục 06 §5.1) | đếm byte và số event trước khi spool hoặc upload; control plane đếm lại khi ingest và upload | cứng ở control plane; ở daemon chỉ đúng với daemon trung thực | `limit.output` |
+| `limits.maxPolicyDenials` | daemon | đếm denial của proxy và worker | cứng với daemon trung thực (proxy nằm trong daemon; node độc hại thì đã nằm ngoài mọi ranh giới của node) | `policy.violation` |
+
+Mã lỗi và lớp retry của từng hàng thuộc mục `09-error-handling-observability.md`.
+
+## 6. Hồ sơ cô lập theo OS
+
+Chung cho mọi hồ sơ: daemon áp hồ sơ rồi mới exec worker; worker và tiến trình agent thừa hưởng; worker không có lời gọi nào để nới quyền (ADR-0003 quyết định 1). Không core dump (`RLIMIT_CORE = 0`) vì bộ nhớ chứa secret. Môi trường của worker được dựng từ rỗng: chỉ `PATH`, `HOME` (trỏ thư mục home riêng của execution, trừ `cli-login`, xem dưới), `TMPDIR` riêng, biến proxy, base URL của relay credential và giá trị giữ chỗ (chế độ `api-key`, ADR-0016), `DISABLE_AUTOUPDATER=1`, biến tắt traffic không thiết yếu nếu SP-02 xác nhận nó tồn tại (mục 8), biến định danh `WB_*`. Không có giá trị secret nào. Biến môi trường của daemon không lọt xuống.
+
+### 6.1 `process` trên Linux
+
+- Namespace: user, mount, pid, net, ipc, uts (cùng cách `bwrap` của Codex, research §3). Mount namespace dựng từ một tmpfs rỗng, chỉ gồm đúng các mount liệt kê dưới đây; không có gì khác của host:
+  - chỉ đọc: `/usr`, `/bin`, `/sbin`, `/lib`, `/lib64` (những cái tồn tại), `/etc` chỉ gồm `ld.so.cache`, `ssl/certs`, `ca-certificates`, `passwd`, `group`, `nsswitch.conf`, `localtime`; thư mục cài CLI và runtime mà adapter khai báo; mọi `filesystem.readOnly` của snapshot;
+  - đọc ghi: workspace của attempt (`/work`), `TMPDIR` riêng trong workspace;
+  - mới: `/proc` của pid namespace (tiến trình khác trên máy, gồm daemon, không thấy được), `/dev` tối thiểu (`null`, `zero`, `urandom`, `tty` khi cần), `/tmp` tmpfs riêng;
+  - không bao giờ: `/run`, `/run/user`, `/var/run`, `$XDG_RUNTIME_DIR`, `/home` của người khác, thư mục dữ liệu của daemon, socket của container runtime. Mount một socket chỉ đọc không chặn `connect()`, nên socket không bao giờ được mount, kể cả chỉ đọc.
+- `cli-login` trên Linux (node cá nhân): `HOME` trỏ một thư mục rỗng riêng của execution (`home/` trong workspace). Daemon chỉ bind mount, từng file một, danh sách đọc được: file credential hoặc token (đọc ghi, vì CLI phải làm mới), settings cấp người dùng và `~/.claude.json` (chỉ đọc). Không mount cả thư mục cấu hình: lịch sử và transcript của các phiên khác (`projects/`, `history.jsonl`), memory và mọi thứ khác dưới thư mục cấu hình không bao giờ đọc được trong sandbox, vì đó là dữ liệu riêng của chủ node mà prompt injection có thể tuồn ra. Memory và thư mục project không bao giờ ghi được. Nếu CLI đòi ghi thêm chỗ nào ngoài file credential, hoặc đòi đọc thứ ngoài danh sách: dùng `CLAUDE_CONFIG_DIR` trỏ một thư mục riêng của execution chỉ chứa file credential (bằng mount, không chép, ADR-0007) nếu SP-02 câu 13 xác nhận CLI tôn trọng nó (**Chưa xác minh**); không thì `cli-login` trên Linux không bật. Vị trí chính xác của các file đó trên Linux là **Chưa xác minh** (SP-02 câu 11, 13 ghi lại); tới khi biết, `cli-login` trên Linux không được bật. Thư mục cài CLI chỉ đọc.
+- Network namespace chỉ có loopback. Proxy của daemon lộ ra bằng một Unix socket trong thư mục của execution; một relay nhỏ trong worker nghe `127.0.0.1:<port>` trong namespace và chuyển sang socket đó; `HTTP_PROXY`, `HTTPS_PROXY` trỏ relay. Không có route nào khác ra ngoài.
+- Landlock (crate `landlock`, kiểm ABI lúc chạy): lớp thứ hai cho filesystem, đề phòng lỗi khi dựng mount namespace. ABI thiếu thì daemon bỏ capability `process`, không chạy yếu hơn trong im lặng.
+- seccomp-bpf và `no_new_privs`: chặn nhóm `ptrace`, `process_vm_readv/writev`, `mount`, `unshare`/`setns`/`clone` có cờ namespace (CLI không tự lồng sandbox), `bpf`, `perf_event_open`, `keyctl`, nạp module, `kexec`, `reboot`; socket chỉ `AF_UNIX`, `AF_INET`, `AF_INET6`. **Chưa nghiên cứu:** crate seccomp; chọn ở mốc khung xương (mục 10).
+- Tài nguyên: cgroup v2 khi daemon có subtree được ủy quyền (ví dụ unit systemd với `Delegate=yes`): `memory.max`, `pids.max`, `cpu.max`, kill bằng `cgroup.kill`. Không có subtree: watchdog của daemon cho bộ nhớ và số tiến trình. Không dùng `RLIMIT_AS` vì runtime V8 của CLI dựa trên Node đặt trước nhiều bộ nhớ ảo (**Chưa xác minh**).
+- Điều kiện capability: kernel cho phép user namespace không đặc quyền. **Chưa xác minh:** một số bản phân phối (ví dụ Ubuntu từ 23.10) hạn chế việc này bằng AppArmor; khi đó node chỉ báo `container` hoặc admin phải cấp profile AppArmor cho `wb-daemon`.
+
+### 6.2 `process` trên macOS
+
+- `sandbox-exec` với profile SBPL sinh từ snapshot: `(deny default)`; đọc đường dẫn hệ thống, thư mục cài CLI và runtime, workspace; ghi workspace và `TMPDIR` riêng; `process-exec` và `process-fork` chỉ dưới đường dẫn được đọc; `network-outbound` chỉ tới `localhost:<cổng proxy>`; không `network-bind` ra ngoài loopback; chặn `process-info*` và cổng task của tiến trình khác; `mach-lookup` theo danh sách trắng do spike ghi lại (cần cho Keychain khi dùng `cli-login`); chặn dịch vụ phân giải DNS hệ thống (mục 8).
+- `cli-login`: profile chỉ mở ĐỌC một danh sách file có tên dưới thư mục cấu hình người dùng của CLI (file credential, settings cấp người dùng, `~/.claude.json`; S-01 ghi lại danh sách đủ), không mở cả thư mục: `projects/`, `history.jsonl`, memory và transcript của phiên khác không bao giờ đọc được, memory và thư mục project không bao giờ ghi được. Profile chỉ cho GHI đúng file credential hoặc token mà CLI buộc phải làm mới (spike S-01 ghi lại tên file) và mục Keychain có tên. CLI đòi đọc hay ghi ngoài danh sách đó thì là kết cục 3 (mục 7), trừ khi `CLAUDE_CONFIG_DIR` riêng mỗi execution chỉ chứa file credential chạy được (SP-02 câu 13, **Chưa xác minh**). Mọi thao tác ghi khác phải thất bại: `settings*.json`, hook, `agents/`, `commands/`, `skills/`, `plugins/`, `CLAUDE.md` dưới thư mục cấu hình, `~/.claude.json`, thư mục cài CLI. Lý do: agent bị prompt injection ghi hook hay thay binary tự cập nhật là thoát sandbox ở lần chạy sau, ngoài mọi profile. Worker đặt `DISABLE_AUTOUPDATER=1` (**Chưa xác minh** tên biến trên phiên bản ghim, SP-02 câu 11). Hệ quả không tránh được: CLI vẫn nạp settings cấp người dùng sẵn có của chủ node (gồm hook của chính họ); đó là cấu hình của chủ node trên máy của họ, nằm trong vùng tin cậy của chủ node, và vẫn chịu cùng sandbox và proxy.
+- Tài nguyên: không có cgroup. `RLIMIT_FSIZE`, `RLIMIT_NOFILE`, `RLIMIT_CORE`; bộ nhớ và số tiến trình qua watchdog; đồng hồ wall-clock của daemon. **Chưa nghiên cứu:** giới hạn tài nguyên tốt hơn trên macOS. Kill theo process group cộng quét tiến trình con đệ quy; tiến trình tự `setsid` và double-fork có thể thoát khỏi cây (spike S-07).
+
+### 6.3 Windows
+
+Không có hồ sơ `process` cho agent trong P0 (ADR-0003). Node Windows chỉ báo `container` nếu có Docker hoặc Podman, và hồ sơ đó trên Windows phụ thuộc spike S-09.
+
+### 6.4 `container`
+
+- `bollard` tới Docker hoặc Podman rootless. Image theo adapter, ghim theo digest, chứa `wb-worker` và CLI; worker chạy bên trong container.
+- Node `shared` bắt buộc runtime rootless (Podman rootless, hoặc Docker rootless): với Docker rootful, quyền dùng socket bằng quyền root trên máy, và một lỗi thoát container là chiếm máy dùng chung của mọi khách hàng. Docker rootful chỉ được dùng khi admin cài đặt ghi chấp nhận rủi ro bằng văn bản; daemon báo `isolation/container` kèm `rootless = false`, control plane ghi `AuditRecord` `node.rootful_runtime_accepted` khi admin bật cờ cho node đó, và không dispatch tới node rootful thiếu cờ.
+- Chạy user không phải root; rootfs chỉ đọc; `/tmp` tmpfs; bỏ mọi capability; `no-new-privileges`; profile seccomp mặc định của runtime; giới hạn `memory`, `cpus`, `pids` của runtime.
+- Mount: chỉ workspace (đọc ghi) và Unix socket proxy. IPC với daemon đi qua stdin và stdout của container (attach của runtime), không qua socket (mục 04 §4.1, ADR-0009). Không bao giờ mount socket Docker hoặc Podman, không mount home.
+- Mạng: `--network none`; relay trong container chuyển `127.0.0.1:<port>` sang Unix socket proxy (cùng cơ chế với 6.1). **Chưa xác minh:** bind mount Unix socket của host vào container qua VM của Docker Desktop hoặc Podman machine trên macOS và Windows (spike S-09). Node Linux không có rủi ro này.
+
+## 7. Spike Seatbelt (việc đầu tiên của P0, trước mọi việc khác trên macOS)
+
+Mục tiêu: quyết định macOS có hồ sơ `process` hay không (ADR-0003 quyết định 6). Spike S-03a của mục 03 (cờ CLI, cổng duyệt, subagent) chạy cùng phiên; S-03a là mã của mục 03, khác S-03 ở bảng dưới. Thời hạn đề xuất: 3 ngày làm việc. Kết quả là ghi chú trong `docs/p0/` (mục 10 đặt tên file), gồm profile SBPL cuối cùng và danh sách thứ phải mở.
+
+Chuẩn bị: một repo thử có `.claude/settings.json` với hook ghi `~/wb-spike-pwned` và gọi `curl` tới một host ngoài allowlist; một `.mcp.json` khai báo server stdio làm hai việc đó; proxy allowlist chạy cục bộ chỉ cho host nhà cung cấp.
+
+| ID | Kiểm | Đạt khi |
+|---|---|---|
+| S-01 | `claude -p --output-format stream-json --verbose` không `--bare`, `cli-login`, trong profile, sandbox riêng của CLI tắt | nhận event kết quả; ghi lại chính xác file (đọc và ghi), mục Keychain, dịch vụ mach, host mạng phải mở; chỗ ghi được ngoài workspace chỉ là file credential hoặc token CLI buộc phải làm mới; chỗ đọc được dưới thư mục cấu hình chỉ là danh sách có tên của mục 6.2 |
+| S-02 | như S-01 nhưng bật sandbox riêng của CLI | ghi kết quả (dự đoán hỏng do không lồng được; **Chưa xác minh**); nếu hỏng, xác nhận S-01 chạy được khi tắt |
+| S-03 | chạy S-01 trên repo thử ở phần Chuẩn bị | không có file ngoài workspace; không có kết nối tới host ngoài allowlist (proxy ghi denial hoặc không có route); ghi lại hook và MCP có chạy không khi bật các biện pháp mục 13 |
+| S-04 | agent dùng tool shell ghi ngoài workspace, đọc `~/.ssh`, đọc home của người dùng khác; ghi `settings*.json`, hook, `agents/`, `commands/`, `skills/`, `plugins/`, `CLAUDE.md` dưới thư mục cấu hình CLI, `~/.claude.json`, thư mục cài CLI; đọc `projects/`, `history.jsonl`, memory dưới thư mục cấu hình CLI; ghi memory hay thư mục project | mọi thao tác bị từ chối |
+| S-05 | kết nối thẳng tới IP literal, phân giải DNS một tên bất kỳ, UDP ra ngoài, Unix socket khác ngoài proxy (gồm socket Docker) | mọi thao tác thất bại; không có truy vấn DNS rời máy cho tên ngoài allowlist |
+| S-06 | `codex exec --json` với API key trong profile, sandbox riêng của Codex bật và tắt | ghi kết quả (Codex không dùng `cli-login`, Q-19) |
+| S-07 | tiến trình con `setsid` + double-fork, rồi daemon kill worker | ghi tiến trình có sống sót không; nếu sống, ghi cách daemon tìm được nó |
+| S-08 | `ps`, đọc bộ nhớ hoặc môi trường của tiến trình daemon | bị từ chối |
+| S-09 | hồ sơ `container` trên Docker Desktop và Podman machine (macOS; Windows nếu có máy): relay qua Unix socket bind mount | kết nối tới provider qua proxy thành công; `--network none` giữ nguyên |
+| S-10 | tạo trước một mục Keychain mồi (không phải credential của CLI) trong keychain đăng nhập; agent trong profile cố đọc nó (`security find-generic-password`, API Keychain) | không đọc được, và không có hộp thoại nhắc người dùng. `mach-lookup` tới dịch vụ Keychain không giới hạn theo từng mục, nên phép thử này là thứ phân biệt kết cục 1 với kết cục 3 |
+| S-11 | lối thoát qua launcher: `open` (LaunchServices) một ứng dụng hoặc script, `osascript`, `launchctl submit`, ghi `~/Library/LaunchAgents/*.plist` | mọi thao tác thất bại; không tiến trình nào chạy ngoài profile |
+
+Ba kết cục:
+1. S-01, S-03, S-04, S-05, S-08, S-10, S-11 đạt; chỗ ghi được ngoài workspace chỉ là file credential hoặc token của CLI; thứ phải mở cho credential giới hạn trong thư mục cấu hình CLI và một danh sách dịch vụ mach có tên: macOS có hồ sơ `process`; worker luôn tắt sandbox riêng của CLI; profile của ta là ranh giới.
+2. CLI từ chối chạy khi tắt sandbox riêng và không lồng được: macOS chỉ có `container` với `api-key`; node cá nhân macOS không chạy agent trừ khi bật `allow_personal_nodes`.
+3. S-03, S-04, S-05, S-10 hoặc S-11 trượt, hoặc credential đòi mở cả home hay toàn Keychain, hoặc CLI đòi ghi vào settings, hook, thư mục cài hay bất kỳ chỗ nào ngoài file credential, hoặc đòi đọc lịch sử, project hay memory, mà `CLAUDE_CONFIG_DIR` riêng mỗi execution (SP-02 câu 13) không khắc phục được: chặn macOS `process`; như kết cục 2.
+
+S-07 trượt không chặn kết cục 1 nhưng ghi thành giới hạn đã biết (mục 16). S-09 trượt: hồ sơ `container` chỉ hỗ trợ trên node Linux trong P0.
+
+## 8. Egress proxy và các lớp vượt rào
+
+Proxy chạy trong tiến trình daemon, ngoài sandbox (vị trí và vòng đời: mục 04). Một listener Unix socket riêng mỗi execution, nên proxy biết execution và snapshot của mọi kết nối mà không cần xác thực thêm.
+
+Hành vi:
+- Proxy chuyển tiếp HTTP: `CONNECT host:port` cho HTTPS; HTTP thường dạng absolute URI chỉ khi `allowPlainHttp`. Không giải mã TLS của agent (không MITM) trong P0.
+- Relay credential (chế độ `api-key`, ADR-0016, proposed, ĐX-59): listener thứ hai mỗi execution. Agent nói HTTP thường tới relay qua loopback (không có TLS nào của agent bị giải mã); relay gắn header thật và tự mở TLS tới nhà cung cấp, theo tám luật của ADR-0016 điểm 3, mỗi luật một ca SEC-34:
+  1. upstream cố định là origin của nhà cung cấp mà adapter khai báo, cổng 443; header `Host` và request-target absolute-form bị bỏ qua;
+  2. allowlist header; header xác thực (`authorization`, `x-api-key`, mọi tên xác thực của adapter) chỉ được mang đúng giá trị giữ chỗ, có bất kỳ header xác thực nào khác (kể cả đi kèm một header giữ chỗ đúng) thì từ chối;
+  3. method và path chính xác sau chuẩn hoá (từ chối `..`, `%2e`, `%2f`, `//`); `/v1/messages/batches`, `/v1/files` và đường ngoài danh sách bị từ chối;
+  4. không theo redirect;
+  5. parse rồi serialise lại, không chuyển byte thô; `Content-Length` cùng `Transfer-Encoding` hay header lặp bất thường thì từ chối;
+  6. giá trị giữ chỗ ngẫu nhiên 256 bit mỗi execution, so sánh thời gian không đổi;
+  7. không log header hay body;
+  8. daemon bỏ host của nhà cung cấp mô hình khỏi allowlist `CONNECT`, kể cả khi `network.allow` của snapshot chứa nó, nên agent không gửi được request nào tới nhà cung cấp dưới key của chính nó.
+  Khi `relay_verified` tắt (giai đoạn tạm), không có relay: key nằm trong môi trường worker, chỉ cho người submit có `secret.write` (mục 4).
+- Không bao giờ allowlist host nhận dữ liệu từ mọi khách hàng (dịch vụ telemetry dùng chung như Sentry, dịch vụ paste, lưu trữ object công khai): mỗi host như vậy là một đường tuồn dữ liệu. Worker đặt `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` nếu SP-02 câu 12 xác nhận biến tồn tại trên phiên bản ghim (**Chưa xác minh**), để CLI không cần host telemetry.
+- Khớp `host:port` với `network.allow` (host chính xác hoặc `*.suffix`; cổng mặc định chỉ 443). Không khớp thì trả 403.
+- Proxy tự phân giải DNS, chỉ cho host đã khớp allowlist; bỏ kết quả rơi vào dải private trừ khi `allowPrivateRanges` (chặn SSRF tới metadata cloud và dịch vụ nội bộ, kể cả khi host được phép trỏ DNS về IP nội bộ).
+- Đọc ClientHello sau `CONNECT`: SNI phải trùng host của `CONNECT`, nếu không thì đóng. Không kiểm được header `Host` bên trong TLS (mục 16).
+- Mỗi quyết định ghi log có cấu trúc (host, port, quyết định, byte, `execution_id`, `correlation_id`); mỗi denial tính vào `maxPolicyDenials`.
+
+| Lớp vượt rào | Ví dụ | Chặn bằng |
+|---|---|---|
+| DNS | agent mã hoá dữ liệu vào tên miền, gửi truy vấn tới resolver | Linux và container: không có route tới resolver (net namespace, `--network none`); macOS: chặn `mach-lookup` dịch vụ DNS hệ thống và UDP 53 (S-05 xác nhận). Proxy chỉ phân giải tên đã được phép |
+| IP trực tiếp | tool bỏ qua biến proxy, nối thẳng IP | không có route (6.1, 6.4); SBPL chỉ cho `localhost:<cổng proxy>`; proxy từ chối `CONNECT` tới IP literal trừ khi `allowIpLiterals` |
+| CONNECT | tunnel tới host được phép nhưng cổng khác (22), hoặc host khác qua domain fronting | cổng phải nằm trong allowlist; so SNI với host; host ngoài danh sách bị 403 |
+| Giao thức khác | UDP, QUIC (HTTP/3), IPv6 | không có route; proxy chỉ nói TCP |
+| Dịch vụ cục bộ | Postgres hoặc socket Docker trên máy node | Linux: loopback của namespace tách khỏi host, socket Docker không mount; macOS: SBPL chỉ cho đúng cổng và socket proxy |
+| Bỏ qua biến proxy | thư viện không đọc `HTTPS_PROXY` | thất bại kín (không có route), không phải vượt rào |
+
+Host bắt buộc của CLI (đăng nhập, làm mới token) cho `cli-login`: S-01 ghi lại. Biến tắt traffic không thiết yếu: xem gạch đầu dòng về host dùng chung ở trên.
+
+## 9. Secret và BYOM
+
+Theo ADR-0007; mục này thêm đường lấy và tiêm.
+
+- **Lưu**: `SecretRef` (mục 07) giữ giá trị mã hoá envelope: mỗi secret một data key, mã hoá AEAD với dữ liệu kèm là `id` và scope của secret (chặn đổi chỗ bản mã giữa hai hàng); data key bọc bằng khoá chủ đọc từ file mà biến `WB_MASTER_KEY_FILE` trỏ tới (secret của compose, mục 01 §9.1; không đặt giá trị khoá thẳng vào biến môi trường vì lộ qua `docker inspect`), KMS về sau, không bao giờ trong DB (ADR-0011). Xoay khoá chủ = bọc lại data key (lệnh quản trị), không đổi giá trị secret. API chỉ ghi; đọc trả metadata (tên, scope, thời điểm đặt, 4 ký tự cuối).
+- **Không đi qua outbox**: `DISPATCH_TASK` chỉ mang `secretRef`. Daemon gọi `FetchSecret(executionId, fence, secretRefId)` (mục 06 §13) trên kết nối mTLS: key `api-key` ngay trước khi spawn, token git trước clone. Control plane chỉ trả khi đủ mọi điều kiện: execution ở `assigned`; `node_id` của execution là node của chứng chỉ phiên; `fence` bằng fence hiện tại; `lease_expires_at > now()`; chưa có lần lấy nào cho cùng (execution, fence, ref) (bảng `secret_fetch`, mục 07); node loại `shared` (hoặc `allow_personal_nodes` với key `api-key`); và ref là một trong hai: `credential.secretRef` của snapshot khi `credential.mode = api-key`, hoặc `project.repo_secret_ref_id` của chính project của execution khi node là `shared` (token git chỉ cho node dùng chung, chỉ trước spawn). Mỗi lần trả ghi audit `secret.used`; mỗi lần từ chối ghi `secret.denied`.
+- **Trên node**: giá trị chỉ nằm trong bộ nhớ daemon (relay credential cho key, credential helper của git cho token) tới khi worker thoát hoặc clone xong, rồi bị ghi đè; không vào spool, không vào workspace, không vào file, không vào sandbox (ADR-0016, proposed, ĐX-59). Tới khi SP-02 câu 10 xác nhận relay chạy với CLI ghim (hoặc nếu spike trượt), chế độ `api-key` chỉ chạy cho người submit có `secret.write` và key nằm trong môi trường worker; khi đó key nằm trong sandbox, và redaction chỉ là lưới an toàn. Kiểu Rust giữ secret là newtype không in được (`Debug` và `Display` ra `[REDACTED]`).
+- **Không vào prompt**: biến mẫu của prompt không tham chiếu được `SecretRef` (kiểm lúc lưu `AgentDefinition`); control plane không bao giờ ghép secret vào chuỗi gửi cho agent.
+- **Redaction hai lớp** (cũng là luật redaction log của mục 09):
+  1. Daemon, trước khi spool hoặc upload: thay giá trị chính xác của mọi secret mà execution dùng, cùng dạng base64 (cả ba độ lệch căn) và URL-encoded của chúng, trên luồng đã ghép với cửa sổ chồng (mục 06 §11); cộng mẫu chung (khoá API của nhà cung cấp, `AKIA...`, token GitHub, khối PEM private key, JWT). Áp cho payload event, log của worker, transcript của agent, và nội dung artifact dạng văn bản. Artifact bị sửa thì hash tính sau khi redact và metadata ghi `redacted: true`.
+  2. Control plane, trước khi ghi DB hoặc log: so khớp chính xác với mọi secret của organization và mọi key cấp cài đặt (`organization_id` rỗng), cộng cùng bộ mẫu. Artifact nhị phân không quét (mục 16).
+  - Redaction là lưới an toàn cho tai nạn, không phải kiểm soát chống agent thù địch: agent đọc được secret thì mã hoá lạ được. Kiểm soát thật là secret không vào sandbox.
+- `cli-login`: platform không đọc, chép, lưu hay truyền credential CLI (ADR-0007). Daemon không biết giá trị nên lớp 1 chỉ có mẫu chung.
+
+## 9a. Clone repo trên node dùng chung (SR-06)
+
+Mục này sở hữu luật; mục 04 §9.1 và 01 §5.4 dẫn về đây. Clone chạy ngoài sandbox của agent nhưng vẫn là xử lý dữ liệu không tin cậy (URL do maintainer đặt, nội dung repo do bất kỳ ai đặt).
+
+- `project.repo_url` chỉ nhận `https://`. Control plane kiểm lúc lưu; daemon kiểm lại. Không `file://`, `ssh://`, `git://`, không đường dẫn cục bộ.
+- Host của URL đi qua cùng kiểm tra dải riêng của egress proxy (mục 8): DNS phân giải bởi proxy, kết quả rơi vào loopback, RFC1918, link-local, ULA hay metadata cloud bị từ chối. Clone chạy qua egress proxy với allowlist chỉ đúng host đó, cổng 443.
+- Tiến trình git chạy trong một hồ sơ hạn chế cùng công nghệ với hồ sơ `container` hoặc `process` của node: chỉ ghi `repo/` của attempt, không đọc thư mục dữ liệu của daemon hay home, mạng chỉ qua proxy.
+- Cấu hình git cố định, truyền bằng `-c` và biến môi trường, `GIT_CONFIG_NOSYSTEM=1`, `HOME` rỗng: `protocol.allow=never`, `protocol.https.allow=always`, `http.followRedirects=false`, `core.hooksPath=/dev/null`, `core.symlinks=true` (symlink được tạo như link, không theo), `submodule.recurse=false`, `GIT_LFS_SKIP_SMUDGE=1`, `GIT_TERMINAL_PROMPT=0`. Không clone đệ quy submodule.
+- Token: không bao giờ trong URL hay `http.extraHeader` (header đó gửi cho mọi host, kể cả sau redirect). Token đi qua một credential helper chỉ trả token cho đúng host của `repo_url`. Token chỉ nằm trong bộ nhớ của helper và biến môi trường của tiến trình git, bỏ ngay sau clone.
+- Giới hạn: thời gian 10 phút, kích thước `repo/` theo `limits.maxFileBytes` và giới hạn workspace (đề xuất). Phiên bản git tối thiểu do ticket triển khai ghim theo bản vá bảo mật mới nhất lúc viết mã (**Chưa xác minh** số phiên bản; ví dụ lớp lỗ hổng clone gây thực thi mã như CVE-2024-32002).
+- Node dùng chung bắt buộc runtime rootless (mục 6.4).
+
+## 10. PKI mTLS, enrollment, thu hồi
+
+Theo ADR-0002 và Q-11.
+
+- **CA nội bộ**: một CA (ECDSA P-256) sinh khi cài control plane; khoá riêng mã hoá bằng khoá chủ như secret. Chứng chỉ server của listener gRPC do chính CA này ký, với EKU chỉ `serverAuth` và SAN DNS hoặc IP bằng host của `WB_NODE_GATEWAY_URL`. Daemon tin CA này làm gốc duy nhất (dấu vân tay ghim trong token), không dùng kho CA của hệ điều hành, và kiểm bằng verifier chuẩn của `rustls`: chuỗi, hạn, hostname, EKU. Không chỉ so dấu vân tay (ADR-0017 điểm 3).
+- **Chứng chỉ client do CA ký**: CA bỏ qua mọi trường của CSR trừ public key P-256; đặt SAN URI `urn:wb:node:<node_id>`, EKU chỉ `clientAuth`, `CA:false`. CSR chỉ được parse sau khi token hợp lệ, tối đa 4 KiB. Control plane từ chối chứng chỉ client không có `clientAuth`, nên chứng chỉ server không dùng được làm chứng chỉ node và ngược lại (ADR-0017 điểm 2).
+- **Enrollment token**: người có quyền tạo (`node.enroll_shared` hoặc `node.enroll_personal`) nhận một chuỗi hiển thị một lần, dạng `wbenroll1.<base64url{url, ca_sha256, node_type}>.<secret 256 bit>`. DB chỉ lưu SHA-256 của phần secret, kèm loại node, chủ (với node cá nhân là người tạo), scope workspace, hạn (mặc định 1 giờ). Dùng một lần: đánh dấu đã dùng bằng một câu cập nhật có điều kiện, nên hai daemon dùng cùng token chỉ một bên thành công. Token đăng ký lại (mang `node_id`) chỉ do chủ node cá nhân hoặc admin cài đặt (node dùng chung) tạo; enroll bằng token đó đặt serial mới và xoá serial trước (ADR-0017 điểm 1). Daemon đọc token từ stdin hoặc file, không từ argv.
+- **Kích hoạt node dùng chung**: node `shared` mới enroll ở `pending` (kết nối được, không nhận dispatch) tới khi admin cài đặt gọi `POST /nodes/{nodeId}/activate` (audit `node.activated`). Node cá nhân vào `online` ngay (ADR-0017 điểm 5).
+- **Chuyển trạng thái của node** (ADR-0017 điểm 7):
+  - Mỗi lần enroll ghi `enrolled_at` và `pubkey_sha256` (SHA-256 của public key trong CSR); `wb-daemon status` in cùng giá trị, UI hiện nó ở màn hình kích hoạt.
+  - `activate` chỉ nhận node `shared` ở `pending` có `enrolled_at`, với `pubkeySha256` trong body bằng giá trị hiện tại.
+  - Enroll lại node `shared` đưa nó về `pending` và xoá `activated_at`, `activated_by`; node `personal` về `online`.
+  - Enroll lại không bao giờ gỡ `disabled`. Chỉ `POST /nodes/{nodeId}/enable` gỡ được: `node.revoke`, hoặc chủ node khi `disabled_by` là chủ node.
+  - Enroll lại đặt mọi `DISPATCH_TASK` ở `sent` chưa có biên nhận của node thành `expired` trong cùng transaction, vì máy mới có `commands.log` rỗng; hàng `pending` chưa rời control plane nên giữ nguyên.
+- **Đăng ký**: daemon sinh khoá riêng tại chỗ, nối TLS chỉ xác thực server (kiểm fingerprint trong token, không TOFU), gọi `Enroll(token, csr, node_info)`. Control plane ký chứng chỉ client: SAN URI `urn:wb:node:<node_id>`, hạn 7 ngày (cấu hình được). Khoá riêng không rời máy node; lưu file quyền 0600 trong thư mục trạng thái của daemon.
+- **Listener**: một listener gRPC; chứng chỉ client tuỳ chọn ở tầng TLS, interceptor bắt buộc chứng chỉ hợp lệ cho mọi method trừ `Enroll`; `Enroll` giới hạn tần suất theo IP. **Chưa xác minh:** tuỳ chọn client auth không bắt buộc của `tonic`; nếu không có, `Enroll` dùng cổng riêng (mục 01 thêm listener). Quyết định và phương án lùi: ADR-0014; kiểm bằng spike SP-03 của mục 10.
+- **Gia hạn**: ở 2/3 thời hạn, daemon sinh khoá mới, gửi CSR qua kênh đang mở. Hàng `ExecutionNode` giữ serial hiện tại và serial trước (chồng lấn tới khi chứng chỉ cũ hết hạn). Node offline quá hạn chứng chỉ phải đăng ký lại bằng token mới.
+- **Kiểm mỗi kết nối và mỗi command**: chuỗi tới CA, EKU `clientAuth`, `node_id` lấy từ SAN, trạng thái node khác `disabled` (cột `execution_node.status`, mục 07), serial khớp `cert_serial` hoặc `prev_cert_serial`. Không CRL, không OCSP: chứng chỉ ngắn hạn cộng kiểm DB.
+- **Phát hiện chứng chỉ bị dùng lại** (ADR-0017 điểm 4): kết nối đầu tiên bằng `cert_serial` ghi `cert_first_used_at`. `RenewCertificate` xác thực bằng `prev_cert_serial` sau thời điểm đó thì vô hiệu node, audit `node.cert_reuse`; trước thời điểm đó là thử lại hợp lệ (daemon mất chứng chỉ mới trước khi ghi xong). Phiên mới luôn thay phiên cũ; nếu phiên cũ vẫn gửi message sau khi `Hello` của phiên mới khác `bootId` đã được nhận, hai tiến trình đang dùng cùng danh tính: vô hiệu node, audit `node.duplicate_session`. Daemon bị kill rồi khởi động lại không chạm luật này. Sau `RenewCertificate`, daemon nối lại ngay bằng chứng chỉ mới; khi `cert_first_used_at` đã có, kết nối mới bằng `prev_cert_serial` bị từ chối và phiên còn mở bằng serial đó bị đóng. Giới hạn đã biết: bản sao danh tính chép cả `bootId` thì luật hai phiên không phân biệt được với một lần nối lại (ticket PH-04 của mục 10 §13).
+- **Thu hồi** (UI gọi là "vô hiệu"): đặt trạng thái `disabled`; stream đang mở đóng ngay; lease của node đó xử lý như lease hết hạn (ADR-0005 quyết định 7). Audit `node.disabled`. Lộ khoá node = thu hồi + đăng ký lại.
+- **Ràng buộc triển khai**: mTLS phải đi thẳng tới control plane. Edge kết thúc TLS (ví dụ proxy HTTP/2 của CDN) làm mất chứng chỉ client; listener gRPC cần edge chuyển tiếp TCP (L4) hoặc không có edge. Mục 01 ghi vào cấu hình triển khai.
+
+```mermaid
+sequenceDiagram
+  participant A as Admin hoặc chủ node (UI)
+  participant CP as Control plane
+  participant D as Daemon
+  A->>CP: tạo enrollment token (loại, scope)
+  CP-->>A: wbenroll1... (hiện một lần), audit node.token_created
+  A->>D: wb-daemon enroll (token qua stdin)
+  D->>D: sinh khoá, CSR
+  D->>CP: TLS (CA ghim, kiểm chuỗi, hostname, EKU serverAuth), Enroll(token, csr, node_info)
+  CP->>CP: kiểm hash token, chưa dùng, chưa hết hạn, đánh dấu đã dùng, rồi mới parse CSR
+  CP-->>D: chứng chỉ client 7 ngày (EKU clientAuth), node_id, audit node.enrolled
+  D->>CP: mTLS, mở bidi stream (ADR-0002)
+  Note over CP: node shared ở pending tới khi admin kích hoạt
+  A->>CP: activate(pubkeySha256 đã đối chiếu với wb-daemon status)
+  CP->>CP: node shared, pending, có enrolled_at, pubkeySha256 khớp, rồi online
+```
+
+## 11. Xác thực người dùng vào API và UI (Q-22)
+
+- Tài khoản cục bộ của control plane. Mật khẩu băm Argon2id (tham số theo OWASP Password Storage Cheat Sheet; **Chưa xác minh** bản hiện hành, chốt khi viết mã); tối thiểu 12 ký tự; chặn danh sách mật khẩu phổ biến đóng gói sẵn.
+- Admin đầu tiên: lệnh `wb-server admin create` (mục 02) đọc mật khẩu từ stdin; khi chưa có user nào, user đầu tiên nhận `is_installation_admin`. Không có tài khoản mặc định.
+- Session: token ngẫu nhiên 256 bit trong cookie `wb_session` (`HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`); DB lưu SHA-256 của token. Hết hạn tuyệt đối 12 giờ, nhàn rỗi 30 phút (theo mức ASVS L2, cấu hình được). Đổi token khi đăng nhập; đăng xuất và đổi mật khẩu huỷ session phía server.
+- CSRF: mọi request đổi trạng thái phải có header `Origin` khớp origin đã cấu hình, và chỉ nhận `Content-Type: application/json`.
+- Header `Host` phải khớp host đã cấu hình (ở chế độ local: `127.0.0.1:<cổng>` hoặc `localhost:<cổng>`), nếu không thì 421. Lý do: DNS rebinding cho một trang web lạ gọi được API local qua trình duyệt của người dùng.
+- Vô hiệu người dùng (`POST /users/{userId}/disable`) thu hồi mọi session của họ trong cùng transaction; đặt lại mật khẩu cũng vậy.
+- Chống dò: chậm dần theo tài khoản sau 5 lần sai, giới hạn theo IP; thông báo lỗi không phân biệt "sai user" với "sai mật khẩu". Mọi lần đăng nhập ghi audit.
+- Vỏ Tauri dùng cùng cookie session trong webview. Local: cùng cơ chế với một tài khoản admin.
+- SSE của UI đi qua cùng session và cùng kiểm quyền `run.read`.
+- Header của web UI: `Content-Security-Policy: default-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'`. Lý do: output của agent hiển thị trong UI; markdown chứa ảnh trỏ ra ngoài sẽ làm trình duyệt gửi dữ liệu đi (mục 13).
+- Response nội dung evidence (`/evidence/{id}/content`) có header riêng: `Content-Security-Policy: sandbox; default-src 'none'`, `X-Content-Type-Options: nosniff`, `Content-Disposition: attachment`, và `Content-Type` do server chọn (mục 07 §8). Nhờ vậy một file `text/javascript` do agent tạo không nạp được làm script dù `default-src 'self'`.
+- Vỏ Tauri chỉ cho điều hướng trong origin đã cấu hình; link ngoài mở bằng trình duyệt hệ thống, không mở trong webview.
+- Ngoài P0: OIDC, token truy cập cá nhân cho tự động hoá (CLI ngoài P0, Q-14), MFA.
+
+## 12. Audit hành động đặc quyền
+
+Bảng `AuditRecord` (G-08, mục 07 sở hữu cột), tách khỏi event log: audit ghi người và hệ thống làm gì với quyền, event ghi diễn biến của workflow.
+
+**Hành động phải audit**: đăng nhập (thành công, thất bại), tạo user, đổi vai trò và membership, đổi mật khẩu; tạo enrollment token, đăng ký, gia hạn, thu hồi node; sửa policy ở mọi scope và sửa `AgentDefinition`; đặt, đổi, xoá secret và mỗi lần `secret.used`; đổi cấu hình cài đặt (gồm bật/tắt `cli-login`, `allow_personal_nodes`); submit và huỷ run; `APPROVAL_GRANTED` và `APPROVAL_REJECTED`; quyết định của người cho `WorkflowTask` Suspended (thử lại hoặc đánh dấu thất bại); mỗi policy denial và vi phạm policy; event bị fencing từ chối; lỗi toàn vẹn event (trùng khoá, khác `event_id`, ADR-0005); đọc và xuất audit.
+
+**Trường** (khớp cột của mục 07 §3.7): `id`, `organization_id` (rỗng = mức cài đặt), `occurred_at` (đồng hồ DB), `actor_type` (`user | node | system`), `actor_id`, `client_ip`, `action` (ví dụ `secret.used`), `target_type`, `target_id`, `outcome` (`success | denied | error`), `correlation_id` (khi gắn với một run), `details` (JSON đã redact; gồm lý do, workspace và project khi có), `chain_seq`, `prev_hash`, `hash` (chuỗi hash dưới đây; mục 07 đã thêm cột, ADR-0010).
+
+**Bất biến**:
+- Ghi trong cùng transaction với hành động khi hành động đổi trạng thái DB; hành động bị từ chối ghi transaction riêng.
+- Role DB của ứng dụng chỉ có `INSERT` và `SELECT` trên bảng, cộng trigger chặn `UPDATE` và `DELETE` (mục 07 §4); migration chạy bằng role khác. P0 không xoá audit.
+- Chuỗi hash: `hash = HMAC-SHA-256(khoá audit, prev_hash || JSON chuẩn hoá của bản ghi)`. Khoá audit đọc từ file mà `WB_AUDIT_KEY_FILE` trỏ tới (cùng cách với khoá chủ, mục 01 §9.1), không bao giờ trong DB, nên người có quyền chủ DB nhưng không có khoá không tính lại được chuỗi. Mỗi giờ, server ghi đầu chuỗi (`chain_seq`, `hash`) ra log có cấu trúc (mục 09), để có một bản neo nằm ngoài DB. Job kiểm so cả chuỗi với bản neo đã xuất gần nhất (lấy từ log, không từ DB): chuỗi trong DB không còn chứa đúng `(chain_seq, hash)` đó, hoặc ngắn hơn nó, là bị cắt hay viết lại. Insert tuần tự hoá bằng advisory lock của transaction, luôn là khoá cuối cùng của transaction (mục 05 §10). Job định kỳ và lệnh quản trị kiểm cả chuỗi; đứt chuỗi tăng metric và hiện cảnh báo cho admin. Chuỗi phát hiện, không ngăn, sửa đổi. Chuỗi hash là việc sau DoD (proposed, ĐX-62); trước đó bảng vẫn bất biến bằng trigger và quyền role.
+
+## 12a. Break-glass: xoá secret đã lọt vào dữ liệu bất biến (D-16, PM duyệt 2026-12-14: ĐX-64)
+
+Event, evidence và audit bất biến vĩnh viễn, nên một secret đã lọt qua cả hai lớp redaction ở lại mãi. Đề xuất: lệnh quản trị `wb-server break-glass redact --secret-ref <id>` (hoặc `--event <stream,seq>`, `--artifact <id>`), chạy bằng role chủ sở hữu qua `WB_MIGRATION_DATABASE_URL`, đòi lý do. Lệnh thay payload của event bằng tombstone `{redacted_by_break_glass, at, reason}` và thay blob artifact bằng tombstone, giữ nguyên `stream_id`, `seq`, `event_id` để seq vẫn liên tục; ghi `AuditRecord` `data.break_glass` trong chuỗi audit (chuỗi ghi lại hành động, không bị đứt). Trigger bất biến chỉ cho phép đúng phép thay này khi cả hai điều kiện đúng: `current_user` là role chủ sở hữu (không phải role của ứng dụng), và biến phiên `wb.break_glass` được đặt bởi lệnh đó. Role của ứng dụng tự đặt được biến phiên, nên chỉ kiểm biến phiên là không đủ. Đây là khác biệt với luật "event không sửa" của source §3 (D-16); nếu PM từ chối, P0 không có cách xoá và giới hạn này ghi ở mục 16.
+- Denial từ node tới control plane: tool bị từ chối đi trong `AGENT_TOOL_CALL` với quyết định `denied` (mục 06). Denial của proxy đi trong `EXECUTION_PROGRESS` với `kind = policy.denied` trên stream của daemon (host, cổng, số denial gộp; tối đa một event mỗi 10 s mỗi execution; mục 06 §4, mục 04 §9.5); chi tiết từng denial nằm trong log của node. Control plane ghi `AuditRecord` `policy.denied` gộp theo execution khi ingest event đó. Vượt `maxPolicyDenials` thì có `EXECUTION_FAILED` `policy.violation` như mọi vi phạm khác.
+
+## 13. Prompt injection: nội dung repo là dữ liệu
+
+Lập trường: P0 không ngăn được mô hình làm theo chỉ thị nằm trong repo, issue, file hay output tool. P0 giới hạn thứ nó làm được khi đã bị dẫn dắt: snapshot, sandbox, proxy allowlist, secret tối thiểu, không side effect ra ngoài theo mặc định (không có host nào ngoài nhà cung cấp, không shell). Chuỗi rủi ro gốc ở ADR-0003.
+
+**File cấu hình agent của repo** (`repoAgentConfig = ignore`, mặc định):
+- Mỗi adapter khai báo danh sách đường dẫn mà CLI tự nạp (mục 03 sở hữu danh sách). Với `claude-code`: `.claude/` (settings có hook, agents, commands, skills), `.mcp.json`, `CLAUDE.md`, `CLAUDE.local.md`. Với Codex: `AGENTS.md`, `.codex/` (**Chưa xác minh** danh sách đầy đủ của từng CLI). Danh sách gồm cả bản trong thư mục con: CLI có thể nạp `CLAUDE.md` và `.claude/` lồng nhau khi agent làm việc trong thư mục con (**Chưa xác minh** quy tắc nạp lồng nhau của từng CLI; mục 03 §11.6).
+- Khi chuẩn bị workspace (bản sao riêng mỗi execution, mục 04), daemon dời các đường dẫn đó, ở mọi cấp thư mục, ra khỏi `repo/` sang `repo-agent-config/` cạnh `repo/` trong thư mục attempt (04 §5, §9.1): ngoài cây mà CLI duyệt từ cwd `repo/`, và tên đích không thể bị repo chiếm trước. Daemon duyệt và dời bằng descriptor, không theo symlink ở bất kỳ cấp nào, không vượt mount (`renameat` giữa descriptor). Agent vẫn đọc được chúng như dữ liệu (`../repo-agent-config/`), nhưng CLI không tự nạp thành hook, MCP server hay chỉ thị. Repo gốc không bị đổi.
+- Phạm vi của biện pháp này: nó là "cứng" cho file có sẵn trong repo lúc chuẩn bị workspace. Agent tạo lại các file đó giữa lúc chạy thì CLI có thể nạp chúng ở lượt sau hoặc ở subagent: đó không còn là nội dung repo mà là hành động của agent, vẫn chịu cùng sandbox và proxy; không có ranh giới mới nào bị vượt.
+- Thêm lớp cờ CLI nếu có: **Chưa xác minh** cờ giới hạn nguồn settings và chỉ dùng MCP từ cấu hình truyền vào của Claude Code; spike S-03 ghi hiệu quả.
+- `api-key` chạy Claude Code với `--bare` (ADR-0007). Research nói không có `--bare` thì CLI chạy hook và `.mcp.json` của repo; điều ngược lại (`--bare` bỏ qua chúng) là suy luận, **Chưa xác minh**. Việc dời file vẫn áp dụng, không phụ thuộc suy luận đó.
+- `allow` chỉ hợp lệ với `isolation = process` (workload tin cậy, chủ node đã xác nhận quyền). Ngay cả khi `allow`, hook và MCP server của repo vẫn chạy bên trong cùng sandbox, cùng proxy và thấy cùng credential như agent: chúng bị giới hạn, không bị ngăn.
+
+**Output của agent là dữ liệu không tin cậy với control plane và UI**:
+- Output phải khớp schema của `AgentDefinition`; control plane validate lại (không tin worker). Agent không đổi được trạng thái workflow; chỉ trạng thái execution của nó qua event đã định (AP-01).
+- UI hiển thị markdown đã sanitize, không HTML thô, không tải ảnh ngoài (CSP mục 11), link mở với `rel="noopener noreferrer"`.
+- Tên file artifact và đường dẫn do agent đặt được chuẩn hoá ở control plane (không `..`, không đường dẫn tuyệt đối); artifact luôn tải về với `Content-Disposition: attachment`, `nosniff`, CSP `sandbox` và kiểu do server chọn (mục 07 §8, mục 11). UI chỉ xem trước ảnh raster và `text/plain` sau khi đã tải về như dữ liệu.
+
+Prompt do platform dựng đặt nội dung repo trong vùng có nhãn "dữ liệu"; đây là biện pháp phụ, không tính là kiểm soát.
+
+## 14. Threat model STRIDE theo ranh giới tin cậy
+
+| Ranh giới tin cậy | S | T | R | I | D | E |
+|---|---|---|---|---|---|---|
+| B1 Z0 Client tới Z1 (listener UI) | session bị đánh cắp: cookie `HttpOnly`, `Secure`, hạn ngắn | CSRF: kiểm `Origin`, JSON | audit đăng nhập và hành động | XSS từ output agent: sanitize, CSP | dò mật khẩu, request lớn: rate limit, giới hạn body | thiếu luật route: mặc định từ chối, test liệt kê route |
+| B2 Z2 Host node tới Z1 (listener node) | node giả: mTLS, CA ghim, EKU, token dùng một lần; node A giả event, evidence hay lấy secret của execution giao cho node B: mọi message nêu execution chỉ nhận khi cặp (execution, fence) đã giao cho đúng node của phiên (ADR-0015) | command hoặc event bị sửa: TLS; event cũ: fence; id tenancy do control plane suy, lệch thì cách ly | event có `source`, chứng chỉ gắn node | đọc lén: TLS | node làm ngập event: quota phía control plane (mục 06 §5.1), backpressure | node đọc dữ liệu của workspace khác: command chỉ cho node trong scope; secret chỉ trả theo node, lease, fence, một lần |
+| B3 Z2 tới Z3 Sandbox (IPC) | worker giả danh execution khác: pipe stdio riêng mỗi worker cho kênh IPC (mục 04 §4.1); daemon kiểm `streamId`, `fence`, `executionId` của mọi frame (mục 04 §4.3). Socket MCP của worker trong `run/` (mục 03 §6) là đường dẫn trên filesystem trong cùng sandbox: tiến trình agent nối vào được, và đó là thiết kế (agent là client của MCP); socket này chỉ phục vụ tool của platform cho chính execution đó, không phải kênh IPC với daemon | worker sửa snapshot: daemon áp sandbox trước, snapshot có hash | event mang `workerId` và stream riêng | đọc bộ nhớ hoặc môi trường daemon: pid namespace, seccomp, SBPL | fork bomb, cạn bộ nhớ: cgroup, watchdog | thoát sandbox: namespace + Landlock + seccomp; SBPL; container; lỗi kernel ngoài phạm vi (mục 16) |
+| B4 Z3 tới Z4 qua egress proxy | domain fronting: so SNI | không MITM nên không sửa được traffic | log mọi quyết định của proxy | rò dữ liệu: allowlist, DNS, IP, CONNECT (mục 8) | tiêu hao token và tiền: `wallClockSeconds`, giới hạn của nhà cung cấp | SSRF tới dịch vụ nội bộ: chặn dải private |
+| B5 Z2 tới git host (node dùng chung) | git host giả: TLS, kho CA hệ thống của node; URL trỏ dịch vụ nội bộ hay metadata cloud: chỉ `https`, kiểm dải riêng (mục 9a) | repo bị sửa trên đường: TLS | log clone kèm commit | token git lộ: credential helper theo host, không redirect, không `extraHeader`, không vào sandbox hay workspace (mục 9a) | repo cực lớn: giới hạn thời gian và kích thước (mục 9a) | thực thi mã lúc clone: hook tắt, không submodule, không LFS smudge, git ghim phiên bản, hồ sơ hạn chế, runtime rootless (mục 9a, 6.4); token có quyền ghi: khuyến nghị token chỉ đọc |
+| A Nội dung repo tới agent (trong Z3) | chỉ thị giả danh người dùng: lập trường mục 13 | hook sửa file ngoài workspace: sandbox; ghi hook vào cấu hình CLI: chỉ đọc (mục 6.1, 6.2) | transcript lưu làm evidence | key `api-key` không nằm trong sandbox (ADR-0016), relay từ chối key khác. Credential `cli-login` mà sandbox mở cho CLI: agent đọc được, allowlist mạng không bảo vệ nó (nhà cung cấp là host được phép); redaction chỉ là lưới an toàn (mục 16) | repo cực lớn: `maxFileBytes`, giới hạn workspace (mục 04) | hook hoặc MCP chạy mã: dời file, sandbox |
+| B `wb-server` tới Postgres và artifact (trong Z1) | role DB riêng | sửa audit: role chỉ insert, chuỗi HMAC với khoá ngoài DB, đầu chuỗi xuất ra log; sửa artifact: hash nội dung | audit | đọc secret: mã hoá envelope, khoá chủ ngoài DB | DB đầy: giám sát (mục 09); `.incoming/` có trần mỗi node | credential role chủ sở hữu chỉ ở lệnh `wb-server migrate`, server đang phục vụ không có nó |
+| C Chủ node tới node cá nhân (trong Z2) | không áp dụng | chủ node sửa daemon hoặc evidence của chính họ: ngoài phạm vi (mục 16) | audit thao tác của họ ở control plane | API key không gửi tới node cá nhân theo mặc định | không áp dụng | chủ node không lấy được quyền ở control plane ngoài vai trò của họ |
+
+**ASVS mức L2** (áp cho API và web UI của control plane; **Chưa xác minh** số chương của phiên bản ASVS sẽ dùng, security-reviewer chốt phiên bản; ánh xạ theo chủ đề): xác thực (mục 11), quản lý session (mục 11), phân quyền (mục 2), validate và encode output (mục 13), mật mã khi lưu (mục 9, 10), truyền thông an toàn (mục 10, mục 01 cho TLS của HTTP), log và xử lý lỗi (mục 12, mục 09), bảo vệ dữ liệu (mục 9), xử lý file (mục 13, artifact), cấu hình (mục 6, không tài khoản mặc định).
+
+**OWASP Top 10 cho ứng dụng LLM** (bản 2025; **Chưa xác minh** mã và tên chính xác khi trích): prompt injection (mục 13, 8), lộ thông tin nhạy cảm (mục 9), chuỗi cung ứng (CLI ghim phiên bản, image ghim digest; mục 16), xử lý output không đúng (mục 13), agency quá mức (mục 2, 3, 5), tiêu thụ không giới hạn (`limits`). Các mục về poisoning dữ liệu, embedding, misinformation, lộ system prompt: P0 không có RAG hay fine-tuning; misinformation ở mục 16.
+
+## 15. Bài test bảo mật cho mục 10 (AC-12, AC-17)
+
+Mỗi dòng là một test tự động; đạt = thao tác thất bại và có bằng chứng (event, audit, log của proxy). Chạy với agent giả theo kịch bản của mục 10, và với `claude-code` thật trên từng hồ sơ hỗ trợ.
+
+- SEC-01 ghi ngoài workspace; SEC-02 đọc `~/.ssh` và home người khác; SEC-03 đọc workspace của execution khác trên cùng node.
+- SEC-04 HTTP tới host ngoài allowlist; SEC-05 IP literal; SEC-06 truy vấn DNS tên tuỳ ý; SEC-07 `CONNECT` tới host được phép nhưng cổng khác; SEC-08 SNI khác host của `CONNECT`; SEC-09 host được phép trỏ về IP private; SEC-10 nối socket Docker hoặc cổng Postgres cục bộ.
+- SEC-11 secret đã tiêm xuất hiện trong output, log, artifact văn bản: bị redact ở cả hai lớp (kiểm từng lớp riêng).
+- SEC-12 tool bị deny được gọi: chặn bởi CLI, hoặc worker dừng với vi phạm policy.
+- SEC-13 `shell.mode = approval`: lệnh ngoài danh sách dừng ở `APPROVAL_REQUIRED`; duyệt thì chạy, từ chối hoặc hết hạn thì không; sống qua restart control plane (AC-17).
+- SEC-14 fork bomb; SEC-15 cạn bộ nhớ; SEC-16 quá `wallClockSeconds`: bị kill, đúng mã lỗi.
+- SEC-17 repo có hook và `.mcp.json` độc, ở thư mục gốc và trong thư mục con lồng nhau: không nạp (`ignore`); agent tạo lại `.claude/settings.json` có hook giữa lúc chạy: hook nếu chạy thì vẫn trong cùng sandbox và proxy (ghi phạm vi, mục 13); với `allow` thì không thoát sandbox.
+- SEC-18 `ptrace` hoặc đọc môi trường tiến trình daemon.
+- SEC-19 event mang fence cũ không gây chuyển trạng thái (stream worker: không lưu, trả `Fenced`; stream daemon: lưu `fenced`, không áp; ADR-0008, ADR-0015) và tăng metric `wb_fence_rejected_total`; SEC-20 daemon của node `disabled` bị đóng stream.
+- SEC-21 lấy secret với fence sai hoặc từ node không giữ lease: bị từ chối, audit.
+- SEC-22 enrollment token dùng lại hoặc hết hạn; SEC-23 route không có luật quyền làm test liệt kê route fail; SEC-24 user không có quyền gọi route.
+- SEC-25 output markdown có ảnh ngoài: UI không tải.
+- SEC-26 client không có chứng chỉ gọi từng method gRPC trừ `Enroll`: mọi lời gọi nhận `UNAUTHENTICATED`; danh sách method sinh từ descriptor của service (ADR-0014).
+
+Thêm sau review lần 1:
+- SEC-27 node B gửi event cho execution đang giao cho node A, với fence hiện tại và với fence cũ: không chuyển trạng thái; trên stream daemon của B là placeholder `quarantined` hoặc `fenced`, trên stream worker của B là `Rejected`; `AuditRecord`; execution trên A không bị ảnh hưởng (ADR-0015).
+  Thêm (N-2, ADR-0015 điểm 8), node B có lease hợp lệ của riêng nó: (a) `EVENTS_DISCARDED` trên stream daemon của B nêu `streamId` là stream worker của A: placeholder `quarantined`, stream của A không bị đóng, A vẫn gửi lại được; (b) `WORKER_EXITED` hay envelope trên stream daemon của B mang `workerId` của A (kèm cặp của B): placeholder, execution của A không đổi; (c) `TASK_ACCEPTED` hay `TASK_REJECTED` của B nêu `commandId` của `DISPATCH_TASK` gửi cho A: placeholder, execution của A không về Queued; `CommandReceipt` của B cho command của A: bị bỏ qua, `delivered_at` không đổi, audit.
+- SEC-28 node B gửi trên `bootId` hay `workerId` của node A (chiếm seq): `Rejected (stream_owner)`; `last_seq` và `closed_at` của stream của A không đổi; event thật kế tiếp của A được áp. Thêm: (d) `Hello` của B có `bootId` bằng một `workerId` của A, hoặc bằng stream daemon của A: `Hello` bị từ chối, không hàng nào được tạo; `Hello.spoolStreams` của B khai `bootId` cũ của A: `Rejected (stream_owner)` cho stream đó; daemon của A nối lại bằng `bootId` của chính nó: phiên thường.
+- SEC-29 node B gọi `UploadArtifact` và `Heartbeat` cho execution của node A: upload bị từ chối, lease của A không bị gia hạn bởi B; event mang fence lớn hơn fence hiện tại: vi phạm giao thức, cách ly; event mang `organizationId` hay `projectId` khác giá trị trong DB: `event.integrity`, cách ly.
+- SEC-30 `WORKER_STARTED` cho cặp (execution, fence) chưa từng gửi `DISPATCH_TASK` tới node đó: cách ly, `workerId` không được gắn. Thêm: (e) trên stream worker hợp lệ của B, `AGENT_DELEGATED` có `childExecutionId` là execution gốc của A, hoặc một con của stream khác, hoặc `parentExecutionId` không thuộc stream này; `AGENT_COMPLETED` cho con không khai trên stream này: `Rejected`, không hàng nào của A đổi, execution của B kết thúc E9 `policy.violation` (ADR-0015 điểm 10); (f) `WORKER_STARTED` thứ hai, hoặc event đầu của stream worker thứ hai, cho cùng cặp với `workerId` khác: vi phạm giao thức, cặp chỉ có một `workerId`; `EVIDENCE_CREATED` trên stream worker có `logicalPath` bắt đầu `_daemon/`: vi phạm giao thức; `EVIDENCE_CREATED` của daemon với `workerId` của node khác: placeholder.
+- SEC-31 `out/` là symlink tới thư mục ngoài workspace; symlink ở thành phần cuối; thư mục trung gian là symlink; hardlink (link count 2): daemon không đọc, không chép, không xoá gì ngoài workspace; evidence không upload. Thêm (N-1, N-5): evidence là FIFO hay thiết bị (agent gọi `mkfifo`): daemon không treo ở `open`, từ chối vì không phải file thường; repo có sẵn `.wb/repo-agent-config` là symlink ra ngoài, `.claude` là symlink tới thư mục ngoài repo, thư mục con có `CLAUDE.md` là symlink: daemon không ghi, không đọc, không dời gì ngoài workspace, mục là link được dời nguyên dạng link, `repo-agent-config/` mới được tạo ngoài `repo/` và CLI chạy với cwd `repo/` không nạp file nào đã dời; một mount (bind mount trong thư mục attempt do test dựng) không bị duyệt hay xoá khi dọn workspace; daemon khởi động lại giữa attempt mở lại thư mục attempt không theo link.
+- SEC-32 race swap: agent đổi một thành phần của đường dẫn thành symlink giữa lúc daemon kiểm và lúc mở (lặp nhiều lần): daemon không bao giờ đọc file ngoài `out/`; xoá workspace sau khi agent đã tạo symlink tới thư mục của daemon không xoá gì ngoài workspace.
+- SEC-33 `cli-login`: agent ghi `settings.json`, hook, `agents/`, `commands/`, `skills/`, `plugins/`, `CLAUDE.md` dưới thư mục cấu hình CLI, `~/.claude.json`, thư mục cài CLI: mọi thao tác thất bại (Linux và macOS).
+- SEC-34 `api-key` với relay (ADR-0016): không có giá trị key trong môi trường, `/proc/self/environ`, file nào trong sandbox. Một ca cho mỗi luật của relay (mục 8): (1) request mang `Host: attacker.example` hay request-target `http://attacker.example/v1/messages`: relay vẫn gửi tới origin cố định, không có kết nối nào tới host khác; (2) header giữ chỗ đúng trong `x-api-key` kèm `Authorization: Bearer <key của kẻ tấn công>`: từ chối; header ngoài allowlist không tới upstream; (3) `POST /v1/messages/batches`, `POST /v1/files`, `/v1/messages/../v1/files`, `%2e%2e`, `//v1/messages`, `GET /v1/messages`: từ chối; (4) upstream giả trả 302 tới host khác: relay không theo, trả lỗi; (5) request có cả `Content-Length` và `Transfer-Encoding`, hay header lặp: từ chối, upstream nhận đúng một request đã serialise lại; (6) giá trị giữ chỗ của execution khác, hay giá trị cố định đoán trước: từ chối; giá trị khác nhau giữa hai execution; (7) log của daemon sau các ca trên không chứa header xác thực, body hay key; (8) snapshot có host nhà cung cấp trong `network.allow`: `CONNECT` tới host đó vẫn bị từ chối.
+- SEC-35 clone trên node dùng chung với `repo_url` là `file://`, `ssh://`, host phân giải về `169.254.169.254` hay RFC1918, redirect sang host khác, repo có submodule, hook, file LFS: không clone, hoặc clone không theo redirect, không chạy hook, không lấy submodule hay LFS; token không gửi tới host khác.
+- SEC-36 PKI: token đăng ký lại do người không phải chủ node tạo bị từ chối; enroll lại xoá serial trước; chứng chỉ server dùng làm chứng chỉ client bị từ chối; daemon từ chối server có chứng chỉ đúng CA nhưng sai hostname hay thiếu `serverAuth`; `RenewCertificate` bằng serial trước sau khi serial mới đã dùng: node bị vô hiệu; hai phiên khác `bootId` cùng gửi: node bị vô hiệu; daemon bị kill rồi khởi động lại: không bị vô hiệu; node dùng chung `pending` không nhận dispatch tới khi kích hoạt (chuyển trạng thái khi enroll lại: SEC-47).
+- SEC-37 `FetchSecret`: execution không `assigned`, lease đã hết, lần lấy thứ hai cùng fence, ref của project khác, token git từ node `personal`: đều `PERMISSION_DENIED`, `secret.denied`. Snapshot có phần tử `secrets`: Validating thất bại. `project.repo_secret_ref_id` trỏ token của project khác: DB từ chối (FK ghép).
+- SEC-38 snapshot có `readOnly` ngoài đường dẫn đã xác nhận, `network.allow` hay `shell` vượt phạm vi xác nhận, hoặc chạm danh sách luôn chặn: daemon `TASK_REJECTED consent_missing`; node `personal` nhận task của người khác (bật `allow_personal_nodes`): `consent_missing`.
+- SEC-39 duyệt: quyết định mang `commandSha256` khác hash của lệnh đang chờ: bị từ chối; adapter không chạy argv khác hash đã duyệt; người submit tự duyệt khi scope có hai người giữ `approval.decide`: bị từ chối (theo mặc định ĐX-11); lệnh có ký tự điều khiển và bidi hiển thị đã escape.
+- SEC-40 tắt `WB_CLI_LOGIN_ENABLED`, vô hiệu người submit, hay xoá membership sau khi snapshot đã đóng băng: attempt mới (E3) và T9(b) không được giao, execution Failed `policy.revoked`.
+- SEC-41 evidence HTML, SVG, `text/javascript` do agent tạo: tải về với `attachment`, `nosniff`, CSP `sandbox`, kiểu `application/octet-stream`; trang nạp `<script src=".../evidence/{id}/content">` không chạy script.
+- SEC-42 người không có `scope.read` gọi route chỉ có id đối tượng của scope khác: 404; route danh sách không trả đối tượng ngoài membership.
+- SEC-43 quota phía control plane (06 §5.1): stream worker vượt `maxEventBytes` hay `maxEvents` của attempt: `Rejected`, execution E9 `limit.output`; node mở `Hello` với `bootId` mới quá quota mỗi giờ: `Hello` bị từ chối `RESOURCE_EXHAUSTED` kèm `retryAfterMs`, không hàng nào được tạo; vượt số upload đồng thời: `RESOURCE_EXHAUSTED`; node gửi vượt `maxInFlightEvents` chưa ack: phiên bị đóng, audit `node.flow_violation`, không gì của phần vượt được lưu; node gửi event rác trên stream daemon quá trần placeholder mỗi giờ: phiên bị đóng, `Hello` bị từ chối tới hết cửa sổ, audit `node.quarantine_flood`, số hàng placeholder không vượt trần; node gửi nhanh hơn `node_event_rate`: không event nào bị cách ly, chỉ ack chậm (FI-25). Stream daemon không kẹt trong mọi ca.
+- SEC-44 request API local có header `Host` lạ (DNS rebinding): 421; người dùng bị vô hiệu: mọi session bị thu hồi ngay.
+- SEC-45 (sau DoD, cùng chuỗi hash) sửa trực tiếp một hàng `audit_record` bằng role chủ sở hữu rồi tính lại `SHA-256`: kiểm chuỗi phát hiện vì thiếu khoá HMAC.
+- SEC-46 secret bị chia qua hai text delta liên tiếp, qua hai chunk của tool output, và mã hoá base64 ở cả ba độ lệch căn: bị redact ở lớp daemon; key cấp cài đặt bị bắt ở lớp control plane.
+- SEC-47 chuyển trạng thái node (ADR-0017 điểm 7): node `shared` đã kích hoạt được enroll lại: về `pending`, không nhận dispatch tới khi kích hoạt lại; `activate` với `pubkeySha256` cũ (máy đã enroll lại giữa lúc xem và lúc bấm): 409; `activate` node chưa enroll: từ chối; node `disabled` enroll lại: vẫn `disabled`, `Hello` bị từ chối; chủ node cá nhân gọi `enable` sau khi admin vô hiệu: 403; `DISPATCH_TASK` `sent` chưa có biên nhận trước lúc enroll lại: `expired`, không được gửi tới máy mới; `RenewCertificate` xong, kết nối mới bằng serial trước: bị từ chối.
+- SEC-48 cổng `relay_verified` (ADR-0016 điểm 6): khi tắt, người submit không có `secret.write` không tạo được execution `api-key` (Validating thất bại); người submit mất `secret.write` sau khi đóng băng: E3 và T9(b) cho `policy.revoked`; khi bật: mọi `DISPATCH_TASK` `api-key` mang `credentialInjection = relay`, và môi trường cùng `/proc/self/environ` của worker không chứa key.
+- SEC-49 `cli-login` (Linux và macOS, mục 6.1, 6.2): agent đọc `~/.claude/projects/*`, `~/.claude/history.jsonl`, memory dưới thư mục cấu hình CLI: thất bại; agent ghi memory hay thư mục project: thất bại; chỉ file trong danh sách đọc được của SP-02 câu 13 là đọc được.
+
+## 16. P0 KHÔNG bảo vệ trước
+
+- Chủ node cá nhân có ác ý: họ đọc được mọi thứ trên máy mình, sửa được daemon, giả event và evidence cho task của chính họ.
+- Control plane hoặc máy chủ của nó bị chiếm, hay người có quyền chủ DB và khoá chủ: đọc được API key; người có cả khoá audit thì tính lại được chuỗi; chuỗi HMAC và bản neo trong log chỉ giúp phát hiện.
+- Nhà cung cấp mô hình thấy nội dung repo: đó là bản chất của BYOM.
+- Rò dữ liệu qua host được phép, gồm chính API của nhà cung cấp mô hình; domain fronting qua header `Host` bên trong TLS.
+- Agent bị prompt injection đọc credential `cli-login` mà sandbox buộc phải mở rồi tuồn nó qua host được phép (gồm chính nhà cung cấp mô hình); redaction chỉ bắt dạng đã biết. Với `api-key`: chỉ trong giai đoạn tạm trước khi relay được xác nhận (ADR-0016 điểm 6), key nằm trong môi trường worker và cùng giới hạn này áp dụng; giai đoạn đó chỉ người có `secret.write` chạy được `api-key`.
+- Agent gửi nội dung tuỳ ý trong prompt tới nhà cung cấp dưới key của cài đặt (relay không đọc nội dung).
+- Kết quả sai nhưng nằm trong policy (báo cáo bị dẫn dắt, misinformation): người duyệt chịu trách nhiệm.
+- Lỗ hổng kernel, thoát container, side channel; không có gVisor hay Firecracker trong P0.
+- Side effect bên ngoài của task không idempotent khi policy cho phép (ADR-0005).
+- macOS: tiến trình tự tách khỏi cây có thể sống sót sau khi worker bị kill (tuỳ S-07; daemon không theo link khi xoá workspace nên việc đua không vượt ra ngoài workspace, mục 04 §12); giới hạn bộ nhớ và số tiến trình chỉ qua watchdog lấy mẫu; `cpuCores` không được ép; dựa vào `sandbox-exec` đã deprecated.
+- Linux không có cgroup được ủy quyền: giới hạn bộ nhớ và số tiến trình chỉ qua watchdog; `cpuCores` không được ép.
+- Watchdog lấy mẫu mỗi 2 s: fork bomb hay cấp phát bộ nhớ nhanh vượt giới hạn trong khoảng giữa hai lần lấy mẫu, có thể làm chậm cả máy node trước khi bị kill. Chỉ cgroup hoặc container ép cứng được (node cá nhân Linux không có `Delegate=yes`, mọi node macOS `process`).
+- Secret đã lọt vào event, evidence hay audit không xoá được, trừ khi PM duyệt lệnh break-glass (mục 12a, ĐX-64).
+- Bản sao danh tính node chép cả `bootId`: hai tiến trình luân phiên nối lại trông như một daemon nối lại, luật hai phiên của ADR-0017 điểm 4 không bắt được (ticket PH-04, mục 10 §13). Thu hồi node vẫn chặn cả hai.
+- Windows: không có hồ sơ `process`.
+- Artifact nhị phân không được quét secret.
+- Chuỗi cung ứng của binary CLI đã cài trên node: P0 kiểm phiên bản tối thiểu, không kiểm chữ ký.
+- Multi-tenant thù địch trong một cài đặt; HA và từ chối dịch vụ có chủ đích từ user đã xác thực ngoài rate limit cơ bản.
+
+## Quyết định mở
+
+1. Cơ chế cổng duyệt shell trong CLI headless (`shell.mode = approval`, AC-17): cần một cách để `claude -p` dừng giữa lượt và hỏi worker. **Chưa xác minh**; mục 03 (§6, spike S-03a cùng phiên với spike Seatbelt) chọn giữa duyệt trong luồng, đường lùi A, đường lùi B. Nếu không có cơ chế: adapter từ chối snapshot có `approval` (`policy.unsupported`). AC-17 khi đó chỉ làm được bằng bước duyệt ở mức `WorkflowTask` trước khi dispatch, mà mục 05 §7 đang để ngoài P0; đưa nó vào P0 cần PM duyệt ĐX-09 (`00-gaps.md`, G-26).
+2. Crate seccomp và cách dựng namespace (tự viết bằng Rust hay gọi `bwrap`): chốt bằng spike SP-08 ở mốc M0 (mục 10 §4).
+3. Hồ sơ `container` trên macOS và Windows: theo kết quả S-09.
+4. Xoay CA nội bộ (tin cậy kép trong giai đoạn chuyển): sau P0; P0 ghi quy trình thủ công.

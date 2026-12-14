@@ -1,0 +1,27 @@
+# 0010: Tài khoản cục bộ, session cookie phía server, audit có chuỗi hash
+
+Status: accepted (PM, 2026-12-14, ĐX-41). Cờ `Secure` của cookie trên `http://127.0.0.1` ở chế độ local còn **Chưa xác minh**, kiểm ở mốc M1 (ĐX-58, nhóm iii). Hướng chung "tài khoản cục bộ, OIDC để sau" đã duyệt theo Q-22 (2026-12-14); ADR này chốt cơ chế. Ghi chú sau review SR-09: hash của chuỗi audit là HMAC với khoá ở `WB_AUDIT_KEY_FILE` ngoài DB, đầu chuỗi xuất ra log mỗi giờ; migration chạy bằng lệnh `wb-server migrate` với role chủ sở hữu, server đang phục vụ không giữ role đó (`docs/p0/08-security-sandbox.md` §12, `docs/p0/07-schema-data-ownership.md` §5); theo ĐX-62 (PM duyệt 2026-12-14), chuỗi audit làm sau DoD
+Ticket: P0 Architecture Deep Dive
+
+## Context
+- G-22, Q-22: P0 dùng tài khoản cục bộ của control plane; local dùng cùng cơ chế với một tài khoản. AC-01 và quyền 8 tầng cần danh tính người dùng.
+- Goal: hành động đặc quyền phải audit. Chủ DB có thể sửa bảng; P0 không có kho audit ngoài.
+- Chi tiết: `docs/p0/08-security-sandbox.md` §11, §12; bảng: `docs/p0/07-schema-data-ownership.md` §3.1, §3.7.
+
+## Decision
+1. Mật khẩu băm Argon2id (tham số theo OWASP, chốt khi viết mã); tối thiểu 12 ký tự; không tài khoản mặc định; admin đầu tiên tạo bằng `wb-server admin create` đọc mật khẩu từ TTY.
+2. Session: token ngẫu nhiên 256 bit trong cookie `wb_session` (`HttpOnly`, `Secure`, `SameSite=Lax`); DB chỉ lưu SHA-256 của token (`user_session`); hết hạn tuyệt đối 12 giờ, nhàn rỗi 30 phút; huỷ phía server khi đăng xuất, đổi mật khẩu. CSRF: kiểm `Origin` và chỉ nhận JSON.
+3. `audit_record` bất biến (trigger và quyền DB), ghi cùng transaction với hành động. Mỗi bản ghi có `chain_seq`, `prev_hash`, `hash = SHA-256(prev_hash || JSON chuẩn hoá)`; insert tuần tự hoá bằng advisory lock của transaction. Job định kỳ và lệnh quản trị kiểm chuỗi; đứt chuỗi tăng `wb_audit_chain_breaks_total`.
+4. Mọi route khai báo đúng một quyền; mặc định từ chối; local không có nhánh bỏ qua kiểm tra.
+
+## Consequences
+- Dễ hơn: không phụ thuộc IdP ngoài; cùng một đường cho local và hosted.
+- Khó hơn: platform tự giữ băm mật khẩu và chính sách khoá tài khoản; advisory lock tuần tự hoá mọi insert audit (chấp nhận được với khối lượng P0; trần đã biết: nhiều bản `wb-server` hoặc khối lượng audit lớn thì cần chuỗi theo organization).
+- Bảo mật: chuỗi hash chỉ phát hiện, không ngăn, sửa đổi của người có quyền chủ DB (`docs/p0/08-security-sandbox.md` §16). security-reviewer phải xem tham số Argon2id, thời hạn session, kiểm `Origin`.
+- Dữ liệu: bảng `app_user`, `user_session`, cột chuỗi hash của `audit_record` trong migration đầu (`crates/wb-store/migrations/`). Rollback: OIDC về sau là thêm bảng liên kết danh tính, không xoá `app_user`; bỏ chuỗi hash là migration mới bỏ cột, bản ghi giữ nguyên.
+- Local: một admin, HTTP loopback được phép (cookie `Secure` trên `http://127.0.0.1` theo hành vi trình duyệt: **Chưa xác minh** cho mọi trình duyệt và WKWebView; kiểm ở mốc M1, ĐX-58 trong `docs/p0/00-gaps.md`). Hosted: HTTPS bắt buộc (`docs/p0/01-system-context-deployment.md` §5.2).
+
+## Alternatives
+- OIDC ngay từ P0: cần IdP cho cả cài đặt local một người; PM đã chọn để sau (Q-22).
+- JWT không trạng thái: không huỷ được phía server khi đăng xuất hay đổi mật khẩu nếu không thêm danh sách thu hồi, tức là quay lại có trạng thái.
+- Audit không có chuỗi hash: rẻ hơn, nhưng sửa trực tiếp trong DB không để lại dấu.
