@@ -233,8 +233,10 @@ async fn list_audit_pages_newest_first_and_latest_finds_the_last_of_an_action() 
     );
 }
 
-/// Run with `WB_FAILPOINTS=store.audit_fail cargo test -p wb-store --features failpoints -- --ignored`
-/// (the set is read once per process, and this crate forbids `unsafe`, so the test cannot set it).
+/// Manual only, never part of `scripts/check.sh` (the set is read once per process, and this crate
+/// forbids `unsafe`, so the test cannot set the variable itself). The same failpoint is covered in
+/// the gate by the acceptance test 3A-27 against the `failpoints` build of the server. Run with
+/// `WB_FAILPOINTS=store.audit_fail cargo test -p wb-store --features failpoints -- --ignored`.
 #[cfg(feature = "failpoints")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs WB_FAILPOINTS=store.audit_fail in the environment"]

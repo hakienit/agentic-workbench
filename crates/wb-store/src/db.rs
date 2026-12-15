@@ -197,9 +197,76 @@ impl Db {
     }
 }
 
+/// Guard of the test harnesses of the workspace: `Ok` only for a `postgres://` URL whose every host
+/// is a TCP loopback host and whose every port (authority, `?port=`) is explicit and not 5432, so a
+/// test never reaches a developer's own cluster. The `Err` text names `var` and the rule, never the
+/// URL (it holds a password). It parses with `tokio_postgres::Config` like the pool does, so
+/// `?host=`, `?port=` and multi-host URLs are judged as the driver reads them. It is stricter than
+/// the guard of `crates/wb-store/tests/common` in one rule: a unix-socket host is refused.
+pub fn check_local_url(var: &str, url: &str) -> Result<(), String> {
+    if !(url.starts_with("postgres://") || url.starts_with("postgresql://")) {
+        return Err(format!("{var}: not a postgres:// URL"));
+    }
+    let config: tokio_postgres::Config = url
+        .parse()
+        .map_err(|_| format!("{var}: cannot parse the connection string"))?;
+    if config.get_hosts().is_empty() {
+        return Err(format!("{var}: no explicit host"));
+    }
+    for host in config.get_hosts() {
+        let local = match host {
+            Host::Unix(_) => false,
+            Host::Tcp(h) => matches!(h.as_str(), "127.0.0.1" | "localhost" | "::1"),
+        };
+        if !local {
+            return Err(format!("{var}: host is not a local TCP host"));
+        }
+    }
+    if config.get_hostaddrs().iter().any(|a| !a.is_loopback()) {
+        return Err(format!("{var}: hostaddr is not local"));
+    }
+    if config.get_ports().is_empty() {
+        return Err(format!("{var}: no explicit port"));
+    }
+    // tokio-postgres reports the default port 5432 for a URL without a port, so this also
+    // refuses that case.
+    if config.get_ports().contains(&5432) {
+        return Err(format!("{var}: port 5432 is refused"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_local_url_accepts_only_explicit_local_tcp_ports_other_than_5432() {
+        for ok in [
+            "postgres://u:p@127.0.0.1:54329/d",
+            "postgresql://u:p@localhost:54329/d",
+            "postgres://u:p@127.0.0.1:54329,127.0.0.1:54330/d",
+        ] {
+            assert_eq!(check_local_url("V", ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            "postgres://u:p@127.0.0.1/d",
+            "postgres://u:p@127.0.0.1:5432/d",
+            "postgres://u:p@127.0.0.1:54329,127.0.0.1:5432/d",
+            "postgres://u:p@127.0.0.1:54329/d?port=5432",
+            "postgres://u:p@db.example.com:54329/d",
+            "postgres://u:p@127.0.0.1:54329,db.example.com:54329/d",
+            "postgres://u:p@127.0.0.1:54329/d?host=/var/run/postgresql",
+            "postgres:///d?host=/var/run/postgresql&port=54329",
+            "mysql://u:p@127.0.0.1:54329/d",
+        ] {
+            let why = check_local_url("V", bad).expect_err(bad);
+            assert!(
+                why.starts_with("V: ") && !why.contains("p@"),
+                "{bad}: {why}"
+            );
+        }
+    }
 
     #[test]
     fn display_has_variant_sqlstate_and_constraint_only() {

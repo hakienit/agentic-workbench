@@ -3,6 +3,7 @@
 //! permission check, and the two query keys are parsed by hand.
 
 use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
 
 use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::{ConnectInfo, FromRequest, FromRequestParts, RawPathParams, Request};
@@ -19,6 +20,9 @@ use crate::api::error::ApiError;
 
 /// Body limit of 2.10 step 5 (T-7).
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
+/// Time a client has to deliver the whole body once the handler asks for it (a stalled upload holds
+/// a connection and a task). On expiry the answer is 400.
+pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_LIMIT: i64 = 200;
 
@@ -48,27 +52,41 @@ impl<S: Send + Sync> FromRequest<S> for ApiBody {
     type Rejection = ApiError;
 
     async fn from_request(req: Request<Body>, _: &S) -> Result<ApiBody, ApiError> {
-        let declared = req
-            .headers()
-            .get(header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok());
-        if declared.is_some_and(|n| n > MAX_BODY_BYTES as u64) {
-            return Err(ApiError::too_large());
+        read_body(req, BODY_READ_TIMEOUT).await
+    }
+}
+
+/// Reads at most 64 KiB, within `timeout`: 413 beyond the limit (declared or counted), 400 when the
+/// body does not arrive in time or cannot be read.
+async fn read_body(req: Request<Body>, timeout: Duration) -> Result<ApiBody, ApiError> {
+    let declared = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    if declared.is_some_and(|n| n > MAX_BODY_BYTES as u64) {
+        return Err(ApiError::too_large());
+    }
+    let read = tokio::time::timeout(timeout, to_bytes(req.into_body(), MAX_BODY_BYTES)).await;
+    match read {
+        Err(_) => {
+            tracing::warn!(kind = "body_timeout", "request body not received in time");
+            Err(ApiError::invalid(
+                None,
+                "request body was not received in time",
+            ))
         }
-        match to_bytes(req.into_body(), MAX_BODY_BYTES).await {
-            Ok(b) => Ok(ApiBody(b)),
-            Err(e) => {
-                // http-body-util's `LengthLimitError` is not nameable here (no direct dependency).
-                let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(&e);
-                while let Some(err) = cur {
-                    if err.to_string() == "length limit exceeded" {
-                        return Err(ApiError::too_large());
-                    }
-                    cur = err.source();
+        Ok(Ok(b)) => Ok(ApiBody(b)),
+        Ok(Err(e)) => {
+            // http-body-util's `LengthLimitError` is not nameable here (no direct dependency).
+            let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(&e);
+            while let Some(err) = cur {
+                if err.to_string() == "length limit exceeded" {
+                    return Err(ApiError::too_large());
                 }
-                Err(ApiError::invalid(None, "request body could not be read"))
+                cur = err.source();
             }
+            Err(ApiError::invalid(None, "request body could not be read"))
         }
     }
 }
@@ -369,6 +387,115 @@ mod tests {
             read(req).await.err().unwrap().status,
             StatusCode::PAYLOAD_TOO_LARGE
         );
+    }
+
+    // ---- over a socket: chunked bodies and stalled bodies ----
+
+    /// Serves `app` on a loopback port, sends `request` as raw bytes, and returns what the server
+    /// answered up to the close (`Connection: close` is in every request). Read errors after some
+    /// bytes arrived are ignored: a server that answers early may reset the rest of the upload.
+    async fn raw_http(app: Router, request: Vec<Vec<u8>>) -> String {
+        use std::io::{Read, Write};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let reply = tokio::task::spawn_blocking(move || {
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            for part in &request {
+                if s.write_all(part).is_err() {
+                    break;
+                }
+            }
+            let mut out = Vec::new();
+            let _ = s.read_to_end(&mut out);
+            String::from_utf8_lossy(&out).into_owned()
+        })
+        .await
+        .unwrap();
+        server.abort();
+        reply
+    }
+
+    async fn api_body_handler(_: ApiBody) -> StatusCode {
+        StatusCode::NO_CONTENT
+    }
+
+    fn chunk(n: usize) -> Vec<u8> {
+        let mut c = format!("{n:x}\r\n").into_bytes();
+        c.extend(std::iter::repeat_n(b'a', n));
+        c.extend_from_slice(b"\r\n");
+        c
+    }
+
+    const CHUNKED_HEAD: &[u8] =
+        b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+
+    /// No `Content-Length` to refuse at once: the limit is counted while the chunks arrive.
+    #[tokio::test]
+    async fn a_chunked_body_over_64_kib_answers_413() {
+        let app = Router::new().route("/", axum::routing::post(api_body_handler));
+        let reply = raw_http(
+            app,
+            vec![
+                CHUNKED_HEAD.to_vec(),
+                chunk(40_000),
+                chunk(40_000),
+                b"0\r\n\r\n".to_vec(),
+            ],
+        )
+        .await;
+        assert!(reply.starts_with("HTTP/1.1 413"), "{reply}");
+        assert!(reply.contains("request.too_large"), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn a_chunked_body_within_the_limit_is_read() {
+        let app = Router::new().route("/", axum::routing::post(api_body_handler));
+        let reply = raw_http(
+            app,
+            vec![
+                CHUNKED_HEAD.to_vec(),
+                chunk(20_000),
+                chunk(20_000),
+                b"0\r\n\r\n".to_vec(),
+            ],
+        )
+        .await;
+        assert!(reply.starts_with("HTTP/1.1 204"), "{reply}");
+    }
+
+    /// The body is announced and never completed: the read gives up (here after 150 ms, the real
+    /// limit is `BODY_READ_TIMEOUT`) and answers 400 with the fixed text.
+    #[tokio::test]
+    async fn a_stalled_body_times_out_with_400() {
+        let app = Router::new().route(
+            "/",
+            axum::routing::post(|req: Request<Body>| async move {
+                read_body(req, Duration::from_millis(150))
+                    .await
+                    .map(|_| StatusCode::NO_CONTENT)
+            }),
+        );
+        let reply = raw_http(
+            app,
+            vec![
+                b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabc"
+                    .to_vec(),
+            ],
+        )
+        .await;
+        assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+        assert!(
+            reply.contains("request body was not received in time"),
+            "{reply}"
+        );
+        assert!(!reply.contains("abc"), "the body is not echoed: {reply}");
+    }
+
+    #[test]
+    fn the_body_timeout_is_10_seconds() {
+        assert_eq!(BODY_READ_TIMEOUT, Duration::from_secs(10));
     }
 
     // ---- json_response ----

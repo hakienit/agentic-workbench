@@ -14,6 +14,7 @@ use crate::api::auth::session::{SessionState, session_layer};
 use crate::api::error::ApiError;
 use crate::api::middleware::{
     EdgeRules, access_log, body_limit, host_check, origin_and_content_type, request_id,
+    request_timeout,
 };
 use crate::api::routes::{Method, ROUTES};
 use crate::api::state::AppState;
@@ -69,6 +70,7 @@ pub fn build(state: AppState, mounts: Vec<Mount>) -> Router {
         .layer(axum::middleware::from_fn(body_limit)) // 5
         .layer(from_fn_with_state(edge.clone(), origin_and_content_type)) // 4
         .layer(from_fn_with_state(edge, host_check)) // 3
+        .layer(axum::middleware::from_fn(request_timeout)) // 2b, inside the access log
         .layer(from_fn_with_state(state.metrics.clone(), access_log)) // 2
         .layer(axum::middleware::from_fn(request_id)) // 1
         .with_state(state)

@@ -103,9 +103,6 @@ pub struct Config {
     pub cli_login_enabled: bool,
     pub api_key_to_personal_nodes: bool,
     pub api_key_relay_verified: bool,
-    /// Read only in a build with the `failpoints` feature.
-    #[cfg(feature = "failpoints")]
-    pub failpoints: Vec<String>,
 }
 
 impl Config {
@@ -120,11 +117,13 @@ impl Config {
         let database_url = required(lookup, "WB_DATABASE_URL")?;
         let public_url = parse_public_url(&required(lookup, "WB_PUBLIC_URL")?)?;
         let http_addr = match lookup("WB_HTTP_ADDR") {
-            None => SocketAddr::from(([0, 0, 0, 0], 8080)),
+            // Loopback by default: a bare start does not listen on the network. A container sets
+            // `0.0.0.0:8080` explicitly (WB-004).
+            None => SocketAddr::from(([127, 0, 0, 1], 8080)),
             Some(v) => v.parse().map_err(|_| {
                 err(
                     "WB_HTTP_ADDR",
-                    "must be a socket address such as 0.0.0.0:8080",
+                    "must be a socket address such as 127.0.0.1:8080",
                 )
             })?,
         };
@@ -152,23 +151,30 @@ impl Config {
             session_idle_ttl_seconds,
             login_fail_limit: integer(lookup, "WB_LOGIN_FAIL_LIMIT", 5, 1, 1_000_000)?,
             login_addr_per_minute: integer(lookup, "WB_LOGIN_ADDR_PER_MINUTE", 20, 1, 1_000_000)?,
-            metrics_token: lookup("WB_METRICS_TOKEN")
-                .filter(|v| !v.is_empty())
-                .map(Secret),
+            metrics_token: metrics_token(lookup)?,
             log_level,
             log_format,
             cli_login_enabled: boolean(lookup, "WB_CLI_LOGIN_ENABLED", true)?,
             api_key_to_personal_nodes: boolean(lookup, "WB_API_KEY_TO_PERSONAL_NODES", false)?,
             api_key_relay_verified: boolean(lookup, "WB_API_KEY_RELAY_VERIFIED", false)?,
-            #[cfg(feature = "failpoints")]
-            failpoints: lookup("WB_FAILPOINTS")
-                .unwrap_or_default()
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect(),
         })
+    }
+}
+
+/// Shortest `WB_METRICS_TOKEN` (characters). A bearer token that can be guessed in a few requests
+/// protects nothing; 32 characters is 128 bits for a hex token.
+const METRICS_TOKEN_MIN_CHARS: usize = 32;
+
+/// Empty or unset: `None` (`/metrics` answers 404). Set but shorter than 32 characters: refused,
+/// with a fixed text (the value is never in it).
+fn metrics_token(lookup: Lookup<'_>) -> Result<Option<Secret>, ConfigError> {
+    match lookup("WB_METRICS_TOKEN").filter(|v| !v.is_empty()) {
+        None => Ok(None),
+        Some(v) if v.chars().count() < METRICS_TOKEN_MIN_CHARS => Err(err(
+            "WB_METRICS_TOKEN",
+            "must be at least 32 characters (or empty, to turn /metrics off)",
+        )),
+        Some(v) => Ok(Some(Secret(v))),
     }
 }
 
@@ -301,6 +307,8 @@ mod tests {
     use super::*;
 
     const DB: &str = "postgres://app:s3cret-db-pw@db.internal/wb";
+    /// 32 characters: the shortest metrics token.
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
     fn base() -> HashMap<&'static str, String> {
         HashMap::from([
@@ -331,7 +339,7 @@ mod tests {
                 port: None
             }
         );
-        assert_eq!(c.http_addr, "0.0.0.0:8080".parse().unwrap());
+        assert_eq!(c.http_addr, "127.0.0.1:8080".parse().unwrap());
         assert_eq!(c.session_absolute_ttl_seconds, 43_200);
         assert_eq!(c.session_idle_ttl_seconds, 1_800);
         assert_eq!(c.login_fail_limit, 5);
@@ -353,7 +361,7 @@ mod tests {
             ("WB_SESSION_IDLE_TTL_SECONDS", "300"),
             ("WB_LOGIN_FAIL_LIMIT", "7"),
             ("WB_LOGIN_ADDR_PER_MINUTE", "9"),
-            ("WB_METRICS_TOKEN", "tok"),
+            ("WB_METRICS_TOKEN", TOKEN),
             ("WB_LOG_LEVEL", "debug"),
             ("WB_LOG_FORMAT", "text"),
             ("WB_CLI_LOGIN_ENABLED", "false"),
@@ -368,7 +376,7 @@ mod tests {
         assert_eq!(c.session_idle_ttl_seconds, 300);
         assert_eq!(c.login_fail_limit, 7);
         assert_eq!(c.login_addr_per_minute, 9);
-        assert_eq!(c.metrics_token.unwrap().expose(), "tok");
+        assert_eq!(c.metrics_token.unwrap().expose(), TOKEN);
         assert_eq!(c.log_level, Level::DEBUG);
         assert_eq!(c.log_format, LogFormat::Text);
         assert!(!c.cli_login_enabled);
@@ -399,6 +407,30 @@ mod tests {
     #[test]
     fn empty_metrics_token_means_none() {
         assert_eq!(with("WB_METRICS_TOKEN", "").unwrap().metrics_token, None);
+    }
+
+    #[test]
+    fn a_metrics_token_shorter_than_32_characters_is_refused_without_its_value() {
+        for short in ["shortsecret", &TOKEN[..31]] {
+            let e = with("WB_METRICS_TOKEN", short).unwrap_err();
+            assert_eq!(e.var, "WB_METRICS_TOKEN", "{short}");
+            assert_eq!(
+                e.to_string(),
+                "WB_METRICS_TOKEN: must be at least 32 characters (or empty, to turn /metrics off)"
+            );
+            assert!(!e.to_string().contains(short), "{short}");
+        }
+        assert_eq!(
+            with("WB_METRICS_TOKEN", TOKEN)
+                .unwrap()
+                .metrics_token
+                .unwrap()
+                .expose(),
+            TOKEN
+        );
+        // Characters, not bytes: 32 two-byte characters pass, 31 do not.
+        assert!(with("WB_METRICS_TOKEN", &"é".repeat(32)).is_ok());
+        assert!(with("WB_METRICS_TOKEN", &"é".repeat(31)).is_err());
     }
 
     #[test]
@@ -591,9 +623,9 @@ mod tests {
 
     #[test]
     fn no_error_text_or_debug_output_contains_a_value() {
-        let secrets = [DB, "s3cret-db-pw", "metrics-bearer-secret"];
+        let secrets = [DB, "s3cret-db-pw", "metrics-bearer-secret-0123456789abcdef"];
         let mut m = base();
-        m.insert("WB_METRICS_TOKEN", "metrics-bearer-secret".into());
+        m.insert("WB_METRICS_TOKEN", secrets[2].into());
         let c = load(&m).unwrap();
         let shown = format!("{c:?}");
         for s in secrets {
@@ -607,6 +639,7 @@ mod tests {
             ("WB_CLI_LOGIN_ENABLED", "bad-bool-value"),
             ("WB_PUBLIC_URL", "http://bad-public-host.example"),
             ("WB_MIGRATION_DATABASE_URL", "bad-migration-value"),
+            ("WB_METRICS_TOKEN", "bad-token"),
         ] {
             let mut m2 = m.clone();
             m2.insert(var, bad.to_owned());
@@ -616,12 +649,5 @@ mod tests {
                 assert!(!text.contains(s), "{var}: {text}");
             }
         }
-    }
-
-    #[cfg(feature = "failpoints")]
-    #[test]
-    fn failpoints_are_split_on_commas() {
-        let c = with("WB_FAILPOINTS", "a.b, c ,,d").unwrap();
-        assert_eq!(c.failpoints, ["a.b", "c", "d"]);
     }
 }

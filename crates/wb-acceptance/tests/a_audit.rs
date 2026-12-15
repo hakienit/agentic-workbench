@@ -516,12 +516,42 @@ fn t3a28_verifier_pins_the_canonical_form_and_detects_tampering() {
     let second = fixed_row(2, first.hash.clone());
     assert!(verify_chain(&[fixed_row(1, vec![0; 32]), fixed_row(2, first.hash.clone())]).is_ok());
 
-    let mut gap = fixed_row(3, second.hash.clone());
-    gap.hash = second.hash.clone();
+    // A bad hash: chain_seq 1, 2, 3, but the third record carries the hash of the second.
+    let mut bad_hash = fixed_row(3, second.hash.clone());
+    bad_hash.hash = second.hash.clone();
+    let err = verify_chain(&[fixed_row(1, vec![0; 32]), second.clone(), bad_hash])
+        .expect_err("a record whose hash is not recomputed from its content");
     assert!(
-        verify_chain(&[fixed_row(1, vec![0; 32]), second.clone(), gap]).is_err(),
-        "a gap or a bad hash"
+        err.contains("chain_seq 3") && err.contains("hash is not"),
+        "a bad hash is reported as such: {err}"
     );
+    // A real gap: chain_seq 1, 2, 4. Every hash and every link is valid, so only the sequence is wrong.
+    let gap = fixed_row(4, second.hash.clone());
+    let err = verify_chain(&[fixed_row(1, vec![0; 32]), second.clone(), gap])
+        .expect_err("chain_seq 1, 2, 4 has a gap");
+    assert!(
+        err.contains("chain_seq is 4, expected 3") && err.contains("gap"),
+        "a gap is reported as a sequence problem: {err}"
+    );
+    // The same gap by a deleted record in the middle, and a duplicate chain_seq.
+    let third = fixed_row(3, second.hash.clone());
+    let fourth = fixed_row(4, third.hash.clone());
+    assert!(
+        verify_chain(&[
+            fixed_row(1, vec![0; 32]),
+            second.clone(),
+            third.clone(),
+            fourth.clone()
+        ])
+        .is_ok(),
+        "1, 2, 3, 4 is a valid chain"
+    );
+    let err = verify_chain(&[fixed_row(1, vec![0; 32]), second.clone(), fourth])
+        .expect_err("record 3 was deleted");
+    assert!(err.contains("chain_seq is 4, expected 3"), "{err}");
+    let err = verify_chain(&[fixed_row(1, vec![0; 32]), second.clone(), second.clone()])
+        .expect_err("chain_seq 2 twice");
+    assert!(err.contains("chain_seq is 2, expected 3"), "{err}");
     let mut edited = fixed_row(2, first.hash.clone());
     edited.action = "user.disabled".to_string();
     assert!(

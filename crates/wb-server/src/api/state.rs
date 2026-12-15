@@ -7,6 +7,7 @@ use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use uuid::Uuid;
 use wb_store::Db;
+use wb_store::audit::NewAudit;
 
 use crate::api::auth::password::Hasher;
 use crate::api::auth::throttle::Throttle;
@@ -45,6 +46,17 @@ impl AppState {
             listen_port,
         }
     }
+}
+
+/// Appends one audit record in a transaction of its own (a refusal, a throttled attempt: the action
+/// it describes did not happen or rolled back, so the record cannot share its transaction, 2.11).
+/// A failed append is an error, and the handler answers 500.
+pub async fn append_alone(state: &AppState, rec: &NewAudit<'_>) -> Result<(), ApiError> {
+    let mut conn = state.db.client().await?;
+    let tx = wb_store::db::begin(&mut conn).await?;
+    wb_store::audit::append(&tx, rec).await?;
+    wb_store::db::commit(tx).await?;
+    Ok(())
 }
 
 /// The UUIDv7 of a request (2.10 step 1), in the request extensions and in `X-Request-Id`.
@@ -101,27 +113,16 @@ pub(crate) mod testing {
 
     pub const APP_VAR: &str = "WB_TEST_APP_DATABASE_URL";
 
-    /// The URL from the environment. A missing variable fails the test; so does a host that is not
-    /// loopback or port 5432 (a developer's own cluster). Nothing here prints the URL.
+    /// The URL from the environment. A missing variable fails the test; so does anything the guard
+    /// of `wb_store::db::check_local_url` refuses (a host that is not local, port 5432, a `?port=`
+    /// or a second host that is). Nothing here prints the URL.
     pub fn app_url() -> String {
         let url = std::env::var(APP_VAR).unwrap_or_else(|_| {
             panic!(
                 "{APP_VAR} is not set: source the file that `scripts/pg-test-cluster.sh env` prints"
             )
         });
-        let authority = url
-            .split_once("://")
-            .and_then(|(_, rest)| rest.split('/').next())
-            .unwrap_or("");
-        let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-        let (host, port) = host_port
-            .rsplit_once(':')
-            .unwrap_or_else(|| panic!("{APP_VAR}: no explicit port"));
-        assert!(
-            matches!(host, "127.0.0.1" | "localhost"),
-            "{APP_VAR}: host is not local"
-        );
-        assert_ne!(port, "5432", "{APP_VAR}: port 5432 is refused");
+        wb_store::db::check_local_url(APP_VAR, &url).unwrap_or_else(|why| panic!("{why}"));
         url
     }
 

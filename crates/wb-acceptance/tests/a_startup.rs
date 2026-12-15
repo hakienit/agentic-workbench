@@ -7,7 +7,9 @@ mod support;
 
 use a_common::*;
 use support::db::TestDb;
-use support::server::{finish_commands, serve_once};
+use support::server::{
+    check_bin, finish_commands, resolve_bin, serve_env, serve_once, wait_or_kill, workspace_root,
+};
 use support::{Server, ServerOpts};
 
 /// Splits the password out of a database URL (`postgres://user:password@host:port/db`).
@@ -252,4 +254,113 @@ async fn t3a06_readyz_answers_200_when_the_database_is_reachable() {
     assert_eq!(r.status.as_u16(), 200, "/readyz: {}", r.text());
     assert_eq!(r.json()["status"], "ok");
     server.finish().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Contract 2.3 (R-h): the default of WB_HTTP_ADDR
+// ---------------------------------------------------------------------------------------------
+
+/// Kills the child on every exit path of the test below, a panic included.
+struct Running(std::process::Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Contract 2.3 (R-h, 2026-12-15): Given `WB_HTTP_ADDR` is not set, when `serve` starts, then it
+/// listens on `127.0.0.1:8080` and on no other interface (the old default `0.0.0.0:8080` exposed a
+/// native run on every interface). The startup line names the bound address, and `/healthz`
+/// answers on loopback port 8080.
+///
+/// The harness always sets `WB_HTTP_ADDR`, so this test starts the binary by hand, from the same
+/// environment as every other test minus that one variable. It needs port 8080 on loopback: when
+/// something else holds it, the test prints `SKIPPED` and ends without failing, since the default
+/// cannot be observed then. Check the default through the pure function `Config::from_env` in
+/// `crates/wb-server/src/config.rs` as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c2_3_default_http_addr_is_loopback_8080() {
+    if std::net::TcpListener::bind("127.0.0.1:8080").is_err() {
+        eprintln!(
+            "SKIPPED c2_3_default_http_addr_is_loopback_8080: 127.0.0.1:8080 is not free, so the \
+             default address cannot be observed"
+        );
+        return;
+    }
+    let db = TestDb::create().await;
+    migrate_db(&db).await;
+    let opts = ServerOpts::for_db(&db);
+    let mut env = serve_env(&opts, 8080, "http://127.0.0.1:8080");
+    assert!(env.remove("WB_HTTP_ADDR").is_some(), "the harness sets it");
+
+    let bin = resolve_bin(|k| std::env::var(k).ok(), &workspace_root());
+    check_bin(&bin).unwrap_or_else(|why| panic!("{why}"));
+    let dir = repo_file("target/wb-acceptance/logs/c2_3_default_http_addr_is_loopback_8080");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (stdout, stderr) = (dir.join("serve.stdout.log"), dir.join("serve.stderr.log"));
+    let child = std::process::Command::new(&bin)
+        .arg("serve")
+        .env_clear()
+        .envs(&env)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::fs::File::create(&stdout).unwrap())
+        .stderr(std::fs::File::create(&stderr).unwrap())
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot run {}: {e}", bin.display()));
+    let mut running = Running(child);
+
+    // Wait for the startup line (the bind has happened) or for an exit.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let startup = loop {
+        let text = std::fs::read_to_string(&stdout).unwrap_or_default();
+        if let Some(line) = text.lines().find(|l| {
+            serde_json::from_str::<serde_json::Value>(l).is_ok_and(|v| v["kind"] == "startup")
+        }) {
+            break serde_json::from_str::<serde_json::Value>(line).unwrap();
+        }
+        if let Some(exit) = running.0.try_wait().unwrap() {
+            let err = std::fs::read_to_string(&stderr).unwrap_or_default();
+            let all = format!("{text}\n{err}");
+            if all.contains("cannot bind") {
+                eprintln!(
+                    "SKIPPED c2_3_default_http_addr_is_loopback_8080: lost the race for 8080"
+                );
+                return;
+            }
+            panic!("serve exited with {exit} before it started: {all}");
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "serve printed no startup line within 20 s"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    };
+    assert_eq!(
+        startup["addr"], "127.0.0.1:8080",
+        "the default WB_HTTP_ADDR is loopback port 8080, got: {startup}"
+    );
+    let probe = support::Client::new(
+        std::net::SocketAddr::from(([127, 0, 0, 1], 8080)),
+        "http://127.0.0.1:8080",
+        support::Seeds::new(),
+    );
+    let r = probe.get("/healthz").send().await;
+    assert_eq!(r.status.as_u16(), 200, "/healthz on 127.0.0.1:8080");
+
+    let _ = std::process::Command::new("kill")
+        .args(["-TERM", &running.0.id().to_string()])
+        .status();
+    let exit = wait_or_kill(
+        "wb-server after SIGTERM",
+        &mut running.0,
+        std::time::Duration::from_secs(10),
+    )
+    .await
+    .unwrap_or_else(|why| panic!("{why}"));
+    assert!(
+        exit.success(),
+        "SIGTERM must end the server with exit 0, got {exit}"
+    );
 }

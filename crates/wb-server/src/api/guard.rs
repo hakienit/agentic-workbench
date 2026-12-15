@@ -6,11 +6,10 @@
 use serde_json::json;
 use wb_domain::entity::{ActorType, AuditOutcome};
 use wb_store::audit::NewAudit;
-use wb_store::projects::{ScopeChain, ScopeRef};
 
 use crate::api::error::ApiError;
 use crate::api::routes::Permission;
-use crate::api::state::{AppState, Caller};
+use crate::api::state::{AppState, Caller, append_alone};
 use crate::policy::{self, Decision, ScopeRoles};
 
 pub enum Target {
@@ -18,7 +17,7 @@ pub enum Target {
     Installation,
     /// The scope of the object, loaded from its stored row (never from the request body).
     #[cfg_attr(not(test), expect(dead_code, reason = "used by B-12 or B-13"))]
-    Scope(ScopeRef),
+    Scope(wb_store::projects::ScopeRef),
 }
 
 /// Labels that are not permissions: they are never routed through `check` (a handler with one of
@@ -44,7 +43,10 @@ pub fn final_decision(
     roles: Option<&ScopeRoles>,
 ) -> Decision {
     let decision = policy::decide(perm, is_installation_admin, roles);
-    let at_organization = matches!(target, Target::Scope(ScopeRef::Organization(_)));
+    let at_organization = matches!(
+        target,
+        Target::Scope(wb_store::projects::ScopeRef::Organization(_))
+    );
     if decision == Decision::Allow
         && perm == Permission::PolicyEdit
         && at_organization
@@ -81,7 +83,7 @@ pub async fn check(
     perm: Permission,
     target: Target,
     deny_action: Option<&'static str>,
-) -> Result<Option<ScopeChain>, ApiError> {
+) -> Result<Option<wb_store::projects::ScopeChain>, ApiError> {
     if is_unguarded_label(perm) {
         // A programming error, not a caller error: refuse (deny by default) and say so in the log.
         tracing::error!(
@@ -122,13 +124,11 @@ pub async fn check(
 async fn append_denied(
     state: &AppState,
     caller: &Caller,
-    chain: Option<&ScopeChain>,
+    chain: Option<&wb_store::projects::ScopeChain>,
     action: &'static str,
 ) -> Result<(), ApiError> {
-    let mut conn = state.db.client().await?;
-    let tx = wb_store::db::begin(&mut conn).await?;
-    wb_store::audit::append(
-        &tx,
+    append_alone(
+        state,
         &NewAudit {
             organization_id: chain.map(|c| c.organization_id),
             actor_type: ActorType::User,
@@ -142,9 +142,7 @@ async fn append_denied(
             client_ip: caller.client_ip,
         },
     )
-    .await?;
-    wb_store::db::commit(tx).await?;
-    Ok(())
+    .await
 }
 
 #[cfg(test)]
@@ -156,7 +154,7 @@ mod tests {
     use wb_domain::entity::MemberRole;
 
     fn org() -> Target {
-        Target::Scope(ScopeRef::Organization(Uuid::nil()))
+        Target::Scope(wb_store::projects::ScopeRef::Organization(Uuid::nil()))
     }
 
     fn roles(org: Option<MemberRole>) -> ScopeRoles {
@@ -212,8 +210,8 @@ mod tests {
             workspace: Some(MemberRole::Admin),
             ..ScopeRoles::default()
         };
-        let ws = Target::Scope(ScopeRef::Workspace(Uuid::nil()));
-        let prj = Target::Scope(ScopeRef::Project(Uuid::nil()));
+        let ws = Target::Scope(wb_store::projects::ScopeRef::Workspace(Uuid::nil()));
+        let prj = Target::Scope(wb_store::projects::ScopeRef::Project(Uuid::nil()));
         for t in [&ws, &prj] {
             assert_eq!(
                 final_decision(Permission::PolicyEdit, t, false, Some(&admin_role)),
@@ -348,7 +346,7 @@ mod tests {
             &state,
             &caller(true),
             Permission::ScopeRead,
-            Target::Scope(ScopeRef::Project(Uuid::nil())),
+            Target::Scope(wb_store::projects::ScopeRef::Project(Uuid::nil())),
             None,
         )
         .await

@@ -7,7 +7,6 @@
 
 use std::fmt;
 use std::net::IpAddr;
-use std::time::Instant;
 
 use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -22,14 +21,13 @@ use wb_store::{Db, StoreError};
 
 use crate::api::auth::password::{self, Hasher, Secret};
 use crate::api::auth::session::session_token;
-use crate::api::auth::throttle::Verdict;
 use crate::api::auth::token::SessionToken;
 use crate::api::dto::{ChangePasswordRequest, LoginRequest, UserDto};
 use crate::api::error::ApiError;
 use crate::api::extract::{ApiBody, ClientIp, json_response};
 use crate::api::router::Mount;
 use crate::api::routes::Method;
-use crate::api::state::{AppState, Caller, RequestId};
+use crate::api::state::{AppState, Caller, RequestId, append_alone};
 use crate::api::validate;
 
 pub fn mounts() -> Vec<Mount> {
@@ -124,20 +122,6 @@ fn login_audit(
     }
 }
 
-/// A failed attempt is recorded in its own transaction. A failed append answers 500.
-async fn record_login_denied(
-    state: &AppState,
-    user: Option<&wb_store::auth::UserRow>,
-    reason: &'static str,
-    at: &Attempt,
-) -> Result<(), ApiError> {
-    let mut conn = state.db.client().await?;
-    let tx = wb_store::db::begin(&mut conn).await?;
-    wb_store::audit::append(&tx, &login_audit(user, reason, at)).await?;
-    wb_store::db::commit(tx).await?;
-    Ok(())
-}
-
 /// The user who may log in, or the `reason` of 2.11. A disabled account is refused whatever the
 /// password; an unknown email never matches.
 fn login_verdict(
@@ -160,6 +144,86 @@ async fn find_user(
     Ok(wb_store::auth::get_user_by_email(&conn, email).await?)
 }
 
+/// Why `attempt_login` did not log the user in.
+enum LoginError {
+    /// A wrong or unusable credential: answers 401, counts as a failed attempt. `user` is the stored
+    /// user when the email exists (for the audit record).
+    Denied {
+        user: Option<Box<wb_store::auth::UserRow>>,
+        reason: &'static str,
+    },
+    /// Anything else: a store or hashing error. It is not a guess, so the throttle takes the attempt
+    /// back.
+    Api(ApiError),
+}
+
+impl From<ApiError> for LoginError {
+    fn from(e: ApiError) -> LoginError {
+        LoginError::Api(e)
+    }
+}
+
+impl From<StoreError> for LoginError {
+    fn from(e: StoreError) -> LoginError {
+        LoginError::Api(e.into())
+    }
+}
+
+/// The credential check and the login transaction. The first statement of the transaction is the
+/// compare-and-set of the hash that was verified (an account that was reset, changed or disabled
+/// since is a failed login); only then the presented session is revoked, the new one inserted and
+/// the audit record appended. It takes the `app_user` lock before any `user_session` row, like
+/// every other writer, so it cannot deadlock with a reset.
+async fn attempt_login(
+    state: &AppState,
+    email: &str,
+    password: String,
+    headers: &HeaderMap,
+    at: &Attempt,
+) -> Result<(wb_store::auth::UserRow, SessionToken), LoginError> {
+    let found = find_user(state, email).await?;
+    // The same Argon2id work for a known user, a disabled one and an unknown email (3A-15): the
+    // unknown email is verified against the dummy hash, a disabled account against its own.
+    let hash = found.as_ref().map(|u| u.password_hash.as_str());
+    let password_ok = state.hasher.verify(Secret(password), hash).await;
+    let user = match login_verdict(found.as_ref(), password_ok) {
+        Ok(user) => user.clone(),
+        Err(reason) => {
+            return Err(LoginError::Denied {
+                user: found.map(Box::new),
+                reason,
+            });
+        }
+    };
+
+    let token = SessionToken::generate().map_err(|_| internal("session token"))?;
+    let prior = session_token(headers).map(|t| t.session_id());
+    let mut conn = state.db.client().await?;
+    let tx = wb_store::db::begin(&mut conn).await?;
+    if !wb_store::auth::update_last_login_if_password(&tx, user.id, &user.password_hash).await? {
+        // Reset, password change or disable between the check and now: a failed login. The
+        // transaction ends here, with nothing written.
+        return Err(LoginError::Denied {
+            user: Some(Box::new(user)),
+            reason: "bad_password",
+        });
+    }
+    if let Some(old) = &prior {
+        // 3A-14: a session cookie that came with the login is revoked, never reused.
+        wb_store::auth::revoke_session(&tx, old).await?;
+    }
+    wb_store::auth::insert_session(
+        &tx,
+        &token.session_id(),
+        user.id,
+        session_ttl_seconds(state),
+    )
+    .await?;
+    wb_store::audit::append(&tx, &login_audit(Some(&user), "ok", at)).await?;
+    wb_store::db::commit(tx).await?;
+    Ok((user, token))
+}
+
 async fn login(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
@@ -176,58 +240,39 @@ async fn login(
         request_id: request_id.map(|Extension(r)| r.0),
     };
 
-    // 2.8: the address budget and the per-email delay. A throttled attempt is not a failure.
-    if let Verdict::Limited {
-        retry_after_seconds,
-    } = state.throttle.check(&email_lower, ip, Instant::now())
-    {
-        let user = find_user(&state, &email).await?;
-        state.metrics.login("throttled");
-        record_login_denied(&state, user.as_ref(), "throttled", &at).await?;
-        return Err(ApiError::rate_limited(retry_after_seconds));
-    }
-
-    let found = find_user(&state, &email).await?;
-    // The same Argon2id work for a known user, a disabled one and an unknown email (3A-15): the
-    // unknown email is verified against the dummy hash, a disabled account against its own.
-    let hash = found.as_ref().map(|u| u.password_hash.as_str());
-    let password_ok = state.hasher.verify(Secret(password), hash).await;
-    let user = match login_verdict(found.as_ref(), password_ok) {
-        Ok(user) => user,
-        Err(reason) => {
-            // Unknown emails count too, or the 429 would tell which emails exist.
-            state.throttle.record_failure(&email_lower, Instant::now());
-            state.metrics.login(reason);
-            record_login_denied(&state, found.as_ref(), reason, &at).await?;
-            return Err(ApiError::login_failed());
+    // 2.8: the address budget and the per-email delay, checked before anything else. A refused
+    // attempt reads no user and hashes nothing; it is audited only when it starts a limited state.
+    let reservation = match state.throttle.admit(&email_lower, ip) {
+        Ok(reservation) => reservation,
+        Err(refused) => {
+            state.metrics.login("throttled");
+            if refused.first_refusal {
+                append_alone(&state, &login_audit(None, "throttled", &at)).await?;
+            }
+            return Err(ApiError::rate_limited(refused.retry_after_seconds));
         }
     };
-
-    let token = SessionToken::generate().map_err(|_| internal("session token"))?;
-    let prior = session_token(&headers).map(|t| t.session_id());
-    let mut conn = state.db.client().await?;
-    let tx = wb_store::db::begin(&mut conn).await?;
-    if let Some(old) = &prior {
-        // 3A-14: a session cookie that came with the login is revoked, never reused.
-        wb_store::auth::revoke_session(&tx, old).await?;
+    match attempt_login(&state, &email, password, &headers, &at).await {
+        Ok((user, token)) => {
+            reservation.success();
+            state.metrics.login("ok");
+            let mut res = json_response(StatusCode::OK, &user_dto(&user));
+            res.headers_mut()
+                .append(header::SET_COOKIE, token.cookie_header());
+            Ok(res)
+        }
+        Err(LoginError::Denied { user, reason }) => {
+            // Unknown emails count too, or the 429 would tell which emails exist.
+            reservation.failure();
+            state.metrics.login(reason);
+            append_alone(&state, &login_audit(user.as_deref(), reason, &at)).await?;
+            Err(ApiError::login_failed())
+        }
+        Err(LoginError::Api(e)) => {
+            reservation.release();
+            Err(e)
+        }
     }
-    wb_store::auth::insert_session(
-        &tx,
-        &token.session_id(),
-        user.id,
-        session_ttl_seconds(&state),
-    )
-    .await?;
-    wb_store::auth::set_last_login(&tx, user.id).await?;
-    wb_store::audit::append(&tx, &login_audit(Some(user), "ok", &at)).await?;
-    wb_store::db::commit(tx).await?;
-
-    state.throttle.record_success(&email_lower);
-    state.metrics.login("ok");
-    let mut res = json_response(StatusCode::OK, &user_dto(user));
-    res.headers_mut()
-        .append(header::SET_COOKIE, token.cookie_header());
-    Ok(res)
 }
 
 // ---- logout, me, change password ----
@@ -254,12 +299,11 @@ async fn me(caller: Caller) -> Response {
     )
 }
 
-/// `user.password_changed` of the caller, in its own transaction, `denied` (wrong current password).
+/// `user.password_changed` of the caller, in its own transaction, `denied` (wrong current password,
+/// or the first refusal of the throttle).
 async fn record_password_denied(state: &AppState, caller: &Caller) -> Result<(), ApiError> {
-    let mut conn = state.db.client().await?;
-    let tx = wb_store::db::begin(&mut conn).await?;
-    wb_store::audit::append(
-        &tx,
+    append_alone(
+        state,
         &NewAudit {
             organization_id: None,
             actor_type: ActorType::User,
@@ -273,38 +317,51 @@ async fn record_password_denied(state: &AppState, caller: &Caller) -> Result<(),
             client_ip: caller.client_ip,
         },
     )
-    .await?;
-    wb_store::db::commit(tx).await?;
-    Ok(())
+    .await
 }
 
-async fn change_password(
-    State(state): State<AppState>,
-    caller: Caller,
-    body: ApiBody,
-) -> Result<Response, ApiError> {
-    let req: ChangePasswordRequest = body.parse()?;
-    password::check_new(&req.new_password, &caller.email)
-        .map_err(|reason| ApiError::invalid(Some("newPassword"), reason))?;
-    let ChangePasswordRequest {
-        current_password,
-        new_password,
-    } = req;
+/// Why `change_password_checked` did not change the password.
+enum PasswordError {
+    /// The current password is wrong: 403, counts as a failed attempt.
+    WrongCurrent,
+    /// A store or hashing error, a vanished user, or a lost compare-and-set: not a guess.
+    Api(ApiError),
+}
 
+impl From<ApiError> for PasswordError {
+    fn from(e: ApiError) -> PasswordError {
+        PasswordError::Api(e)
+    }
+}
+
+impl From<StoreError> for PasswordError {
+    fn from(e: StoreError) -> PasswordError {
+        PasswordError::Api(e.into())
+    }
+}
+
+/// Verifies the current password, hashes the new one, and writes it in one transaction whose first
+/// statement is the compare-and-set on the verified hash: a concurrent reset or change makes it
+/// find no row (409) instead of overwriting the newer password.
+async fn change_password_checked(
+    state: &AppState,
+    caller: &Caller,
+    current_password: String,
+    new_password: String,
+) -> Result<Response, PasswordError> {
     let user = {
         let conn = state.db.client().await?;
         wb_store::auth::get_user(&conn, caller.user_id).await?
     };
     let Some(user) = user else {
-        return Err(ApiError::unauthenticated());
+        return Err(ApiError::unauthenticated().into());
     };
     if !state
         .hasher
         .verify(Secret(current_password), Some(&user.password_hash))
         .await
     {
-        record_password_denied(&state, &caller).await?;
-        return Err(ApiError::forbidden());
+        return Err(PasswordError::WrongCurrent);
     }
     let new_hash = state
         .hasher
@@ -314,11 +371,11 @@ async fn change_password(
 
     let mut conn = state.db.client().await?;
     let tx = wb_store::db::begin(&mut conn).await?;
-    if wb_store::auth::set_password_hash(&tx, user.id, &new_hash)
+    if wb_store::auth::update_password_hash_if_current(&tx, user.id, &user.password_hash, &new_hash)
         .await?
         .is_none()
     {
-        return Err(ApiError::unauthenticated());
+        return Err(ApiError::conflict_changed().into());
     }
     let revoked = wb_store::auth::revoke_user_sessions(&tx, user.id).await?;
     wb_store::audit::append(
@@ -339,6 +396,49 @@ async fn change_password(
     .await?;
     wb_store::db::commit(tx).await?;
     Ok(clear_session(StatusCode::NO_CONTENT))
+}
+
+async fn change_password(
+    State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
+    caller: Caller,
+    body: ApiBody,
+) -> Result<Response, ApiError> {
+    let req: ChangePasswordRequest = body.parse()?;
+    password::check_new(&req.new_password, &caller.email)
+        .map_err(|reason| ApiError::invalid(Some("newPassword"), reason))?;
+    let ChangePasswordRequest {
+        current_password,
+        new_password,
+    } = req;
+
+    // The guessing of the current password goes through the throttle of login, keyed by the
+    // caller's email and the socket address. A refusal looks like a wrong current password (403,
+    // same body, no hashing) and is audited only when it starts a limited state.
+    let reservation = match state.throttle.admit(&caller.email.to_lowercase(), ip) {
+        Ok(reservation) => reservation,
+        Err(refused) => {
+            if refused.first_refusal {
+                record_password_denied(&state, &caller).await?;
+            }
+            return Err(ApiError::forbidden());
+        }
+    };
+    match change_password_checked(&state, &caller, current_password, new_password).await {
+        Ok(res) => {
+            reservation.success();
+            Ok(res)
+        }
+        Err(PasswordError::WrongCurrent) => {
+            reservation.failure();
+            record_password_denied(&state, &caller).await?;
+            Err(ApiError::forbidden())
+        }
+        Err(PasswordError::Api(e)) => {
+            reservation.release();
+            Err(e)
+        }
+    }
 }
 
 // ---- `wb-server admin create` ----
@@ -434,6 +534,7 @@ pub async fn admin_create(
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
+    use std::sync::Arc;
 
     use axum::body::Body;
     use axum::extract::ConnectInfo;
@@ -638,5 +739,101 @@ mod tests {
             assert_eq!(res.status().as_u16(), 401, "{m} {p}");
             assert!(!res.headers().contains_key("set-cookie"), "{m} {p}");
         }
+    }
+
+    fn json_post(uri: &str, body: &str) -> axum::http::Request<Body> {
+        let mut req = request("POST", uri)
+            .header("content-type", "application/json")
+            .header("content-length", body.len().to_string())
+            .body(Body::from(body.to_owned()))
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 7], 40000))));
+        req
+    }
+
+    /// The database of the unit tests has no tables: a request that reads a user answers 500, one
+    /// that appends an audit record answers 500, and one that touches nothing answers its own
+    /// status. So: attempt 1 is admitted (reads a user: 500), attempt 2 is the first refusal (audit
+    /// attempted: 500), attempts 3 and 4 are refusals of a state that was already reported: 429
+    /// with no database access at all, no user read and no hash.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn throttled_logins_read_no_user_and_audit_only_the_first_refusal() {
+        let mut st = state().await;
+        st.throttle = Arc::new(crate::api::auth::throttle::Throttle::new(5, 1));
+        let app = build(st.clone(), mounts());
+        let body = r#"{"email":"a@b.co","password":"irrelevant-password"}"#;
+        let mut statuses = Vec::new();
+        let mut last = None;
+        for _ in 0..4 {
+            let res = app
+                .clone()
+                .oneshot(json_post("/api/v1/auth/login", body))
+                .await
+                .unwrap();
+            statuses.push(res.status().as_u16());
+            last = Some(res);
+        }
+        assert_eq!(statuses, [500, 500, 429, 429]);
+        let last = last.unwrap();
+        assert!(last.headers().contains_key("retry-after"));
+        assert_eq!(body_json(last).await["error"]["code"], "rate.limited");
+        // Every refusal is counted, the first one included although its audit append failed.
+        let metrics = st.metrics.render();
+        assert!(
+            metrics.contains("wb_auth_logins_total{outcome=\"throttled\"} 3"),
+            "{metrics}"
+        );
+    }
+
+    /// 3: a refused password change answers 403 with the body of a wrong current password, hashes
+    /// nothing, and is audited only on the transition (same method as above).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_throttled_password_change_answers_403_without_hashing_or_a_database_read() {
+        use axum::extract::Request;
+        use axum::middleware::{self, Next};
+        use axum::routing::post;
+
+        let mut st = state().await;
+        st.throttle = Arc::new(crate::api::auth::throttle::Throttle::new(5, 1));
+        let app = axum::Router::new()
+            .route("/api/v1/me/password", post(change_password))
+            .layer(middleware::from_fn(
+                |mut req: Request, next: Next| async move {
+                    req.extensions_mut().insert(Caller {
+                        user_id: Uuid::nil(),
+                        email: "A@Example.com".into(),
+                        display_name: "A".into(),
+                        is_installation_admin: false,
+                        session_id: "0".repeat(64),
+                        client_ip: None,
+                        request_id: None,
+                    });
+                    next.run(req).await
+                },
+            ))
+            .with_state(st.clone());
+        let body = r#"{"currentPassword":"whatever","newPassword":"Zq7!vN2#pL9@xR4$"}"#;
+        let mut statuses = Vec::new();
+        let mut last = None;
+        for _ in 0..4 {
+            let res = app
+                .clone()
+                .oneshot(json_post("/api/v1/me/password", body))
+                .await
+                .unwrap();
+            statuses.push(res.status().as_u16());
+            last = Some(res);
+        }
+        assert_eq!(statuses, [500, 500, 403, 403]);
+        let v = body_json(last.unwrap()).await;
+        assert_eq!(v["error"]["code"], "auth.forbidden");
+        assert_eq!(v["error"]["message"], "not allowed");
+        // The throttle is keyed by the lower-cased email: login attempts share it.
+        assert!(
+            st.throttle
+                .admit("a@example.com", [192, 0, 2, 7].into())
+                .is_err()
+        );
     }
 }

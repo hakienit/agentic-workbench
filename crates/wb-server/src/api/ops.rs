@@ -259,17 +259,20 @@ mod tests {
         assert_eq!(error_code(res).await, "not_found");
     }
 
+    /// 40 characters, above the 32 that the configuration demands.
+    const RIGHT: &str = "right-token-0123456789abcdef-0123456789";
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn metrics_is_401_for_a_wrong_or_missing_token_and_200_text_for_the_right_one() {
         let app = build(
-            state_with("http://127.0.0.1:3000", Some("right-token-0123"), 3000).await,
+            state_with("http://127.0.0.1:3000", Some(RIGHT), 3000).await,
             mounts(),
         );
         for auth in [
             None,
-            Some("Bearer wrong-token-0123"),
-            Some("Bearer right-token"),
-            Some("right-token-0123"),
+            Some("Bearer wrong-token-0123456789abcdef-0123456789"),
+            Some("Bearer right-token-0123456789abcdef-0123456"),
+            Some(RIGHT),
         ] {
             let mut req = request("GET", "/metrics");
             if let Some(a) = auth {
@@ -281,7 +284,7 @@ mod tests {
         }
         let res = call(
             &app,
-            empty(request("GET", "/metrics").header("authorization", "Bearer right-token-0123")),
+            empty(request("GET", "/metrics").header("authorization", format!("Bearer {RIGHT}"))),
         )
         .await;
         assert_eq!(res.status(), 200);
@@ -307,7 +310,7 @@ mod tests {
             text.contains("wb_auth_logins_total{outcome=\"ok\"} 0"),
             "{text}"
         );
-        assert!(!text.contains("right-token"), "the token is never rendered");
+        assert!(!text.contains(RIGHT), "the token is never rendered");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

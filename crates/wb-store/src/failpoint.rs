@@ -1,15 +1,34 @@
 //! Failpoints (docs/specs/WB-003-tasks.md 2.5). At M1: `store.audit_fail`, inside `audit::append`
 //! before the insert. Without the `failpoints` feature `armed` is a constant `false`, and
-//! `WB_FAILPOINTS` is never read.
+//! `WB_FAILPOINTS` is never read. This module reads `WB_FAILPOINTS` itself (once per process), so
+//! no configuration type carries the list.
+//!
+//! The feature is for debug and test builds only: a release build with it does not compile (the
+//! `compile_error!` below; it cannot be unit-tested, and the default build and every release build
+//! of `scripts/check.sh` never turn the feature on, CI-11).
+
+#[cfg(all(feature = "failpoints", not(debug_assertions)))]
+compile_error!("the failpoints feature is for debug and test builds only");
 
 #[cfg(feature = "failpoints")]
-pub fn armed(name: &str) -> bool {
+fn armed_set() -> &'static std::collections::HashSet<String> {
     use std::collections::HashSet;
     use std::sync::OnceLock;
     static ARMED: OnceLock<HashSet<String>> = OnceLock::new();
-    ARMED
-        .get_or_init(|| parse(&std::env::var("WB_FAILPOINTS").unwrap_or_default()))
-        .contains(name)
+    ARMED.get_or_init(|| parse(&std::env::var("WB_FAILPOINTS").unwrap_or_default()))
+}
+
+#[cfg(feature = "failpoints")]
+pub fn armed(name: &str) -> bool {
+    armed_set().contains(name)
+}
+
+/// The armed names, sorted, for the one warning that `serve` logs at start.
+#[cfg(feature = "failpoints")]
+pub fn armed_names() -> Vec<String> {
+    let mut names: Vec<String> = armed_set().iter().cloned().collect();
+    names.sort();
+    names
 }
 
 #[cfg(not(feature = "failpoints"))]

@@ -32,6 +32,7 @@ use std::time::Duration;
 
 use a_common::*;
 use support::db::TestDb;
+use support::server::admin_create;
 use support::{Response, Server, ServerOpts};
 
 fn status(r: &Response) -> u16 {
@@ -312,8 +313,23 @@ fn through_proxy(db: &TestDb) -> (String, Proxy) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t3a05_t3a06_database_unreachable_through_a_proxy() {
     let db = TestDb::create().await;
+    // An installation admin, made on the direct URL (`admin create` does not go through the proxy).
+    migrate_db(&db).await;
+    let out = admin_create(&db, ADMIN_EMAIL, ADMIN_PW).await;
+    assert!(
+        out.status.success(),
+        "admin create failed: {}",
+        output_text(&out)
+    );
     let (app_url, mut proxy) = through_proxy(&db);
     let server = Server::start(ServerOpts::from_urls(&db.owner_url, &app_url, &db.name)).await;
+    // Signed in through the proxy while the database is up: the session is a real row.
+    let signed = signed_in(&server, ADMIN_EMAIL, ADMIN_PW).await;
+    assert_eq!(
+        status(&signed.get("/api/v1/me").send().await),
+        200,
+        "GET /me with a live session and the database up"
+    );
     let c = server.client();
     let r = c.get("/readyz").send().await;
     assert_eq!(
@@ -333,12 +349,23 @@ async fn t3a05_t3a06_database_unreachable_through_a_proxy() {
         "3A-05: /healthz needs no database: {}",
         r.text()
     );
-    // Routes that need the database fail cleanly; they do not hang or answer 200.
-    let r = c.get("/api/v1/me").send().await;
-    assert!(
-        [401, 500, 503].contains(&status(&r)),
-        "GET /me with the database down answered {}",
-        status(&r)
+    // A route that needs the database fails cleanly: a valid cookie, the session lookup cannot
+    // reach the database, so the answer is 500 `internal.error`. It is not 401 (the cookie is
+    // valid, so a 401 would log the user out on a database fault) and not 200 (nothing was checked).
+    let r = signed.get("/api/v1/me").send().await;
+    assert_eq!(
+        status(&r),
+        500,
+        "GET /me with a valid session and the database down: {}",
+        r.text()
     );
+    assert_eq!(error_of(&r).0, "internal.error");
+    let text = r.text().to_lowercase();
+    for detail in ["refused", "reset", "postgres", "sqlstate", "127.0.0.1"] {
+        assert!(
+            !text.contains(detail),
+            "the 500 body gives error detail (`{detail}`): {text}"
+        );
+    }
     server.finish().await;
 }

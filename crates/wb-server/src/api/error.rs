@@ -86,6 +86,16 @@ impl ApiError {
         }
     }
 
+    /// 409 for a compare-and-set that lost: the account changed (a reset, another password
+    /// change) between the check and the write. Nothing was written; the caller may retry.
+    pub fn conflict_changed() -> ApiError {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "conflict.concurrent_change",
+            "the account changed during the request; retry",
+        )
+    }
+
     #[cfg_attr(not(test), expect(dead_code, reason = "used by B-12 or B-13"))]
     pub fn last_admin() -> ApiError {
         ApiError::new(
@@ -235,6 +245,12 @@ mod tests {
                 409,
                 "conflict.last_admin",
                 "an organization needs at least one admin",
+            ),
+            (
+                ApiError::conflict_changed(),
+                409,
+                "conflict.concurrent_change",
+                "the account changed during the request; retry",
             ),
             (
                 ApiError::too_large(),

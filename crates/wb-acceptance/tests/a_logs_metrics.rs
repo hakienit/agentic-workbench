@@ -6,6 +6,8 @@ mod support;
 
 use a_common::*;
 use serde_json::Value;
+use support::db::TestDb;
+use support::server::{finish_commands, serve_once};
 use support::{Response, Server, ServerOpts};
 
 fn status(r: &Response) -> u16 {
@@ -162,8 +164,9 @@ async fn t3a33_metrics_need_the_bearer_token() {
     );
     server.finish().await;
 
-    // Cases 2 and 3: a token is set.
-    let token = "metrics-token-9f3c27a1";
+    // Cases 2 and 3: a token is set. It has 40 characters: the server refuses fewer than 32.
+    let token = METRICS_TOKEN;
+    assert_eq!(token.chars().count(), 40);
     let server = Server::start(ServerOpts::for_db(&db).metrics_token(token)).await;
     let c = server.client();
     assert_eq!(
@@ -174,10 +177,24 @@ async fn t3a33_metrics_need_the_bearer_token() {
 
     let r = c.get("/metrics").send().await;
     assert_eq!(status(&r), 401, "no Authorization header: {}", r.text());
-    let wrong = "wrong-metrics-token-55";
-    seed(&server, "wrong metrics token", wrong);
+    // Wrong tokens of any length: shorter, equal and longer than the right one, and nothing at all.
+    let wrong_long = "wrong-metrics-token-55".repeat(9);
+    let wrong_same_length = format!("{}x", &token[..39]);
+    assert_eq!(wrong_same_length.chars().count(), token.chars().count());
+    seed(&server, "wrong metrics token", &wrong_long);
+    seed(
+        &server,
+        "same-length wrong metrics token",
+        &wrong_same_length,
+    );
     for header in [
-        format!("Bearer {wrong}"),
+        format!("Bearer {wrong_long}"),
+        format!("Bearer {wrong_same_length}"),
+        format!("Bearer {}", &token[..39]),
+        format!("Bearer {}", &token[..31]),
+        "Bearer x".to_string(),
+        "Bearer ".to_string(),
+        "Bearer".to_string(),
         format!("Basic {token}"),
         format!("Bearer {token}x"),
         token.to_string(),
@@ -225,4 +242,50 @@ async fn t3a33_metrics_need_the_bearer_token() {
         "the metrics must not print the token"
     );
     server.finish().await;
+}
+
+/// 3A-33, contract 2.3 (R-h): Given `WB_METRICS_TOKEN` of 31 characters, when `serve` starts, then it
+/// exits 1 naming `WB_METRICS_TOKEN`, before any listener is bound, and never prints the value. The
+/// 32-character boundary is the other side: the 40-character token of the test above starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t3a33_serve_refuses_a_metrics_token_of_31_characters() {
+    let db = TestDb::create().await;
+    let short = &METRICS_TOKEN[..31];
+    assert_eq!(short.chars().count(), 31);
+    // The address is chosen here, so "no listener" can be checked on it afterwards.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let opts = ServerOpts::for_db(&db)
+        .metrics_token(short)
+        .env("WB_HTTP_ADDR", &format!("127.0.0.1:{port}"));
+    let out = serve_once(&opts).await;
+    let text = output_text(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "serve must exit 1, got {:?}: {text}",
+        out.status
+    );
+    assert!(
+        text.contains("WB_METRICS_TOKEN"),
+        "the error must name WB_METRICS_TOKEN, got: {text}"
+    );
+    assert!(
+        !text.contains(short),
+        "the refusal must not print the token: {text}"
+    );
+    assert!(
+        !has_startup_line(&text),
+        "serve logged a startup line, so it had bound a listener: {text}"
+    );
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err(),
+        "something listens on {port} after the refused start"
+    );
+    finish_commands(&opts).await;
 }

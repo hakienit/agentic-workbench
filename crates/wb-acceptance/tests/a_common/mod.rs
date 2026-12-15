@@ -39,6 +39,32 @@ pub const API: &str = "/api/v1";
 pub const ADMIN_EMAIL: &str = "admin@example.test";
 pub const ADMIN_PW: &str = "admin-correct-horse-1";
 pub const USER_PW: &str = "user-correct-horse-22";
+/// A `WB_METRICS_TOKEN` of exactly 40 characters (the shortest the server accepts is 32, contract
+/// 2.3, R-h).
+pub const METRICS_TOKEN: &str = "metrics-token-9f3c27a1-9f3c27a1-9f3c27a1";
+
+/// `wb_auth_logins_total{outcome="<outcome>"}` read from `GET /metrics`; 0 when the line is absent.
+/// The server must run with `METRICS_TOKEN` (`ServerOpts::metrics_token`). The counters are in
+/// memory: read them before a restart.
+pub async fn login_counter(server: &Server, outcome: &str) -> u64 {
+    let r = server
+        .client()
+        .get("/metrics")
+        .header("authorization", &format!("Bearer {METRICS_TOKEN}"))
+        .send()
+        .await;
+    assert_eq!(r.status.as_u16(), 200, "GET /metrics: {}", r.text());
+    let prefix = format!("wb_auth_logins_total{{outcome=\"{outcome}\"}} ");
+    r.text()
+        .lines()
+        .find_map(|l| l.strip_prefix(&prefix))
+        .map(|v| {
+            v.trim()
+                .parse()
+                .unwrap_or_else(|_| panic!("counter value is not a number: {v}"))
+        })
+        .unwrap_or(0)
+}
 
 /// Registers a password or token for the seed scan when it is long enough to be scanned.
 pub fn seed(server: &Server, label: &str, value: &str) {

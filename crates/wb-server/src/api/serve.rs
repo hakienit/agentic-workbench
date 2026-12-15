@@ -6,6 +6,7 @@
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -19,6 +20,10 @@ use crate::api::state::AppState;
 use crate::config::Config;
 
 const CONFIG_ACTION: &str = "install.config_changed";
+
+/// Longest wait for open connections after the shutdown signal (T-7 as changed by the review of
+/// part A). A request that is still running then is cut off: the process exits.
+const DRAIN_DEADLINE: Duration = Duration::from_secs(30);
 
 /// A start refusal or a listener failure. The text names the cause and never holds the database URL
 /// or a secret (`StoreError` prints a SQLSTATE and a constraint name only).
@@ -129,24 +134,62 @@ fn shutdown_signal() -> Result<impl Future<Output = ()> + Send + 'static, ServeE
 }
 
 /// Serves with connect info (`SocketAddr`), so `extract::ClientIp` is the socket peer, until
-/// `shutdown` resolves; then it drains the open connections and returns.
+/// `shutdown` resolves; then it drains the open connections for at most `drain` and returns (a
+/// connection that is still busy then is dropped with the server). The deadline starts at the signal.
 async fn serve(
     listener: TcpListener,
     app: axum::Router,
     shutdown: impl Future<Output = ()> + Send + 'static,
+    drain: Duration,
 ) -> Result<(), ServeError> {
-    axum::serve(
+    let (signalled, signal_seen) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown)
-    .await
-    .map_err(|e| ServeError(format!("listener failed: {e}")))
+    .with_graceful_shutdown(async move {
+        shutdown.await;
+        let _ = signalled.send(());
+    });
+    let deadline = async move {
+        // An `Err` means the server ended first; the other branch of the `select!` wins then.
+        if signal_seen.await.is_ok() {
+            tokio::time::sleep(drain).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        served = server => served.map_err(|e| ServeError(format!("listener failed: {e}"))),
+        () = deadline => {
+            tracing::warn!(
+                kind = "shutdown_drain_timeout",
+                drain_seconds = drain.as_secs(),
+                "connections still open after the drain deadline; stopping"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// One warning when a build with the `failpoints` feature has any failpoint armed.
+#[cfg(feature = "failpoints")]
+fn warn_armed_failpoints() {
+    let armed = wb_store::failpoint::armed_names();
+    if !armed.is_empty() {
+        tracing::warn!(
+            kind = "failpoints_armed",
+            failpoints = %armed.join(","),
+            "failpoints are armed: this build is for tests only"
+        );
+    }
 }
 
 /// The start sequence of `serve`. It is `async`: the caller (`main`) owns the Tokio runtime.
 /// Returns `Ok` after a SIGTERM or SIGINT and a drain.
 pub async fn run(config: Config, mounts: Vec<Mount>) -> Result<(), ServeError> {
+    #[cfg(feature = "failpoints")]
+    warn_armed_failpoints();
     let db = open_database(&config).await?;
     let shutdown = shutdown_signal()?;
     let listener = TcpListener::bind(config.http_addr)
@@ -167,7 +210,7 @@ pub async fn run(config: Config, mounts: Vec<Mount>) -> Result<(), ServeError> {
         db_tls = "off",
         "wb-server listening"
     );
-    serve(listener, app, shutdown).await
+    serve(listener, app, shutdown, DRAIN_DEADLINE).await
 }
 
 #[cfg(test)]
@@ -266,9 +309,14 @@ mod tests {
             ],
         );
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let server = tokio::spawn(serve(listener, app, async move {
-            let _ = stopped.await;
-        }));
+        let server = tokio::spawn(serve(
+            listener,
+            app,
+            async move {
+                let _ = stopped.await;
+            },
+            DRAIN_DEADLINE,
+        ));
 
         let reply = tokio::task::spawn_blocking(move || {
             let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -291,5 +339,68 @@ mod tests {
 
         stop.send(()).unwrap();
         server.await.unwrap().expect("drained and returned Ok");
+    }
+
+    /// A request that never finishes would keep the drain open for ever: after the signal the server
+    /// waits at most `drain` (injected here, 300 ms; the real one is `DRAIN_DEADLINE`), then returns
+    /// `Ok`. The deadline starts at the signal, not at the start of the server.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_drain_is_cut_off_at_the_deadline() {
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let signal = started.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = state_with("http://127.0.0.1:3000", None, port).await;
+        let app = build(
+            state,
+            vec![Mount {
+                method: Method::Get,
+                path: "/healthz",
+                handler: get(move || {
+                    let signal = signal.clone();
+                    async move {
+                        signal.notify_one();
+                        std::future::pending::<&'static str>().await
+                    }
+                }),
+            }],
+        );
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let drain = Duration::from_millis(300);
+        let server = tokio::spawn(serve(
+            listener,
+            app,
+            async move {
+                let _ = stopped.await;
+            },
+            drain,
+        ));
+        // Keep the connection open with the request inside the handler.
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(
+            client,
+            "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+        )
+        .unwrap();
+        started.notified().await;
+
+        // Long after the server started and before the signal: nothing is cut.
+        assert!(!server.is_finished());
+        let signalled_at = Instant::now();
+        stop.send(()).unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("serve returned within 10 s: the deadline works")
+            .unwrap();
+        assert!(result.is_ok());
+        assert!(
+            signalled_at.elapsed() >= drain,
+            "waited for the drain, not less: {:?}",
+            signalled_at.elapsed()
+        );
+        drop(client);
     }
 }

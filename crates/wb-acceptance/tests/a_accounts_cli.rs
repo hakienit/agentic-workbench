@@ -95,7 +95,8 @@ async fn t3a09_admin_create_makes_an_active_installation_admin() {
 
 /// 3A-10: Given a password shorter than 12 characters, only whitespace, or in the bundled
 /// common-password list (per case), when `admin create` runs, then it exits non-zero and no row is
-/// written. Extra cases from contract 2.7: 11 two-byte characters (length is counted in characters,
+/// written, and its stderr names the field as `password:` (a refusal for another reason, such as an
+/// unreachable database, must not pass). Extra cases from contract 2.7: 11 two-byte characters (length is counted in characters,
 /// not bytes), the list compared lower-cased, and a password equal to the email in any letter case.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t3a10_admin_create_refuses_weak_passwords() {
@@ -143,6 +144,11 @@ async fn t3a10_admin_create_refuses_weak_passwords() {
             "{name}: admin create must exit non-zero, got {:?}",
             out.status
         );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("password:"),
+            "{name}: stderr must name the field as `password:`, got: {stderr}"
+        );
         assert_eq!(
             a_common::count(&owner, "SELECT count(*) FROM app_user").await,
             0,
@@ -158,7 +164,8 @@ async fn t3a10_admin_create_refuses_weak_passwords() {
 
 /// 3A-11: Given an installation admin exists, when `admin create` runs with a new email, or with an
 /// existing email in any letter case (per case), then a second installation admin is created in
-/// the first case and the command exits non-zero with no row in the second.
+/// the first case and the command exits non-zero with no row in the second, its stderr naming the
+/// field as `email:`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t3a11_admin_create_adds_a_second_admin_but_not_a_duplicate_email() {
     let db = TestDb::create().await;
@@ -195,6 +202,11 @@ async fn t3a11_admin_create_adds_a_second_admin_but_not_a_duplicate_email() {
             !out.status.success() && out.status.code().is_some(),
             "{email}: must exit non-zero, got {:?}",
             out.status
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("email:"),
+            "{email}: stderr must name the field as `email:`, got: {stderr}"
         );
         assert_eq!(
             a_common::count(&owner, "SELECT count(*) FROM app_user").await,

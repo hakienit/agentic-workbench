@@ -4,6 +4,8 @@ mod a_common;
 mod support;
 
 use a_common::*;
+use std::sync::Arc;
+
 use support::{Client, Response, Server};
 
 fn status(r: &Response) -> u16 {
@@ -418,5 +420,98 @@ async fn t3a25_change_password_ends_every_session_or_changes_nothing() {
         200,
         "the new password works"
     );
+    server.finish().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3A-22 / R-a: a login that races a password reset (black box)
+// ---------------------------------------------------------------------------------------------
+
+/// Round count of the race test below. Each round is one reset and `LOGINS` logins at once.
+const RACE_ROUNDS: usize = 12;
+const RACE_LOGINS: usize = 6;
+
+/// 3A-22 / R-a (security review, HIGH 1): Given a login that verifies the old password while an
+/// installation admin resets that password at the same time, when both have ended, then every session
+/// that an old-password login got (it answered 200) is revoked: `GET /me` with it answers 401. A login
+/// that began after the reset committed fails with 401 (the old password is gone). Without the
+/// compare-and-set of the login transaction, a session inserted between the reset's revoke and its
+/// commit would survive.
+///
+/// This is a probabilistic detector, not a proof: it fires `RACE_LOGINS` logins and the reset in the
+/// same instant, `RACE_ROUNDS` times, with no sleep, so the race window is hit only when the reset
+/// commits between a login's password check and its insert. The assertion cannot fail on a correct
+/// server whatever the interleaving. The deterministic proof is the store test (`store_auth.rs`).
+/// The test prints how many logins won the race (`--nocapture`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t3a22_a_login_racing_a_reset_never_leaves_a_live_session() {
+    let (_db, server) = admin_server(|o| o).await;
+    let admin = Arc::new(admin_client(&server).await);
+    let email = "racer@example.test";
+    let id = create_user(&server, &admin, email, USER_PW).await;
+
+    let mut old = USER_PW.to_string();
+    let (mut won, mut failed) = (0usize, 0usize);
+    for round in 0..RACE_ROUNDS {
+        let new = format!("racing-password-{round:02}-x7");
+        seed(&server, "race password", &new);
+        seed(&server, "race password", &old);
+
+        let mut logins = Vec::new();
+        for _ in 0..RACE_LOGINS {
+            let c = server.client();
+            let password = old.clone();
+            logins.push(tokio::spawn(async move {
+                let r = c
+                    .post("/api/v1/auth/login")
+                    .json(&serde_json::json!({"email": email, "password": password}))
+                    .send()
+                    .await;
+                (c, r)
+            }));
+        }
+        let reset = {
+            let (admin, path, new) = (
+                Arc::clone(&admin),
+                format!("/api/v1/users/{id}/reset-password"),
+                new.clone(),
+            );
+            tokio::spawn(async move {
+                admin
+                    .post(&path)
+                    .json(&serde_json::json!({"password": new}))
+                    .send()
+                    .await
+            })
+        };
+
+        let reset = reset.await.expect("the reset task did not panic");
+        assert_eq!(status(&reset), 200, "round {round} reset: {}", reset.text());
+        for login in logins {
+            let (c, r) = login.await.expect("the login task did not panic");
+            match status(&r) {
+                200 => {
+                    won += 1;
+                    assert_eq!(
+                        me_status(&c).await,
+                        401,
+                        "round {round}: a login with the OLD password answered 200 and its session \
+                         still works after the reset returned (the login raced the reset)"
+                    );
+                }
+                401 => failed += 1,
+                other => panic!("round {round}: login answered {other}: {}", r.text()),
+            }
+        }
+        old = new;
+    }
+    eprintln!(
+        "race test: {won} old-password logins won against the reset, {failed} lost, \
+         all {won} sessions were revoked"
+    );
+
+    // The last reset left exactly the last password.
+    let r = login(&server, &server.client(), email, &old).await;
+    assert_eq!(status(&r), 200, "the last new password works: {}", r.text());
     server.finish().await;
 }

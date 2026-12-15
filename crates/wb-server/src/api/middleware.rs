@@ -4,7 +4,7 @@
 //! run and `MatchedPath` is visible; the session layer (step 6) is in `api::auth::session`.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, header};
@@ -73,6 +73,36 @@ pub async fn access_log(State(metrics): State<Arc<Metrics>>, req: Request, next:
         "request"
     );
     res
+}
+
+/// Longest a request may take, from the end of step 2 to its answer (T-7 as changed by the review
+/// of part A). A handler that is still running then is dropped: its database work rolls back with
+/// it, unless the commit was already on the wire.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Step 2b, inside the access log so that the 500 is logged and carries `X-Request-Id`: drops the
+/// request after `REQUEST_TIMEOUT` and answers 500 with the standard error body.
+pub async fn request_timeout(req: Request, next: Next) -> Response {
+    request_timeout_after(REQUEST_TIMEOUT, req, next).await
+}
+
+async fn request_timeout_after(limit: Duration, req: Request, next: Next) -> Response {
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or_else(|| UNMATCHED.to_owned(), |m| m.as_str().to_owned());
+    match tokio::time::timeout(limit, next.run(req)).await {
+        Ok(res) => res,
+        Err(_) => {
+            tracing::error!(
+                kind = "request_timeout",
+                route = %route,
+                limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX),
+                "request dropped after its time limit"
+            );
+            ApiError::internal().into_response()
+        }
+    }
 }
 
 /// The Host and Origin rules, built once from `WB_PUBLIC_URL` and the bound port.
@@ -196,7 +226,6 @@ pub async fn body_limit(req: Request, next: Next) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::state::testing::config;
 
     fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
         let mut h = HeaderMap::new();
@@ -209,9 +238,15 @@ mod tests {
         h
     }
 
-    // `config` needs `WB_TEST_APP_DATABASE_URL` only for the URL text; no connection is made here.
+    /// A configuration from literals: these rules are pure, no database and no environment.
     fn rules(public_url: &str, port: u16) -> EdgeRules {
-        EdgeRules::new(&config(public_url, None), port)
+        let config = Config::from_env(&|k| match k {
+            "WB_DATABASE_URL" => Some("postgres://u:p@127.0.0.1:1/d".to_owned()),
+            "WB_PUBLIC_URL" => Some(public_url.to_owned()),
+            _ => None,
+        })
+        .expect("literal configuration");
+        EdgeRules::new(&config, port)
     }
 
     #[test]
@@ -326,5 +361,79 @@ mod tests {
         assert_eq!(method_label(&Method::OPTIONS), "OPTIONS");
         assert_eq!(method_label(&Method::TRACE), "OTHER");
         assert_eq!(method_label(&Method::from_bytes(b"BREW").unwrap()), "OTHER");
+    }
+
+    /// The limit is injected (the real one is `REQUEST_TIMEOUT`, 30 s): a handler that never answers
+    /// is dropped, the answer is the standard 500 body, and the log line names the route.
+    #[tokio::test]
+    async fn a_request_over_its_limit_is_dropped_with_500_and_one_log_line() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use axum::Router;
+        use axum::body::Body;
+        use axum::routing::get;
+        use tower::ServiceExt;
+
+        use crate::api::state::testing::{Capture, body_json, field};
+
+        struct SetOnDrop(Arc<AtomicBool>);
+        impl Drop for SetOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = dropped.clone();
+        let app = Router::new()
+            .route(
+                "/slow/{id}",
+                get(move || {
+                    let flag = flag.clone();
+                    async move {
+                        let _guard = SetOnDrop(flag);
+                        std::future::pending::<()>().await;
+                        "never"
+                    }
+                }),
+            )
+            .route("/fast", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(|req: Request, next: Next| {
+                request_timeout_after(Duration::from_millis(100), req, next)
+            }));
+        let capture = Capture::default();
+        let _guard = tracing::subscriber::set_default(capture.clone());
+
+        let get_req = |uri: &str| {
+            axum::http::Request::get(uri.to_owned())
+                .body(Body::empty())
+                .unwrap()
+        };
+        let fast = app.clone().oneshot(get_req("/fast")).await.unwrap();
+        assert_eq!(fast.status().as_u16(), 200);
+        assert!(capture.of_kind("request_timeout").is_empty());
+
+        let slow = app
+            .clone()
+            .oneshot(get_req("/slow/secret-id"))
+            .await
+            .unwrap();
+        assert_eq!(slow.status().as_u16(), 500);
+        let v = body_json(slow).await;
+        assert_eq!(v["error"]["code"], "internal.error");
+        assert_eq!(v["error"]["message"], "internal error");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the handler future was dropped"
+        );
+        let events = capture.of_kind("request_timeout");
+        assert_eq!(events.len(), 1);
+        // The matched template is logged, never the raw path.
+        assert_eq!(field(&events[0], "route"), "/slow/{id}");
+        assert!(!format!("{events:?}").contains("secret-id"));
+    }
+
+    #[test]
+    fn the_request_timeout_is_30_seconds() {
+        assert_eq!(REQUEST_TIMEOUT, Duration::from_secs(30));
     }
 }

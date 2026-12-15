@@ -11,7 +11,6 @@ use serde_json::json;
 use uuid::Uuid;
 use wb_domain::entity::{ActorType, AuditOutcome, UserStatus};
 use wb_store::audit::NewAudit;
-use wb_store::auth::UserRow;
 
 use crate::api::auth::handlers::user_dto;
 use crate::api::auth::password::{self, Secret};
@@ -126,14 +125,15 @@ async fn create_user(
     .await?;
     let req: CreateUserRequest = body.parse()?;
     let display_name = create_input(&req)?;
-    let mut conn = state.db.client().await?;
-    let tx = wb_store::db::begin(&mut conn).await?;
-    // Inside the transaction, as the task says: a failure after the hash leaves no row.
+    // Hashed before the transaction opens: Argon2id takes tens of milliseconds and a pooled
+    // connection with an open transaction must not wait for it.
     let hash = state
         .hasher
         .hash(Secret(req.password))
         .await
         .map_err(|_| internal("password hash failed"))?;
+    let mut conn = state.db.client().await?;
+    let tx = wb_store::db::begin(&mut conn).await?;
     // A unique violation on the email answers 409 `duplicate` through `From<StoreError>`.
     let user = wb_store::auth::insert_user(&tx, &req.email, &display_name, &hash, false).await?;
     wb_store::audit::append(
@@ -198,12 +198,15 @@ async fn reset_user_password(
     )
     .await?;
     let req: ResetPasswordRequest = body.parse()?;
-    let mut conn = state.db.client().await?;
-    let tx = wb_store::db::begin(&mut conn).await?;
-    // The target's email is needed for the rule "not the email address".
-    let target: UserRow = wb_store::auth::get_user(&tx, user_id)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
+    // The target's email is needed for the rule "not the email address". It is read with a plain
+    // connection and the hash is made before the transaction opens (no open transaction waits for
+    // Argon2id). A target that vanishes meanwhile is a 404 from the update below.
+    let target = {
+        let conn = state.db.client().await?;
+        wb_store::auth::get_user(&conn, user_id)
+            .await?
+            .ok_or_else(ApiError::not_found)?
+    };
     password::check_new(&req.password, &target.email)
         .map_err(|reason| ApiError::invalid(Some("password"), reason))?;
     let hash = state
@@ -211,6 +214,8 @@ async fn reset_user_password(
         .hash(Secret(req.password))
         .await
         .map_err(|_| internal("password hash failed"))?;
+    let mut conn = state.db.client().await?;
+    let tx = wb_store::db::begin(&mut conn).await?;
     let user = wb_store::auth::set_password_hash(&tx, user_id, &hash)
         .await?
         .ok_or_else(ApiError::not_found)?;

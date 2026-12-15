@@ -10,6 +10,8 @@
 )]
 mod common;
 
+use std::sync::Arc;
+
 use common::{TestDb, seed_tenancy, seed_user};
 use uuid::Uuid;
 use wb_domain::entity::{MemberRole, UserStatus};
@@ -237,7 +239,20 @@ async fn user_writers_return_the_updated_row_or_none() {
         .unwrap()
         .unwrap();
     assert_eq!(pw.password_hash, "new-hash");
-    auth::set_last_login(&tx, u.id).await.unwrap();
+    // The login compare-and-set refuses a disabled user whatever the hash.
+    assert!(
+        !auth::update_last_login_if_password(&tx, u.id, "new-hash")
+            .await
+            .unwrap()
+    );
+    auth::set_user_status(&tx, u.id, UserStatus::Active)
+        .await
+        .unwrap();
+    assert!(
+        auth::update_last_login_if_password(&tx, u.id, "new-hash")
+            .await
+            .unwrap()
+    );
     let after = auth::get_user(&tx, u.id).await.unwrap().unwrap();
     assert!(after.last_login_at.is_some());
     let missing = Uuid::now_v7();
@@ -662,4 +677,196 @@ async fn schema_status_missing_current_ahead_and_checksum_mismatch() {
         .await
         .unwrap();
     assert_eq!(schema_status(&conn).await.unwrap(), SchemaStatus::Missing);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Login and password-change compare-and-set (review of part A, decision 1)
+// ---------------------------------------------------------------------------------------------
+
+async fn plain_user(db: &Db, email: &str) -> Uuid {
+    let mut conn = db.client().await.unwrap();
+    let tx = begin(&mut conn).await.unwrap();
+    let u = auth::insert_user(&tx, email, "C", HASH, false)
+        .await
+        .unwrap();
+    commit(tx).await.unwrap();
+    u.id
+}
+
+async fn live_session(db: &Db) -> bool {
+    let conn = db.client().await.unwrap();
+    auth::get_session_user(&conn, SID, 1800)
+        .await
+        .unwrap()
+        .is_some()
+}
+
+/// Waits until the backend `pid` is blocked on a lock (an ungranted `pg_locks` row). `pg_locks` is
+/// readable by every role. The wait is bounded, and polls the observable state.
+async fn wait_for_lock_wait(owner: &common::Session, pid: i32) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let waiting: i64 = owner
+            .query_one(
+                "SELECT count(*) FROM pg_locks WHERE pid = $1 AND NOT granted",
+                &[&pid],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        if waiting > 0 {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the second transaction never blocked on the row lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// A reset that committed between the password check and the login transaction: the login
+/// compare-and-set finds no row, so no session is inserted and `last_login_at` stays empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn login_cas_fails_when_the_hash_changed_after_the_check() {
+    let (_t, db) = setup().await;
+    let id = plain_user(&db, "cas1@example.test").await;
+    {
+        let mut conn = db.client().await.unwrap();
+        let tx = begin(&mut conn).await.unwrap();
+        auth::set_password_hash(&tx, id, "reset-hash")
+            .await
+            .unwrap();
+        auth::revoke_user_sessions(&tx, id).await.unwrap();
+        commit(tx).await.unwrap();
+    }
+    let mut conn = db.client().await.unwrap();
+    let tx = begin(&mut conn).await.unwrap();
+    // `HASH` is what the login verified before the reset.
+    assert!(
+        !auth::update_last_login_if_password(&tx, id, HASH)
+            .await
+            .unwrap()
+    );
+    drop(tx); // the login answers 401: nothing was inserted
+    assert!(!live_session(&db).await);
+    let conn = db.client().await.unwrap();
+    let u = auth::get_user(&conn, id).await.unwrap().unwrap();
+    assert!(u.last_login_at.is_none());
+    // The current hash passes.
+    let mut conn = db.client().await.unwrap();
+    let tx = begin(&mut conn).await.unwrap();
+    assert!(
+        auth::update_last_login_if_password(&tx, id, "reset-hash")
+            .await
+            .unwrap()
+    );
+}
+
+/// The login holds the `app_user` row lock first; a reset that starts meanwhile waits for it and
+/// then revokes the session the login just inserted: no live session survives the reset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reset_that_waits_for_a_login_revokes_the_new_session() {
+    let (t, db) = setup().await;
+    let db = Arc::new(db);
+    let id = plain_user(&db, "cas2@example.test").await;
+    let owner = t.owner().await;
+
+    let mut login_conn = db.client().await.unwrap();
+    let login = begin(&mut login_conn).await.unwrap();
+    assert!(
+        auth::update_last_login_if_password(&login, id, HASH)
+            .await
+            .unwrap()
+    );
+    auth::insert_session(&login, SID, id, 3600).await.unwrap();
+
+    let mut reset_conn = db.client().await.unwrap();
+    let pid: i32 = reset_conn
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let reset = tokio::spawn(async move {
+        let tx = begin(&mut reset_conn).await.unwrap();
+        auth::set_password_hash(&tx, id, "reset-hash")
+            .await
+            .unwrap();
+        let revoked = auth::revoke_user_sessions(&tx, id).await.unwrap();
+        commit(tx).await.unwrap();
+        revoked
+    });
+    wait_for_lock_wait(&owner, pid).await;
+    commit(login).await.unwrap();
+    assert_eq!(
+        reset.await.unwrap(),
+        1,
+        "the reset saw the committed session"
+    );
+    assert!(!live_session(&db).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn change_password_cas_replaces_the_hash_only_when_it_is_the_verified_one() {
+    let (_t, db) = setup().await;
+    let id = plain_user(&db, "cas3@example.test").await;
+    let mut conn = db.client().await.unwrap();
+    let tx = begin(&mut conn).await.unwrap();
+    assert!(
+        auth::update_password_hash_if_current(&tx, id, "not-the-hash", "n1")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let row = auth::update_password_hash_if_current(&tx, id, HASH, "n1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.password_hash, "n1");
+    assert!(
+        auth::update_password_hash_if_current(&tx, id, HASH, "n2")
+            .await
+            .unwrap()
+            .is_none(),
+        "the old hash no longer matches"
+    );
+    commit(tx).await.unwrap();
+}
+
+/// Two password writers race on one verified hash: the second blocks on the row lock, then finds
+/// the hash changed and gets no row (the handler answers 409).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn change_password_cas_loses_to_a_concurrent_change() {
+    let (t, db) = setup().await;
+    let db = Arc::new(db);
+    let id = plain_user(&db, "cas4@example.test").await;
+    let owner = t.owner().await;
+
+    let mut first_conn = db.client().await.unwrap();
+    let first = begin(&mut first_conn).await.unwrap();
+    assert!(
+        auth::update_password_hash_if_current(&first, id, HASH, "first")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let mut second_conn = db.client().await.unwrap();
+    let pid: i32 = second_conn
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let second = tokio::spawn(async move {
+        let tx = begin(&mut second_conn).await.unwrap();
+        auth::update_password_hash_if_current(&tx, id, HASH, "second")
+            .await
+            .unwrap()
+            .is_none()
+    });
+    wait_for_lock_wait(&owner, pid).await;
+    commit(first).await.unwrap();
+    assert!(second.await.unwrap(), "the second change got no row");
+    let conn = db.client().await.unwrap();
+    let u = auth::get_user(&conn, id).await.unwrap().unwrap();
+    assert_eq!(u.password_hash, "first");
 }

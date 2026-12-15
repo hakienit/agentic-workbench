@@ -155,13 +155,43 @@ pub async fn set_password_hash(
         .transpose()
 }
 
-pub async fn set_last_login(tx: &Tx<'_>, id: Uuid) -> Result<(), StoreError> {
-    tx.execute(
-        "UPDATE app_user SET last_login_at = now() WHERE id = $1",
-        &[&id],
-    )
-    .await?;
-    Ok(())
+/// Compare-and-set for a login: stamps `last_login_at` only if the user is still active and its
+/// stored hash is still `password_hash`, the hash the caller verified. `false` means the account
+/// changed after the check (password reset or change, disabled): the caller treats the login as
+/// failed. It must be the first statement of the login transaction: the row lock it takes on
+/// `app_user` is held to commit, so a reset that commits after it also revokes the new session,
+/// and every writer takes `app_user` before `user_session` (one lock order, no deadlock).
+pub async fn update_last_login_if_password(
+    tx: &Tx<'_>,
+    id: Uuid,
+    password_hash: &str,
+) -> Result<bool, StoreError> {
+    Ok(tx
+        .query_opt(
+            "UPDATE app_user SET last_login_at = now()
+             WHERE id = $1 AND status = 'active' AND password_hash = $2 RETURNING id",
+            &[&id, &password_hash],
+        )
+        .await?
+        .is_some())
+}
+
+/// Compare-and-set for a password change: replaces the hash only if it is still `current_hash`, the
+/// hash the caller verified. `None` means it changed after the check.
+pub async fn update_password_hash_if_current(
+    tx: &Tx<'_>,
+    id: Uuid,
+    current_hash: &str,
+    new_hash: &str,
+) -> Result<Option<UserRow>, StoreError> {
+    let sql = format!(
+        "UPDATE app_user SET password_hash = $3 WHERE id = $1 AND password_hash = $2
+         RETURNING {USER_COLUMNS}"
+    );
+    tx.query_opt(sql.as_str(), &[&id, &current_hash, &new_hash])
+        .await?
+        .map(|r| user_from(&r, 0))
+        .transpose()
 }
 
 /// `expires_at` = Postgres `now()` plus the TTL.

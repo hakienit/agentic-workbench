@@ -416,16 +416,20 @@ async fn t3a20_me_refuses_revoked_unknown_and_malformed_cookies() {
 // 3A-21
 // ---------------------------------------------------------------------------------------------
 
-/// 3A-21: Given session lifetimes set to 2 seconds (T-3), a session older than the absolute
+/// 3A-21: Given short session lifetimes (T-3; 5 s absolute and 4 s idle in case 1, so the idle margin
+/// is wide, and 2 s idle in case 2), a session older than the absolute
 /// lifetime, or unused for longer than the idle lifetime (per case), when `GET /me` is called, then
 /// it answers 401. Both decisions use the Postgres clock, so the waits below read it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t3a21_sessions_expire_by_absolute_and_by_idle_lifetime() {
-    // Case 1: the absolute lifetime. The session is used all the time, so it is never idle; it
-    // must still stop working once `expires_at` has passed.
+    // Case 1: the absolute lifetime (5 s). The session is used every 100 ms, so it is never idle;
+    // the idle lifetime is 4 s, 40 poll intervals, so a stall of the test host cannot turn this case
+    // into an idle expiry. The server refuses an idle lifetime above the absolute one (contract 2.3),
+    // so 4 s is the widest idle margin below an absolute lifetime of 5 s. It must still stop working
+    // once `expires_at` has passed.
     let (db, server) = admin_server(|o| {
-        o.env("WB_SESSION_ABSOLUTE_TTL_SECONDS", "2")
-            .env("WB_SESSION_IDLE_TTL_SECONDS", "2")
+        o.env("WB_SESSION_ABSOLUTE_TTL_SECONDS", "5")
+            .env("WB_SESSION_IDLE_TTL_SECONDS", "4")
     })
     .await;
     let owner = db.owner().await;
@@ -447,13 +451,13 @@ async fn t3a21_sessions_expire_by_absolute_and_by_idle_lifetime() {
         assert_eq!(status(&r), 200);
         assert!(
             std::time::Instant::now() < deadline,
-            "the session never expired although its absolute lifetime is 2 s"
+            "the session never expired although its absolute lifetime is 5 s"
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let row = owner
         .query_one(
-            "SELECT expires_at <= now(), last_seen_at > now() - interval '2 seconds', revoked_at IS NULL
+            "SELECT expires_at <= now(), last_seen_at > now() - interval '4 seconds', revoked_at IS NULL
              FROM user_session WHERE id = $1",
             &[&id],
         )
@@ -465,7 +469,7 @@ async fn t3a21_sessions_expire_by_absolute_and_by_idle_lifetime() {
     );
     assert!(
         row.get::<_, bool>(1),
-        "the session was used within the idle lifetime, so only the absolute lifetime can have ended it"
+        "the session was used within the idle lifetime (4 s), so only the absolute lifetime can have ended it"
     );
     assert!(row.get::<_, bool>(2), "the session was not revoked");
     server.finish().await;
