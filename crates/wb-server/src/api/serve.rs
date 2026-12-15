@@ -1,1 +1,295 @@
-//! Listener and start sequence; filled by B-08 (docs/specs/WB-003-tasks.md 2.2).
+//! Listener and start sequence of `wb-server serve` (docs/specs/WB-003-tasks.md 2.10). It lives in
+//! `api/` because binding the listener uses `axum::serve` and CI-02 allows `axum` only here.
+//!
+//! Every refusal returns before the listener is bound, so `main` exits 1 with nothing listening.
+
+use std::fmt;
+use std::future::Future;
+use std::net::SocketAddr;
+
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use wb_domain::entity::{ActorType, AuditOutcome};
+use wb_store::audit::NewAudit;
+use wb_store::migrate::SchemaStatus;
+use wb_store::{Db, StoreError};
+
+use crate::api::router::{Mount, build};
+use crate::api::state::AppState;
+use crate::config::Config;
+
+const CONFIG_ACTION: &str = "install.config_changed";
+
+/// A start refusal or a listener failure. The text names the cause and never holds the database URL
+/// or a secret (`StoreError` prints a SQLSTATE and a constraint name only).
+#[derive(Debug)]
+pub struct ServeError(String);
+
+impl fmt::Display for ServeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ServeError {}
+
+/// The refusal for a schema that is not current, naming the versions or the migration (3A-02).
+fn schema_refusal(status: SchemaStatus) -> Option<String> {
+    match status {
+        SchemaStatus::Current => None,
+        SchemaStatus::Missing => Some(
+            "database schema is missing: run `wb-server migrate` with the owner role first".into(),
+        ),
+        SchemaStatus::Behind { db, binary } => Some(format!(
+            "database schema is behind: the database is at migration {db}, this binary needs {binary}; run `wb-server migrate`"
+        )),
+        SchemaStatus::Ahead { db, binary } => Some(format!(
+            "database schema is ahead: the database is at migration {db}, this binary knows up to {binary}; use a newer wb-server"
+        )),
+        SchemaStatus::ChecksumMismatch { version } => Some(format!(
+            "database schema differs from this binary: the checksum of migration {version} does not match the embedded file"
+        )),
+    }
+}
+
+/// The `details` of `install.config_changed` (2.11).
+fn switches(config: &Config) -> Value {
+    json!({
+        "cliLoginEnabled": config.cli_login_enabled,
+        "apiKeyToPersonalNodes": config.api_key_to_personal_nodes,
+        "apiKeyRelayVerified": config.api_key_relay_verified,
+    })
+}
+
+/// Appends one `install.config_changed` record (`actor_type` `system`) when the three switches
+/// differ from the newest record, or when there is none (3A-31). Returns whether it appended.
+async fn record_switches(db: &Db, config: &Config) -> Result<bool, StoreError> {
+    let now = switches(config);
+    let mut conn = db.client().await?;
+    let latest = wb_store::audit::latest_audit(&conn, CONFIG_ACTION).await?;
+    if latest.is_some_and(|row| row.details == now) {
+        return Ok(false);
+    }
+    let tx = wb_store::db::begin(&mut conn).await?;
+    wb_store::audit::append(
+        &tx,
+        &NewAudit {
+            organization_id: None,
+            actor_type: ActorType::System,
+            actor_id: None,
+            action: CONFIG_ACTION,
+            target_type: "installation",
+            target_id: None,
+            outcome: AuditOutcome::Success,
+            correlation_id: None,
+            details: now,
+            client_ip: None,
+        },
+    )
+    .await?;
+    wb_store::db::commit(tx).await?;
+    Ok(true)
+}
+
+/// Steps 2 and 3 of the start sequence: connect and ping, schema check, install switches.
+async fn open_database(config: &Config) -> Result<Db, ServeError> {
+    let db = Db::connect(config.database_url.expose(), 16)
+        .await
+        .map_err(|e| ServeError(format!("WB_DATABASE_URL: {e}")))?;
+    let status = {
+        let conn = db
+            .client()
+            .await
+            .map_err(|e| ServeError(format!("WB_DATABASE_URL: {e}")))?;
+        wb_store::migrate::schema_status(&conn)
+            .await
+            .map_err(|e| ServeError(format!("schema check: {e}")))?
+    };
+    if let Some(why) = schema_refusal(status) {
+        return Err(ServeError(why));
+    }
+    record_switches(&db, config)
+        .await
+        .map_err(|e| ServeError(format!("{CONFIG_ACTION}: {e}")))?;
+    Ok(db)
+}
+
+/// Resolves on SIGTERM or SIGINT. Registering a handler can fail; that is a start refusal.
+fn shutdown_signal() -> Result<impl Future<Output = ()> + Send + 'static, ServeError> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let refuse = |e: std::io::Error| ServeError(format!("cannot install the signal handlers: {e}"));
+    let mut term = signal(SignalKind::terminate()).map_err(refuse)?;
+    let mut int = signal(SignalKind::interrupt()).map_err(refuse)?;
+    Ok(async move {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+    })
+}
+
+/// Serves with connect info (`SocketAddr`), so `extract::ClientIp` is the socket peer, until
+/// `shutdown` resolves; then it drains the open connections and returns.
+async fn serve(
+    listener: TcpListener,
+    app: axum::Router,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), ServeError> {
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
+    .map_err(|e| ServeError(format!("listener failed: {e}")))
+}
+
+/// The start sequence of `serve`. It is `async`: the caller (`main`) owns the Tokio runtime.
+/// Returns `Ok` after a SIGTERM or SIGINT and a drain.
+pub async fn run(config: Config, mounts: Vec<Mount>) -> Result<(), ServeError> {
+    let db = open_database(&config).await?;
+    let shutdown = shutdown_signal()?;
+    let listener = TcpListener::bind(config.http_addr)
+        .await
+        .map_err(|e| ServeError(format!("WB_HTTP_ADDR: cannot bind: {e}")))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| ServeError(format!("WB_HTTP_ADDR: {e}")))?;
+    let (db_target, public_url) = (db.target().to_owned(), config.public_url.origin());
+    let app = build(AppState::new(db, config, addr.port()), mounts);
+    tracing::info!(
+        kind = "startup",
+        addr = %addr,
+        version = env!("CARGO_PKG_VERSION"),
+        public_url = %public_url,
+        db = %db_target,
+        // T-11: the operator sees that the link to the database is clear text.
+        db_tls = "off",
+        "wb-server listening"
+    );
+    serve(listener, app, shutdown).await
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+
+    use axum::routing::get;
+
+    use super::*;
+    use crate::api::routes::Method;
+    use crate::api::state::testing::{app_url, config, ok_handler, state_with};
+
+    #[test]
+    fn a_schema_that_is_not_current_is_refused_naming_versions_or_the_migration() {
+        assert_eq!(schema_refusal(SchemaStatus::Current), None);
+        let behind = schema_refusal(SchemaStatus::Behind { db: 1, binary: 2 }).unwrap();
+        assert!(
+            behind.contains("behind") && behind.contains('1') && behind.contains('2'),
+            "{behind}"
+        );
+        let ahead = schema_refusal(SchemaStatus::Ahead { db: 3, binary: 2 }).unwrap();
+        assert!(
+            ahead.contains("ahead") && ahead.contains('3') && ahead.contains('2'),
+            "{ahead}"
+        );
+        let sum = schema_refusal(SchemaStatus::ChecksumMismatch { version: 7 }).unwrap();
+        assert!(sum.contains("migration 7"), "{sum}");
+        assert!(
+            schema_refusal(SchemaStatus::Missing)
+                .unwrap()
+                .contains("migrate")
+        );
+    }
+
+    #[test]
+    fn the_switch_record_holds_exactly_the_three_values_of_2_11() {
+        let c = config("http://127.0.0.1:3000", None);
+        assert_eq!(
+            switches(&c),
+            json!({"cliLoginEnabled": true, "apiKeyToPersonalNodes": false, "apiKeyRelayVerified": false})
+        );
+    }
+
+    /// 3A-02: the refusal comes before any listener. The base database of the throwaway cluster has
+    /// no `schema_migration` table, which is `Missing`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_refuses_a_database_without_schema_before_binding() {
+        let err = run(config("http://127.0.0.1:3000", None), Vec::new())
+            .await
+            .expect_err("no schema");
+        assert!(err.to_string().contains("schema is missing"), "{err}");
+    }
+
+    /// An unreachable database exits at start with the variable named and no password (3A-02).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_names_the_variable_for_an_unreachable_database_and_hides_the_password() {
+        // Port 1 refuses at once (never 5432: that is a developer's own Postgres).
+        let config = Config::from_env(&|k| match k {
+            "WB_DATABASE_URL" => Some("postgres://u:s3cr3t-pw@127.0.0.1:1/d".to_owned()),
+            "WB_PUBLIC_URL" => Some("http://127.0.0.1:3000".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        let err = run(config, Vec::new()).await.expect_err("unreachable");
+        let text = err.to_string();
+        assert!(text.starts_with("WB_DATABASE_URL: "), "{text}");
+        assert!(!text.contains("s3cr3t-pw"));
+    }
+
+    /// `with_graceful_shutdown` and `into_make_service_with_connect_info::<SocketAddr>()` together:
+    /// the handler sees the socket peer, and the server drains and returns `Ok` on the signal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serves_with_connect_info_and_stops_on_the_shutdown_future() {
+        use crate::api::extract::ClientIp;
+
+        async fn peer(ClientIp(ip): ClientIp) -> String {
+            ip.to_string()
+        }
+        let _ = app_url(); // fail early, naming the variable
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = state_with("http://127.0.0.1:3000", None, port).await;
+        let app = build(
+            state,
+            vec![
+                Mount {
+                    method: Method::Get,
+                    path: "/healthz",
+                    handler: get(ok_handler),
+                },
+                Mount {
+                    method: Method::Get,
+                    path: "/metrics",
+                    handler: get(peer),
+                },
+            ],
+        );
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve(listener, app, async move {
+            let _ = stopped.await;
+        }));
+
+        let reply = tokio::task::spawn_blocking(move || {
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            write!(
+                s,
+                "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let mut text = String::new();
+            s.read_to_string(&mut text).unwrap();
+            text
+        })
+        .await
+        .unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        assert!(
+            reply.ends_with("127.0.0.1"),
+            "the handler saw the socket peer: {reply}"
+        );
+
+        stop.send(()).unwrap();
+        server.await.unwrap().expect("drained and returned Ok");
+    }
+}
