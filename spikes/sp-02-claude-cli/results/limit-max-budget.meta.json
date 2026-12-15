@@ -1,0 +1,109 @@
+{
+ "index": 46,
+ "name": "limit-max-budget",
+ "claude_version": "2.1.346",
+ "cmd": "claude -p --output-format stream-json --verbose --no-session-persistence --setting-sources project --strict-mcp-config --model haiku --system-prompt You are a terse test agent. Answer in few words. --tools Read --allowedTools Read --max-budget-usd 0.0001   (prompt on stdin: \"Read a.txt then read m.py then reply with both first words.\")",
+ "env_names": [
+  "ANTHROPIC_BASE_URL",
+  "DISABLE_AUTOUPDATER",
+  "HOME",
+  "LANG",
+  "PATH",
+  "TMPDIR",
+  "USER"
+ ],
+ "cwd": "$WORK/repo",
+ "exit_code": 1,
+ "exit_signal": null,
+ "timed_out_killed": false,
+ "duration_ms": 3188,
+ "stdout_lines": 6,
+ "stderr_bytes": 0,
+ "event_counts": {
+  "system:init": 1,
+  "assistant": 3,
+  "user": 1,
+  "result:error_max_budget_usd": 1
+ },
+ "result": {
+  "subtype": "error_max_budget_usd",
+  "is_error": true,
+  "num_turns": 2,
+  "stop_reason": "tool_use",
+  "terminal_reason": "budget_exhausted",
+  "total_cost_usd": 0.00019694,
+  "duration_ms": 2154,
+  "permission_denials": [],
+  "usage": {
+   "output_tokens_details": {
+    "thinking_tokens": 0
+   },
+   "input_tokens": 0,
+   "cache_creation_input_tokens": 0,
+   "cache_read_input_tokens": 0,
+   "output_tokens": 0,
+   "server_tool_use": {
+    "web_search_requests": 0,
+    "web_fetch_requests": 0
+   },
+   "service_tier": "standard",
+   "cache_creation": {
+    "ephemeral_1h_input_tokens": 0,
+    "ephemeral_5m_input_tokens": 0
+   },
+   "inference_geo": "",
+   "iterations": [],
+   "speed": "standard",
+   "fallback_credit": null
+  }
+ },
+ "result_after_signal": false,
+ "signals_sent": [],
+ "ms_from_first_signal_to_exit": null,
+ "leaked_descendants_pids_found": null,
+ "claude_dir_changes": null,
+ "stub_requests": null,
+ "proxy_connects": null,
+ "timeline_ms_type_subtype_tools": [
+  [
+   140,
+   "system",
+   "init",
+   null
+  ],
+  [
+   1842,
+   "assistant",
+   null,
+   null
+  ],
+  [
+   2084,
+   "assistant",
+   null,
+   [
+    "Read"
+   ]
+  ],
+  [
+   2102,
+   "user",
+   null,
+   null
+  ],
+  [
+   2258,
+   "assistant",
+   null,
+   [
+    "Read"
+   ]
+  ],
+  [
+   2263,
+   "result",
+   "error_max_budget_usd",
+   null
+  ]
+ ]
+}

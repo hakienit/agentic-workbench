@@ -1,0 +1,135 @@
+{
+ "index": 52,
+ "name": "cancel-sigint-while-waiting-approval",
+ "claude_version": "2.1.346",
+ "cmd": "claude -p --output-format stream-json --verbose --no-session-persistence --setting-sources project --strict-mcp-config --model haiku --system-prompt You are a terse test agent. Answer in few words. --tools Bash --mcp-config $WORK/mcp-cancel.json --permission-prompt-tool mcp__stub__approve   (prompt on stdin: \"Run the bash command: touch waiting.txt . Then reply done.\")",
+ "env_names": [
+  "ANTHROPIC_BASE_URL",
+  "DISABLE_AUTOUPDATER",
+  "HOME",
+  "LANG",
+  "PATH",
+  "TMPDIR",
+  "USER"
+ ],
+ "cwd": "$WORK/repo",
+ "exit_code": 0,
+ "exit_signal": null,
+ "timed_out_killed": false,
+ "duration_ms": 7508,
+ "stdout_lines": 6,
+ "stderr_bytes": 0,
+ "event_counts": {
+  "system:init": 1,
+  "assistant": 1,
+  "rate_limit_event": 1,
+  "user": 2,
+  "result:error_during_execution": 1
+ },
+ "result": {
+  "subtype": "error_during_execution",
+  "is_error": true,
+  "num_turns": 3,
+  "stop_reason": "tool_use",
+  "terminal_reason": "aborted_tools",
+  "total_cost_usd": 0.00023076,
+  "duration_ms": 6414,
+  "permission_denials": [
+   {
+    "tool_name": "Bash",
+    "tool_use_id": "toolu_<1>",
+    "tool_input": {
+     "command": "touch waiting.txt",
+     "description": "Create empty file waiting.txt"
+    }
+   }
+  ],
+  "usage": {
+   "input_tokens": 2,
+   "cache_creation_input_tokens": 837,
+   "cache_read_input_tokens": 2066,
+   "output_tokens": 85,
+   "output_tokens_details": {
+    "thinking_tokens": 0
+   },
+   "server_tool_use": {
+    "web_search_requests": 0,
+    "web_fetch_requests": 0
+   },
+   "service_tier": "standard",
+   "cache_creation": {
+    "ephemeral_1h_input_tokens": 837,
+    "ephemeral_5m_input_tokens": 0
+   },
+   "inference_geo": "global",
+   "iterations": [
+    {
+     "input_tokens": 2,
+     "output_tokens": 85,
+     "cache_read_input_tokens": 2066,
+     "cache_creation_input_tokens": 837,
+     "cache_creation": {
+      "ephemeral_5m_input_tokens": 0,
+      "ephemeral_1h_input_tokens": 837
+     },
+     "type": "message"
+    }
+   ],
+   "speed": "standard",
+   "fallback_credit": null
+  }
+ },
+ "result_after_signal": true,
+ "signals_sent": [
+  {
+   "t_ms": 6656,
+   "sig": "SIGINT",
+   "target": "pid"
+  }
+ ],
+ "ms_from_first_signal_to_exit": 869,
+ "leaked_descendants_pids_found": [],
+ "claude_dir_changes": null,
+ "stub_requests": null,
+ "proxy_connects": null,
+ "timeline_ms_type_subtype_tools": [
+  [
+   255,
+   "system",
+   "init",
+   null
+  ],
+  [
+   1651,
+   "assistant",
+   null,
+   [
+    "Bash"
+   ]
+  ],
+  [
+   1666,
+   "rate_limit_event",
+   null,
+   null
+  ],
+  [
+   6659,
+   "user",
+   null,
+   null
+  ],
+  [
+   6659,
+   "user",
+   null,
+   null
+  ],
+  [
+   6661,
+   "result",
+   "error_during_execution",
+   null
+  ]
+ ]
+}

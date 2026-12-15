@@ -1,0 +1,186 @@
+{
+ "index": 24,
+ "name": "q3-settings-user-only",
+ "claude_version": "2.1.346",
+ "cmd": "claude -p --output-format stream-json --verbose --no-session-persistence --model haiku --system-prompt Be terse. --setting-sources user --strict-mcp-config --tools    (prompt on stdin: \"List every token of the form SENTINEL-<WORD> that appears anywhere in your context, instructions, memory or available agents, comma separated, or NONE. Do not call any tool.\")",
+ "env_names": [
+  "ANTHROPIC_BASE_URL",
+  "DISABLE_AUTOUPDATER",
+  "HOME",
+  "LANG",
+  "PATH",
+  "TMPDIR",
+  "USER"
+ ],
+ "cwd": "$WORK/repo3",
+ "exit_code": 0,
+ "exit_signal": null,
+ "timed_out_killed": false,
+ "duration_ms": 6239,
+ "stdout_lines": 17,
+ "stderr_bytes": 0,
+ "event_counts": {
+  "system:hook_started": 5,
+  "system:hook_response": 5,
+  "system:init": 1,
+  "system:thinking_tokens": 2,
+  "assistant": 2,
+  "rate_limit_event": 1,
+  "result:success": 1
+ },
+ "result": {
+  "subtype": "success",
+  "is_error": false,
+  "num_turns": 1,
+  "stop_reason": "end_turn",
+  "terminal_reason": "completed",
+  "total_cost_usd": 0.0015975000000000002,
+  "duration_ms": 1380,
+  "permission_denials": [],
+  "usage": {
+   "input_tokens": 2,
+   "cache_creation_input_tokens": 7649,
+   "cache_read_input_tokens": 0,
+   "output_tokens": 135,
+   "output_tokens_details": {
+    "thinking_tokens": 130
+   },
+   "server_tool_use": {
+    "web_search_requests": 0,
+    "web_fetch_requests": 0
+   },
+   "service_tier": "standard",
+   "cache_creation": {
+    "ephemeral_1h_input_tokens": 7649,
+    "ephemeral_5m_input_tokens": 0
+   },
+   "inference_geo": "global",
+   "iterations": [
+    {
+     "input_tokens": 2,
+     "output_tokens": 135,
+     "cache_read_input_tokens": 0,
+     "cache_creation_input_tokens": 7649,
+     "cache_creation": {
+      "ephemeral_5m_input_tokens": 0,
+      "ephemeral_1h_input_tokens": 7649
+     },
+     "type": "message"
+    }
+   ],
+   "speed": "standard",
+   "fallback_credit": null
+  }
+ },
+ "result_after_signal": false,
+ "signals_sent": [],
+ "ms_from_first_signal_to_exit": null,
+ "leaked_descendants_pids_found": null,
+ "claude_dir_changes": null,
+ "stub_requests": null,
+ "proxy_connects": null,
+ "timeline_ms_type_subtype_tools": [
+  [
+   188,
+   "system",
+   "hook_started",
+   null
+  ],
+  [
+   188,
+   "system",
+   "hook_started",
+   null
+  ],
+  [
+   188,
+   "system",
+   "hook_started",
+   null
+  ],
+  [
+   188,
+   "system",
+   "hook_started",
+   null
+  ],
+  [
+   188,
+   "system",
+   "hook_started",
+   null
+  ],
+  [
+   220,
+   "system",
+   "hook_response",
+   null
+  ],
+  [
+   237,
+   "system",
+   "hook_response",
+   null
+  ],
+  [
+   256,
+   "system",
+   "hook_response",
+   null
+  ],
+  [
+   1654,
+   "system",
+   "hook_response",
+   null
+  ],
+  [
+   3668,
+   "system",
+   "hook_response",
+   null
+  ],
+  [
+   3728,
+   "system",
+   "init",
+   null
+  ],
+  [
+   4630,
+   "system",
+   "thinking_tokens",
+   null
+  ],
+  [
+   4987,
+   "system",
+   "thinking_tokens",
+   null
+  ],
+  [
+   4989,
+   "assistant",
+   null,
+   null
+  ],
+  [
+   5014,
+   "assistant",
+   null,
+   null
+  ],
+  [
+   5021,
+   "rate_limit_event",
+   null,
+   null
+  ],
+  [
+   5053,
+   "result",
+   "success",
+   null
+  ]
+ ]
+}

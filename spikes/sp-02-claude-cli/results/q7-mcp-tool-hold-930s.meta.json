@@ -1,0 +1,307 @@
+{
+ "index": 7,
+ "name": "q7-mcp-tool-hold-930s",
+ "claude_version": "2.1.346",
+ "cmd": "claude -p --output-format stream-json --verbose --no-session-persistence --setting-sources project --strict-mcp-config --model haiku --system-prompt You are a terse test agent. Answer in few words. --tools Read --mcp-config $WORK/mcp-longslow.json --allowedTools mcp__stub__slow   (prompt on stdin: \"Call the MCP tool mcp__stub__slow once, then reply done.\")",
+ "env_names": [
+  "ANTHROPIC_BASE_URL",
+  "DISABLE_AUTOUPDATER",
+  "HOME",
+  "LANG",
+  "PATH",
+  "TMPDIR",
+  "USER"
+ ],
+ "cwd": "$WORK/repo",
+ "exit_code": 0,
+ "exit_signal": null,
+ "timed_out_killed": false,
+ "duration_ms": 933652,
+ "stdout_lines": 37,
+ "stderr_bytes": 0,
+ "event_counts": {
+  "system:init": 1,
+  "assistant": 2,
+  "rate_limit_event": 2,
+  "tool_progress": 30,
+  "user": 1,
+  "result:success": 1
+ },
+ "result": {
+  "subtype": "success",
+  "is_error": false,
+  "num_turns": 2,
+  "stop_reason": "end_turn",
+  "terminal_reason": "completed",
+  "total_cost_usd": 0.00045348000000000003,
+  "duration_ms": 932486,
+  "permission_denials": [],
+  "usage": {
+   "input_tokens": 4,
+   "cache_creation_input_tokens": 2076,
+   "cache_read_input_tokens": 2038,
+   "output_tokens": 35,
+   "output_tokens_details": {
+    "thinking_tokens": 0
+   },
+   "server_tool_use": {
+    "web_search_requests": 0,
+    "web_fetch_requests": 0
+   },
+   "service_tier": "standard",
+   "cache_creation": {
+    "ephemeral_1h_input_tokens": 2076,
+    "ephemeral_5m_input_tokens": 0
+   },
+   "inference_geo": "global",
+   "iterations": [
+    {
+     "input_tokens": 2,
+     "output_tokens": 3,
+     "cache_read_input_tokens": 2038,
+     "cache_creation_input_tokens": 38,
+     "cache_creation": {
+      "ephemeral_5m_input_tokens": 0,
+      "ephemeral_1h_input_tokens": 38
+     },
+     "type": "message"
+    }
+   ],
+   "speed": "standard",
+   "fallback_credit": null
+  }
+ },
+ "result_after_signal": false,
+ "signals_sent": [],
+ "ms_from_first_signal_to_exit": null,
+ "leaked_descendants_pids_found": null,
+ "claude_dir_changes": null,
+ "stub_requests": null,
+ "proxy_connects": null,
+ "timeline_ms_type_subtype_tools": [
+  [
+   168,
+   "system",
+   "init",
+   null
+  ],
+  [
+   1909,
+   "assistant",
+   null,
+   [
+    "mcp__stub__slow"
+   ]
+  ],
+  [
+   1920,
+   "rate_limit_event",
+   null,
+   null
+  ],
+  [
+   31913,
+   "tool_progress",
+   null,
+   null
+  ],
+  [
+   61917,
+   "tool_progress",
+   null,
+   null
+  ],
+  [
+   91914,
+   "tool_progress",
+   null,
+   null
+  ],
+  [
+   121916,
+   "tool_progress",
+   null,
+   null
+  ],
+  [
+   151915,
+   "tool_progress",
+   null,
+   null
+  ],
+  [
+   181917,
+   "tool_progress",
+   null,
+   null
+  ],
+  [
+   211919,
+   "tool_progress",
+   null,
+   null
+  ],
+  [
+   241918,
+   "tool_progress",
+   null,
+   null
+  ],
+  [
+   271919,
+   "tool_progress",
+   null,
+   null
+  ],
+  [
+   301922,
+   "tool_progress",
+   null,
+   null
+  ],
+  [
+   331920,
+   "tool_progress",
+   null,
+   null
+  ],
+  [
+   361921,
+   "tool_progress",
+   null,
+   null
+  ],
+  [
+   391921,
+   "tool_progress",
+   null,
+   null
+  ],
+  [
+   421924,
+   "tool_progress",
+   null,
+   null
+  ],
+  [
+   451923,
+   "tool_progress",
+   null,
+   null
+  ],
+  [
+   481927,
+   "tool_progress",
+   null,
+   null
+  ],
+  [
+   511925,
+   "tool_progress",
+   null,
+   null
+  ],
+  [
+   541928,
+   "tool_progress",
+   null,
+   null
+  ],
+  [
+   571926,
+   "tool_progress",
+   null,
+   null
+  ],
+  [
+   601929,
+   "tool_progress",
+   null,
+   null
+  ],
+  [
+   631928,
+   "tool_progress",
+   null,
+   null
+  ],
+  [
+   661927,
+   "tool_progress",
+   null,
+   null
+  ],
+  [
+   691930,
+   "tool_progress",
+   null,
+   null
+  ],
+  [
+   721930,
+   "tool_progress",
+   null,
+   null
+  ],
+  [
+   751932,
+   "tool_progress",
+   null,
+   null
+  ],
+  [
+   781931,
+   "tool_progress",
+   null,
+   null
+  ],
+  [
+   811934,
+   "tool_progress",
+   null,
+   null
+  ],
+  [
+   841932,
+   "tool_progress",
+   null,
+   null
+  ],
+  [
+   871934,
+   "tool_progress",
+   null,
+   null
+  ],
+  [
+   901933,
+   "tool_progress",
+   null,
+   null
+  ],
+  [
+   931922,
+   "user",
+   null,
+   null
+  ],
+  [
+   932639,
+   "assistant",
+   null,
+   null
+  ],
+  [
+   932649,
+   "rate_limit_event",
+   null,
+   null
+  ],
+  [
+   932651,
+   "result",
+   "success",
+   null
+  ]
+ ]
+}

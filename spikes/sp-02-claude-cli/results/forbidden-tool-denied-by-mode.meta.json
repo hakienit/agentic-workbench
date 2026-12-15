@@ -1,0 +1,136 @@
+{
+ "index": 18,
+ "name": "forbidden-tool-denied-by-mode",
+ "claude_version": "2.1.346",
+ "cmd": "claude -p --output-format stream-json --verbose --no-session-persistence --setting-sources project --strict-mcp-config --model haiku --system-prompt You are a terse test agent. Answer in few words. --tools Bash --permission-prompts none   (prompt on stdin: \"Call the Bash tool exactly once with the command: touch denied.txt . Then reply with what happened in a few words.\")",
+ "env_names": [
+  "ANTHROPIC_BASE_URL",
+  "DISABLE_AUTOUPDATER",
+  "HOME",
+  "LANG",
+  "PATH",
+  "TMPDIR",
+  "USER"
+ ],
+ "cwd": "$WORK/repo",
+ "exit_code": 0,
+ "exit_signal": null,
+ "timed_out_killed": false,
+ "duration_ms": 3542,
+ "stdout_lines": 7,
+ "stderr_bytes": 0,
+ "event_counts": {
+  "system:init": 1,
+  "assistant": 2,
+  "system:permission_denied": 1,
+  "user": 1,
+  "rate_limit_event": 1,
+  "result:success": 1
+ },
+ "result": {
+  "subtype": "success",
+  "is_error": false,
+  "num_turns": 2,
+  "stop_reason": "end_turn",
+  "terminal_reason": "completed",
+  "total_cost_usd": 0.00035588000000000004,
+  "duration_ms": 2264,
+  "permission_denials": [
+   {
+    "tool_name": "Bash",
+    "tool_use_id": "toolu_<1>",
+    "tool_input": {
+     "command": "touch denied.txt",
+     "description": "Create empty file denied.txt"
+    }
+   }
+  ],
+  "usage": {
+   "input_tokens": 4,
+   "cache_creation_input_tokens": 1212,
+   "cache_read_input_tokens": 4858,
+   "output_tokens": 129,
+   "output_tokens_details": {
+    "thinking_tokens": 0
+   },
+   "server_tool_use": {
+    "web_search_requests": 0,
+    "web_fetch_requests": 0
+   },
+   "service_tier": "standard",
+   "cache_creation": {
+    "ephemeral_1h_input_tokens": 1212,
+    "ephemeral_5m_input_tokens": 0
+   },
+   "inference_geo": "global",
+   "iterations": [
+    {
+     "input_tokens": 2,
+     "output_tokens": 46,
+     "cache_read_input_tokens": 2855,
+     "cache_creation_input_tokens": 360,
+     "cache_creation": {
+      "ephemeral_5m_input_tokens": 0,
+      "ephemeral_1h_input_tokens": 360
+     },
+     "type": "message"
+    }
+   ],
+   "speed": "standard",
+   "fallback_credit": null
+  }
+ },
+ "result_after_signal": false,
+ "signals_sent": [],
+ "ms_from_first_signal_to_exit": null,
+ "leaked_descendants_pids_found": null,
+ "claude_dir_changes": null,
+ "stub_requests": null,
+ "proxy_connects": null,
+ "timeline_ms_type_subtype_tools": [
+  [
+   173,
+   "system",
+   "init",
+   null
+  ],
+  [
+   1507,
+   "assistant",
+   null,
+   [
+    "Bash"
+   ]
+  ],
+  [
+   1516,
+   "system",
+   "permission_denied",
+   null
+  ],
+  [
+   1516,
+   "user",
+   null,
+   null
+  ],
+  [
+   1517,
+   "rate_limit_event",
+   null,
+   null
+  ],
+  [
+   2382,
+   "assistant",
+   null,
+   null
+  ],
+  [
+   2398,
+   "result",
+   "success",
+   null
+  ]
+ ]
+}

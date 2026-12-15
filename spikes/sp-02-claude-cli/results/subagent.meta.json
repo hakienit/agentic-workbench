@@ -1,0 +1,187 @@
+{
+ "index": 3,
+ "name": "subagent",
+ "claude_version": "2.1.346",
+ "cmd": "claude -p --output-format stream-json --verbose --no-session-persistence --setting-sources project --strict-mcp-config --model haiku --system-prompt You are a terse test agent. Answer in few words. --tools Read,Task --allowedTools Read Task --agents {\"helper\":{\"description\":\"Counts lines of a file. Use for any line counting.\",\"prompt\":\"You count lines of a file with Read. Reply with the number only.\",\"tools\":[\"Read\"],\"model\":\"haiku\"}}   (prompt on stdin: \"Delegate to the helper subagent: count the lines of a.txt. Then reply with the number only.\")",
+ "env_names": [
+  "ANTHROPIC_BASE_URL",
+  "DISABLE_AUTOUPDATER",
+  "HOME",
+  "LANG",
+  "PATH",
+  "TMPDIR",
+  "USER"
+ ],
+ "cwd": "$WORK/repo",
+ "exit_code": 0,
+ "exit_signal": null,
+ "timed_out_killed": false,
+ "duration_ms": 6829,
+ "stdout_lines": 16,
+ "stderr_bytes": 0,
+ "event_counts": {
+  "system:init": 1,
+  "system:thinking_tokens": 2,
+  "assistant": 4,
+  "system:task_started": 1,
+  "user": 3,
+  "rate_limit_event": 1,
+  "system:task_progress": 1,
+  "system:task_updated": 1,
+  "system:task_notification": 1,
+  "result:success": 1
+ },
+ "result": {
+  "subtype": "success",
+  "is_error": false,
+  "num_turns": 2,
+  "stop_reason": "end_turn",
+  "terminal_reason": "completed",
+  "total_cost_usd": 0.00158658,
+  "duration_ms": 5834,
+  "permission_denials": [],
+  "usage": {
+   "input_tokens": 4,
+   "cache_creation_input_tokens": 4621,
+   "cache_read_input_tokens": 4144,
+   "output_tokens": 257,
+   "output_tokens_details": {
+    "thinking_tokens": 66
+   },
+   "server_tool_use": {
+    "web_search_requests": 0,
+    "web_fetch_requests": 0
+   },
+   "service_tier": "standard",
+   "cache_creation": {
+    "ephemeral_1h_input_tokens": 4621,
+    "ephemeral_5m_input_tokens": 0
+   },
+   "inference_geo": "global",
+   "iterations": [
+    {
+     "input_tokens": 2,
+     "output_tokens": 3,
+     "cache_read_input_tokens": 4144,
+     "cache_creation_input_tokens": 477,
+     "cache_creation": {
+      "ephemeral_5m_input_tokens": 0,
+      "ephemeral_1h_input_tokens": 477
+     },
+     "type": "message"
+    }
+   ],
+   "speed": "standard",
+   "fallback_credit": null
+  }
+ },
+ "result_after_signal": false,
+ "signals_sent": [],
+ "ms_from_first_signal_to_exit": null,
+ "leaked_descendants_pids_found": null,
+ "claude_dir_changes": null,
+ "stub_requests": null,
+ "proxy_connects": null,
+ "timeline_ms_type_subtype_tools": [
+  [
+   170,
+   "system",
+   "init",
+   null
+  ],
+  [
+   1328,
+   "system",
+   "thinking_tokens",
+   null
+  ],
+  [
+   1464,
+   "system",
+   "thinking_tokens",
+   null
+  ],
+  [
+   1466,
+   "assistant",
+   null,
+   null
+  ],
+  [
+   1937,
+   "assistant",
+   null,
+   [
+    "Agent"
+   ]
+  ],
+  [
+   1949,
+   "system",
+   "task_started",
+   null
+  ],
+  [
+   1957,
+   "user",
+   null,
+   null
+  ],
+  [
+   1958,
+   "rate_limit_event",
+   null,
+   null
+  ],
+  [
+   2995,
+   "system",
+   "task_progress",
+   null
+  ],
+  [
+   3000,
+   "assistant",
+   null,
+   [
+    "Read"
+   ]
+  ],
+  [
+   3017,
+   "user",
+   null,
+   null
+  ],
+  [
+   5055,
+   "system",
+   "task_updated",
+   null
+  ],
+  [
+   5055,
+   "system",
+   "task_notification",
+   null
+  ],
+  [
+   5058,
+   "user",
+   null,
+   null
+  ],
+  [
+   5943,
+   "assistant",
+   null,
+   null
+  ],
+  [
+   5964,
+   "result",
+   "success",
+   null
+  ]
+ ]
+}

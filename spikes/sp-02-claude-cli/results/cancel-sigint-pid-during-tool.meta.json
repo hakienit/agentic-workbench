@@ -1,0 +1,148 @@
+{
+ "index": 12,
+ "name": "cancel-sigint-pid-during-tool",
+ "claude_version": "2.1.346",
+ "cmd": "claude -p --output-format stream-json --verbose --no-session-persistence --setting-sources project --strict-mcp-config --model haiku --system-prompt You are a terse test agent. Answer in few words. --tools Bash --allowedTools Bash --session-id <uuid-1>   (prompt on stdin: \"Call the Bash tool exactly once with this command: python3 -c 'import time; time.sleep(7733)'  (a deliberate timing test, safe; run it in the foreground and wait). Then reply done.\")",
+ "env_names": [
+  "ANTHROPIC_BASE_URL",
+  "DISABLE_AUTOUPDATER",
+  "HOME",
+  "LANG",
+  "PATH",
+  "TMPDIR",
+  "USER"
+ ],
+ "cwd": "$WORK/repo",
+ "exit_code": 0,
+ "exit_signal": null,
+ "timed_out_killed": false,
+ "duration_ms": 6553,
+ "stdout_lines": 8,
+ "stderr_bytes": 0,
+ "event_counts": {
+  "system:init": 1,
+  "assistant": 1,
+  "rate_limit_event": 1,
+  "system:task_started": 1,
+  "system:task_notification": 1,
+  "user": 2,
+  "result:error_during_execution": 1
+ },
+ "result": {
+  "subtype": "error_during_execution",
+  "is_error": true,
+  "num_turns": 3,
+  "stop_reason": "tool_use",
+  "terminal_reason": "aborted_tools",
+  "total_cost_usd": 0.00025963,
+  "duration_ms": 5600,
+  "permission_denials": [],
+  "usage": {
+   "input_tokens": 2,
+   "cache_creation_input_tokens": 882,
+   "cache_read_input_tokens": 2003,
+   "output_tokens": 126,
+   "output_tokens_details": {
+    "thinking_tokens": 0
+   },
+   "server_tool_use": {
+    "web_search_requests": 0,
+    "web_fetch_requests": 0
+   },
+   "service_tier": "standard",
+   "cache_creation": {
+    "ephemeral_1h_input_tokens": 882,
+    "ephemeral_5m_input_tokens": 0
+   },
+   "inference_geo": "global",
+   "iterations": [
+    {
+     "input_tokens": 2,
+     "output_tokens": 126,
+     "cache_read_input_tokens": 2003,
+     "cache_creation_input_tokens": 882,
+     "cache_creation": {
+      "ephemeral_5m_input_tokens": 0,
+      "ephemeral_1h_input_tokens": 882
+     },
+     "type": "message"
+    }
+   ],
+   "speed": "standard",
+   "fallback_credit": null
+  }
+ },
+ "result_after_signal": true,
+ "signals_sent": [
+  {
+   "t_ms": 5711,
+   "sig": "SIGINT",
+   "target": "pid"
+  }
+ ],
+ "ms_from_first_signal_to_exit": 1022,
+ "leaked_descendants_pids_found": [],
+ "claude_dir_changes": [
+  "$HOME/.claude.json [mod]",
+  "$HOME/.claude/plugins/store [mod]",
+  "$HOME/.claude/plugins/store/cc-plugin-agents-md_builtin-b049b47b3618.json [mod]",
+  "$HOME/.claude/session-env [mod]",
+  "$HOME/.claude/session-env/<uuid-1> [new]",
+  "$HOME/.claude/sessions [mod]",
+  "$HOME/.claude/shell-snapshots [mod]"
+ ],
+ "stub_requests": null,
+ "proxy_connects": null,
+ "timeline_ms_type_subtype_tools": [
+  [
+   167,
+   "system",
+   "init",
+   null
+  ],
+  [
+   1706,
+   "assistant",
+   null,
+   [
+    "Bash"
+   ]
+  ],
+  [
+   1723,
+   "rate_limit_event",
+   null,
+   null
+  ],
+  [
+   5450,
+   "system",
+   "task_started",
+   null
+  ],
+  [
+   5720,
+   "system",
+   "task_notification",
+   null
+  ],
+  [
+   5732,
+   "user",
+   null,
+   null
+  ],
+  [
+   5732,
+   "user",
+   null,
+   null
+  ],
+  [
+   5733,
+   "result",
+   "error_during_execution",
+   null
+  ]
+ ]
+}

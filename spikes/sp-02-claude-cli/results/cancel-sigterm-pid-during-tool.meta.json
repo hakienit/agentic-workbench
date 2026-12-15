@@ -1,0 +1,84 @@
+{
+ "index": 14,
+ "name": "cancel-sigterm-pid-during-tool",
+ "claude_version": "2.1.346",
+ "cmd": "claude -p --output-format stream-json --verbose --no-session-persistence --setting-sources project --strict-mcp-config --model haiku --system-prompt You are a terse test agent. Answer in few words. --tools Bash --allowedTools Bash   (prompt on stdin: \"Call the Bash tool exactly once with this command: python3 -c 'import time; time.sleep(7733)'  (a deliberate timing test, safe; run it in the foreground and wait). Then reply done.\")",
+ "env_names": [
+  "ANTHROPIC_BASE_URL",
+  "DISABLE_AUTOUPDATER",
+  "HOME",
+  "LANG",
+  "PATH",
+  "TMPDIR",
+  "USER"
+ ],
+ "cwd": "$WORK/repo",
+ "exit_code": 143,
+ "exit_signal": null,
+ "timed_out_killed": false,
+ "duration_ms": 6301,
+ "stdout_lines": 6,
+ "stderr_bytes": 0,
+ "event_counts": {
+  "system:init": 1,
+  "assistant": 1,
+  "rate_limit_event": 1,
+  "system:task_started": 1,
+  "system:task_notification": 1,
+  "user": 1
+ },
+ "result": null,
+ "result_after_signal": false,
+ "signals_sent": [
+  {
+   "t_ms": 5424,
+   "sig": "SIGTERM",
+   "target": "pid"
+  }
+ ],
+ "ms_from_first_signal_to_exit": 903,
+ "leaked_descendants_pids_found": [],
+ "claude_dir_changes": null,
+ "stub_requests": null,
+ "proxy_connects": null,
+ "timeline_ms_type_subtype_tools": [
+  [
+   131,
+   "system",
+   "init",
+   null
+  ],
+  [
+   1420,
+   "assistant",
+   null,
+   [
+    "Bash"
+   ]
+  ],
+  [
+   1434,
+   "rate_limit_event",
+   null,
+   null
+  ],
+  [
+   5056,
+   "system",
+   "task_started",
+   null
+  ],
+  [
+   5434,
+   "system",
+   "task_notification",
+   null
+  ],
+  [
+   5444,
+   "user",
+   null,
+   null
+  ]
+ ]
+}

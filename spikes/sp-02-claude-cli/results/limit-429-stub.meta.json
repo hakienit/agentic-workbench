@@ -1,0 +1,141 @@
+{
+ "index": 47,
+ "name": "limit-429-stub",
+ "claude_version": "2.1.346",
+ "cmd": "claude -p --output-format stream-json --verbose --no-session-persistence --model haiku --bare --setting-sources project   (prompt on stdin: \"Say ok.\")",
+ "env_names": [
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_BASE_URL",
+  "DISABLE_AUTOUPDATER",
+  "HOME",
+  "LANG",
+  "PATH",
+  "TMPDIR",
+  "USER"
+ ],
+ "cwd": "$WORK/repo3",
+ "exit_code": 1,
+ "exit_signal": null,
+ "timed_out_killed": false,
+ "duration_ms": 1600,
+ "stdout_lines": 3,
+ "stderr_bytes": 0,
+ "event_counts": {
+  "system:init": 1,
+  "assistant": 1,
+  "result:success": 1
+ },
+ "result": {
+  "subtype": "success",
+  "is_error": true,
+  "num_turns": 1,
+  "stop_reason": "stop_sequence",
+  "terminal_reason": "api_error",
+  "total_cost_usd": 0,
+  "duration_ms": 952,
+  "permission_denials": [],
+  "usage": {
+   "output_tokens_details": {
+    "thinking_tokens": 0
+   },
+   "input_tokens": 0,
+   "cache_creation_input_tokens": 0,
+   "cache_read_input_tokens": 0,
+   "output_tokens": 0,
+   "server_tool_use": {
+    "web_search_requests": 0,
+    "web_fetch_requests": 0
+   },
+   "service_tier": "standard",
+   "cache_creation": {
+    "ephemeral_1h_input_tokens": 0,
+    "ephemeral_5m_input_tokens": 0
+   },
+   "inference_geo": "",
+   "iterations": [],
+   "speed": "standard",
+   "fallback_credit": null
+  }
+ },
+ "result_after_signal": false,
+ "signals_sent": [],
+ "ms_from_first_signal_to_exit": null,
+ "leaked_descendants_pids_found": null,
+ "claude_dir_changes": null,
+ "stub_requests": [
+  {
+   "method": "HEAD",
+   "path": "/api/hello",
+   "headers": [
+    "accept",
+    "accept-encoding",
+    "connection",
+    "host",
+    "user-agent"
+   ],
+   "auth_header_kinds": [],
+   "sentinels": [],
+   "body_bytes": 0
+  },
+  {
+   "method": "POST",
+   "path": "/v1/messages?beta=true",
+   "headers": [
+    "accept",
+    "accept-encoding",
+    "anthropic-beta",
+    "anthropic-dangerous-direct-browser-access",
+    "anthropic-version",
+    "connection",
+    "content-length",
+    "content-type",
+    "host",
+    "user-agent",
+    "x-api-key",
+    "x-app",
+    "x-claude-code-session-id",
+    "x-stainless-arch",
+    "x-stainless-lang",
+    "x-stainless-os",
+    "x-stainless-package-version",
+    "x-stainless-retry-count",
+    "x-stainless-runtime",
+    "x-stainless-runtime-version",
+    "x-stainless-timeout"
+   ],
+   "auth_header_kinds": [
+    "x-api-key"
+   ],
+   "model": "claude-haiku-5-5",
+   "tools": [
+    "Bash",
+    "Edit",
+    "Read"
+   ],
+   "stream": true,
+   "sentinels": [],
+   "body_bytes": 4374
+  }
+ ],
+ "proxy_connects": null,
+ "timeline_ms_type_subtype_tools": [
+  [
+   125,
+   "system",
+   "init",
+   null
+  ],
+  [
+   1074,
+   "assistant",
+   null,
+   null
+  ],
+  [
+   1074,
+   "result",
+   "success",
+   null
+  ]
+ ]
+}

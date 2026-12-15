@@ -1,0 +1,17 @@
+# filtered: only config / network / hook / write / error lines of the --debug-file output (rest dropped)
+2026-12-15T06:50:34.087Z [DEBUG] CA certs: Config fallback - globalEnv keys: , settingsEnv keys: none
+2026-12-15T06:50:34.150Z [DEBUG] [STARTUP] Loading MCP configs...
+2026-12-15T06:50:34.164Z [DEBUG] Broken symlink or missing file encountered for settings.json at path: $WORK/repo3/.claude/settings.local.json
+2026-12-15T06:50:34.164Z [DEBUG] $.fs.ancestors (cc-plugin-agents-md): project memory is off or waits for trust
+2026-12-15T06:50:34.166Z [DEBUG] $.fs.ancestors (cc-plugin-agents-md): project memory is off or waits for trust
+2026-12-15T06:50:34.167Z [DEBUG] $.fs.ancestors (cc-plugin-agents-md): project memory is off or waits for trust
+2026-12-15T06:50:34.167Z [DEBUG] [STARTUP] MCP configs resolved in 1ms (awaited at +17ms)
+2026-12-15T06:50:34.168Z [DEBUG] Artifacts MCP server not added: safe_or_bare_mode
+2026-12-15T06:50:34.169Z [DEBUG] [MCP] --mcp-config servers running fully async (nonblocking)
+2026-12-15T06:50:34.169Z [DEBUG] [MCP] claude.ai connectors running fully async (nonblocking)
+2026-12-15T06:50:34.690Z [DEBUG] attribution header x-anthropic-billing-header: cc_version=2.1.346.5fd; cc_entrypoint=sdk-cli;
+2026-12-15T06:50:34.692Z [DEBUG] [API:timing] dispatching to firstParty model=claude-haiku-5-5
+2026-12-15T06:50:34.694Z [DEBUG] [API REQUEST] /v1/messages source=sdk
+2026-12-15T06:50:34.697Z [ERROR] API error (attempt 1/11): 401 401 {"type":"error","error":{"type":"authentication_error","message":"stub"}}
+2026-12-15T06:50:34.697Z [ERROR] Error in API request: 401 {"type":"error","error":{"type":"authentication_error","message":"stub"}}
+2026-12-15T06:50:34.697Z [ERROR] API auth_error: stub

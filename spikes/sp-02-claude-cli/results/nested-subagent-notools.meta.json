@@ -1,0 +1,211 @@
+{
+ "index": 21,
+ "name": "nested-subagent-notools",
+ "claude_version": "2.1.346",
+ "cmd": "claude -p --output-format stream-json --verbose --no-session-persistence --setting-sources project --strict-mcp-config --model haiku --system-prompt You are a terse test agent. Answer in few words. --tools Read,Task --allowedTools Read Task Agent --agents {\"outer\":{\"description\":\"Outer delegator. Use it to count lines of a.txt.\",\"prompt\":\"You are the outer agent. You MUST delegate by calling the Agent tool with subagent_type inner, asking it to count the lines of a.txt, then reply with its answer. If you cannot call the Agent tool, say exactly: NO AGENT TOOL.\"},\"inner\":{\"description\":\"Counts lines of a file.\",\"prompt\":\"Count the lines of the file with Read. Reply with the number only.\",\"tools\":[\"Read\"],\"model\":\"haiku\"}}   (prompt on stdin: \"Delegate to the outer subagent: count the lines of a.txt. Reply with the number only.\")",
+ "env_names": [
+  "ANTHROPIC_BASE_URL",
+  "DISABLE_AUTOUPDATER",
+  "HOME",
+  "LANG",
+  "PATH",
+  "TMPDIR",
+  "USER"
+ ],
+ "cwd": "$WORK/repo",
+ "exit_code": 0,
+ "exit_signal": null,
+ "timed_out_killed": false,
+ "duration_ms": 9665,
+ "stdout_lines": 20,
+ "stderr_bytes": 0,
+ "event_counts": {
+  "system:init": 1,
+  "system:thinking_tokens": 2,
+  "assistant": 4,
+  "system:task_started": 2,
+  "user": 3,
+  "rate_limit_event": 1,
+  "system:task_progress": 2,
+  "system:task_updated": 2,
+  "system:task_notification": 2,
+  "result:success": 1
+ },
+ "result": {
+  "subtype": "success",
+  "is_error": false,
+  "num_turns": 2,
+  "stop_reason": "end_turn",
+  "terminal_reason": "completed",
+  "total_cost_usd": 0.001380845,
+  "duration_ms": 8578,
+  "permission_denials": [],
+  "usage": {
+   "input_tokens": 4,
+   "cache_creation_input_tokens": 1459,
+   "cache_read_input_tokens": 7367,
+   "output_tokens": 261,
+   "output_tokens_details": {
+    "thinking_tokens": 67
+   },
+   "server_tool_use": {
+    "web_search_requests": 0,
+    "web_fetch_requests": 0
+   },
+   "service_tier": "standard",
+   "cache_creation": {
+    "ephemeral_1h_input_tokens": 1459,
+    "ephemeral_5m_input_tokens": 0
+   },
+   "inference_geo": "global",
+   "iterations": [
+    {
+     "input_tokens": 2,
+     "output_tokens": 3,
+     "cache_read_input_tokens": 4169,
+     "cache_creation_input_tokens": 488,
+     "cache_creation": {
+      "ephemeral_5m_input_tokens": 0,
+      "ephemeral_1h_input_tokens": 488
+     },
+     "type": "message"
+    }
+   ],
+   "speed": "standard",
+   "fallback_credit": null
+  }
+ },
+ "result_after_signal": false,
+ "signals_sent": [],
+ "ms_from_first_signal_to_exit": null,
+ "leaked_descendants_pids_found": null,
+ "claude_dir_changes": null,
+ "stub_requests": null,
+ "proxy_connects": null,
+ "timeline_ms_type_subtype_tools": [
+  [
+   223,
+   "system",
+   "init",
+   null
+  ],
+  [
+   1306,
+   "system",
+   "thinking_tokens",
+   null
+  ],
+  [
+   1481,
+   "system",
+   "thinking_tokens",
+   null
+  ],
+  [
+   1483,
+   "assistant",
+   null,
+   null
+  ],
+  [
+   2078,
+   "assistant",
+   null,
+   [
+    "Agent"
+   ]
+  ],
+  [
+   2085,
+   "system",
+   "task_started",
+   null
+  ],
+  [
+   2091,
+   "user",
+   null,
+   null
+  ],
+  [
+   2092,
+   "rate_limit_event",
+   null,
+   null
+  ],
+  [
+   3777,
+   "system",
+   "task_progress",
+   null
+  ],
+  [
+   3778,
+   "assistant",
+   null,
+   [
+    "Agent"
+   ]
+  ],
+  [
+   3781,
+   "system",
+   "task_started",
+   null
+  ],
+  [
+   4671,
+   "system",
+   "task_progress",
+   null
+  ],
+  [
+   6876,
+   "system",
+   "task_updated",
+   null
+  ],
+  [
+   6877,
+   "system",
+   "task_notification",
+   null
+  ],
+  [
+   6879,
+   "user",
+   null,
+   null
+  ],
+  [
+   7866,
+   "system",
+   "task_updated",
+   null
+  ],
+  [
+   7866,
+   "system",
+   "task_notification",
+   null
+  ],
+  [
+   7869,
+   "user",
+   null,
+   null
+  ],
+  [
+   8752,
+   "assistant",
+   null,
+   null
+  ],
+  [
+   8764,
+   "result",
+   "success",
+   null
+  ]
+ ]
+}

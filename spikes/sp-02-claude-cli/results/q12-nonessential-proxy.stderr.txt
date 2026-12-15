@@ -1,0 +1,31 @@
+# filtered: only config / network / hook / write / error lines of the --debug-file output (rest dropped)
+2026-12-15T06:51:42.093Z [DEBUG] Broken symlink or missing file encountered for settings.json at path: $WORK/repo/.claude/settings.json
+2026-12-15T06:51:42.093Z [DEBUG] CA certs: Config fallback - globalEnv keys: , settingsEnv keys: none
+2026-12-15T06:51:42.135Z [DEBUG] [STARTUP] Loading MCP configs...
+2026-12-15T06:51:42.148Z [DEBUG] Broken symlink or missing file encountered for settings.json at path: $WORK/repo/.claude/settings.local.json
+2026-12-15T06:51:42.150Z [DEBUG] [Bootstrap] Skipped: Nonessential traffic disabled
+2026-12-15T06:51:42.150Z [DEBUG] [STARTUP] MCP configs resolved in 0ms (awaited at +15ms)
+2026-12-15T06:51:42.150Z [DEBUG] Artifacts MCP server not added: managed_or_strict_mcp_config (strict_mcp_config)
+2026-12-15T06:51:42.151Z [DEBUG] [MCP] --mcp-config servers running fully async (nonblocking)
+2026-12-15T06:51:42.151Z [DEBUG] [MCP] claude.ai connectors running fully async (nonblocking)
+2026-12-15T06:51:42.154Z [DEBUG] Plugin autoupdate: command-source refresh disabled by tengu_plugin_command_source_refresh (still excluding command-sourced plugins from the regular pass)
+2026-12-15T06:51:42.161Z [DEBUG] [claudeai-mcp] Fetching from https://api.anthropic.com/v1/mcp_servers?limit=1000&include_additional_installs=true
+2026-12-15T06:51:42.171Z [DEBUG] Watching for changes in setting files $HOME/.claude/settings.json...
+2026-12-15T06:51:42.177Z [DEBUG] Plugin autoupdate: skipped (auto-updater disabled)
+2026-12-15T06:51:42.177Z [DEBUG] [CLAUDE.md] not loading $WORK/CLAUDE.md: it, or what it links to, is in a session's scratchpad, a folder laid out like one (claude/<project>/<session id>/scratchpad or claude/s/<12 digits>/scratchpad), or a folder named .artifact-work. To load it, move it out of that folder.
+2026-12-15T06:51:42.177Z [DEBUG] [CLAUDE.md] not loading $WORK/.claude/CLAUDE.md: it, or what it links to, is in a session's scratchpad, a folder laid out like one (claude/<project>/<session id>/scratchpad or claude/s/<12 digits>/scratchpad), or a folder named .artifact-work. To load it, move it out of that folder.
+2026-12-15T06:51:42.177Z [DEBUG] [CLAUDE.md] not loading $WORK/CLAUDE.local.md: it, or what it links to, is in a session's scratchpad, a folder laid out like one (claude/<project>/<session id>/scratchpad or claude/s/<12 digits>/scratchpad), or a folder named .artifact-work. To load it, move it out of that folder.
+2026-12-15T06:51:42.178Z [DEBUG] [CLAUDE.md] not loading $WORK/repo/CLAUDE.md: it, or what it links to, is in a session's scratchpad, a folder laid out like one (claude/<project>/<session id>/scratchpad or claude/s/<12 digits>/scratchpad), or a folder named .artifact-work. To load it, move it out of that folder.
+2026-12-15T06:51:42.178Z [DEBUG] [CLAUDE.md] not loading $WORK/repo/.claude/CLAUDE.md: it, or what it links to, is in a session's scratchpad, a folder laid out like one (claude/<project>/<session id>/scratchpad or claude/s/<12 digits>/scratchpad), or a folder named .artifact-work. To load it, move it out of that folder.
+2026-12-15T06:51:42.178Z [DEBUG] [CLAUDE.md] not loading $WORK/repo/CLAUDE.local.md: it, or what it links to, is in a session's scratchpad, a folder laid out like one (claude/<project>/<session id>/scratchpad or claude/s/<12 digits>/scratchpad), or a folder named .artifact-work. To load it, move it out of that folder.
+2026-12-15T06:51:42.178Z [DEBUG] $.fs.ancestors (cc-plugin-agents-md): CLAUDE.md, .claude/CLAUDE.md, CLAUDE.local.md found 0 of 8 directories
+2026-12-15T06:51:42.179Z [DEBUG] [CLAUDE.md] not loading $WORK/AGENTS.md: it, or what it links to, is in a session's scratchpad, a folder laid out like one (claude/<project>/<session id>/scratchpad or claude/s/<12 digits>/scratchpad), or a folder named .artifact-work. To load it, move it out of that folder.
+2026-12-15T06:51:42.179Z [DEBUG] [CLAUDE.md] not loading $WORK/.claude/AGENTS.md: it, or what it links to, is in a session's scratchpad, a folder laid out like one (claude/<project>/<session id>/scratchpad or claude/s/<12 digits>/scratchpad), or a folder named .artifact-work. To load it, move it out of that folder.
+2026-12-15T06:51:42.179Z [DEBUG] [CLAUDE.md] not loading $WORK/repo/AGENTS.md: it, or what it links to, is in a session's scratchpad, a folder laid out like one (claude/<project>/<session id>/scratchpad or claude/s/<12 digits>/scratchpad), or a folder named .artifact-work. To load it, move it out of that folder.
+2026-12-15T06:51:42.179Z [DEBUG] [CLAUDE.md] not loading $WORK/repo/.claude/AGENTS.md: it, or what it links to, is in a session's scratchpad, a folder laid out like one (claude/<project>/<session id>/scratchpad or claude/s/<12 digits>/scratchpad), or a folder named .artifact-work. To load it, move it out of that folder.
+2026-12-15T06:51:42.179Z [DEBUG] $.fs.ancestors (cc-plugin-agents-md): AGENTS.md, .claude/AGENTS.md found 0 of 8 directories
+2026-12-15T06:51:42.180Z [DEBUG] Hooks: checkForNewResponses returning 0 responses, 0 hooks still pending
+2026-12-15T06:51:42.186Z [DEBUG] attribution header x-anthropic-billing-header: cc_version=2.1.346.5fd; cc_entrypoint=sdk-cli;
+2026-12-15T06:51:42.188Z [DEBUG] [API:timing] dispatching to firstParty model=claude-haiku-5-5
+2026-12-15T06:51:42.189Z [DEBUG] [API REQUEST] /v1/messages source=sdk
+2026-12-15T06:51:42.717Z [DEBUG] [claudeai-mcp] Fetched 21 servers

@@ -1,0 +1,126 @@
+{
+ "index": 6,
+ "name": "q7-permission-prompt-hold-930s",
+ "claude_version": "2.1.346",
+ "cmd": "claude -p --output-format stream-json --verbose --no-session-persistence --setting-sources project --strict-mcp-config --model haiku --system-prompt You are a terse test agent. Answer in few words. --tools Bash --mcp-config $WORK/mcp-long.json --permission-prompt-tool mcp__stub__approve   (prompt on stdin: \"Run the bash command: echo approved > out2.txt . Then reply done.\")",
+ "env_names": [
+  "ANTHROPIC_BASE_URL",
+  "DISABLE_AUTOUPDATER",
+  "HOME",
+  "LANG",
+  "PATH",
+  "TMPDIR",
+  "USER"
+ ],
+ "cwd": "$WORK/repo",
+ "exit_code": 0,
+ "exit_signal": null,
+ "timed_out_killed": false,
+ "duration_ms": 933981,
+ "stdout_lines": 7,
+ "stderr_bytes": 0,
+ "event_counts": {
+  "system:init": 1,
+  "assistant": 2,
+  "rate_limit_event": 2,
+  "user": 1,
+  "result:success": 1
+ },
+ "result": {
+  "subtype": "success",
+  "is_error": false,
+  "num_turns": 2,
+  "stop_reason": "end_turn",
+  "terminal_reason": "completed",
+  "total_cost_usd": 0.00028401,
+  "duration_ms": 932813,
+  "permission_denials": [],
+  "usage": {
+   "input_tokens": 4,
+   "cache_creation_input_tokens": 942,
+   "cache_read_input_tokens": 4971,
+   "output_tokens": 91,
+   "output_tokens_details": {
+    "thinking_tokens": 0
+   },
+   "server_tool_use": {
+    "web_search_requests": 0,
+    "web_fetch_requests": 0
+   },
+   "service_tier": "standard",
+   "cache_creation": {
+    "ephemeral_1h_input_tokens": 942,
+    "ephemeral_5m_input_tokens": 0
+   },
+   "inference_geo": "global",
+   "iterations": [
+    {
+     "input_tokens": 2,
+     "output_tokens": 3,
+     "cache_read_input_tokens": 2905,
+     "cache_creation_input_tokens": 103,
+     "cache_creation": {
+      "ephemeral_5m_input_tokens": 0,
+      "ephemeral_1h_input_tokens": 103
+     },
+     "type": "message"
+    }
+   ],
+   "speed": "standard",
+   "fallback_credit": null
+  }
+ },
+ "result_after_signal": false,
+ "signals_sent": [],
+ "ms_from_first_signal_to_exit": null,
+ "leaked_descendants_pids_found": null,
+ "claude_dir_changes": null,
+ "stub_requests": null,
+ "proxy_connects": null,
+ "timeline_ms_type_subtype_tools": [
+  [
+   196,
+   "system",
+   "init",
+   null
+  ],
+  [
+   1460,
+   "assistant",
+   null,
+   [
+    "Bash"
+   ]
+  ],
+  [
+   1478,
+   "rate_limit_event",
+   null,
+   null
+  ],
+  [
+   932240,
+   "user",
+   null,
+   null
+  ],
+  [
+   932968,
+   "assistant",
+   null,
+   null
+  ],
+  [
+   933003,
+   "rate_limit_event",
+   null,
+   null
+  ],
+  [
+   933004,
+   "result",
+   "success",
+   null
+  ]
+ ]
+}

@@ -1,0 +1,600 @@
+{
+ "index": 13,
+ "name": "cancel-sigint-pid-during-generation",
+ "claude_version": "2.1.346",
+ "cmd": "claude -p --output-format stream-json --verbose --no-session-persistence --setting-sources project --strict-mcp-config --model haiku --system-prompt You are a terse test agent. Answer in few words. --include-partial-messages   (prompt on stdin: \"Write the integers from 1 to 4000 separated by single spaces, nothing else.\")",
+ "env_names": [
+  "ANTHROPIC_BASE_URL",
+  "DISABLE_AUTOUPDATER",
+  "HOME",
+  "LANG",
+  "PATH",
+  "TMPDIR",
+  "USER"
+ ],
+ "cwd": "$WORK/repo",
+ "exit_code": 0,
+ "exit_signal": null,
+ "timed_out_killed": false,
+ "duration_ms": 4153,
+ "stdout_lines": 87,
+ "stderr_bytes": 0,
+ "event_counts": {
+  "system:init": 1,
+  "system:status": 1,
+  "stream_event": 79,
+  "system:thinking_tokens": 2,
+  "assistant": 2,
+  "user": 1,
+  "result:error_during_execution": 1
+ },
+ "result": {
+  "subtype": "error_during_execution",
+  "is_error": true,
+  "num_turns": 2,
+  "stop_reason": null,
+  "terminal_reason": "aborted_streaming",
+  "total_cost_usd": 0.00127494,
+  "duration_ms": 3122,
+  "permission_denials": [],
+  "usage": {
+   "output_tokens_details": {
+    "thinking_tokens": 0
+   },
+   "input_tokens": 0,
+   "cache_creation_input_tokens": 0,
+   "cache_read_input_tokens": 0,
+   "output_tokens": 0,
+   "server_tool_use": {
+    "web_search_requests": 0,
+    "web_fetch_requests": 0
+   },
+   "service_tier": "standard",
+   "cache_creation": {
+    "ephemeral_1h_input_tokens": 0,
+    "ephemeral_5m_input_tokens": 0
+   },
+   "inference_geo": "",
+   "iterations": [],
+   "speed": "standard",
+   "fallback_credit": null
+  }
+ },
+ "result_after_signal": true,
+ "signals_sent": [
+  {
+   "t_ms": 3240,
+   "sig": "SIGINT",
+   "target": "pid"
+  }
+ ],
+ "ms_from_first_signal_to_exit": 935,
+ "leaked_descendants_pids_found": null,
+ "claude_dir_changes": null,
+ "stub_requests": null,
+ "proxy_connects": null,
+ "timeline_ms_type_subtype_tools": [
+  [
+   170,
+   "system",
+   "init",
+   null
+  ],
+  [
+   174,
+   "system",
+   "status",
+   null
+  ],
+  [
+   1216,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   1216,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   1735,
+   "system",
+   "thinking_tokens",
+   null
+  ],
+  [
+   1735,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   1774,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   1774,
+   "system",
+   "thinking_tokens",
+   null
+  ],
+  [
+   1774,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   1775,
+   "assistant",
+   null,
+   null
+  ],
+  [
+   1775,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   1775,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   1776,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   1791,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   1812,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   1835,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   1854,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   1876,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   1896,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   1916,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   1953,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   1972,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   1989,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2036,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2036,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2080,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2080,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2117,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2118,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2160,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2160,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2204,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2204,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2248,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2248,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2292,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2293,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2333,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2333,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2361,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2372,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2402,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2420,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2439,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2457,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2488,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2503,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2522,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2547,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2565,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2588,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2609,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2629,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2658,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2674,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2698,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2718,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2746,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2771,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2791,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2808,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2828,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2852,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2868,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2907,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2915,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2942,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2957,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   2979,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   3000,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   3022,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   3062,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   3062,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   3088,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   3128,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   3128,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   3150,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   3177,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   3190,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   3214,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   3230,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   3251,
+   "assistant",
+   null,
+   null
+  ],
+  [
+   3253,
+   "user",
+   null,
+   null
+  ],
+  [
+   3254,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   3254,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   3254,
+   "stream_event",
+   null,
+   null
+  ],
+  [
+   3255,
+   "result",
+   "error_during_execution",
+   null
+  ]
+ ]
+}
