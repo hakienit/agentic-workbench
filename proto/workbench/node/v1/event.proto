@@ -1,0 +1,354 @@
+// Event envelope, event vocabulary and the 27 stored event payloads.
+// Source of truth: docs/p0/06-event-protocol.md sections 2, 4 and 9.
+// Closed vocabularies (reason, kind, outcome, ...) are plain strings on the wire so that the
+// stored JSON shows the words of docs/p0/06; the domain checks them (wb_domain::event).
+// Frozen by WB-001 contract C1/C3: add fields with new numbers only; reserve removed numbers.
+syntax = "proto3";
+
+package workbench.node.v1;
+
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+
+enum EventType {
+  EVENT_TYPE_UNSPECIFIED = 0;
+  EVENT_TYPE_NODE_REGISTERED = 1;
+  // Sent as the transport message Heartbeat, never stored (D-03).
+  EVENT_TYPE_NODE_HEARTBEAT = 2;
+  EVENT_TYPE_NODE_UNAVAILABLE = 3;
+  EVENT_TYPE_TASK_CREATED = 4;
+  EVENT_TYPE_TASK_DISPATCHED = 5;
+  EVENT_TYPE_TASK_ACCEPTED = 6;
+  EVENT_TYPE_TASK_REJECTED = 7;
+  EVENT_TYPE_EXECUTION_STARTED = 8;
+  EVENT_TYPE_EXECUTION_PROGRESS = 9;
+  EVENT_TYPE_EXECUTION_WAITING = 10;
+  EVENT_TYPE_EXECUTION_COMPLETED = 11;
+  EVENT_TYPE_EXECUTION_FAILED = 12;
+  EVENT_TYPE_EXECUTION_CANCELLED = 13;
+  EVENT_TYPE_AGENT_STARTED = 14;
+  EVENT_TYPE_AGENT_TOOL_CALL = 15;
+  EVENT_TYPE_AGENT_DELEGATED = 16;
+  EVENT_TYPE_AGENT_COMPLETED = 17;
+  EVENT_TYPE_EVIDENCE_CREATED = 18;
+  EVENT_TYPE_APPROVAL_REQUIRED = 19;
+  EVENT_TYPE_APPROVAL_GRANTED = 20;
+  EVENT_TYPE_APPROVAL_REJECTED = 21;
+  EVENT_TYPE_WORKFLOW_RUN_STATE_CHANGED = 22;
+  EVENT_TYPE_WORKFLOW_TASK_STATE_CHANGED = 23;
+  EVENT_TYPE_EXECUTION_LEASE_EXPIRED = 24;
+  EVENT_TYPE_WORKER_STARTED = 25;
+  EVENT_TYPE_WORKER_EXITED = 26;
+  EVENT_TYPE_NODE_AVAILABLE = 27;
+  EVENT_TYPE_EVENTS_DISCARDED = 28;
+}
+
+enum StreamKind {
+  STREAM_KIND_UNSPECIFIED = 0;
+  STREAM_KIND_WORKER = 1;
+  STREAM_KIND_DAEMON = 2;
+  STREAM_KIND_RUN = 3;
+  STREAM_KIND_NODE = 4;
+}
+
+// Who wrote the event: type is one of platform, daemon, worker, agent (06 section 2).
+message EventSource {
+  string type = 1;
+  string id = 2;
+}
+
+// Who caused a change: type is one of user, system (06 section 7.1, 05).
+message Actor {
+  string type = 1;
+  string id = 2;
+}
+
+// Envelope of 06 section 2. Presence of the optional fields follows the table of 06 section 2.1,
+// checked by wb_domain::event::PlatformEvent::new. IDs are lowercase hyphenated UUID strings.
+message PlatformEvent {
+  string event_id = 1;
+  EventType event_type = 2;
+  uint32 schema_version = 3;
+  string organization_id = 4;
+  optional string workspace_id = 5;
+  optional string project_id = 6;
+  optional string workflow_run_id = 7;
+  optional string task_id = 8;
+  optional string execution_id = 9;
+  optional string node_id = 10;
+  optional string worker_id = 11;
+  string stream_id = 12;
+  uint64 sequence = 13;
+  optional uint64 fence = 14;
+  google.protobuf.Timestamp occurred_at = 15;
+  // Set by the control plane at insert; a value sent by a producer is ignored.
+  optional google.protobuf.Timestamp recorded_at = 16;
+  EventSource source = 17;
+  string correlation_id = 18;
+  optional string causation_id = 19;
+
+  // One payload message per event type, except NODE_HEARTBEAT (message Heartbeat in gateway.proto).
+  oneof payload {
+    NodeRegisteredPayload node_registered = 100;
+    NodeUnavailablePayload node_unavailable = 101;
+    TaskCreatedPayload task_created = 102;
+    TaskDispatchedPayload task_dispatched = 103;
+    TaskAcceptedPayload task_accepted = 104;
+    TaskRejectedPayload task_rejected = 105;
+    ExecutionStartedPayload execution_started = 106;
+    ExecutionProgressPayload execution_progress = 107;
+    ExecutionWaitingPayload execution_waiting = 108;
+    ExecutionCompletedPayload execution_completed = 109;
+    ExecutionFailedPayload execution_failed = 110;
+    ExecutionCancelledPayload execution_cancelled = 111;
+    AgentStartedPayload agent_started = 112;
+    AgentToolCallPayload agent_tool_call = 113;
+    AgentDelegatedPayload agent_delegated = 114;
+    AgentCompletedPayload agent_completed = 115;
+    EvidenceCreatedPayload evidence_created = 116;
+    ApprovalRequiredPayload approval_required = 117;
+    ApprovalGrantedPayload approval_granted = 118;
+    ApprovalRejectedPayload approval_rejected = 119;
+    WorkflowRunStateChangedPayload workflow_run_state_changed = 120;
+    WorkflowTaskStateChangedPayload workflow_task_state_changed = 121;
+    ExecutionLeaseExpiredPayload execution_lease_expired = 122;
+    WorkerStartedPayload worker_started = 123;
+    WorkerExitedPayload worker_exited = 124;
+    NodeAvailablePayload node_available = 125;
+    EventsDiscardedPayload events_discarded = 126;
+  }
+}
+
+// Shared value messages (not payloads).
+
+// docs/p0/03 section 3.2 ResourceUsage; every measured value is optional where 03 says so.
+message ResourceUsage {
+  uint64 wall_clock_ms = 1;
+  optional uint64 cpu_ms = 2;
+  optional uint64 max_rss_bytes = 3;
+  repeated ModelUsage models = 4;
+  optional uint64 cost_micro_usd = 5;
+  optional uint32 turns = 6;
+  uint32 tool_calls = 7;
+  uint32 tool_calls_denied = 8;
+  uint32 subagents = 9;
+  // exact, parent_total_only or unavailable.
+  string attribution = 10;
+}
+
+message ModelUsage {
+  string model = 1;
+  uint64 input_tokens = 2;
+  uint64 output_tokens = 3;
+}
+
+// Error code is lowercase dotted (for example "limit.output"); a string, not an enum (contract 2.5 of WB-001).
+message ErrorInfo {
+  string code = 1;
+  string message = 2;
+}
+
+// Event payloads. The name of each is the PascalCase event type followed by Payload.
+
+message NodeRegisteredPayload {
+  // personal or shared.
+  string kind = 1;
+  optional string owner_user_id = 2;
+  string cert_serial = 3;
+}
+
+message NodeUnavailablePayload {
+  // missed_heartbeats or disabled.
+  string reason = 1;
+}
+
+message TaskCreatedPayload {
+  string task_key = 1;
+  repeated string depends_on = 2;
+}
+
+message TaskDispatchedPayload {
+  string node_id = 1;
+  uint64 attempt = 2;
+  string command_id = 3;
+  google.protobuf.Timestamp lease_expires_at = 4;
+}
+
+message TaskAcceptedPayload {
+  string command_id = 1;
+}
+
+message TaskRejectedPayload {
+  string command_id = 1;
+  // capacity, deadline_exceeded, snapshot_invalid, isolation_unavailable, adapter_unavailable,
+  // consent_missing or policy_unsatisfiable.
+  string reason = 2;
+}
+
+message ExecutionStartedPayload {
+  string framework_id = 1;
+  string adapter_version = 2;
+  // cli-login or api-key.
+  string credential_mode = 3;
+}
+
+message ExecutionProgressPayload {
+  // turn, usage, or policy.denied (policy.denied only on the daemon stream).
+  string kind = 1;
+  // turn and usage: counters up to now.
+  optional uint32 turns = 2;
+  optional uint64 input_tokens = 3;
+  optional uint64 output_tokens = 4;
+  optional uint32 tool_calls = 5;
+  // policy.denied: egress proxy denial.
+  optional string host = 6;
+  optional uint32 port = 7;
+  // policy.denied: denials merged since the previous event.
+  optional uint32 denials = 8;
+}
+
+message ExecutionWaitingPayload {
+  // approval.
+  string reason = 1;
+  string approval_request_id = 2;
+}
+
+message ExecutionCompletedPayload {
+  // At most 64 KiB (06 section 10); a larger output is stored as evidence.
+  google.protobuf.Value output = 1;
+  ResourceUsage usage = 2;
+}
+
+message ExecutionFailedPayload {
+  ErrorInfo error = 1;
+  // Daemon variant only.
+  optional bool worker_spawned = 2;
+  optional uint64 final_worker_seq = 3;
+  optional int32 exit_code = 4;
+  optional string signal = 5;
+  // Format ^[a-z][a-z0-9_]*$; the values are listed in docs/p0/04 section 11 (for example rejected, daemon_restart, exit, signal).
+  optional string reason = 6;
+}
+
+message ExecutionCancelledPayload {
+  bool confirmed = 1;
+  // Daemon variant only.
+  optional uint64 final_worker_seq = 2;
+}
+
+message AgentStartedPayload {
+  string cli_version = 1;
+  string model = 2;
+  repeated string capabilities = 3;
+}
+
+message AgentToolCallPayload {
+  string tool_name = 1;
+  // Redacted and truncated to 8 KiB each (06 section 10).
+  string arguments_excerpt = 2;
+  string result_excerpt = 3;
+  bool truncated = 4;
+  optional uint64 original_bytes = 5;
+  // allowed or denied.
+  string policy_decision = 6;
+  // completed, error or interrupted.
+  string outcome = 7;
+  uint64 duration_ms = 8;
+}
+
+message AgentDelegatedPayload {
+  string child_execution_id = 1;
+  string parent_execution_id = 2;
+  string purpose = 3;
+}
+
+message AgentCompletedPayload {
+  string execution_id = 1;
+  // completed, failed or cancelled.
+  string status = 2;
+  ResourceUsage usage = 3;
+}
+
+message EvidenceCreatedPayload {
+  string logical_path = 1;
+  string sha256 = 2;
+  uint64 size_bytes = 3;
+  string media_type = 4;
+}
+
+message ApprovalRequiredPayload {
+  string approval_request_id = 1;
+  // shell_command.
+  string kind = 2;
+  // Redacted preview of the command.
+  string command_preview = 3;
+  string cwd = 4;
+  // SHA-256 of the unredacted argv and cwd.
+  string command_sha256 = 5;
+}
+
+message ApprovalGrantedPayload {
+  string approval_id = 1;
+  string approver_user_id = 2;
+}
+
+message ApprovalRejectedPayload {
+  string approval_id = 1;
+  // rejected, expired or cancelled.
+  string reason = 2;
+  optional string approver_user_id = 3;
+}
+
+message WorkflowRunStateChangedPayload {
+  // Absent on the creating transition R1.
+  optional string from = 1;
+  string to = 2;
+  optional string sub_state = 3;
+  string reason = 4;
+  Actor actor = 5;
+  bool cancel_requested = 6;
+}
+
+message WorkflowTaskStateChangedPayload {
+  string task_id = 1;
+  // Absent on the creating transition T1.
+  optional string from = 2;
+  string to = 3;
+  optional string execution_id = 4;
+  optional uint64 attempt = 5;
+  string reason = 6;
+  Actor actor = 7;
+}
+
+message ExecutionLeaseExpiredPayload {
+  string node_id = 1;
+  // requeue, suspend, never_sent or fail.
+  string decision = 2;
+}
+
+message WorkerStartedPayload {
+  string worker_id = 1;
+  // process or container: the profile actually built.
+  string isolation = 2;
+  uint32 pid = 3;
+}
+
+message WorkerExitedPayload {
+  string worker_id = 1;
+  optional int32 exit_code = 2;
+  optional string signal = 3;
+  uint64 duration_ms = 4;
+  // Measured by the daemon.
+  ResourceUsage resource_usage = 5;
+  uint64 final_worker_seq = 6;
+}
+
+message NodeAvailablePayload {}
+
+message EventsDiscardedPayload {
+  string stream_id = 1;
+  uint64 from_seq = 2;
+  uint64 to_seq = 3;
+  // fenced or rejected.
+  string reason = 4;
+}

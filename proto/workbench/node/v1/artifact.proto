@@ -1,0 +1,32 @@
+// Artifact upload messages (docs/p0/06 section 13, docs/p0/07 section 8).
+syntax = "proto3";
+
+package workbench.node.v1;
+
+// The first chunk of an upload carries the header; later chunks carry data (at most 1 MiB each).
+message ArtifactChunk {
+  oneof content {
+    ArtifactHeader header = 1;
+    bytes data = 2;
+  }
+}
+
+message ArtifactHeader {
+  string execution_id = 1;
+  uint64 fence = 2;
+  string worker_id = 3;
+  string logical_path = 4;
+  // Hash of the uploaded bytes.
+  string sha256 = 5;
+  // Hash declared in EVIDENCE_CREATED; differs from sha256 only when redacted is true.
+  string declared_sha256 = 6;
+  bool redacted = 7;
+  uint64 size_bytes = 8;
+  string media_type = 9;
+}
+
+message ArtifactReceipt {
+  string artifact_id = 1;
+  string sha256 = 2;
+  uint64 size_bytes = 3;
+}

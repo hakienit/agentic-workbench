@@ -1,0 +1,39 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+exclude = ["spikes"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+# Every third-party crate is pinned here once; members use `dep.workspace = true`.
+# Versions are the W0 result of docs/specs/WB-001-tasks.md section 2.1.
+[workspace.dependencies]
+# internal
+wb-domain = { path = "crates/wb-domain" }
+wb-proto = { path = "crates/wb-proto" }
+wb-store = { path = "crates/wb-store" }
+wb-workflow = { path = "crates/wb-workflow" }
+
+# third party
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+# newest 1.29 needs Rust 1.89; add `v4` / `v7` only where a task needs them
+uuid = "~1.26"
+time = "0.3.55"
+prost = "0.14.6"
+prost-types = "0.14.6"
+prost-build = "0.14.6"
+pbjson = "0.9.0"
+pbjson-types = "0.9.0"
+pbjson-build = "0.9.0"
+protox = "0.10.0"
+tonic = { version = "=0.14.10", features = ["tls-ring"] }
+tonic-prost = "=0.14.10"
+tonic-prost-build = "=0.14.10"
+tokio-postgres = { version = "0.7.19", features = ["with-serde_json-1", "with-uuid-1", "with-time-0_3"] }
+tokio = "1.54.2"
+utoipa = "5.5.0"

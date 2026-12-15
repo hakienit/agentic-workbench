@@ -1,0 +1,198 @@
+// Service NodeGateway and the transport messages of one daemon session.
+// Source of truth: docs/p0/06-event-protocol.md sections 5 to 8 and 13, docs/p0/04 section 7, docs/p0/08 section 10.
+//
+// Reserved names: "Poll" and "Report" are reserved and must not be defined as RPCs in this
+// package (ADR-0019). Adding them later is an additive change.
+syntax = "proto3";
+
+package workbench.node.v1;
+
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+import "workbench/node/v1/artifact.proto";
+import "workbench/node/v1/command.proto";
+import "workbench/node/v1/event.proto";
+
+service NodeGateway {
+  // The only RPC that needs no client certificate: enrollment token and CSR.
+  rpc Enroll(EnrollRequest) returns (EnrollResponse);
+  // mTLS.
+  rpc RenewCertificate(RenewCertificateRequest) returns (RenewCertificateResponse);
+  // Main path: one bidirectional stream per session.
+  rpc Connect(stream DaemonMessage) returns (stream ControlMessage);
+  // Client streaming; the first chunk carries ArtifactHeader. Always starts from the first chunk.
+  rpc UploadArtifact(stream ArtifactChunk) returns (ArtifactReceipt);
+  // Bound to one execution and fence; the value is never logged.
+  rpc FetchSecret(FetchSecretRequest) returns (FetchSecretResponse);
+}
+
+// Enroll and RenewCertificate (docs/p0/08 section 10).
+
+message EnrollRequest {
+  // The 256-bit secret part of the enrollment token. A secret: never log it.
+  string token_secret = 1;
+  // PKCS#10 certificate request, DER, at most 4 KiB.
+  bytes csr_der = 2;
+  NodeInfo node_info = 3;
+}
+
+message NodeInfo {
+  string hostname = 1;
+  string os = 2;
+  string arch = 3;
+  string daemon_version = 4;
+}
+
+message EnrollResponse {
+  string node_id = 1;
+  string client_certificate_pem = 2;
+  string ca_certificate_pem = 3;
+  string cert_serial = 4;
+  google.protobuf.Timestamp not_after = 5;
+}
+
+message RenewCertificateRequest {
+  // PKCS#10 certificate request with a fresh key, DER, at most 4 KiB.
+  bytes csr_der = 1;
+}
+
+message RenewCertificateResponse {
+  string client_certificate_pem = 1;
+  string cert_serial = 2;
+  google.protobuf.Timestamp not_after = 3;
+}
+
+// FetchSecret (docs/p0/06 section 13, docs/p0/08 section 9).
+
+message FetchSecretRequest {
+  string execution_id = 1;
+  uint64 fence = 2;
+  string secret_ref_id = 3;
+}
+
+message FetchSecretResponse {
+  string secret_ref_id = 1;
+  // The secret value. Never log it; Debug of this message redacts it.
+  bytes value = 2;
+}
+
+// Connect stream.
+
+message DaemonMessage {
+  oneof body {
+    Hello hello = 1;
+    Heartbeat heartbeat = 2;
+    EventBatch event_batch = 3;
+    CommandReceipt command_receipt = 4;
+    CapabilityReport capability_report = 5;
+  }
+}
+
+message ControlMessage {
+  oneof body {
+    Welcome welcome = 1;
+    Command command = 2;
+    EventAck event_ack = 3;
+    StreamRewind stream_rewind = 4;
+    Fenced fenced = 5;
+    Rejected rejected = 6;
+  }
+}
+
+message Hello {
+  uint32 protocol_version = 1;
+  string binary_version = 2;
+  string boot_id = 3;
+  repeated Capability capabilities = 4;
+  Capacity capacity = 5;
+  repeated RunningExecution running = 6;
+  repeated StreamPosition spool_streams = 7;
+}
+
+// NODE_HEARTBEAT as a transport message (06 section 4): never stored.
+message Heartbeat {
+  Capacity capacity = 1;
+  repeated RunningExecution running = 2;
+}
+
+message EventBatch {
+  repeated PlatformEvent events = 1;
+}
+
+message CommandReceipt {
+  string command_id = 1;
+}
+
+// Replaces the whole capability set of the node (docs/p0/07 section 3.2).
+message CapabilityReport {
+  repeated Capability capabilities = 1;
+}
+
+message Welcome {
+  string session_id = 1;
+  uint32 accepted_protocol_version = 2;
+  repeated EventAck acks = 3;
+  uint64 heartbeat_interval_ms = 4;
+  uint64 lease_ms = 5;
+  google.protobuf.Timestamp server_time = 6;
+  uint64 reconnect_backoff_max_ms = 7;
+  uint64 event_ack_timeout_ms = 8;
+  uint32 max_in_flight_events = 9;
+}
+
+message EventAck {
+  string stream_id = 1;
+  uint64 acked_seq = 2;
+}
+
+message StreamRewind {
+  string stream_id = 1;
+  uint64 from_seq = 2;
+}
+
+message Fenced {
+  string execution_id = 1;
+  uint64 current_fence = 2;
+  string stream_id = 3;
+}
+
+message Rejected {
+  string stream_id = 1;
+  uint64 seq = 2;
+  // stream_owner, stream_quota, quota, protocol_violation, ...
+  string reason = 3;
+  optional uint64 retry_after_ms = 4;
+}
+
+// Supporting messages.
+
+message RunningExecution {
+  string execution_id = 1;
+  uint64 fence = 2;
+  // Present in Hello; Heartbeat lists pairs only.
+  optional string worker_id = 3;
+}
+
+message StreamPosition {
+  string stream_id = 1;
+  StreamKind kind = 2;
+  uint64 last_seq = 4;
+}
+
+// One row of node_capability: key such as "framework/claude-code" or "isolation/process".
+message Capability {
+  string key = 1;
+  google.protobuf.Value value = 2;
+}
+
+message Capacity {
+  uint32 max_workers = 1;
+  uint32 running_workers = 2;
+  uint32 waiting_approval = 3;
+  uint32 spool_used_percent = 4;
+  uint64 disk_free_bytes = 5;
+  // ok, degraded or draining.
+  string health = 6;
+  // spool_high, disk_low, probe_failed, cert_expiring, sandbox_unavailable.
+  repeated string health_reasons = 7;
+}

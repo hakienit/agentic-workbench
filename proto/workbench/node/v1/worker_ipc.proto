@@ -1,0 +1,65 @@
+// Frames between daemon and worker over the worker's stdio (docs/p0/04 section 4).
+// Each frame is a 4-byte big-endian length followed by one WorkerIpc message, at most 4 MiB.
+// Message types are prefixed Ipc where the name already exists in DaemonMessage.
+syntax = "proto3";
+
+package workbench.node.v1;
+
+import "workbench/node/v1/command.proto";
+import "workbench/node/v1/event.proto";
+
+message WorkerIpc {
+  // Field names are the frame names of docs/p0/04 section 4.2.
+  oneof frame {
+    // Worker to daemon; the first frame, before start.
+    IpcHello hello = 1;
+    // Daemon to worker.
+    IpcStart start = 2;
+    IpcCancel cancel = 3;
+    IpcResolveApproval resolve_approval = 4;
+    // Worker to daemon: a full envelope; the worker assigned sequence and redacted once.
+    PlatformEvent event = 5;
+  }
+}
+
+message IpcHello {
+  uint32 ipc_version = 1;
+  string build_version = 2;
+  uint32 pid = 3;
+}
+
+message IpcStart {
+  uint32 ipc_version = 1;
+  string worker_id = 2;
+  string stream_id = 3;
+  string node_id = 4;
+  string correlation_id = 5;
+  AgentExecutionInput input = 6;
+  // Exact policy snapshot JSON bytes and its hash, as in DispatchTaskPayload.
+  bytes policy_snapshot = 7;
+  string policy_snapshot_hash = 8;
+  // Egress proxy endpoint the agent process must use.
+  string egress_proxy_url = 9;
+  // Paths the worker uses for its sandbox self-check.
+  repeated string sandbox_check_paths = 10;
+}
+
+message IpcCancel {
+  // user, timeout or node_shutdown.
+  string reason = 1;
+  uint64 grace_ms = 2;
+  uint64 kill_grace_ms = 3;
+}
+
+// Same content as ResolveApprovalPayload; the daemon forwards only when the fence matches the running worker.
+message IpcResolveApproval {
+  string approval_id = 1;
+  string approval_request_id = 2;
+  string execution_id = 3;
+  uint64 fence = 4;
+  // granted or rejected.
+  string decision = 5;
+  optional string reason = 6;
+  // Same rule as ResolveApprovalPayload.command_sha256 (WB-001 D35).
+  string command_sha256 = 7;
+}

@@ -1,0 +1,148 @@
+// Command envelope, command vocabulary and the four command payloads.
+// Source of truth: docs/p0/06-event-protocol.md section 7 and docs/p0/03 section 3.1.
+// Commands never carry a secret value: only SecretRef ids (06 section 11).
+syntax = "proto3";
+
+package workbench.node.v1;
+
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+import "workbench/node/v1/event.proto";
+
+enum CommandType {
+  COMMAND_TYPE_UNSPECIFIED = 0;
+  COMMAND_TYPE_DISPATCH_TASK = 1;
+  COMMAND_TYPE_CANCEL_EXECUTION = 2;
+  COMMAND_TYPE_STOP_WORKER = 3;
+  COMMAND_TYPE_RESOLVE_APPROVAL = 4;
+  // Name reserved in the catalogue; has no payload in P0 (06 section 7.2).
+  COMMAND_TYPE_UPLOAD_ARTIFACT = 5;
+}
+
+message CommandAuthorization {
+  Actor actor = 1;
+  optional string on_behalf_of = 2;
+  optional string policy_snapshot_id = 3;
+  optional string reason = 4;
+}
+
+// Envelope of 06 section 7.1.
+message Command {
+  string command_id = 1;
+  CommandType command_type = 2;
+  string idempotency_key = 3;
+  string node_id = 4;
+  optional string execution_id = 5;
+  optional uint64 fence = 6;
+  google.protobuf.Timestamp issued_at = 7;
+  google.protobuf.Timestamp deadline = 8;
+  CommandAuthorization authorization = 9;
+  string correlation_id = 10;
+  optional string causation_id = 11;
+
+  // No variant for COMMAND_TYPE_UPLOAD_ARTIFACT.
+  oneof payload {
+    DispatchTaskPayload dispatch_task = 100;
+    CancelExecutionPayload cancel_execution = 101;
+    StopWorkerPayload stop_worker = 102;
+    ResolveApprovalPayload resolve_approval = 103;
+  }
+}
+
+message DispatchTaskPayload {
+  AgentExecutionInput input = 1;
+  // The policy snapshot document, exact stored JSON bytes (docs/p0/08 section 3).
+  // The daemon recomputes the hash from these bytes and answers snapshot_invalid on mismatch.
+  bytes policy_snapshot = 2;
+  // "sha256:" + lowercase hex.
+  string policy_snapshot_hash = 3;
+  // SecretRef ids only, never values.
+  repeated string secret_ref_ids = 4;
+  WorkspaceDescriptor workspace = 5;
+  uint64 lease_ms = 6;
+  uint64 grace_ms = 7;
+  uint64 kill_grace_ms = 8;
+  // relay or env (ADR-0016).
+  string credential_injection = 9;
+}
+
+// Where the repository is (docs/p0/01 section 5.4).
+message WorkspaceDescriptor {
+  // Personal node: a local path inside the scope the node owner granted.
+  optional string repo_path = 1;
+  // Shared node: an https git URL the daemon clones.
+  optional string repo_url = 2;
+  optional string revision = 3;
+}
+
+message CancelExecutionPayload {
+  string execution_id = 1;
+  uint64 fence = 2;
+  uint64 grace_ms = 3;
+  uint64 kill_grace_ms = 4;
+  // user or timeout.
+  string reason = 5;
+}
+
+message StopWorkerPayload {
+  string worker_id = 1;
+  string execution_id = 2;
+  uint64 fence = 3;
+  // fenced, orphaned or cancel_unconfirmed.
+  string reason = 4;
+}
+
+message ResolveApprovalPayload {
+  string approval_id = 1;
+  string approval_request_id = 2;
+  string execution_id = 3;
+  uint64 fence = 4;
+  // granted or rejected.
+  string decision = 5;
+  optional string reason = 6;
+  // Hash of the command the approval UI showed: 64 lowercase hex (WB-001 D35; docs/p0/05 section 7,
+  // 03 section 6). The worker gate compares it with the held call.
+  string command_sha256 = 7;
+}
+
+// docs/p0/03 section 3.1. The owner of the fields is 03; free-form JSON uses google.protobuf.Struct/Value.
+// Contains no secret.
+message AgentExecutionInput {
+  string execution_id = 1;
+  string task_id = 2;
+  string agent_definition_id = 3;
+  string prompt = 4;
+  // Data, not instructions; at most 256 KiB.
+  google.protobuf.Struct context = 5;
+  // Projection of the policy snapshot (D-06).
+  repeated google.protobuf.Struct tools = 6;
+  repeated google.protobuf.Struct permissions = 7;
+  uint64 timeout_ms = 8;
+  uint64 attempt = 9;
+  uint64 fence = 10;
+  string policy_snapshot_id = 11;
+  // Filled by the daemon before it sends IpcStart; empty in DISPATCH_TASK.
+  string workspace_path = 12;
+  // cli-login or api-key.
+  string credential_mode = 13;
+  AgentDefinitionSpec agent_definition = 14;
+}
+
+message AgentDefinitionSpec {
+  uint32 version = 1;
+  string framework_id = 2;
+  optional string model = 3;
+  optional string system_prompt = 4;
+  optional uint32 max_turns = 5;
+  // JSON Schema of the result.
+  google.protobuf.Value output_schema = 6;
+  repeated SubagentSpec subagents = 7;
+  google.protobuf.Struct framework_options = 8;
+}
+
+message SubagentSpec {
+  string name = 1;
+  string description = 2;
+  string prompt = 3;
+  repeated string tools = 4;
+}

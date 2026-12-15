@@ -1,0 +1,5 @@
+[package]
+name = "wb-fake-agent"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true

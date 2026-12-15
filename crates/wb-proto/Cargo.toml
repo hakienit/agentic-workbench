@@ -1,0 +1,29 @@
+[package]
+name = "wb-proto"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Service code (tonic). Without it the crate holds message types only, so wb-worker pulls no tonic crate.
+grpc = ["dep:tonic", "dep:tonic-prost", "dep:tonic-prost-build"]
+
+[dependencies]
+wb-domain.workspace = true
+prost.workspace = true
+prost-types.workspace = true
+pbjson.workspace = true
+pbjson-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+time.workspace = true
+tonic = { workspace = true, optional = true }
+tonic-prost = { workspace = true, optional = true }
+
+[build-dependencies]
+protox.workspace = true
+prost-build.workspace = true
+pbjson-build.workspace = true
+tonic-prost-build = { workspace = true, optional = true }
