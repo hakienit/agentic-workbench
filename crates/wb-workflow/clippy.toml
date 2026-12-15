@@ -1,0 +1,8 @@
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "workflow code takes time and randomness from its context (docs/p0/05)" },
+    { path = "std::time::Instant::now", reason = "workflow code takes time and randomness from its context (docs/p0/05)" },
+    { path = "rand::random", reason = "workflow code takes time and randomness from its context (docs/p0/05)", allow-invalid = true },
+    { path = "rand::rng", reason = "workflow code takes time and randomness from its context (docs/p0/05)", allow-invalid = true },
+    { path = "uuid::Uuid::new_v4", reason = "workflow code takes time and randomness from its context (docs/p0/05)", allow-invalid = true },
+    { path = "uuid::Uuid::now_v7", reason = "workflow code takes time and randomness from its context (docs/p0/05)", allow-invalid = true },
+]

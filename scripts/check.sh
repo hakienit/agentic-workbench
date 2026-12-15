@@ -46,7 +46,52 @@ step "cargo build -p wb-server --features failpoints"
 cargo build -q -p wb-server --features failpoints --target-dir "$acceptance_target"
 export WB_SERVER_BIN="$acceptance_target/debug/wb-server"
 step "cargo test --workspace"
-cargo test --workspace
+mkdir -p target
+test_out="$PWD/target/check-cargo-test.out"  # cargo test output only: no secrets (tests never print them)
+CARGO_TERM_COLOR=never cargo test --workspace 2>&1 | tee "$test_out"
+
+# 3C-09: show that the acceptance criteria ran, per group. Runs only after a green cargo test.
+# EXPECTED PREFIXES (edit here; one entry per line, "GROUP=key"). A key is a test-name prefix
+# (t3aNN, t3bNN, t3cNN) or the prefix of a test binary or test name (ciNN, as in tests/ci02_modules.rs).
+# Each key needs at least one passing test.
+# 3B: 3B-18 and 3B-25 have no black-box test (unit level); 3B-24 is not required here.
+expected=()
+i=1; while [ "$i" -le 33 ]; do expected+=("3A=t3a$(printf %02d "$i")"); i=$((i + 1)); done
+i=1; while [ "$i" -le 29 ]; do
+  case "$i" in 18|24|25) ;; *) expected+=("3B=t3b$(printf %02d "$i")") ;; esac
+  i=$((i + 1))
+done
+i=1; while [ "$i" -le 8 ]; do expected+=("3C=t3c$(printf %02d "$i")"); i=$((i + 1)); done
+expected+=("CI-01=ci01" "CI-02=ci02" "CI-03=ci03" "CI-06=ci06" "CI-07=ci07" "CI-11=ci11")
+
+step "acceptance summary (3C-09)"
+awk -v expect="${expected[*]}" '
+  /^ *Running /  { bin = ($2 == "unittests") ? $3 : $2; sub(/.*\//, "", bin); sub(/\.rs$/, "", bin); next }
+  /^ *Doc-tests/ { bin = ""; next }
+  $1 == "test" && $NF == "ok" && $(NF - 1) == "..." {
+    n = $2; sub(/.*::/, "", n)
+    if (n ~ /^t3[abc][0-9][0-9]/)  seen[substr(n, 1, 5)]++
+    else if (match(n, /^ci[0-9][0-9]_t3c[0-9][0-9]_/)) seen[substr(n, 6, 5)]++
+    if (n ~ /^ci[0-9][0-9]/)       seen[substr(n, 1, 4)]++
+    else if (bin ~ /^ci[0-9][0-9]_/) seen[substr(bin, 1, 4)]++
+  }
+  END {
+    ne = split(expect, e, " ")
+    for (j = 1; j <= ne; j++) {
+      split(e[j], kv, "=")
+      if (!(kv[1] in total)) order[++ng] = kv[1]
+      total[kv[1]]++
+      if (seen[kv[2]] > 0) { hit[kv[1]]++; tests[kv[1]] += seen[kv[2]] }
+      else miss[kv[1]] = miss[kv[1]] " " kv[2]
+    }
+    bad = 0
+    for (g = 1; g <= ng; g++) {
+      k = order[g]
+      printf "    %-6s %d/%d criteria with a passing test, %d passing tests\n", k, hit[k] + 0, total[k], tests[k] + 0
+      if (miss[k] != "") { printf "check.sh: %s: no passing test for:%s\n", k, miss[k] > "/dev/stderr"; bad = 1 }
+    }
+    exit bad
+  }' "$test_out" || { echo "check.sh: 3C-09 failed: some expected acceptance tests did not run" >&2; exit 1; }
 step "wb-server openapi matches crates/wb-server/openapi.json"
 cargo run -q -p wb-server -- openapi | diff -u crates/wb-server/openapi.json -
 echo "check.sh: all checks passed"
