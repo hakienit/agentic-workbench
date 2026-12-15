@@ -341,8 +341,8 @@ Luật (đề xuất của kiến trúc sư):
 | `WB_AUDIT_KEY_FILE` | không có; bắt buộc khi bật chuỗi audit (sau DoD, ĐX-62) | File khoá HMAC của chuỗi audit (mục 08 §12). Cất riêng khỏi bản dump DB. M1 không đọc: chuỗi tạm không khoá (ADR-0020) |
 | `WB_RECONNECT_BACKOFF_MAX_MS`, `WB_HEARTBEAT_MS`, `WB_LEASE_HEARTBEATS`, `WB_EVIDENCE_WAIT_LEASES`, `WB_EVIDENCE_WAIT_MAX`, `WB_RECONCILE_TIMEOUT_LEASES`, `WB_RECONCILE_TIMEOUT_MAX`, `WB_KILL_GRACE_MS`, `WB_EVENT_ACK_TIMEOUT_MS` | `60000`, `15000`, `3`, `4`, `24h`, `2`, `30m`, `15000`, `30000` | Tham số thời gian của mục 05 §10. `WB_RECONNECT_BACKOFF_MAX_MS` và `WB_EVENT_ACK_TIMEOUT_MS` được gửi xuống daemon trong `Welcome` (ADR-0018), `WB_KILL_GRACE_MS` trong `CANCEL_EXECUTION` và `DISPATCH_TASK`, nên test rút được thời gian của daemon mà không cần cấu hình node |
 | `WB_NODE_EVENT_RATE`, `WB_MAX_INFLIGHT_EVENTS`, `WB_NODE_BOOT_STREAMS_PER_HOUR`, `WB_NODE_QUARANTINE_PER_HOUR`, `WB_NODE_QUOTA_WINDOW` | `2000`, `5000`, `20`, `1000`, `1h` | Điều khiển luồng và quota theo node (mục 06 §5.1); `WB_MAX_INFLIGHT_EVENTS` gửi xuống daemon trong `Welcome`. Test rút cửa sổ còn 60 s |
-| `WB_PUBLIC_URL` | không có, bắt buộc | URL người dùng mở. Dùng cho cookie và kiểm `Host`, `Origin` (mục 08 §11). Luật HTTPS ở mục 5.2. Từ M1 (WB-003 3A-03): dạng `https://host[:cổng]`, hoặc `http://` chỉ khi host là `127.0.0.1` hay `localhost`; không path ngoài `/`, không query, không user info; sai thì `serve` thoát 1 |
-| `WB_HTTP_ADDR` | `0.0.0.0:8080` | Địa chỉ bind của listener UI trong container |
+| `WB_PUBLIC_URL` | không có, bắt buộc với `serve` (`admin create` và `migrate` không cần: `admin create` tự đặt giá trị giữ chỗ, `migrate` không đọc; ghi rõ 2026-12-15, WB-003 A-2) | URL người dùng mở. Dùng cho cookie và kiểm `Host`, `Origin` (mục 08 §11). Luật HTTPS ở mục 5.2. Từ M1 (WB-003 3A-03): dạng `https://host[:cổng]`, hoặc `http://` chỉ khi host là `127.0.0.1` hay `localhost`; không path ngoài `/`, không query, không user info; sai thì `serve` thoát 1 |
+| `WB_HTTP_ADDR` | `127.0.0.1:8080` (đổi 2026-12-15 sau review phần A của WB-003; trước là `0.0.0.0:8080`) | Địa chỉ bind của listener UI. Chạy native mặc định chỉ nghe loopback; container và compose đặt rõ `0.0.0.0:8080` (WB-004) |
 | `WB_GRPC_ADDR` | `0.0.0.0:8443` | Địa chỉ bind của listener node |
 | `WB_NODE_GATEWAY_URL` | không có, bắt buộc | Địa chỉ daemon quay tới. Được ghi vào token và vào SAN của chứng chỉ server |
 | `WB_ARTIFACT_DIR` | `/var/lib/wb/artifacts` | Thư mục artifact |
@@ -350,12 +350,12 @@ Luật (đề xuất của kiến trúc sư):
 | `WB_API_KEY_TO_PERSONAL_NODES` | `false` | Cho phép gửi API key của cài đặt tới node cá nhân (ADR-0007) |
 | `WB_API_KEY_RELAY_VERIFIED` | `false` | Operator bật khi SP-02 câu 10 đạt trên phiên bản CLI ghim. Tắt: `api-key` chỉ cho người submit có `secret.write`, key trong môi trường worker. Bật: key chỉ qua relay credential (ADR-0016 điểm 6, mục 08 §4) |
 | `WB_LOG_LEVEL`, `WB_LOG_FORMAT` | `info`, `json` | Nội dung log: mục 09. Giá trị: `error`, `warn`, `info`, `debug`, `trace`; `json` hoặc `text` |
-| `WB_METRICS_TOKEN` | trống | Bearer token cho `/metrics` (mục 09 §9). Trống thì `/metrics` trả 404. Token chỉ mở metric (không có id run hay dữ liệu tenant, mục 09 §7), nên biến môi trường chấp nhận được |
+| `WB_METRICS_TOKEN` | trống | Bearer token cho `/metrics` (mục 09 §9). Trống thì `/metrics` trả 404. Không trống thì phải dài ít nhất 32 ký tự, nếu không `serve` thoát 1 và nêu tên biến (WB-003, 2026-12-15). Token chỉ mở metric (không có id run hay dữ liệu tenant, mục 09 §7), nên biến môi trường chấp nhận được |
 | `WB_SESSION_ABSOLUTE_TTL_SECONDS` | `43200` | Hạn tuyệt đối của session (12 giờ), số nguyên 1 đến 604800 (WB-003 T-3; mục 08 §11) |
 | `WB_SESSION_IDLE_TTL_SECONDS` | `1800` | Hạn nhàn rỗi của session (30 phút), số nguyên 1 đến 86400, không lớn hơn hạn tuyệt đối (WB-003 T-3) |
 | `WB_LOGIN_FAIL_LIMIT` | `5` | Số lần đăng nhập sai liên tiếp của một email trước khi bị chậm dần (WB-003 T-6; mục 08 §11). Số nguyên 1 đến 1000000; bộ test nâng lên, trừ test của 3A-17 |
 | `WB_LOGIN_ADDR_PER_MINUTE` | `20` | Số lần thử đăng nhập tối đa của một địa chỉ trong 60 giây (WB-003 T-6). Số nguyên 1 đến 1000000 |
-| `WB_FAILPOINTS` | trống | Chỉ có trong bản build với feature `failpoints` (mục 10 §7.3, FJ-5); bản phát hành không đọc biến này. Danh sách tên failpoint cách nhau bằng dấu phẩy (WB-003 T-14) |
+| `WB_FAILPOINTS` | trống | Chỉ có trong bản build với feature `failpoints` (mục 10 §7.3, FJ-5); bản phát hành không đọc biến này. Danh sách tên failpoint cách nhau bằng dấu phẩy (WB-003 T-14). Từ 2026-12-15: feature này không biên dịch được ở bản release (`compile_error!` khi tắt `debug_assertions`); `serve` của bản có feature ghi một dòng log `warn` liệt kê failpoint đang bật |
 
 Ở M1 server chỉ đọc các biến của hợp đồng 2.3 trong `docs/specs/WB-003-tasks.md`; các biến khác của bảng này vào cùng ticket dùng chúng, biến `WB_` lạ bị bỏ qua. Lỗi cấu hình nêu tên biến, không bao giờ in giá trị. `serve` và `admin create` thoát 1 nếu thấy `WB_MIGRATION_DATABASE_URL` trong môi trường của mình (WB-003 3A-01).
 

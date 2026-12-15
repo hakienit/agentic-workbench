@@ -1,6 +1,6 @@
 # WB-003: task split
 
-Spec: `docs/specs/WB-003.md`, approved by the PM on 2026-12-15 with every recommended default (PM-1 (a), PM-2 (b), PM-3 (b), PM-4 (a), T-1 to T-17). Written by solution-architect, 2026-12-15. Where this file differs from the spec, this file wins. Two differences: no type is added to `wb-domain`, because every `wb-domain` file is in the frozen C2 (the role function, the HTTP error codes and the secret wrappers live in `wb-server`); and the metrics are hand-written Prometheus text instead of the `prometheus` crate of T-10 (a), which needs the PM's confirmation (section 9 item 7). Updated 2026-12-15 with the W0 result: section 9 records each decision and its reason; the contracts of section 2 and the tasks of section 3 already read as decided.
+Spec: `docs/specs/WB-003.md`, approved by the PM on 2026-12-15 with every recommended default (PM-1 (a), PM-2 (b), PM-3 (b), PM-4 (a), T-1 to T-17). Written by solution-architect, 2026-12-15. Where this file differs from the spec, this file wins. Two differences: no type is added to `wb-domain`, because every `wb-domain` file is in the frozen C2 (the role function, the HTTP error codes and the secret wrappers live in `wb-server`); and the metrics are hand-written Prometheus text instead of the `prometheus` crate of T-10 (a), which needs the PM's confirmation (section 9 item 7). Updated 2026-12-15 with the W0 result: section 9 records each decision and its reason; the contracts of section 2 and the tasks of section 3 already read as decided. Updated again 2026-12-15 by task A-2 after part A was built: contract text that the code proved wrong is corrected in place with an "as built" or "corrected" note (2.3, 2.5, 2.6, 2.10, 2.14), section 3.1 records task status and the deviations, section 5 gains the new risks, and section 10 holds the review of part A. Updated again 2026-12-15 by the solution-architect with the EM's decisions after the part A reviews: section 10 lists the findings and their status; 2.1, 2.3, 2.8, 2.9, 2.10, 2.11, 2.15, section 5 and 6.7 carry dated notes. The 2.11 change waits for the PM's ratification.
 
 Subagents cannot start other subagents, so the EM runs the waves in order. Within a wave every task touches files no other task touches. A task that finds it needs a file owned by another task, or a new dependency, stops and reports to the EM. It does not edit the file. Where a task in a wave calls a function that a sibling task of the same wave writes, the full signature is in section 2 and the dependency is named in the task; the EM merges the wave, then runs `cargo check --workspace --all-targets` before the next wave.
 
@@ -20,6 +20,8 @@ Parts A, B and C are accepted separately and in that order. Waves W1 to W4 build
 | W5 | B | B-11 tenancy store writes and the `projects` module | part A accepted |
 | W6 | B | B-12 tenancy routes and the mount list; B-13 member routes; Q-04 part B tests. Then EM check, reviews, PM accepts part B | W5 merged |
 | W7 | C | B-14 `wb-workflow` lint and empty `orchestrator`, `--version` of daemon and worker; Q-05 guard checks (CI-02, CI-03, CI-06 (c), CI-07, CI-11, versions, seed scan, access log). Then EM check, reviews, PM accepts part C | part B accepted |
+
+Progress of part A (2026-12-15): W1 merged as `2296cbc`, W2 as `d44cbcd`, W3 as `acbf420`, W4 as `d50bf0c` (from the commit subjects); `scripts/check.sh` green at `d50bf0c` (EM report). A-2 done (section 3). Reviews done 2026-12-15 (section 10). Open: the fix wave of section 10, the PM's ratification of the 2.11 change, and the PM's acceptance of part A. Per-task status and the deviations are in section 3.1.
 
 ## 2. Contracts
 
@@ -65,7 +67,7 @@ Expected new crates in `Cargo.lock` (B-01 reports the real list from the lockfil
 
 Must NOT be declared by anyone in WB-003 (each is either not needed or hand-written; section 9 says which): `tracing-subscriber`, `prometheus`, `lazy_static`, `tower-http`, `thiserror`, `anyhow`, `secrecy`, `fail`, `rand`, `rand_core`, `password-hash`, `phc` (use the `argon2::` re-exports), `serde_urlencoded`, `serde_path_to_error`, `url`, `hex`, `subtle`, `zeroize`, `ureq`, `reqwest`, `libc`; `deadpool-postgres` or `tokio-postgres` in `wb-server` (CI-01). One conditional exception: if B-01 finds that a type of 2.7 is not reachable through any `argon2::` path, B-01 itself declares `password-hash` 0.6.1 (or `phc` 0.6.1) in `wb-server` with no features (already in the tree through `argon2`, so no new crate) and reports it. Otherwise, if a task finds it needs one of these, it stops and reports to the EM.
 
-Where the contracts of section 2 need something a crate would usually give, it is hand-written in the named file: lower-case hex of the session id (`token.rs`), constant-time compare of the metrics bearer token (`ops.rs`, XOR-fold over equal-length bytes, length difference is a plain mismatch), the `WB_PUBLIC_URL` parser (`config.rs`), the query parser (`extract.rs`, 2.12), the cookie header parser (`session.rs`), the `occurredAt` text with 6 fractional digits (`wb-store` `audit.rs`, from the `OffsetDateTime` parts, no `time` feature), the log `ts` (`logging.rs`), the Prometheus text (`metrics.rs`).
+Where the contracts of section 2 need something a crate would usually give, it is hand-written in the named file: lower-case hex of the session id (`token.rs`), constant-time compare of the metrics bearer token (`ops.rs`; as changed after the part A reviews, 2026-12-15: SHA-256 of both the presented and the configured token, then an XOR fold over the two 32-byte digests, so the length of the token does not show in the time), the `WB_PUBLIC_URL` parser (`config.rs`), the query parser (`extract.rs`, 2.12), the cookie header parser (`session.rs`), the `occurredAt` text with 6 fractional digits (`wb-store` `audit.rs`, from the `OffsetDateTime` parts, no `time` feature), the log `ts` (`logging.rs`), the Prometheus text (`metrics.rs`).
 
 **W0 questions for the tech-researcher** (each answer: exact version, licence, MSRV, and whether it builds on Rust 1.88 and 1.99.0). All thirteen were answered on 2026-12-15; the answers and the decisions taken on them are in section 9.
 1. `axum` 0.8.9 as resolved by `tonic` 0.14.10: which features does `tonic` already enable; does a direct dependency with `http1, json, query, tokio, matched-path` add a second copy? Is `axum::extract::MatchedPath` available in a middleware added with `Router::layer` (outer layer), or only with `Router::route_layer`? What does a fallback or `method_not_allowed_fallback` see? Does `axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())` work in 0.8.9?
@@ -121,20 +123,22 @@ Read once at start by `config::Config::from_env(lookup: &dyn Fn(&str) -> Option<
 | `WB_DATABASE_URL` | `serve`, `admin create` | required | app role URL. No TLS to Postgres at M1 (T-11): `Db::connect` (2.5) refuses `sslmode=require` with an error naming `sslmode`; `verify-ca`, `verify-full` and any unknown value fail to parse and are refused the same way; `disable`, `prefer` and no `sslmode` all connect in clear text, and the startup line says `db_tls` `off` (2.10). `WB_MIGRATION_DATABASE_URL` does not go through `Db::connect`, so `migrate` does not apply this refusal (unchanged WB-001 code) |
 | `WB_MIGRATION_DATABASE_URL` | `migrate` only | required for `migrate` | `serve` and `admin create` exit 1 if it is set, naming it (3A-01) |
 | `WB_PUBLIC_URL` | `serve` | required | `https://host[:port]`, or `http://` only with host `127.0.0.1` or `localhost`; anything else exits 1 (3A-03); no path other than `/`, no query, no user info |
-| `WB_HTTP_ADDR` | `serve` | `0.0.0.0:8080` | socket address |
+| `WB_HTTP_ADDR` | `serve` | `127.0.0.1:8080` (changed 2026-12-15 after the part A reviews, EM decision (h); was `0.0.0.0:8080`) | socket address. Native runs listen on loopback unless told otherwise; containers and compose set `0.0.0.0:8080` explicitly (WB-004, `docs/p0/01` §9.1) |
 | `WB_SESSION_ABSOLUTE_TTL_SECONDS` | `serve` | `43200` | integer 1 to 604800 |
 | `WB_SESSION_IDLE_TTL_SECONDS` | `serve` | `1800` | integer 1 to 86400, at most the absolute TTL |
 | `WB_LOGIN_FAIL_LIMIT` | `serve` | `5` | integer 1 to 1000000 |
 | `WB_LOGIN_ADDR_PER_MINUTE` | `serve` | `20` | integer 1 to 1000000 |
-| `WB_METRICS_TOKEN` | `serve` | empty | empty: `/metrics` answers 404 |
+| `WB_METRICS_TOKEN` | `serve` | empty | empty: `/metrics` answers 404. Not empty: at least 32 characters, else `serve` exits 1 naming the variable (added 2026-12-15, EM decision (h)) |
 | `WB_LOG_LEVEL` | all | `info` | `error`, `warn`, `info`, `debug`, `trace` |
 | `WB_LOG_FORMAT` | all | `json` | `json` or `text`; the harness always uses `json` |
 | `WB_CLI_LOGIN_ENABLED` | `serve` | `true` | `true` or `false`; only read and audited at M1 (3A-31) |
 | `WB_API_KEY_TO_PERSONAL_NODES` | `serve` | `false` | as above |
 | `WB_API_KEY_RELAY_VERIFIED` | `serve` | `false` | as above |
-| `WB_FAILPOINTS` | `serve`, feature `failpoints` only | empty | comma-separated failpoint names; ignored (never read) in a build without the feature |
+| `WB_FAILPOINTS` | `serve`, feature `failpoints` only | empty | comma-separated failpoint names; ignored (never read) in a build without the feature. After the part A reviews (2026-12-15, EM decision (g)): not a field of `Config` (`Config.failpoints` removed); the feature fails to compile in a release build (`compile_error!` when `debug_assertions` is off); `serve` of a `failpoints` build logs one `warn` line listing the armed failpoints |
 
 `WB_MASTER_KEY_FILE` and `WB_AUDIT_KEY_FILE` are not read at M1 (T-12). Any other `WB_` variable is ignored.
+
+As built (2026-12-15, read in `main.rs` and `config.rs` at `d50bf0c`): `WB_PUBLIC_URL` is required by `serve` only. `Config::from_env` itself always requires it. `admin create` calls `Config::from_env` with a lookup that answers `http://127.0.0.1` for `WB_PUBLIC_URL`, so the operator need not set it, while the checks of `WB_DATABASE_URL` and the refusal of `WB_MIGRATION_DATABASE_URL` still run. `migrate` never calls `Config::from_env`: it reads `WB_MIGRATION_DATABASE_URL` and the two log variables only. The "Used by" column above already said `serve`; this paragraph states what the other two commands do.
 
 ### 2.4 Commands (`main.rs`, T-5)
 
@@ -260,7 +264,7 @@ pub async fn latest_audit(c, action: &str) -> Result<Option<AuditRow>, StoreErro
 3. `hash = SHA-256(prev_hash || canonical_json(record))`, computed in Rust.
 4. `INSERT` with explicit `id`, `chain_seq`, `occurred_at` (the `now()` read in step 2), `prev_hash`, `hash`.
 
-Canonical JSON of a record: one JSON object with exactly the keys `actorId, actorType, action, chainSeq, clientIp, correlationId, details, id, occurredAt, organizationId, outcome, targetId, targetType`, keys sorted by byte value at every level (including inside `details`), no whitespace, absent values as `null`, UUIDs lower-case hyphenated, `occurredAt` as RFC 3339 UTC with exactly 6 fractional digits and `Z` (formatted by hand from the parts of the UTC `OffsetDateTime`, `{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}Z` with microseconds = `nanosecond() / 1000`; no `time` feature), `clientIp` as its text form, integers as JSON integers, no floats anywhere. The function `audit::canonical_json(&AuditRow) -> Vec<u8>` is public and unit-tested with a fixed record and its expected bytes.
+Canonical JSON of a record: one JSON object with exactly the keys `action, actorId, actorType, chainSeq, clientIp, correlationId, details, id, occurredAt, organizationId, outcome, targetId, targetType` (written here in byte order; corrected 2026-12-15, the list read `actorId, actorType, action, ...`, which is not byte order: `action` < `actorId` because `i` < `o`. `wb_store::audit::canonical_json` and the independent verifier of `crates/wb-acceptance/tests/a_common/mod.rs` both emit this order, and the fixed vectors of both start `{"action":...,"actorId":...,"actorType":...`), keys sorted by byte value at every level (including inside `details`), no whitespace, absent values as `null`, UUIDs lower-case hyphenated, `occurredAt` as RFC 3339 UTC with exactly 6 fractional digits and `Z` (formatted by hand from the parts of the UTC `OffsetDateTime`, `{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}Z` with microseconds = `nanosecond() / 1000`; no `time` feature), `clientIp` as its text form, integers as JSON integers, no floats anywhere. The function `audit::canonical_json(&AuditRow) -> Vec<u8>` is public and unit-tested with a fixed record and its expected bytes.
 
 `projects.rs` reads (B-04, W2; used by the guard):
 
@@ -314,7 +318,7 @@ pub async fn schema_status(c) -> Result<SchemaStatus, StoreError>; // reads sche
 - A cookie value that does not match `^[A-Za-z0-9_-]{43}$` is treated as no session (401 on a session route) without a database query.
 - Set on login: `Set-Cookie: wb_session=<value>; HttpOnly; Secure; SameSite=Lax; Path=/` (no `Domain`, no `Max-Age`, no `Expires`: the server decides expiry).
 - Cleared on logout and on `POST /me/password`: `Set-Cookie: wb_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0`.
-- The cookie value is never logged, never stored, never in an audit record. `token.rs` exposes `struct SessionToken(String)` with `Debug` printing `SessionToken(<redacted>)`, `fn generate() -> SessionToken`, `fn parse(&str) -> Option<SessionToken>`, `fn session_id(&self) -> String`, `fn cookie_header(&self) -> HeaderValue` and `fn clear_cookie_header() -> HeaderValue`.
+- The cookie value is never logged, never stored, never in an audit record. `token.rs` exposes `struct SessionToken(String)` with `Debug` printing `SessionToken(<redacted>)`, `fn generate() -> Result<SessionToken, getrandom::Error>` (as built, 2026-12-15; the contract read `-> SessionToken`, but B-05's own rule is that a `getrandom` error is a 500, never a weaker fallback, so the error is returned to the handler), `fn parse(&str) -> Option<SessionToken>`, `fn session_id(&self) -> String`, `fn cookie_header(&self) -> HeaderValue` and `fn clear_cookie_header() -> HeaderValue`.
 
 ### 2.7 Passwords (T-2, ADR-0010)
 
@@ -346,6 +350,14 @@ impl Throttle {
 - Per email: after `fail_limit` consecutive failures, every attempt answers 429 until `last_failure + min(2 s * 2^(failures - fail_limit), 900 s)`; the right password does not get through during that time (3A-17). Success resets the email. A throttled attempt is not a failure and does not extend the delay.
 - Client address is the socket peer only; forwarded headers are ignored (T-8; weak behind an edge proxy, documented in A-1).
 - Maps are capped at 100 000 entries each; when full, the oldest entry is dropped. `ponytail:` the cap bounds memory; a distributed flood is out of scope (spec risk list). Lost on restart (accepted, T-6).
+
+Changed after the part A reviews (2026-12-15, EM decisions (c) and (b), section 10; the fix wave builds it). Where this list and the text above differ, this list wins. Method names may change in the fix wave; the behaviour is the contract.
+- **Reservation.** On `Allow`, `check` counts the attempt as a provisional failure of the email before the password is hashed. So N parallel guesses for one email cannot all pass the limit while their hashes run. A success clears the email (as before); a confirmed failure keeps the provisional count and is not counted twice.
+- **Address key.** An IPv6 peer is keyed by its /64 prefix; an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) is keyed as the IPv4 address. IPv4 is keyed by the full address.
+- **Eviction.** Expired entries (address windows older than 60 s, email delays that have lapsed with no new failure) are purged first. When a map is still full, the least recently used entry is evicted through an index kept beside the map. No step scans the whole map while holding the mutex.
+- **Transition.** A `Limited` verdict tells the caller whether it is the transition into the limited state: the first 429 of an address window, or the first 429 of an email delay. The handler audits only that one (2.11). Later 429s of the same window or delay are counted only in `wb_auth_logins_total{outcome="throttled"}`.
+- **Throttled work.** A throttled attempt does not look up the user and does not hash.
+- **Second user: `POST /me/password` (EM decision (d)).** The same `Throttle` instance guards it, keyed by the caller's email (lower-cased) and the socket address. The counters are shared with login: a wrong current password is a failure of that email, and a throttled login email also throttles its password change, and the reverse. When throttled, the route answers the 403 `auth.forbidden` body of a wrong current password, without hashing, audited on the transition only. No 429 is declared on that route and C5 does not change.
 
 ### 2.9 HTTP: error body, codes, status matrix (T-15)
 
@@ -387,6 +399,11 @@ Status matrix, by predicates on `RouteSpec` (B-02 implements them in `routes.rs`
 
 Not declared: the 404 of an unmounted route (it is not served yet, 3B-27) and the 404 that replaces 405 (below).
 
+Added after the part A reviews (2026-12-15, section 10), all inside the statuses already declared, so C5 does not change:
+- `POST /me/password` answers 409 when the stored hash changed between the check of the current password and the write (compare-and-set, EM decision (a)). 409 is already declared on every method other than GET. The fix wave names the `code` string and adds its row to the table above; code-reviewer checks it is a fixed text.
+- A request body not received within 10 s answers 400 `input.invalid` with a fixed message and no `field` (400 is declared where a body is present).
+- A request not answered within 30 s answers 500 `internal.error`; the log line carries `kind` `request_timeout` (500 is declared on every operation).
+
 Router behaviour that every task relies on:
 - A path that matches no mounted route, and a mounted path with a method that is not mounted, both answer 404 `not_found` (`fallback` and `method_not_allowed_fallback`). No 405 is ever sent.
 - A path parameter that is not a UUID answers 404 `not_found` (no 400: the object cannot exist).
@@ -401,24 +418,31 @@ Order, outermost first; each step answers by itself and stops the request when i
 3. Host check: the `Host` header must be one of: the authority of `WB_PUBLIC_URL`, `127.0.0.1:<listen port>`, `localhost:<listen port>`. Otherwise 421 (3A-07). Applies to every route, `/healthz` included (consequence for WB-004: health probes and scrapers send one of these hosts).
 4. `Origin` and content type, for every method other than GET and HEAD: `Origin` must equal the origin of `WB_PUBLIC_URL`; when that host is `127.0.0.1` or `localhost`, the other loopback form with the same scheme and port is accepted too. Missing or other: 403 `request.origin_mismatch`. When the request has a body (`Content-Length` above 0, or `Transfer-Encoding`), `Content-Type` must be `application/json` (parameters such as `charset=utf-8` allowed): otherwise 415. A POST without a body needs no `Content-Type` (3A-08).
 5. Body limit 64 KiB: a larger `Content-Length` answers 413 at once; `ApiBody` reads at most 64 KiB and answers 413 beyond (T-7).
-6. Session layer (`api::auth::session`, a `route_layer`): finds the `RouteSpec` of the matched (method, path) in `ROUTES`; if `permission.needs_session()`, resolves the `wb_session` cookie (2.6) with `get_session_user`, calls `touch_session`, and puts a `Caller` into the request extensions; no valid session: 401 `auth.unauthenticated`. No `ROUTES` row for the (method, path): pass the request through unchanged, so a method that is not mounted reaches the 404 fallback of 2.9 (a mounted route without a row cannot exist once CI-08 is green). This case does occur: `Router::route_layer` wraps each MethodRouter's own fallback, so a wrong method on a mounted path runs this layer.
+6. Session layer (`api::auth::session`, a `route_layer`): finds the `RouteSpec` of the matched (method, path) in `ROUTES`; if `permission.needs_session()`, resolves the `wb_session` cookie (2.6) with `get_session_user`, calls `touch_session`, and puts a `Caller` into the request extensions; no valid session: 401 `auth.unauthenticated`. No `ROUTES` row for the (method, path): pass the request through unchanged, so a method that is not mounted reaches the 404 fallback of 2.9 (a mounted route without a row cannot exist once CI-08 is green). This case does occur: `Router::route_layer` wraps each MethodRouter's own fallback, so a wrong method on a mounted path runs this layer. As built (B-08, 2026-12-15), two refinements. (a) The row must also be mounted: `router::build` passes the set of mounted (method, path) pairs (`SessionState.mounted`), and a `ROUTES` row that is only planned passes through like a missing row. Without this, a planned method whose label needs a session, on a partly mounted path, would answer 401 instead of the 404 of 2.9 and 3B-27 (the layer runs for it, see above). (b) `HEAD` is looked up as `GET`, because axum serves `HEAD` through the `GET` handler; so a `HEAD` request never skips the session check of its `GET` route. Other methods (`PATCH`, `OPTIONS`, ...) have no row and pass through to the 404 fallback. No `MatchedPath` in this layer is a bug and answers 500 (fail closed).
 7. Handler, in this order: path parameters (`IdPath`, 404 when not a UUID); `guard::check` exactly once (2.13) unless its label is `public`, `authenticated` or `metrics.bearer`; then the body (`ApiBody::parse`, 2.12) and query; then the work. Authorization comes before body validation, so a caller without the permission gets 403 or 404 (and the `denied` record of 3B-05), never a 400 that confirms the route accepted the input shape.
 
 `router::build` assembles in this order: one `.route(path, method_router)` per distinct path (registering one path twice panics in axum, so mounts are grouped by path first); `.method_not_allowed_fallback(not_found)` (it applies only to MethodRouters registered before the call); `.fallback(not_found)`; `.route_layer(step 6)`; then `.layer(...)` for steps 5 to 1, so step 1 is the outermost. B-08 unit tests prove, with `tower::ServiceExt::oneshot`: a wrong method on a mounted path answers 404 `not_found` with `X-Request-Id`; a bad `Host` on that request and on an unmatched path answers 421; the access line of a request to `/api/v1/projects/{uuid}` carries `route` byte-equal to `/api/v1/projects/{projectId}`, and an unmatched path carries `<unmatched>`. The ordering of `method_not_allowed_fallback` against the layers is derived from source, not tested upstream, hence these tests.
 
 The listener is served with connect info (`SocketAddr`), so `extract::ClientIp` is the socket peer: `axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(signal)` (both available with the features of 2.1; the combination is believed to compile and B-08 confirms).
 
-`api::serve::run(config: Config, mounts: Vec<Mount>) -> Result<(), ServeError>` (start sequence of `serve`; every refusal exits 1 before binding):
+`api::serve::run(config: Config, mounts: Vec<Mount>) -> Result<(), ServeError>` (start sequence of `serve`; every refusal exits 1 before binding). As built (2026-12-15) it is `pub async fn run`: `main` is not async and owns the Tokio runtime (`block_on` in `main.rs`), so `openapi`, `--version` and usage start no runtime. Before calling it, `main.rs` runs `check_mounted` (2.14). Steps:
 1. Configuration already validated by `Config::from_env` (3A-01, 3A-03).
 2. `Db::connect(&WB_DATABASE_URL, 16)` (2.5: refuses `sslmode=require`, pings once), then `schema_status`: anything but `Current` exits 1 naming the versions or the migration (3A-02). A refused URL or a database that cannot be reached at start also exits 1, the message prefixed `WB_DATABASE_URL: ` and never containing the URL.
 3. The three switches: compare with `details` of `latest_audit("install.config_changed")`; different or none: append one record, `actor_type` `system`, `details` `{"cliLoginEnabled":b,"apiKeyToPersonalNodes":b,"apiKeyRelayVerified":b}` (3A-31).
 4. Build the router from `mounts` (2.14), bind `WB_HTTP_ADDR`, log one line `kind` `startup` with the bound address, the version, the public URL, `db` = `Db::target()` and `db_tls` = `"off"` (T-11: the operator sees that the database link is clear text), then serve until SIGTERM or SIGINT, then drain and exit 0.
 
+Timeouts (added 2026-12-15 after the part A reviews, EM decision (e); the fix wave builds them):
+- Body read: 10 s for the whole body; past it, 400 `input.invalid` with a fixed message (2.9).
+- Per request: 30 s; past it, 500 `internal.error` and one log line with `kind` `request_timeout` (no path, query or header value, as step 2). The access line and `wb_http_requests_total` of that request carry status 500; code-reviewer checks that the timeout sits inside step 2 so they do.
+- Drain: after SIGTERM or SIGINT the server stops accepting and waits at most 30 s for open requests, then drops what is left and exits.
+- Header read: no timeout at M1. `axum::serve` builds hyper without a timer, so hyper's header-read timeout cannot be set. A slow client can hold a connection open while it sends headers. Known ceiling, recorded in `docs/p0/08` §16 and section 5. Upgrade path: replace `axum::serve` with an own accept loop on `hyper-util` (`TokioTimer`, `header_read_timeout`), a later ticket.
+- `failpoints` build: `serve` logs one `warn` line listing the armed failpoints (2.3).
+
 ### 2.11 Audit actions and refusals (T-9; A-1 records the names in `docs/p0/08` §12)
 
 | Action | When | `target_type` / `target_id` | Organization | `details` |
 |---|---|---|---|---|
-| `auth.login` | every login attempt that reaches the credential check or the throttle | `app_user` / user id when the email exists, else none | none | `{"reason": "ok" or "bad_password" or "unknown_email" or "disabled" or "throttled"}`; never the email when it does not exist (it may be a mistyped password), never the password or token |
+| `auth.login` | every login attempt that reaches the credential check; a throttled attempt only when it is the transition into the limited state (2.8; changed 2026-12-15, needs PM ratification, see below) | `app_user` / user id when the email exists, else none; none on a throttled record (the throttle answers before the user lookup) | none | `{"reason": "ok" or "bad_password" or "unknown_email" or "disabled" or "throttled"}`; never the email when it does not exist (it may be a mistyped password), never the password or token |
 | `user.created` | `POST /users`, `admin create` | `app_user` / new id | none | `{"isInstallationAdmin": bool}` |
 | `user.disabled` | disable | `app_user` / id | none | `{"sessionsRevoked": n}` |
 | `user.password_reset` | reset-password | `app_user` / id | none | `{"sessionsRevoked": n}` |
@@ -434,6 +458,7 @@ The listener is served with connect info (`SocketAddr`), so `extract::ClientIp` 
 - Success records are appended in the same transaction as the action, as its last statement; if `append` fails, the action rolls back and the answer is 500 (3A-27, 3B-07).
 - A 403 on a state-changing route appends one record with the action the caller attempted, `outcome` `denied`, in its own transaction after the refused one rolled back (3B-05). A 401 or 404 appends nothing, except login.
 - Failed logins append `outcome` `denied` in their own transaction. If that append fails, login answers 500.
+- Throttled attempts (changed 2026-12-15 after the part A security review, EM decision (b); **needs PM ratification**, reply "Duyệt: ghi kiểm toán lần bị giới hạn chỉ khi chuyển trạng thái"). A throttled login appends one `auth.login` `denied` record with reason `throttled` only on the transition into the limited state: the first 429 of an address window, or the first 429 of an email delay. Later 429s of that window or delay append nothing; they are counted only in `wb_auth_logins_total{outcome="throttled"}`. A throttled attempt does not look up the user and does not hash. The same rule applies to a throttled `POST /me/password` (2.8): one `user.password_changed` `denied` record on the transition only. Reason: under the old rule one address could append an unbounded number of immutable rows, each under the one global audit lock, which fills the disk and starves the connection pool.
 - `actor_type` `user` with the caller's id for HTTP actions; `system` with no id for `admin create` and `install.config_changed`. `client_ip` is the socket peer for HTTP actions.
 
 ### 2.12 Extractors and validation (B-07)
@@ -484,10 +509,11 @@ pub fn planned() -> Vec<(routes::Method, &'static str)>;              // parses 
 - `api/planned-routes.txt`: one `METHOD /path` per line, the ROUTES rows not mounted, sorted. After part A it holds 54 lines; after part B 38.
 - `api/mounts.rs`: `pub fn all() -> Vec<Mount>` concatenating `ops::mounts()`, `auth::handlers::mounts()`, `auth::users::mounts()`, `audit::mounts()` (part A), then `tenancy::mounts()` and `members::mounts()` (part B); and `pub const MAX_PLANNED: usize` (54, then 38). Its unit tests: `check_mounted(all(), planned())` is empty (3B-24) and `planned().len() <= MAX_PLANNED` (3B-27, "can only shrink"; lowering the constant is the only allowed edit).
 - Every handler module exposes `pub fn mounts() -> Vec<Mount>`.
+- As built (2026-12-15, `d50bf0c`): `planned()` lives in `router.rs`, next to `pub fn parse_planned(text: &str) -> Result<Vec<(Method, &'static str)>, String>` (blank lines and `#` lines skipped; a line that is not a `ROUTES` row is an error naming its number); `planned()` panics on such an error. `check_mounted(all(), planned())` also runs at every `serve` start, in `main.rs` (`serve_command`) after `Config::from_env` and before `serve::run`: a non-empty result exits 1 with `route table: ...` before the database is opened or anything listens. `MAX_PLANNED` is `#[cfg(test)]`: only the unit test of `mounts.rs` reads it. B-12 lowers it to 38 and keeps it test-only. `router::build` also hands the session layer the set of mounted (method, path) pairs (`SessionState.mounted`, see 2.10 step 6).
 
 Mounted at the end of part A (13): `POST /api/v1/auth/login`, `POST /api/v1/auth/logout`, `GET /api/v1/me`, `POST /api/v1/me/password`, `GET /api/v1/users`, `POST /api/v1/users`, `POST /api/v1/users/{userId}/disable`, `POST /api/v1/users/{userId}/reset-password`, `GET /api/v1/audit-records`, `GET /api/v1/openapi.json`, `GET /healthz`, `GET /readyz`, `GET /metrics`. Added in part B (16): `GET` and `POST /api/v1/organizations`, `GET` and `POST /api/v1/organizations/{orgId}/workspaces`, `GET` and `POST /api/v1/workspaces/{wsId}/projects`, `GET /api/v1/projects/{projectId}`, and the nine `members` routes.
 
-`AppState` (`api/state.rs`, `Clone`, cheap): `db: wb_store::Db`, `config: Arc<Config>`, `hasher: Arc<Hasher>`, `throttle: Arc<Throttle>`, `metrics: Arc<Metrics>`, `listen_port: u16`. `Caller` (request extension): `user_id: Uuid`, `email: String`, `display_name: String`, `is_installation_admin: bool`, `session_id: String`.
+`AppState` (`api/state.rs`, `Clone`, cheap): `db: Arc<wb_store::Db>` (as built; the contract read `db: wb_store::Db`, but `Db` is not `Clone`), `config: Arc<Config>`, `hasher: Arc<Hasher>`, `throttle: Arc<Throttle>`, `metrics: Arc<Metrics>`, `listen_port: u16`; built by `AppState::new(db: Db, config: Config, listen_port: u16)`. `Caller` (request extension), 7 fields as built: `user_id: Uuid`, `email: String`, `display_name: String`, `is_installation_admin: bool`, `session_id: String`, `client_ip: Option<IpAddr>`, `request_id: Option<Uuid>`. The last two were added by B-08 (2026-12-15; the contract listed five), because the guard writes the `denied` record of 2.11 with the socket peer and the correlation id and its signature carries neither. The session layer fills them from `ConnectInfo` and the `RequestId` extension; `None` only in unit tests without connect info. `Caller` is also an extractor: a handler without the extension answers 401 (fail closed).
 
 ### 2.15 Routes of WB-003 (C5 after B-02)
 
@@ -499,7 +525,10 @@ Body: { "email": string, "password": string }
 200: UserDto; Set-Cookie of 2.6; a valid session cookie sent with the request is revoked first (3A-14)
 Errors: 400 input.invalid, 401 auth.unauthenticated (wrong password, unknown email, disabled: identical bodies),
         403 request.origin_mismatch, 413, 415, 429 rate.limited + Retry-After
-Audit: auth.login, every attempt (2.11)
+Audit: auth.login, every attempt that reaches the credential check; a throttled one only on the transition (2.11, changed 2026-12-15)
+Race (2026-12-15, EM decision (a)): the login transaction starts with a compare-and-set on the app_user row:
+        the password_hash is the one just verified and status is active. A reset, change or disable that
+        commits while the password is hashed wins; the login then fails as a wrong password (401, identical body).
 
 POST /api/v1/auth/logout                     Permission: authenticated
 Body: none. 204; revokes the session; clears the cookie
@@ -512,8 +541,11 @@ POST /api/v1/me/password                     Permission: authenticated (new, PM-
 Body: ChangePasswordRequest { "currentPassword": string, "newPassword": string }
 204; sets the hash, revokes every session of the caller in the same transaction, clears the cookie
 Errors: 400 input.invalid field newPassword (rules of 2.7), 401, 403 auth.forbidden (wrong current password; nothing changes; audited denied),
-        403 request.origin_mismatch, 413, 415
+        403 request.origin_mismatch, 409 (stored hash changed since the check, compare-and-set; 2.9), 413, 415
 Audit: user.password_changed
+Throttle (2026-12-15, EM decision (d)): the login throttle of 2.8, keyed by the caller's email and the socket
+        address. Throttled: the 403 auth.forbidden body of a wrong current password, no hashing, audited on the
+        transition only (2.11). No 429 on this route; C5 unchanged.
 
 GET /api/v1/users?limit&cursor               Permission: user.manage (installation)
 200: UserPage { "items": UserDto[], "nextCursor"?: string }   (id ascending)
@@ -524,6 +556,8 @@ Body: CreateUserRequest { "email": string, "displayName": string 1-200, "passwor
 201: UserDto (isInstallationAdmin false; never a password or hash field)
 Errors: 400 field email|displayName|password, 401, 403 (audited denied user.created), 409 conflict.duplicate field email, 413, 415
 Audit: user.created
+Hashing (2026-12-15, EM decision (f)): the password is hashed before the transaction opens, so no pool
+        connection is held while Argon2id runs. The same holds for reset-password and for admin create.
 
 POST /api/v1/users/{userId}/disable          Permission: user.manage
 Body: none. 200: UserDto (status disabled); revokes every session of that user in the same transaction
@@ -535,6 +569,8 @@ Body: ResetPasswordRequest { "password": string }
 200: UserDto; sets the hash; revokes every session of that user in the same transaction
 Errors: 400 field password, 401, 403 (audited denied), 404, 413, 415
 Audit: user.password_reset
+Hashing: before the transaction opens (as POST /users). An installation admin may reset the password of
+        any user, another installation admin included, without that user's current password (6.7; known limit, section 10).
 
 GET /api/v1/audit-records?limit&cursor       Permission: audit.read (installation)
 200: AuditRecordPage { "items": AuditRecordDto[], "nextCursor"?: string } newest first (chain_seq descending)
@@ -777,6 +813,33 @@ impl Metrics {
 - Do: after W4 is merged and `cargo run -q -p wb-server -- openapi` is byte-identical to the committed file, copy the hash that the live freeze test prints into C5, nothing else.
 - Covers: closes the red window; WB-001 A-28, A-41 green.
 - Note (2026-12-15): the R2 change (entry 2 of "Changes recorded after G1" in `change-procedure.md`) changes the C1 and C3 hashes and has its own red window. If it lands before A-2, a C1 or C3 difference at A-2 belongs to entry 2, not to an unreviewed change; A-2 still copies only C5, and the live freeze test turns green only after both updates.
+- Status: done 2026-12-15 (not committed), in a changed form. The EM had already written the C5 hash `7f023b05...adb4c` into `freeze.json` after B-02 (EM report; the commit was not checked), so the red window closed before A-2, and A-2 did not copy or recompute a hash. A-2 recorded the change as built in entry 1 of `change-procedure.md` (status "built, reviews pending", the new hash, the exception that the EM wrote it), added a `note` to the C5 entry of `freeze.json` (the checker ignores that key), and corrected the contract text that W2 to W4 proved wrong (sections 2.3, 2.5, 2.6, 2.10, 2.14; ADR-0020 note; `docs/p0/01` §9.1; WB-003.md 3A-02 note). A-2 had no shell: it did not run `cargo test -p wb-acceptance --test freeze` or `scripts/check.sh` after its edits. Its only edit under a checked file is the `note` key; the EM reruns `scripts/check.sh` before review.
+
+### 3.1 Part A: task status and deviations (2026-12-15)
+
+Status. Commit ids are the merge commits of each wave, read from the log subjects; per-task file contents were not re-read against each commit.
+- B-01: done, `2296cbc` (W1).
+- B-02, B-03, B-04, B-05, B-06, B-07, Q-01, Q-02, D-01: done, `d44cbcd` (W2).
+- B-08: done, `acbf420` (W3).
+- B-09, B-10, Q-03: done, `d50bf0c` (W4).
+- A-2: done, not committed (section 3, A-2).
+- A-1, R-01: done earlier (their blocks). E-1: the EM's.
+- Not started: B-11 to B-14, Q-04, Q-05 (parts B and C).
+
+Deviations from section 2: the list the EM passed on from the engineers' reports, each stated as the code at `d50bf0c` shows it (A-2 did not see the engineers' reports themselves). Each one either is folded into the contract text above (marked "as built") or needs nothing more. None changes a criterion.
+1. **`route_layer` and the method fallback (B-08).** `Router::route_layer` also wraps a MethodRouter's own fallback, so the session layer runs for a method that is not mounted on a mounted path. Fix: the layer acts only on a `ROUTES` row that is mounted (`SessionState.mounted`, built by `router::build`); otherwise it passes the request to the 404 fallback. Folded into 2.10 step 6 and 2.14. Unit test in `router.rs`: `an_unmounted_method_of_a_mounted_path_is_404_even_when_its_row_needs_a_session`.
+2. **`HEAD` looked up as `GET` (B-08).** axum serves `HEAD` through the `GET` handler, so the session layer maps `HEAD` to the `GET` row; a `HEAD` request never skips the session check. Folded into 2.10 step 6.
+3. **`main` does not hold the stdout lock (B-09).** `main` passes `std::io::stdout()`, not `stdout().lock()`, to `run`: `serve` lives as long as the process and its worker threads log to stdout through the subscriber of 2.16, so a lock held by `main` would block every log line. 2.16 is unchanged (each event still writes under a short-lived lock).
+4. **`check_mounted` at `serve` start, `planned()` in `router.rs`, `MAX_PLANNED` test-only (B-08, B-09).** Folded into 2.14.
+5. **`Caller` has 7 fields, `AppState.db` is `Arc<Db>` (B-08); `serve::run` is `async` (B-08); `SessionToken::generate` returns `Result` (B-05).** Folded into 2.14, 2.10 and 2.6.
+6. **`WB_PUBLIC_URL` (B-09).** Required by `serve` only; `admin create` supplies a placeholder, `migrate` does not read the configuration. Folded into 2.3 and `docs/p0/01` §9.1.
+7. **Canonical JSON key order (B-04, Q-03).** The list in 2.5 was not in byte order; the code and the independent verifier agree on byte order. Folded into 2.5 and a note in ADR-0020.
+8. **Test names (Q-02, Q-03).** Every part A criterion 3A-01 to 3A-33 has a test whose name starts with its id. Differences from "one test per criterion": 3A-05 and 3A-06 share one scene, so their two tests are named `t3a05_t3a06_...`; case 1 of 3A-06 (database reachable) is `t3a06_...` in `a_startup.rs`, not in `a_postgres_down.rs` as section 4 says; 3A-28 has a second test, `t3a28_verifier_pins_the_canonical_form_and_detects_tampering`; the harness self-tests of Q-02 carry the ids of what they prove (`t3c06_...`, `t3a32_...`). 3C-09 reads its criterion ids from these prefixes.
+9. **3A-27 needs the `failpoints` build (Q-03).** A default build ignores `WB_FAILPOINTS`; the test then fails (never skips) with a message naming the build command. `scripts/check.sh` builds that binary and sets `WB_SERVER_BIN` (D-01). Running `cargo test` by hand without it fails 3A-27 only.
+10. **Second cluster on port 54331 (Q-03).** `t3a05_t3a06_postgres_stopped_on_its_own_cluster` starts, stops and destroys its own cluster on 54331 as Q-03 says, so `cargo test --workspace` (and `scripts/check.sh`) needs that port free. Q-03 also added `t3a05_t3a06_database_unreachable_through_a_proxy`, which runs on the shared cluster behind a TCP forwarder in the test file and closes it; it proves the same two criteria without a second cluster.
+11. **Extra file outside Q-03's list.** `crates/wb-acceptance/tests/a_common/mod.rs` holds the helpers the part A files share, including the independent audit chain verifier (`canonical_json`, `verify_chain`). It does not change `support/` (Q-02).
+12. **C5 hash written by the EM after B-02 (EM report; the commit that carries it was not checked).** The planned red window closed before A-2; recorded as an exception in entry 1 of `change-procedure.md`.
+13. **3A-02 "lower" case.** The binary embeds only migration 1, so "lower" is the schema-missing case. Spec gap, low, recorded under 3A-02 in `WB-003.md`; the criterion is not reworded.
 
 ## 4. Coverage
 
@@ -837,11 +900,26 @@ Counts: 33 + 29 + 9 = 71. Criteria without a QA black-box test, by construction:
 | Host check breaks health probes and scrapers behind compose (WB-004) | B-08 | recorded for WB-004 |
 | Unknown login emails stored in audit (they may be passwords) | B-09 | security-reviewer |
 | In-memory throttle resets on restart; weak per-address limit behind an edge proxy | B-05 | accepted (T-6, T-8), recorded by A-1 |
-| Every login attempt, throttled ones included, appends an audit row under the one global audit lock, so an anonymous flood from many addresses grows `audit_record` and serialises every audited write | B-09 | accepted at M1 (20 attempts a minute per address bound one source; a distributed flood is out of scope, spec risk list); security-reviewer confirms; revisit with the hosted-deployment ticket (sample or aggregate throttled attempts) |
+| Every login attempt, throttled ones included, appends an audit row under the one global audit lock, so an anonymous flood from many addresses grows `audit_record` and serialises every audited write | B-09 | **Changed 2026-12-15 (section 10, EM decision (b), PM ratification pending):** the part A security review rated the old acceptance wrong for one address, since throttled attempts were unbounded. Throttled attempts are now audited on the transition only and do not hash. Left: up to `addr_per_minute` audited attempts a minute per address (per /64 for IPv6), so a distributed flood still grows the table; revisit with the hosted-deployment ticket |
+| Login race: a reset, change or disable commits while a login hashes, and the login still creates a session with the old password (security review, high) | B-09 login, B-10 | fix wave: compare-and-set on `app_user` at the start of the login transaction, and in `POST /me/password` (2.15); code-reviewer and security-reviewer read it; QA adds a test if a failpoint can hold the hash open (section 10) |
+| N parallel guesses for one email all pass the limit while their hashes run (security review) | B-05 `check` | fix wave: `check` reserves the attempt (2.8); B-05 unit test with parallel `check` calls |
+| Throttle maps evicted by an O(n) scan under the mutex; IPv6 attacker rotates addresses inside one /64 | B-05 | fix wave: purge expired, LRU index, /64 key (2.8); B-05 unit tests |
+| Slow client holds a connection while it sends headers (no header-read timeout) | B-08 `serve.rs` | known ceiling at M1 (2.10 timeouts, `docs/p0/08` §16); body 10 s, request 30 s and drain 30 s are in the fix wave; upgrade: own accept loop with `hyper-util` `TokioTimer` |
+| Anyone who knows an email keeps that account in the 900 s email delay with one failed login per delay window; on a local install the only admin is locked out until the delay lapses or the server restarts | B-05, 3A-17 | recorded limit, not fixed in M1 (section 10, PM decision, recommended: keep); later option: key the delay on (email, address prefix) with a looser global cap per email |
+| Shared counters: a holder of a stolen session can push the user's email into the delay through `POST /me/password` and so block that user's login | B-05, B-09 | accepted with EM decision (d): the delay is the same one a login guesser causes; restart clears it |
+| Throttle key lower-cases the email with Rust `to_lowercase`; the database compares with `citext` `lower()`; the two differ only on a non-C-locale UTF-8 database for some letters | B-05, B-09 | recorded limit, not verified; effect: two spellings of one email may get separate throttle entries |
+| Concurrent hashing capacity: 16 pool connections and `available_parallelism` hasher permits; a flood of valid-format logins queues behind the permits | B-05, B-08 | recorded limit; the per-address limit and the throttled no-hash path bound one source |
+| `failpoints` feature in a release build | B-01, B-04 | fix wave: `compile_error!` when `debug_assertions` is off, `warn` line at `serve`; Q-05 3C-04 (CI-11) still checks the release artefact |
 | Test port race (the harness picks a free port, then the server binds it) | Q-02 | retry once on bind failure; known ceiling |
-| C5 freeze test red between B-02 and A-2 | B-02, A-2 | EM keeps the window inside part A |
+| C5 freeze test red between B-02 and A-2 | B-02, A-2 | EM keeps the window inside part A. Closed before A-2 (2026-12-15): the EM wrote the C5 hash after B-02 (EM report; section 3.1 item 12) |
+| The C5 hash was set before the security and code reviews of part A; a finding that changes `openapi.json` reopens the red window (added 2026-12-15) | B-02, A-2 | EM: such a fix adds a line, with its new hash, under entry 1 of `change-procedure.md`, reviewed by the same three reviewers |
+| A `HEAD` request skips the session check of its `GET` route (added 2026-12-15) | B-08 session layer | code-reviewer and security-reviewer confirm `HEAD` maps to the `GET` row (section 3.1 item 2); unit tests in `session.rs` (`route_of`) and `router.rs` (401 for `GET` and `HEAD` on a session route); no acceptance test sends `HEAD` yet |
+| A planned method on a partly mounted path answers 401 instead of 404, so the route's existence and its session need leak (added 2026-12-15) | B-08 session layer, `router::build` | B-08 unit test (section 3.1 item 1); Q-04 3B-27 end to end |
+| `planned-routes.txt` that does not parse makes `planned()` panic at `serve` start (exit code of a panic, not 1) (added 2026-12-15) | B-08, B-09 | low: the file is compiled in and the unit tests of `mounts.rs` parse it, so a build that passed `scripts/check.sh` cannot carry a bad file |
+| The second cluster of `a_postgres_down` needs port 54331 free; a busy port fails that test, not the others (added 2026-12-15) | Q-03 | EM, when the Linux CI runner arrives (section 8); the proxy variant proves 3A-05 and 3A-06 without it |
+| A default build of `wb-server` used by hand fails 3A-27 (added 2026-12-15) | Q-03, D-01 | by design: the test fails with the build command and never passes silently; `scripts/check.sh` always uses the `failpoints` build |
 
-Security-reviewer reads before part A acceptance: B-04 (`append`, sessions), B-05, B-08, B-09, B-10, Q-02 (scan). Before part B: B-06, B-11, B-12, B-13. Before part C: Q-05 (CI-02, CI-03), D-01. Code-reviewer reads every diff.
+Security-reviewer reads before part A acceptance: B-04 (`append`, sessions), B-05, B-08, B-09, B-10, Q-02 (scan), and the C5 diff of entry 1 of `change-procedure.md` (the statuses from security rules: 401, 403, 421, 429). Before part B: B-06, B-11, B-12, B-13. Before part C: Q-05 (CI-02, CI-03), D-01. Code-reviewer reads every diff.
 
 ## 6. Ambiguities and decisions taken here
 
@@ -851,7 +929,7 @@ Security-reviewer reads before part A acceptance: B-04 (`append`, sessions), B-0
 4. **3B-20 "another parent" for organizations.** Organization slugs are unique across the installation (frozen 0001), so the case applies to workspaces and projects only.
 5. **3B-27 "66 routes".** Reads 67 after PM-4 (a); 38 stay unmounted after part B.
 6. **No `wb-domain` additions.** The spec's work package listed them; they would change the frozen C2 (`lib.rs`). `MemberRole`, `ActorType`, `AuditOutcome`, `UserStatus` and `Redacted` already exist; the rest lives in `wb-server`.
-7. **Admin disabling themself.** Not forbidden; `wb-server admin create` recovers a locked-out installation (PM-4 (a)).
+7. **Admin disabling themself.** Not forbidden; `wb-server admin create` recovers a locked-out installation (PM-4 (a)). Confirmed after the part A reviews (2026-12-15, section 10): the same holds for disabling the last installation admin and for an admin resetting another admin's password without that admin's current password.
 8. **`GET /organizations/{orgId}/workspaces` for a member of one workspace only.** 404: `scope.read` is checked at the organization, and a workspace role does not reach upward.
 
 ## 7. EM actions outside `docs/`
@@ -892,3 +970,53 @@ R-01 (tech-researcher) answered the thirteen questions of 2.1 on 2026-12-15 from
 Corrections made while folding: R-01 said "twelve questions" (there are thirteen). 2.1 lacked the harness's HTTP dev-dependencies and named crates now not used. `Db::connect` was synchronous and could not ping. `Tx` and `GenericClient` named tokio-postgres types that a pooled connection cannot produce. `metrics.rs` would have named an `axum` type outside `api/` (CI-02). Clippy listed `rand::thread_rng`. B-11's upsert form and the step 2 fallback were conditional on answers now given.
 
 Not proven by W0; each is proven by the named task: any compile on 1.88 or 1.99.0 (B-01). argon2's default parameters at the 0.6.0 tag (read on `master`; our constants make this moot). prometheus and tracing-subscriber internals (read on `master`; neither is used). The deadpool `GenericClient` implementor (B-01 source read) and the 0.14.2 builder names (B-04). The `argon2` 0.6.0 re-exports (B-01 source read). `with_graceful_shutdown` together with connect info (B-08). Whether clippy's invalid-path warning fails `-D warnings` (moot under `allow-invalid`).
+
+## 10. Review of part A
+
+Filled by the EM after the reviews. Each finding: id, reviewer, file and line, severity (blocker, major, minor), decision (fix now, fix in part B, accept), and the task that fixes it. A fix that changes `crates/wb-server/openapi.json` also adds a line under entry 1 of `docs/p0/contracts/change-procedure.md` with the new C5 hash.
+
+Scope (section 5): security-reviewer reads B-04 (`append`, sessions), B-05, B-08, B-09, B-10, Q-02 (scan) and the C5 diff; code-reviewer reads every diff of `2296cbc`, `d44cbcd`, `acbf420`, `d50bf0c` and the A-2 documentation change.
+
+Questions put to the reviewers (open until answered here):
+1. Security-reviewer: the Argon2id numbers m=19456, t=2, p=1 (2.7). Signed: _pending_.
+2. Security-reviewer: the C5 statuses that come from security rules (401, 403, 421, 429) and the rule of `POST /me/password` (entry 1). _pending_.
+3. Security-reviewer and code-reviewer: `HEAD` mapped to `GET` and the mounted-set filter in the session layer (section 3.1 items 1 and 2). _pending_.
+4. Security-reviewer: the `admin create` placeholder for `WB_PUBLIC_URL` is never used by that command beyond `Config::from_env` (section 3.1 item 6). _pending_.
+5. Code-reviewer: the extra fields of `Caller` and `Arc<Db>` in `AppState` (section 3.1 item 5) need no change in a part B contract. _pending_.
+6. Security-reviewer: the accepted risk of an audit row per login attempt under the one audit lock (section 5). Answered 2026-12-15: not accepted for throttled attempts (one address could append without bound); replaced by decision (b) below.
+
+Questions 1 to 5 carry no finding in the EM's handover; the EM fills "signed" or "no finding" from the two reports.
+
+**Reviews done 2026-12-15.** Totals as reported by the EM: security-reviewer 14 findings (high 2, medium 5, low 7); code-reviewer 11 findings (medium 4, low 7); no blocker. The ratings use the reviewers' scale (high, medium, low), not the blocker, major, minor of the template above. Recorded by the solution-architect from the EM's decisions (a) to (i); the architect did not see the two reports. So each line below is one EM decision, which may close several findings of both reviewers, and the rating of each line is for the EM to fill from the reports ("_EM_"). Files are the modules of 2.2 that own the behaviour; the fix wave's diff is the authority. Status "fix wave" means: fixed in code by the pending fix wave (backend-engineer), not yet merged or checked by `scripts/check.sh`. Status "recorded limit" means: not fixed in M1, written down here, in section 5 and where named.
+
+| Id | Finding | Reviewer, rating | Files | Decision | Status |
+|---|---|---|---|---|---|
+| R-a | Login race: a password reset, change or disable that commits while a login hashes does not stop that login from creating a session with the old password. `POST /me/password` has the same race against a reset | security, _EM_ | `api/auth/handlers.rs`, `wb-store` `auth.rs` | Login transaction starts with a compare-and-set on `app_user` (hash = the one verified, status `active`); a miss is a failed login (401). `change_password` compare-and-set too: 409 when the hash changed (2.9, 2.15) | fix wave |
+| R-b | Every throttled login appends an immutable audit row under the one global audit lock: one address fills the disk and starves the pool. A throttled attempt also looks up the user and hashes | security, _EM_ | `api/auth/handlers.rs`, `api/auth/throttle.rs` | Audit a throttled attempt only on the transition into the limited state; later 429s only in `wb_auth_logins_total{outcome="throttled"}`; no user lookup, no hash when throttled (2.8, 2.11) | fix wave; **PM ratification pending** (changes 2.11, approved text T-9) |
+| R-c | Throttle check and failure count are separate steps, so N parallel guesses all pass the limit; IPv6 keyed by full address (one /64 gives unlimited keys); eviction scans the map under the mutex | security and code, _EM_ | `api/auth/throttle.rs` | `check` reserves the attempt as a provisional failure; IPv6 keyed by /64, IPv4-mapped as IPv4; purge expired first, then LRU eviction with an index (2.8) | fix wave |
+| R-d | `POST /me/password` has no guess limit: a stolen session guesses the current password without bound | security, _EM_ | `api/auth/handlers.rs` | Login throttle keyed by the caller's email and socket address; throttled answers the 403 body of a wrong current password, no hash, audited on transition only; no C5 change, no 429 declared (2.8, 2.15) | fix wave |
+| R-e | No timeouts: a slow body, a stuck request or a stuck drain holds a connection or the process | security and code, _EM_ | `api/serve.rs`, `api/middleware.rs`, `api/extract.rs` | Body read 10 s (400 fixed message), per request 30 s (500, log `kind` `request_timeout`), drain 30 s after SIGTERM (2.10). Header-read timeout: known ceiling, `axum::serve` gives hyper no timer | fix wave; header read: recorded limit (`docs/p0/08` §16, section 5) |
+| R-f | `create_user` and `reset_user_password` hash inside the open transaction, holding a pool connection for the length of Argon2id | code, _EM_ | `api/auth/users.rs`, `api/auth/handlers.rs` (`admin create`) | Hash before the transaction opens (2.15) | fix wave |
+| R-g | Failpoint code can reach a release build; nothing at start shows that failpoints are armed; `Config.failpoints` duplicates the store's own reading | security and code, _EM_ | `wb-store` `failpoint.rs`, `config.rs`, `api/serve.rs` | `compile_error!` for the `failpoints` feature when `debug_assertions` is off; `serve` logs a `warn` line listing armed failpoints; `Config.failpoints` removed; CI-11 (part C, 3C-04) still checks the release artefact (2.3) | fix wave |
+| R-h | `WB_HTTP_ADDR` default `0.0.0.0:8080` exposes a native run on every interface; a short `WB_METRICS_TOKEN` is accepted | security, _EM_ | `config.rs` | Default `127.0.0.1:8080` for native runs; containers and compose set `0.0.0.0:8080` explicitly (WB-004); token at least 32 characters, else exit 1 (2.3, `docs/p0/01` §9.1) | fix wave |
+| R-i1 | Anyone who knows an email keeps that account in the 900 s email delay with one failed login per delay window; on a local install the only admin is locked out until the delay lapses or the server restarts | security, _EM_ | `api/auth/throttle.rs` | Keep 3A-17 behaviour in M1. Later option: key the delay on (email, address prefix) and keep a looser global cap per email | recorded limit; **PM decision**, recommended: keep as is for M1 |
+| R-i2 | Throttle key lower-cases with Rust `to_lowercase`, the database with `citext` `lower()`; they differ only on a non-C-locale UTF-8 database | _EM_ | `api/auth/throttle.rs`, `api/auth/handlers.rs` | Record; unverified | recorded limit |
+| R-i3 | Cookie has no `__Host-` prefix | security, _EM_ | `api/auth/token.rs` | Needs an ADR-0010 and C5 change, and Safari on `http://` loopback (ĐX-58, WB-005) | recorded limit |
+| R-i4 | Concurrent hashing capacity: 16 pool connections, hasher permits = `available_parallelism` | _EM_ | `api/state.rs`, `api/auth/password.rs` | Record (R-b and R-f remove the worst paths) | recorded limit |
+| R-i5 | An admin can disable their own account or the last installation admin, and can reset any admin's password without that admin's current password | _EM_ | `api/auth/users.rs` | Decided in 6.7: recovery is `wb-server admin create` | recorded limit (by design) |
+| R-i6 | Metrics token compare is SHA-256 of both sides, then XOR fold; the text of 2.1 said XOR fold over equal-length bytes | code, _EM_ | `api/ops.rs` | Keep the code; 2.1 text updated | done (docs) |
+
+Contract text updated with these decisions on 2026-12-15: 2.1, 2.3, 2.8, 2.9, 2.10, 2.11, 2.15, section 5, 6.7; `docs/p0/08` §11, §12, §16; `docs/p0/01` §9.1; `docs/p0/10` §7.3 (covers the build of §7.1); dated notes under 3A-16, 3A-17 and 3A-25 in `WB-003.md`.
+
+Test expectations that change (QA, with the fix wave):
+- 3A-17: a run of N throttled logins (same address window or same email delay) appends exactly one `auth.login` `denied` record with reason `throttled` and no `target_id`; `wb_auth_logins_total{outcome="throttled"}` counts all N. The existing assertions (429, `Retry-After`, no session cookie, per-email and per-address cases, restart) stay. Add: an IPv6 /64 case only if the harness can bind a second IPv6 address (else B-05 unit test only).
+- 3A-16: unchanged for the three cases it names (limits raised); its "one record per attempt" now excludes throttled attempts after the first.
+- 3A-25: a throttled `POST /me/password` (small `WB_LOGIN_FAIL_LIMIT`) answers the same 403 body as a wrong current password, changes nothing, and appends one `user.password_changed` `denied` record per transition. A compare-and-set miss answers 409 (needs a failpoint or unit test in the fix wave to hold the race open).
+- 3A-33: the harness's `WB_METRICS_TOKEN` must be at least 32 characters.
+- 3A-19 and the other part A criteria: no change.
+
+PM decisions open:
+1. Ratify the change of 2.11 (approved T-9 text). Reply: "Duyệt: ghi kiểm toán lần bị giới hạn chỉ khi chuyển trạng thái".
+2. Email-delay lockout of a known email (R-i1): recommended keep as is for M1.
+
+Outcome: _pending_. Part A is ready for the PM when the fix wave is merged, `scripts/check.sh` is green after it, code-reviewer and security-reviewer have read the fix diff, the QA updates of the list above pass, and the PM has ratified decision (b).

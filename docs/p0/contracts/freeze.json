@@ -95,6 +95,7 @@
         "docs/p0/08-security-sandbox.md"
       ],
       "status": "frozen",
+      "note": "Hash updated for WB-003 part A, entry 1 of 'Changes recorded after G1' in change-procedure.md: route 67 POST /api/v1/me/password, status matrix of WB-003-tasks 2.9 with Retry-After on login's 429, nine new schemas, UserDto gains required status. Additive (new route; 'Statuses'; 'Generic bodies'; new response field). Hash written by the EM after B-02 (recorded exception); recorded, not recomputed, by the architect at task A-2 on 2026-12-15. Security-reviewer and code-reviewer review pending.",
       "paths": [
         "crates/wb-server/openapi.json"
       ],
