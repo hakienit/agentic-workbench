@@ -19,7 +19,7 @@
 //! package may hold one); a line may end with ` (*)`.
 //!
 //! `check` and `check_workspace` are pure functions over that text. The live tests run cargo on the real workspace
-//! (offline: the lock file holds every crate). A control run with `-F failpoints` on `wb-server`
+//! (`--locked`, no `--offline`: `--target all` needs the crates of other hosts, which a clean runner downloads). A control run with `-F failpoints` on `wb-server`
 //! must be flagged, which proves the check reads real cargo output and names the crate.
 
 use std::path::Path;
@@ -96,7 +96,7 @@ fn check_workspace(listing: &str) -> Vec<String> {
 fn cargo_tree(selection: &[&str], extra: &[&str]) -> String {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let out = Command::new(env!("CARGO"))
-        .args(["tree", "--offline"])
+        .args(["tree", "--locked"])
         .args(selection)
         .args(["-e", "normal,build", "--target", "all", "--prefix", "none"])
         .args(["--format", "{p} [{f}]"])
