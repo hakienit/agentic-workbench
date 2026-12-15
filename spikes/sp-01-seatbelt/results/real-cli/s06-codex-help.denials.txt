@@ -1,0 +1,6 @@
+   2  codex  file-read-data  $HOME/.CFUserTextEncoding
+   2  codex  file-read-data  /dev/autofs_nowait
+   1  codex  file-read-data  /dev/dtracehelper
+   1  codex  mach-lookup  com.apple.logd
+   1  codex  mach-lookup  com.apple.system.notification_center
+   2  codex  system-info  vfs.disk-space

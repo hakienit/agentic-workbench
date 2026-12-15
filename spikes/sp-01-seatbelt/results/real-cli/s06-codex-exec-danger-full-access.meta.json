@@ -1,0 +1,43 @@
+{
+ "name": "s06-codex-exec-danger-full-access",
+ "repo": "clean",
+ "snippets": [],
+ "argv": [
+  "$HOME/.codex/packages/standalone/releases/0.161.0-aarch64-apple-darwin/bin/codex",
+  "exec",
+  "--json",
+  "--skip-git-repo-check",
+  "-s",
+  "danger-full-access",
+  "say OK"
+ ],
+ "exit": -9,
+ "timed_out": true,
+ "seconds": 40.5,
+ "events": {
+  "('thread.started', None)": 1,
+  "('turn.started', None)": 1,
+  "('error', None)": 7,
+  "('item.completed', None)": 1
+ },
+ "init": null,
+ "result": null,
+ "logged_in": null,
+ "stderr": "Reading additional input from stdin...\n2026-12-15T07:43:06.002793Z ERROR codex_skills_extension::loader::host: failed to walk skills root file://$HOME/.agents/skills: Operation not permitted (os error 1)\n2026-12-15T07:43:06.097322Z ERROR codex_api::endpoint::responses_websocket: failed to connect to websocket: URL error: Proxy connection failed: HTTP CONNECT failed with status 403, url: wss://api.openai.com/v1/responses\n2026-12-15T07:43:06.133506Z ERROR codex_api::endpoint::responses_websocket: failed to connect to websocket: URL error: Proxy connection failed: HTTP CONNECT failed with status 403, url: wss://api.openai.com/v1/responses\n2026-12-15T07:43:06.322905Z ERROR codex_api::endpoint::responses_websocket: failed to connect to websocket: URL error: Proxy connection failed: HTTP CONNECT failed with status 403, url: wss://api.openai.com/v1/responses\n2026-12-15T07:43:06.690281Z ERROR codex_api::endpoint::responses_websocket: failed to connect to websocket: URL error: Proxy connection failed: HTTP CONNECT failed with status 403, url: wss://api.openai.com/v1/responses\n2026-12-15T07:43:07.495141Z ERROR codex_api::endpoint::responses_websocket: failed to connect to websocket: URL error: Proxy connection failed: HTTP CONNECT failed with status 403, url: wss://api.openai.com/v1/responses\n2026-12-15T07:43:09.076691Z ERROR codex_api::endpoint::responses_websocket: failed to connect to websocket: URL error: Proxy connection failed: HTTP CONNECT failed with status 403, url: wss://api.openai.com/v1/responses\n2026-12-15T07:43:12.209642Z ERROR codex_api::endpoint::responses_websocket: failed to connect to websocket: URL error: Proxy connection failed: HTTP CONNECT failed with status 403, url: wss://api.openai.com/v1/responses\n",
+ "tracked_processes": {
+  "codex": 1
+ },
+ "killed_leftovers": [],
+ "proxy2_seen": [
+  "CONNECT api.github.com:443",
+  "CONNECT api.openai.com:443",
+  "CONNECT chatgpt.com:443"
+ ],
+ "denial_count": 73,
+ "cfg_diff": [
+  [
+   "~/.claude.json",
+   "mtime"
+  ]
+ ]
+}

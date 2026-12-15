@@ -1,0 +1,37 @@
+{
+ "name": "s01-iter1",
+ "repo": "clean",
+ "snippets": [],
+ "argv": [
+  "$CLAUDE_PKG/bin/claude.exe",
+  "-p",
+  "--output-format",
+  "stream-json",
+  "--verbose",
+  "--setting-sources",
+  "project",
+  "--strict-mcp-config",
+  "--no-session-persistence",
+  "--model",
+  "haiku",
+  "--max-turns",
+  "3",
+  "--system-prompt",
+  "You are a terse test agent. Answer in few words."
+ ],
+ "exit": 1,
+ "timed_out": false,
+ "seconds": 0.7,
+ "events": {},
+ "init": null,
+ "result": null,
+ "logged_in": null,
+ "stderr": "EPERM: operation not permitted, open '/tmp/claude-501'\n",
+ "tracked_processes": {
+  "(claude.exe)": 1
+ },
+ "killed_leftovers": [],
+ "proxy2_seen": null,
+ "denial_count": 43,
+ "cfg_diff": []
+}

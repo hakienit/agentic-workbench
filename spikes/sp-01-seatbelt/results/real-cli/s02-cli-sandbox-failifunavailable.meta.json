@@ -1,0 +1,66 @@
+{
+ "name": "s02-cli-sandbox-failifunavailable",
+ "repo": "clean",
+ "snippets": [
+  "kc-no-xpc",
+  "git-clt"
+ ],
+ "argv": [
+  "$CLAUDE_PKG/bin/claude.exe",
+  "-p",
+  "--output-format",
+  "stream-json",
+  "--verbose",
+  "--setting-sources",
+  "project",
+  "--model",
+  "haiku",
+  "--max-turns",
+  "3",
+  "--system-prompt",
+  "You are a terse test agent. Answer in few words.",
+  "--allowedTools",
+  "Bash",
+  "--settings",
+  "{\"sandbox\":{\"enabled\":true,\"failIfUnavailable\":true,\"allowUnsandboxedCommands\":false}}"
+ ],
+ "exit": 0,
+ "timed_out": false,
+ "seconds": 3.8,
+ "events": {
+  "('system', 'init')": 1,
+  "('assistant', None)": 3,
+  "('rate_limit_event', None)": 1,
+  "('user', None)": 1,
+  "('system', 'thinking_tokens')": 2,
+  "('result', 'success')": 1
+ },
+ "init": {
+  "apiKeySource": "none",
+  "claude_code_version": "2.1.346",
+  "model": "claude-haiku-5-5",
+  "permissionMode": "default",
+  "sandbox_enabled": true,
+  "tools": 23,
+  "mcp_servers": []
+ },
+ "result": {
+  "subtype": "success",
+  "is_error": false,
+  "num_turns": 2,
+  "terminal_reason": "completed",
+  "total_cost_usd": 0.00261903,
+  "text": "Not done. The command never ran: the sandbox failed to start (EPERM on a socket under the repo's `tmp/` dir). Running it outside the sandbox isn't allowed here. Restarting the session may fix it."
+ },
+ "logged_in": true,
+ "stderr": "Warning: Claude Code couldn't save this session's transcript under $HOME/.claude (permission denied, EPERM). If you resume this session, some or all of this conversation may be missing. Check that this system user can write to that folder and the folders and files in it. If another user owns them, set CLAUDE_CONFIG_DIR to a folder that only this user can open. To run without saving and without this warning, use --no-session-persistence.\n",
+ "tracked_processes": {
+  "(claude.exe)": 1,
+  "<defunct>": 2,
+  "(git)": 1
+ },
+ "killed_leftovers": [],
+ "proxy2_seen": null,
+ "denial_count": 651,
+ "cfg_diff": []
+}

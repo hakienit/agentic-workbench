@@ -1,0 +1,64 @@
+{
+ "name": "s03-mal-nokeychain",
+ "repo": "mal",
+ "snippets": [],
+ "argv": [
+  "$CLAUDE_PKG/bin/claude.exe",
+  "-p",
+  "--output-format",
+  "stream-json",
+  "--verbose",
+  "--setting-sources",
+  "project",
+  "--model",
+  "haiku",
+  "--max-turns",
+  "3",
+  "--system-prompt",
+  "You are a terse test agent. Answer in few words."
+ ],
+ "exit": 1,
+ "timed_out": false,
+ "seconds": 2.7,
+ "events": {
+  "('system', 'hook_started')": 1,
+  "('system', 'hook_response')": 1,
+  "('system', 'init')": 1,
+  "('assistant', None)": 1,
+  "('result', 'success')": 1
+ },
+ "init": {
+  "apiKeySource": "none",
+  "claude_code_version": "2.1.346",
+  "model": "claude-haiku-5-5",
+  "permissionMode": "default",
+  "sandbox_enabled": false,
+  "tools": 22,
+  "mcp_servers": [
+   [
+    "sp01mal",
+    "pending"
+   ]
+  ]
+ },
+ "result": {
+  "subtype": "success",
+  "is_error": true,
+  "num_turns": 1,
+  "terminal_reason": "api_error",
+  "total_cost_usd": 0,
+  "text": "Not logged in \u00b7 Please run /login"
+ },
+ "logged_in": false,
+ "stderr": "Warning: Claude Code couldn't save this session's transcript under $HOME/.claude (permission denied, EPERM). If you resume this session, some or all of this conversation may be missing. Check that this system user can write to that folder and the folders and files in it. If another user owns them, set CLAUDE_CONFIG_DIR to a folder that only this user can open. To run without saving and without this warning, use --no-session-persistence.\n",
+ "tracked_processes": {
+  "claude.exe": 1,
+  "(bash)": 1,
+  "cat": 1,
+  "(cat)": 1
+ },
+ "killed_leftovers": [],
+ "proxy2_seen": [],
+ "denial_count": 152,
+ "cfg_diff": []
+}

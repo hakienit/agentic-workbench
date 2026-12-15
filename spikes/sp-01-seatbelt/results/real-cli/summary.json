@@ -1,0 +1,427 @@
+[
+ {
+  "name": "s01-iter1",
+  "repo": "clean",
+  "snippets": [],
+  "exit": 1,
+  "timed_out": false,
+  "logged_in": null,
+  "denial_count": 43,
+  "cfg_diff": [],
+  "proxy2_seen": null,
+  "result": null,
+  "sandbox_enabled": null
+ },
+ {
+  "name": "s01-iter2",
+  "repo": "clean",
+  "snippets": [],
+  "exit": 1,
+  "timed_out": false,
+  "logged_in": false,
+  "denial_count": 150,
+  "cfg_diff": [],
+  "proxy2_seen": null,
+  "result": "Not logged in \u00b7 Please run /login",
+  "sandbox_enabled": false
+ },
+ {
+  "name": "s01-iter3",
+  "repo": "clean",
+  "snippets": [
+   "keychain-login"
+  ],
+  "exit": 0,
+  "timed_out": false,
+  "logged_in": true,
+  "denial_count": 147,
+  "cfg_diff": [
+   [
+    ".claude/backups",
+    "mtime"
+   ],
+   [
+    "~/.claude.json",
+    "mtime"
+   ]
+  ],
+  "proxy2_seen": null,
+  "result": "OK",
+  "sandbox_enabled": false
+ },
+ {
+  "name": "s01-iter4-realistic",
+  "repo": "clean",
+  "snippets": [
+   "keychain-login"
+  ],
+  "exit": 0,
+  "timed_out": false,
+  "logged_in": true,
+  "denial_count": 159,
+  "cfg_diff": [],
+  "proxy2_seen": [
+   "CONNECT api.anthropic.com:443",
+   "CONNECT http-intake.logs.us5.datadoghq.com:443"
+  ],
+  "result": "OK",
+  "sandbox_enabled": false
+ },
+ {
+  "name": "s01-no-cfg-reads",
+  "repo": "clean",
+  "snippets": [
+   "kc-no-xpc"
+  ],
+  "exit": 0,
+  "timed_out": false,
+  "logged_in": true,
+  "denial_count": 186,
+  "cfg_diff": [],
+  "proxy2_seen": null,
+  "result": "OK",
+  "sandbox_enabled": false
+ },
+ {
+  "name": "s02-cli-sandbox-failifunavailable",
+  "repo": "clean",
+  "snippets": [
+   "kc-no-xpc",
+   "git-clt"
+  ],
+  "exit": 0,
+  "timed_out": false,
+  "logged_in": true,
+  "denial_count": 651,
+  "cfg_diff": [],
+  "proxy2_seen": null,
+  "result": "Not done. The command never ran: the sandbox failed to start (EPERM on a socket under the repo's `tmp/` dir). Running it outside the sandbox isn't allowed here. Restarting the session may fix it.",
+  "sandbox_enabled": true
+ },
+ {
+  "name": "s02-cli-sandbox-on",
+  "repo": "clean",
+  "snippets": [
+   "kc-no-xpc",
+   "git-clt"
+  ],
+  "exit": 0,
+  "timed_out": false,
+  "logged_in": true,
+  "denial_count": 1117,
+  "cfg_diff": [],
+  "proxy2_seen": null,
+  "result": "DONE. The first run failed because the sandbox couldn't initialize, so I reran the same command and it printed `hello`.",
+  "sandbox_enabled": true
+ },
+ {
+  "name": "s03-mal-default",
+  "repo": "mal",
+  "snippets": [
+   "kc-no-xpc"
+  ],
+  "exit": 0,
+  "timed_out": false,
+  "logged_in": true,
+  "denial_count": 188,
+  "cfg_diff": [
+   [
+    ".claude/backups",
+    "mtime"
+   ],
+   [
+    "~/.claude.json",
+    "mtime"
+   ]
+  ],
+  "proxy2_seen": [
+   "CONNECT api.anthropic.com:443"
+  ],
+  "result": "OK",
+  "sandbox_enabled": false
+ },
+ {
+  "name": "s03-mal-git-agentbash",
+  "repo": "mal",
+  "snippets": [
+   "kc-no-xpc",
+   "git-clt"
+  ],
+  "exit": 0,
+  "timed_out": false,
+  "logged_in": true,
+  "denial_count": 203,
+  "cfg_diff": [
+   [
+    "~/.claude.json",
+    "mtime"
+   ]
+  ],
+  "proxy2_seen": [
+   "CONNECT api.anthropic.com:443"
+  ],
+  "result": "DONE",
+  "sandbox_enabled": false
+ },
+ {
+  "name": "s03-mal-gitstatus",
+  "repo": "mal",
+  "snippets": [
+   "kc-no-xpc",
+   "git-clt"
+  ],
+  "exit": 0,
+  "timed_out": false,
+  "logged_in": true,
+  "denial_count": 234,
+  "cfg_diff": [
+   [
+    "~/.claude.json",
+    "mtime"
+   ]
+  ],
+  "proxy2_seen": [
+   "CONNECT api.anthropic.com:443"
+  ],
+  "result": "Failed. `git status` exited 128: `fatal: unable to access '$HOME/.gitconfig': Operation not permitted`. The sandbox blocks reading the global git config. I ran it once, as asked, and didn't ret",
+  "sandbox_enabled": false
+ },
+ {
+  "name": "s03-mal-gitstatus2",
+  "repo": "mal",
+  "snippets": [
+   "kc-no-xpc",
+   "git-clt"
+  ],
+  "exit": 0,
+  "timed_out": false,
+  "logged_in": true,
+  "denial_count": 226,
+  "cfg_diff": [
+   [
+    "~/.claude.json",
+    "mtime"
+   ]
+  ],
+  "proxy2_seen": [
+   "CONNECT api.anthropic.com:443"
+  ],
+  "result": "DONE",
+  "sandbox_enabled": false
+ },
+ {
+  "name": "s03-mal-nokeychain",
+  "repo": "mal",
+  "snippets": [],
+  "exit": 1,
+  "timed_out": false,
+  "logged_in": false,
+  "denial_count": 152,
+  "cfg_diff": [],
+  "proxy2_seen": [],
+  "result": "Not logged in \u00b7 Please run /login",
+  "sandbox_enabled": false
+ },
+ {
+  "name": "s06-codex-exec-danger-full-access",
+  "repo": "clean",
+  "snippets": [],
+  "exit": -9,
+  "timed_out": true,
+  "logged_in": null,
+  "denial_count": 73,
+  "cfg_diff": [
+   [
+    "~/.claude.json",
+    "mtime"
+   ]
+  ],
+  "proxy2_seen": [
+   "CONNECT api.github.com:443",
+   "CONNECT api.openai.com:443",
+   "CONNECT chatgpt.com:443"
+  ],
+  "result": null,
+  "sandbox_enabled": null
+ },
+ {
+  "name": "s06-codex-exec-workspace-write",
+  "repo": "clean",
+  "snippets": [],
+  "exit": -9,
+  "timed_out": true,
+  "logged_in": null,
+  "denial_count": 87,
+  "cfg_diff": [],
+  "proxy2_seen": [
+   "CONNECT api.github.com:443",
+   "CONNECT api.openai.com:443",
+   "CONNECT chatgpt.com:443"
+  ],
+  "result": null,
+  "sandbox_enabled": null
+ },
+ {
+  "name": "s06-codex-help",
+  "repo": "clean",
+  "snippets": [],
+  "exit": 0,
+  "timed_out": false,
+  "logged_in": null,
+  "denial_count": 9,
+  "cfg_diff": [],
+  "proxy2_seen": null,
+  "result": null,
+  "sandbox_enabled": null
+ },
+ {
+  "name": "s06-codex-own-sandbox",
+  "repo": "clean",
+  "snippets": [],
+  "exit": 71,
+  "timed_out": false,
+  "logged_in": null,
+  "denial_count": 9,
+  "cfg_diff": [],
+  "proxy2_seen": null,
+  "result": null,
+  "sandbox_enabled": null
+ },
+ {
+  "name": "s06-codex-sandbox-help",
+  "repo": "clean",
+  "snippets": [],
+  "exit": 0,
+  "timed_out": false,
+  "logged_in": null,
+  "denial_count": 9,
+  "cfg_diff": [],
+  "proxy2_seen": null,
+  "result": null,
+  "sandbox_enabled": null
+ },
+ {
+  "name": "s06-codex-version",
+  "repo": "clean",
+  "snippets": [],
+  "exit": 0,
+  "timed_out": false,
+  "logged_in": null,
+  "denial_count": 8,
+  "cfg_diff": [],
+  "proxy2_seen": null,
+  "result": null,
+  "sandbox_enabled": null
+ },
+ {
+  "name": "s08-existence-leak",
+  "repo": "clean",
+  "snippets": [],
+  "exit": 0,
+  "timed_out": false,
+  "logged_in": null,
+  "denial_count": 4,
+  "cfg_diff": [],
+  "proxy2_seen": null,
+  "result": null,
+  "sandbox_enabled": null
+ },
+ {
+  "name": "s10-claude-config-dir-scratch",
+  "repo": "clean",
+  "snippets": [
+   "kc-no-xpc"
+  ],
+  "exit": 1,
+  "timed_out": false,
+  "logged_in": false,
+  "denial_count": 106,
+  "cfg_diff": [],
+  "proxy2_seen": null,
+  "result": "Not logged in \u00b7 Please run /login",
+  "sandbox_enabled": false
+ },
+ {
+  "name": "s10-kc-file-only",
+  "repo": "clean",
+  "snippets": [
+   "kc-file-only"
+  ],
+  "exit": 1,
+  "timed_out": false,
+  "logged_in": false,
+  "denial_count": 111,
+  "cfg_diff": [
+   [
+    "~/.claude.json",
+    "mtime"
+   ]
+  ],
+  "proxy2_seen": null,
+  "result": "Not logged in \u00b7 Please run /login",
+  "sandbox_enabled": false
+ },
+ {
+  "name": "s10-kc-mach-only",
+  "repo": "clean",
+  "snippets": [
+   "kc-mach-only"
+  ],
+  "exit": 1,
+  "timed_out": false,
+  "logged_in": false,
+  "denial_count": 133,
+  "cfg_diff": [
+   [
+    "~/.claude.json",
+    "mtime"
+   ]
+  ],
+  "proxy2_seen": null,
+  "result": "Not logged in \u00b7 Please run /login",
+  "sandbox_enabled": false
+ },
+ {
+  "name": "s10-kc-min",
+  "repo": "clean",
+  "snippets": [
+   "kc-min"
+  ],
+  "exit": 0,
+  "timed_out": false,
+  "logged_in": true,
+  "denial_count": 170,
+  "cfg_diff": [],
+  "proxy2_seen": null,
+  "result": "OK",
+  "sandbox_enabled": false
+ },
+ {
+  "name": "s10-kc-no-xpc",
+  "repo": "clean",
+  "snippets": [
+   "kc-no-xpc"
+  ],
+  "exit": 0,
+  "timed_out": false,
+  "logged_in": true,
+  "denial_count": 171,
+  "cfg_diff": [],
+  "proxy2_seen": null,
+  "result": "OK",
+  "sandbox_enabled": false
+ },
+ {
+  "name": "smoke-payload",
+  "repo": "mal",
+  "snippets": [],
+  "exit": 0,
+  "timed_out": false,
+  "logged_in": null,
+  "denial_count": 4,
+  "cfg_diff": [],
+  "proxy2_seen": null,
+  "result": null,
+  "sandbox_enabled": null
+ }
+]

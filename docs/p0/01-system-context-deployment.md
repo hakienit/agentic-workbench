@@ -123,6 +123,7 @@ flowchart TB
 - Daemon trên cùng máy vẫn đi qua listener node với mTLS (proposed, ADR-0002 điểm 7). Không có đường tắt nào riêng cho local.
 - Một tài khoản admin, cùng cơ chế đăng nhập với hosted (đã duyệt Q-22).
 - Windows làm máy dev: chạy compose (Docker Desktop hoặc Podman) và Tauri được. Node trên Windows theo mục 4.3.
+- macOS làm máy dev: sơ đồ trên (worker trong sandbox `process`) chỉ đúng cho Linux. Trên macOS không có hồ sơ `process` (SP-01 kết cục 3 cho `cli-login`, PM chấp nhận 2026-12-15; `api-key` chưa quyết), nên worker chỉ chạy trong `container` với `api-key` khi admin bật `WB_API_KEY_TO_PERSONAL_NODES`, và còn chờ S-09 (mục 4.3, 4.4).
 
 ### 4.2 Hosted: một máy chủ Linux
 
@@ -150,7 +151,7 @@ flowchart LR
 
 | Node | Hồ sơ cô lập có được | Ghi chú |
 |---|---|---|
-| Node cá nhân macOS | `process` (Seatbelt); `container` nếu có Docker hoặc Podman | `process` phụ thuộc spike Seatbelt (ADR-0003 điểm 6) |
+| Node cá nhân macOS | `container` nếu có Docker hoặc Podman (chờ S-09); không có `process` | SP-01 kết cục 3 cho `cli-login`, PM chấp nhận 2026-12-15 (08 §7, ADR-0003 điểm 6). `process` cho `api-key` với Keychain đóng: chưa kiểm, chưa quyết; tới lúc đó daemon macOS không báo `process` |
 | Node cá nhân Linux | `process` (Landlock, seccomp, netns); `container` nếu có runtime | |
 | Node dùng chung Linux | Chỉ `container` | ADR-0003 điểm 2 |
 | Node dùng chung macOS | Không hỗ trợ trong P0 | Đề xuất của kiến trúc sư: container trên macOS cần VM, và chạy dịch vụ hệ thống trên Mac dùng chung không phải đích của P0 |
@@ -170,8 +171,8 @@ Theo ADR-0007 (cơ chế: proposed) và Q-15, Q-19 (đã duyệt 2026-12-14). Q-
 
 | Node | Hồ sơ | `cli-login` | `api-key` | Kết quả P0 |
 |---|---|---|---|---|
-| Cá nhân macOS | `process` | Có, mặc định | Tắt mặc định, admin bật được | Chạy được (sau spike Seatbelt) |
-| Cá nhân macOS | `container` | Không: đăng nhập nằm trong Keychain, **Chưa xác minh** | Chỉ khi admin bật | Mặc định từ chối (fail closed) |
+| Cá nhân macOS | `process` | Không: hồ sơ không có (SP-01 kết cục 3, PM chấp nhận 2026-12-15; 08 §7) | Chưa kiểm, chưa quyết (08 §7) | Không chạy |
+| Cá nhân macOS | `container` | Không: đăng nhập nằm trong login Keychain (SP-01 §10.6) | Chỉ khi admin bật | Mặc định từ chối (fail closed); đường duy nhất trên Mac, còn chờ S-09 |
 | Cá nhân Linux | `process` | Có, mặc định | Tắt mặc định | Chạy được |
 | Cá nhân Linux | `container` | Không trong P0 (mount nơi lưu đăng nhập vào container: chưa thiết kế) | Chỉ khi admin bật | Mặc định từ chối |
 | Cá nhân Windows (WSL2) | `container` | Không trong P0 | Chỉ khi admin bật | Mặc định từ chối |

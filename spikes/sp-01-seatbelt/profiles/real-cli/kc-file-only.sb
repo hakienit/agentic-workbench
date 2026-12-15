@@ -1,0 +1,3 @@
+;; S-10 subset: login keychain FILE readable, no Keychain mach service
+(allow file-read-metadata (literal (param "KC_DIR")) (literal (string-append (param "KC_DIR") "/login.keychain-db")))
+(allow file-read* (literal (string-append (param "KC_DIR") "/login.keychain-db")))

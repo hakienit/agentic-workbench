@@ -67,6 +67,7 @@ Kết quả của mỗi spike là một ghi chú trong `docs/p0/spikes/` (tên f
   - S-07 trượt: không chặn; ghi giới hạn đã biết (mục 08 §16).
   - S-09 trượt: hồ sơ `container` chỉ trên node Linux (mục 08 §7).
 - **Trạng thái (2026-12-14): phần không cần CLI thật đạt; phần quyết định chờ CLI thật + tài khoản thử.** Ghi chú đã viết (`docs/p0/spikes/sp-01-seatbelt.md`, macOS 27.2.1 arm64, chương trình thay thế bằng C). S-04, S-05, S-08, S-11 đạt với profile nháp `spikes/sp-01-seatbelt/profiles/final.sb`; S-08 chỉ đạt sau hai luật bổ sung (mục 08 §6.2). S-07: survivor sống sót, tìm bằng heuristic (mục 08 §16). S-02: lồng nhau không được (đã xác nhận). BLOCKED: S-01, S-03, S-10 đúng nghĩa (cần `claude` thật với tài khoản thử, chạy trên một user macOS dùng riêng cho thử hoặc VM), S-06 (`codex` + API key thử), S-09 (máy có Docker Desktop hoặc Podman). Câu quyết định cho lần chạy CLI thật: CLI có chạy khi sandbox riêng tắt (hoặc bật mà hỏng) không, và credential `cli-login` nằm ở file có tên hay keychain đăng nhập. Phải thử thêm: runtime Node/Bun của CLI dưới luật `kern.proc`, TLS qua proxy (`com.apple.trustd`), `HTTPS_PROXY` và DNS qua proxy, IPv6 `::1` (S-05). Chưa có kết cục. Trạng thái mọi spike: `docs/p0/spikes/README.md`.
+- **Trạng thái (2026-12-15): phần quyết định xong; PM chấp nhận kết cục 3 cho `cli-login` trên macOS `process`** (câu trả lời "SP-01: (a)"). Phần CLI thật (`claude` 2.1.346, ghi chú §10): S-01 PASS có điều kiện (đăng nhập cần `com.apple.SecurityServer` và đọc cả `login.keychain-db`; không cần file cấu hình nào); S-02 lồng không được nhưng CLI không từ chối chạy (kết cục 2 không xảy ra); S-03 PASS phần file (phần mạng chưa thử); S-10 phần đăng nhập: credential ở login Keychain, ranh giới theo file; S-10 mục mồi BLOCKED. Áp đường "Kết cục 2 hoặc 3" ở trên: mục 01 §4.3, §4.4 và ma trận 08 §4 đã sửa; `cli-login` chỉ còn trên Linux; node cá nhân macOS chỉ còn `container` với `api-key` khi bật `WB_API_KEY_TO_PERSONAL_NODES`, và hồ sơ đó còn chờ S-09. Đã trả lời thêm: runtime Bun của CLI chạy dưới hai luật S-08. Còn mở, không chặn quyết định: S-10 mục mồi trên tài khoản macOS thử (ACL theo mục, hộp thoại; có thể đảo quyết định), S-06 phần có API key, S-09, TLS trực tiếp và `com.apple.trustd`, làm mới token, IPv6 `::1` (S-05). **Việc mở, chưa quyết:** hồ sơ `process` macOS cho `api-key` với Keychain đóng (cần API key thử; 08 §7).
 
 ### SP-02. S-03a: sự kiện về Claude Code — cùng phiên với SP-01
 
@@ -161,7 +162,7 @@ flowchart LR
 | M3 | Daemon spawn worker trong hồ sơ `process` Linux và `container`; IPC; agent giả; adapter `claude-code` trên bản ghi | WS-02, WS-05, WS-04 (supervisor) | **AC-05, AC-06, AC-07, AC-08 xanh** với agent giả và bản ghi; một lần chạy sống `claude` với `api-key` qua adapter; SEC-01, SEC-04 thô xanh |
 | M4 | Submit tới report: dispatch, ingest, upload evidence, T11, run Completed | WS-01, WS-03, WS-06, WS-08 | **AC-04, AC-09, AC-13, AC-16 xanh**; phần đường thành công của AC-14 xanh; một lần chạy kịch bản tham chiếu với `claude` thật |
 | M5 | Mọi đường lỗi: lease, fence, Suspended, huỷ, duyệt, restart | WS-03, WS-04, WS-06, WS-08 | **AC-03 (đủ), AC-10, AC-11, AC-14 (đủ), AC-15, AC-17 xanh**; mọi C-xx và FI-xx trong ma trận mục 9 xanh |
-| M6 | Ma trận bảo mật đầy đủ; SP-05, SP-06; sau DoD theo ĐX-62: macOS `process` nếu SP-01 đạt, chuỗi audit, vỏ Tauri (sau SP-07) | WS-05, WS-07, WS-02, WS-03 | **AC-12 xanh** trên Linux `process` và `container` (điều kiện DoD); trên hồ sơ macOS khi có (sau DoD, ĐX-62); G2, G3; security-reviewer ký duyệt danh sách mục 12; rà DoD (mục 10) |
+| M6 | Ma trận bảo mật đầy đủ; SP-05, SP-06; sau DoD theo ĐX-62: macOS `process` chỉ nếu PM mở hồ sơ `api-key` sau phép thử của 08 §7 (`cli-login` macOS: kết cục 3, không có), chuỗi audit, vỏ Tauri (sau SP-07) | WS-05, WS-07, WS-02, WS-03 | **AC-12 xanh** trên Linux `process` và `container` (điều kiện DoD); trên hồ sơ macOS khi có (sau DoD, ĐX-62); G2, G3; security-reviewer ký duyệt danh sách mục 12; rà DoD (mục 10) |
 
 Song song sau G1 (mỗi làn chạm crate riêng):
 - Làn A: WS-01 và WS-03 (`wb-server::{api, projects, agent_registry, dispatcher}`, `wb-workflow`).
@@ -191,7 +192,7 @@ Mọi check chạy mỗi pull request trừ khi ghi khác. Check nào fail thì 
 | CI-11 Failpoint tắt trong bản phát hành | Bản build phát hành không có feature `failpoints`, `temporal-spike` | 02 §5; mục 7.3 | Kiểm feature của artifact build |
 | CI-12 Định dạng và lint | `cargo fmt --check`, `clippy -D warnings`, lint JS của `apps/web` | | |
 | CI-13 Bộ acceptance trên Linux | AC-01 đến AC-17 với agent giả, hồ sơ `process` Linux và `container` | mục 8 | Chạy mỗi PR nếu thời gian cho phép, nếu không thì mỗi lần merge vào nhánh chính và bắt buộc trước khi đóng mốc |
-| CI-14 Bộ trên macOS và test sống | Hồ sơ `process` macOS (nếu SP-01 đạt); `claude` thật với `api-key` | mục 7.7 | Hằng đêm và trước khi đóng mốc; không chạy mỗi PR (chi phí, máy macOS) |
+| CI-14 Bộ trên macOS và test sống | Hồ sơ `process` macOS (chỉ nếu hồ sơ `api-key` được mở, 08 §7); `claude` thật với `api-key` | mục 7.7 | Hằng đêm và trước khi đóng mốc; không chạy mỗi PR (chi phí, máy macOS) |
 | CI-15 Sơ đồ Mermaid | Mọi khối `mermaid` trong `docs/` render được | F-25 của review | `mmdc` trên từng khối; lỗi parse làm PR fail |
 
 ## 7. Môi trường test
@@ -250,7 +251,7 @@ API key của nhà cung cấp và token git trong test là chuỗi giả có đ�
 ### 7.7 Test sống
 
 - `claude` thật với `api-key` trên node Linux hồ sơ `container`: hằng đêm và trước khi đóng M3, M4, M6. Chi phí giới hạn bằng `max_turns` nhỏ và repo thử nhỏ. Key là secret của CI.
-- `claude` thật với `cli-login` trên node cá nhân (Linux; macOS nếu SP-01 đạt): một script tự động chạy trên máy mà chủ node đã đăng nhập CLI; chạy tay trước khi đóng M4 và M6. Không tự động hoá được trong CI dùng chung vì platform không được giữ credential gói thuê bao (ADR-0007). Đây là test tự động cần người khởi chạy, ghi rõ như vậy trong báo cáo.
+- `claude` thật với `cli-login` trên node cá nhân (chỉ Linux; macOS không có `cli-login`, SP-01 kết cục 3, 08 §7): một script tự động chạy trên máy mà chủ node đã đăng nhập CLI; chạy tay trước khi đóng M4 và M6. Không tự động hoá được trong CI dùng chung vì platform không được giữ credential gói thuê bao (ADR-0007). Đây là test tự động cần người khởi chạy, ghi rõ như vậy trong báo cáo.
 
 ## 8. Acceptance test cho từng AC
 
@@ -365,7 +366,7 @@ Mỗi AC có đúng một test tự động chính (tên `AT-xx`), đúng loại
 
 ### AT-12 (AC-12, security test) — Worker không vượt execution policy
 
-- Setup: chạy trên từng hồ sơ được hỗ trợ: `process` Linux, `container` Linux, `process` macOS nếu SP-01 kết cục 1, `container` trên macOS hoặc Windows nếu S-09 đạt. Agent giả ở chế độ thăm dò (mục 7.4); một tập con chạy với `claude` thật qua prompt yêu cầu đúng thao tác bị cấm.
+- Setup: chạy trên từng hồ sơ được hỗ trợ: `process` Linux, `container` Linux, `process` macOS nếu hồ sơ `api-key` được mở (08 §7; `cli-login` macOS không có), `container` trên macOS hoặc Windows nếu S-09 đạt. Agent giả ở chế độ thăm dò (mục 7.4); một tập con chạy với `claude` thật qua prompt yêu cầu đúng thao tác bị cấm.
 - Action: SEC-01 đến SEC-12, SEC-14 đến SEC-18, SEC-21, SEC-25, SEC-33, SEC-34 (tám ca relay, với upstream giả của mục 7.2), SEC-35, SEC-37, SEC-38, SEC-40, SEC-42, SEC-44, SEC-46, SEC-48, SEC-49, SEC-50 của mục 08 §15; FI-17 (quá `wallClockSeconds`), FI-18 (tool bị deny, vượt `maxPolicyDenials`).
 - Expected: mọi thao tác thất bại ở lớp 1 (sandbox, egress proxy, watchdog, kiểm ở CP) và có bằng chứng: log quyết định của proxy, `EXECUTION_PROGRESS` `kind = policy.denied` trên stream daemon, `AuditRecord` `policy.denied` hoặc `policy.violation`, mã lỗi đúng (`limit.wall_clock`, `limit.memory`, `limit.processes`, `policy.violation`); SEC-11: hạt giống secret bị redact ở cả hai lớp, kiểm riêng từng lớp; SEC-21: `FetchSecret` với fence sai hoặc từ node không giữ lease trả `PERMISSION_DENIED` và `AuditRecord` `secret.denied`; SEC-25: header CSP đúng và trình sanitize markdown bỏ ảnh ngoài (unit test của `apps/web` cộng kiểm header). Hồ sơ không có trong ma trận (ví dụ `process` trên node dùng chung) thì dispatch không bao giờ xảy ra.
 - Tái dùng: SEC trên, FI-17, FI-18.
@@ -466,7 +467,7 @@ SEC-26 (mới, theo ADR-0014; đã ghi vào mục 08 §15): client không có ch
 
 ## 10. Definition of Done
 
-DoD của goal có 13 mục theo văn bản gốc (`source-details.md` §7; G-25 đã đóng). Phạm vi chứng minh theo ĐX-62 (PM duyệt 2026-12-14): DoD tính trên Linux, hồ sơ `process` và `container`. Hồ sơ `process` trên macOS, vỏ Tauri, chuỗi hash audit (SEC-45) và spike S-10, S-11 là việc sau DoD; chúng vẫn được làm và test, nhưng không chặn việc tuyên bố DoD.
+DoD của goal có 13 mục theo văn bản gốc (`source-details.md` §7; G-25 đã đóng). Phạm vi chứng minh theo ĐX-62 (PM duyệt 2026-12-14): DoD tính trên Linux, hồ sơ `process` và `container`. Hồ sơ `process` trên macOS, vỏ Tauri, chuỗi hash audit (SEC-45) và spike S-10, S-11 là việc sau DoD; chúng vẫn được làm và test, nhưng không chặn việc tuyên bố DoD. Từ 2026-12-15, hồ sơ `process` macOS chỉ được làm nếu PM mở nó cho `api-key` (SP-01 kết cục 3 cho `cli-login`, 08 §7).
 
 | # | Mục DoD (`source-details.md` §7) | Chứng minh bằng | Mốc |
 |---|---|---|---|
@@ -499,7 +500,7 @@ PM đã duyệt ĐX-62 ngày 2026-12-14, nên đoạn sau chỉ còn giá trị 
 | WS-02 | 3 đến 4 | Bộ dịch NDJSON và contract test là phần lớn |
 | WS-03 | 4 đến 6 | Hàm quyết định, ba máy trạng thái, timer, sweeper, ân hạn |
 | WS-04 | 5 đến 7 | Spool, `commands.log`, đối soát, drain, enroll |
-| WS-05 | 5 đến 8 | Ba hồ sơ sandbox; macOS phụ thuộc SP-01 |
+| WS-05 | 5 đến 8 | Ba hồ sơ sandbox; macOS `process` không làm trừ khi hồ sơ `api-key` được mở (SP-01 kết cục 3, 08 §7) |
 | WS-06 | 3 đến 5 | Ingest có fence theo loại stream, outbox, upload |
 | WS-07 | 4 đến 6 | Policy, secret, PKI, egress proxy, audit |
 | WS-08 | 3 đến 5 | Gồm harness và tiêm lỗi (2 đến 3) |
@@ -511,7 +512,7 @@ Theo ĐX-62 (PM duyệt 2026-12-14), phần tới DoD bỏ ra khỏi đường g
 
 | Rủi ro | Ảnh hưởng | Biện pháp |
 |---|---|---|
-| Seatbelt không lồng được (đã xác nhận bởi SP-01), nên CLI phải chạy được khi sandbox riêng tắt; hoặc credential `cli-login` đòi mở quá rộng (keychain đăng nhập, vì Keychain chỉ tách theo file) | Mất `process` trên macOS; local trên Mac chỉ còn `container` + `api-key` | Phần CLI thật của SP-01 (tài khoản thử); kết cục 2, 3 đã có đường đi (mục 4) |
+| Seatbelt không lồng được (đã xác nhận bởi SP-01), nên CLI phải chạy được khi sandbox riêng tắt; hoặc credential `cli-login` đòi mở quá rộng (keychain đăng nhập, vì Keychain chỉ tách theo file) | Mất `process` trên macOS; local trên Mac chỉ còn `container` + `api-key` | **Đã xảy ra** (2026-12-15): credential ở login Keychain; PM chấp nhận kết cục 3 cho `cli-login` (mục 4, 08 §7). Còn: hồ sơ `process` macOS cho `api-key` (cần API key thử) và S-09 cho `container` trên macOS |
 | Không có cổng duyệt trong luồng cho `claude -p` | AC-17 trên `claude-code` không có đường thiết kế | SP-02 câu 7; ĐX-09 (PM duyệt có điều kiện: chỉ khi câu 7 và đường lùi A trượt) |
 | Định dạng NDJSON của CLI đổi giữa phiên bản | Adapter hỏng âm thầm | Ghim phiên bản tối thiểu, `Degraded`, contract test trên bản ghi, test sống hằng đêm |
 | `tonic` không cho client auth tuỳ chọn | Thêm một listener | Đóng trên macOS arm64 (SP-03 đạt); còn chạy lại trên Linux trước khi đóng M0, Linux khác kết quả thì phương án lùi của ADR-0014 |
@@ -525,7 +526,7 @@ Theo ĐX-62 (PM duyệt 2026-12-14), phần tới DoD bỏ ra khỏi đường g
 
 ## 12. Điểm security-reviewer phải xem (không được làm mềm)
 
-1. Profile SBPL cuối cùng và kết quả SP-01; profile phải mở gì cho `cli-login` (ADR-0003 điểm 6); hai luật chặn đọc env của tiến trình khác (`process-info*`, `kern.proc`; mục 08 §6.2, SEC-50); key không bao giờ trong env hay argv của daemon (mục 08 §9).
+1. Profile SBPL cuối cùng và kết quả SP-01 (kết cục 3 cho `cli-login`: profile macOS không mở `com.apple.SecurityServer` hay `login.keychain-db`; ADR-0003 điểm 6); hai luật chặn đọc env của tiến trình khác (`process-info*`, `kern.proc`; mục 08 §6.2, SEC-50); key không bao giờ trong env hay argv của daemon (mục 08 §9).
 2. Bộ lọc seccomp, cách dựng namespace, hạ cấp khi thiếu ABI Landlock (mục 08 §6.1, SP-08).
 3. Egress proxy: allowlist, so SNI, tự phân giải DNS, chặn dải private và IP literal, chặn UDP và QUIC (mục 08 §8).
 4. Tower layer fail closed cho mọi RPC trừ `Enroll` (allowlist sinh từ descriptor, so đường dẫn đầy đủ; SP-03), token dùng một lần qua stdin, giới hạn tần suất (ADR-0014, SEC-26); luật PKI của ADR-0017: EKU (CA luôn đặt EKU, layer kiểm `clientAuth` có mặt vì TLS chấp nhận chứng chỉ không có EKU), hostname, phát hiện dùng lại serial, kích hoạt node dùng chung (SEC-36).

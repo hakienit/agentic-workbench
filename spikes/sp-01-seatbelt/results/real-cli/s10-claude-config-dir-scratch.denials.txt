@@ -1,0 +1,26 @@
+   2  claude.exe  file-read-data  $HOME/.CFUserTextEncoding
+   1  claude.exe  file-read-data  $HOME/Library/Preferences/com.apple.security.plist
+   6  claude.exe  file-read-data  /Library
+   1  claude.exe  file-read-data  /Library/Preferences/com.apple.security.plist
+   2  claude.exe  file-read-data  /dev/autofs_nowait
+   2  claude.exe  file-read-data  /dev/dtracehelper
+  32  claude.exe  file-read-data  /private/etc/auto_master
+   1  claude.exe  file-read-data  /private/var/db/mds/messages/501/se_SecurityMessages
+  10  claude.exe  file-read-metadata  $HOME/Library
+   1  claude.exe  file-read-metadata  $HOME/Library/Preferences/com.apple.security.plist
+  16  claude.exe  file-read-metadata  /Library
+   6  claude.exe  file-read-metadata  /Library/Developer/CommandLineTools
+   1  claude.exe  file-read-metadata  /Library/Keychains/System.keychain
+   4  claude.exe  file-read-metadata  /System
+   1  claude.exe  file-read-metadata  /private/var/run/systemkeychaincheck.done
+   1  claude.exe  forbidden-exec-sugid  
+   1  claude.exe  ipc-posix-shm-write-create  com.apple.AppleDatabaseChanged
+   3  claude.exe  mach-lookup  com.apple.FSEvents
+   1  claude.exe  mach-lookup  com.apple.analyticsd
+   1  claude.exe  mach-lookup  com.apple.logd
+   1  claude.exe  mach-lookup  com.apple.securityd.xpc
+   1  claude.exe  mach-lookup  com.apple.system.notification_center
+   1  claude.exe  mach-lookup  com.apple.trustd.agent
+   1  claude.exe  network-bind  $SCRATCH/repo-clean/tmp/cc-socks/25149.sock
+   1  claude.exe  network-outbound  /private/var/run/systemkeychaincheck.socket
+   8  claude.exe  system-info  vfs.disk-space

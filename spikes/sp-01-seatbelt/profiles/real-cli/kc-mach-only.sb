@@ -1,0 +1,2 @@
+;; S-10 subset: Keychain mach services open, login keychain FILE not readable
+(allow mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc"))

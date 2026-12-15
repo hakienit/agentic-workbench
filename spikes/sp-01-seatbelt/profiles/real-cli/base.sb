@@ -1,0 +1,46 @@
+;; SP-01 real-CLI profile, v0. A STRICTER-OR-EQUAL variant of ../final.sb (final.sb itself is not modified):
+;;  - the read+write rule for .credentials.json and its temp names is DROPPED (the real CLI must not be able to
+;;    create a plaintext credential file in the user's real config dir during the spike);
+;;  - settings.json / ~/.claude.json stay read-only named files;
+;;  - stat() of the ANCESTORS of WS, AGENT_DIR and CFG_DIR is allowed (path-ancestors: metadata of directories above, no listing);
+;;  - two loopback TCP ports instead of one: PROXY_PORT (owner provider route, test-machine artifact) and
+;;    PROXY2_PORT (our allowlist/deny CONNECT proxy). No unix-socket rule (no PROXY_SOCK).
+;; Params (-D): WS CFG_DIR HOME_DIR AGENT_DIR PROXY_PORT PROXY2_PORT. Paths canonical. Everything else is added by
+;; named snippets next to this file; each snippet is a documented deviation (see docs/p0/spikes/sp-01-seatbelt.md).
+(version 1)
+(deny default)
+
+(allow process-fork)
+(allow process-exec* (subpath "/bin") (subpath "/usr/bin") (subpath "/usr/libexec")
+                     (subpath (param "AGENT_DIR")) (subpath (param "WS")))
+(allow signal (target self) (target same-sandbox))
+(deny process-info*)
+(allow process-info* (target self))
+
+(allow file-read-data (literal "/"))
+(allow file-read-metadata (literal "/") (literal "/var") (literal "/tmp") (literal "/etc") (literal "/private") (literal "/private/var")
+  (literal "/private/tmp") (literal "/private/etc") (literal "/System/Volumes/Data") (literal "/private/var/select/sh")
+  (path-ancestors (param "WS")) (path-ancestors (param "AGENT_DIR")) (path-ancestors (param "CFG_DIR")))
+(allow file-read* (literal "/private/var/select/sh")
+  (subpath "/usr/lib") (subpath "/usr/share") (subpath "/usr/bin") (subpath "/bin") (subpath "/usr/libexec")
+  (subpath "/System/Library") (subpath "/System/Cryptexes") (subpath "/System/Volumes/Preboot/Cryptexes")
+  (subpath "/private/var/db/dyld") (subpath "/Library/Preferences/Logging")
+  (literal "/private/etc/ssl/openssl.cnf") (subpath "/private/etc/ssl") (literal "/private/etc/passwd")
+  (literal "/private/etc/group") (literal "/private/etc/hosts") (literal "/private/etc/resolv.conf")
+  (literal "/private/etc/localtime") (literal "/private/var/db/timezone/tz/default") (subpath "/private/var/db/timezone")
+  (literal "/dev/null") (literal "/dev/zero") (literal "/dev/urandom") (literal "/dev/random") (literal "/dev/tty")
+  (subpath (param "AGENT_DIR")))
+(allow file-write* (literal "/dev/null") (literal "/dev/dtracehelper") (literal "/dev/tty"))
+(allow file-ioctl (literal "/dev/dtracehelper") (literal "/dev/null") (literal "/dev/tty"))
+
+(allow file-read* file-write* (subpath (param "WS")))
+
+(allow file-read* (literal (string-append (param "CFG_DIR") "/settings.json"))
+                  (literal (string-append (param "HOME_DIR") "/.claude.json")))
+
+(allow network-outbound (remote tcp (string-append "localhost:" (param "PROXY_PORT"))))
+(allow network-outbound (remote tcp (string-append "localhost:" (param "PROXY2_PORT"))))
+
+(allow sysctl-read)
+(deny sysctl-read (sysctl-name-prefix "kern.proc"))
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))

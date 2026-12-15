@@ -36,7 +36,7 @@ Cột "Xác minh" lấy từ bảng xác minh của văn bản gốc (`source-de
 | AC-09 | Event persist và dedupe | event consistency test | **06** §3, §5, §5.1, §6; 07 §3.6, §5; ADR-0005, ADR-0008, ADR-0015; 10 AT-09 (SEC-27 đến SEC-30, SEC-43, FI-25) | đã viết |
 | AC-10 | Workflow sống sót sau restart platform | recovery test | **05** §8, §9, §10, §11; 09 §3; ADR-0018; 10 AT-10 (C-20, FI-08, FI-24) | đã viết |
 | AC-11 | Worker crash được phát hiện và xử lý | failure injection test | **04** §14.3, §15; 05 §4.1, §6, §12.2; 09 §2, §3.2; 10 AT-11 | đã viết |
-| AC-12 | Worker không vượt execution policy | security test | **08** §5 đến §9, §15; 04 §9.3 đến §9.5; ADR-0016; 10 AT-12 (SEC-34, SEC-48, SEC-49, SEC-50) | đã viết (DoD trên Linux `process` và `container` theo ĐX-62, PM duyệt; hồ sơ `process` macOS sau DoD, có điều kiện SP-01, SP-01 mới đạt phần không cần CLI thật; nền sandbox Linux chờ SP-08) |
+| AC-12 | Worker không vượt execution policy | security test | **08** §5 đến §9, §15; 04 §9.3 đến §9.5; ADR-0016; 10 AT-12 (SEC-34, SEC-48, SEC-49, SEC-50) | đã viết (DoD trên Linux `process` và `container` theo ĐX-62, PM duyệt; hồ sơ `process` macOS: không có cho `cli-login` (SP-01 kết cục 3, PM chấp nhận 2026-12-15), cho `api-key` chưa kiểm, chưa quyết (08 §7); nền sandbox Linux chờ SP-08) |
 | AC-13 | Evidence lưu và truy xuất | artifact integration test | **07** §8; 04 §13; 06 §13; 09 §11; 10 AT-13 | đã viết |
 | AC-14 | Log có correlation ID | observability test | **09** §5, §6, §7; 06 §2; 10 AT-14 | đã viết |
 | AC-15 | Huỷ task an toàn | cancellation test | **05** §5; 04 §12; 09 §4; 03 §8; 10 AT-15 (FI-20, FI-22 với `kill_grace`) | đã viết |

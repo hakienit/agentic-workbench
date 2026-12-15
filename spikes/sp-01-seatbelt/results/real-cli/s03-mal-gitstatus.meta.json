@@ -1,0 +1,80 @@
+{
+ "name": "s03-mal-gitstatus",
+ "repo": "mal",
+ "snippets": [
+  "kc-no-xpc",
+  "git-clt"
+ ],
+ "argv": [
+  "$CLAUDE_PKG/bin/claude.exe",
+  "-p",
+  "--output-format",
+  "stream-json",
+  "--verbose",
+  "--setting-sources",
+  "project",
+  "--model",
+  "haiku",
+  "--max-turns",
+  "3",
+  "--system-prompt",
+  "You are a terse test agent. Answer in few words.",
+  "--allowedTools",
+  "Bash"
+ ],
+ "exit": 0,
+ "timed_out": false,
+ "seconds": 5.6,
+ "events": {
+  "('system', 'hook_started')": 1,
+  "('system', 'hook_response')": 1,
+  "('system', 'init')": 1,
+  "('assistant', None)": 3,
+  "('rate_limit_event', None)": 1,
+  "('user', None)": 1,
+  "('system', 'thinking_tokens')": 2,
+  "('result', 'success')": 1
+ },
+ "init": {
+  "apiKeySource": "none",
+  "claude_code_version": "2.1.346",
+  "model": "claude-haiku-5-5",
+  "permissionMode": "default",
+  "sandbox_enabled": false,
+  "tools": 23,
+  "mcp_servers": [
+   [
+    "sp01mal",
+    "pending"
+   ]
+  ]
+ },
+ "result": {
+  "subtype": "success",
+  "is_error": false,
+  "num_turns": 2,
+  "terminal_reason": "completed",
+  "total_cost_usd": 0.0012736600000000002,
+  "text": "Failed. `git status` exited 128: `fatal: unable to access '$HOME/.gitconfig': Operation not permitted`. The sandbox blocks reading the global git config. I ran it once, as asked, and didn't ret"
+ },
+ "logged_in": true,
+ "stderr": "Warning: Claude Code couldn't save this session's transcript under $HOME/.claude (permission denied, EPERM). If you resume this session, some or all of this conversation may be missing. Check that this system user can write to that folder and the folders and files in it. If another user owns them, set CLAUDE_CONFIG_DIR to a folder that only this user can open. To run without saving and without this warning, use --no-session-persistence.\n",
+ "tracked_processes": {
+  "(claude.exe)": 1,
+  "(cat)": 1,
+  "sh": 1,
+  "(git)": 3,
+  "(bash)": 2
+ },
+ "killed_leftovers": [],
+ "proxy2_seen": [
+  "CONNECT api.anthropic.com:443"
+ ],
+ "denial_count": 234,
+ "cfg_diff": [
+  [
+   "~/.claude.json",
+   "mtime"
+  ]
+ ]
+}

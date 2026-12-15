@@ -1,0 +1,4 @@
+;; S-10 subset: SecurityServer only (no securityd.xpc) + login keychain file
+(allow mach-lookup (global-name "com.apple.SecurityServer"))
+(allow file-read-metadata (literal (param "KC_DIR")) (literal (string-append (param "KC_DIR") "/login.keychain-db")))
+(allow file-read* (literal (string-append (param "KC_DIR") "/login.keychain-db")))

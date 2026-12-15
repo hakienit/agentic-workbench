@@ -1,0 +1,60 @@
+{
+ "name": "s10-kc-min",
+ "repo": "clean",
+ "snippets": [
+  "kc-min"
+ ],
+ "argv": [
+  "$CLAUDE_PKG/bin/claude.exe",
+  "-p",
+  "--output-format",
+  "stream-json",
+  "--verbose",
+  "--setting-sources",
+  "project",
+  "--model",
+  "haiku",
+  "--max-turns",
+  "3",
+  "--system-prompt",
+  "You are a terse test agent. Answer in few words.",
+  "--strict-mcp-config",
+  "--no-session-persistence"
+ ],
+ "exit": 0,
+ "timed_out": false,
+ "seconds": 1.3,
+ "events": {
+  "('system', 'init')": 1,
+  "('assistant', None)": 1,
+  "('rate_limit_event', None)": 1,
+  "('result', 'success')": 1
+ },
+ "init": {
+  "apiKeySource": "none",
+  "claude_code_version": "2.1.346",
+  "model": "claude-haiku-5-5",
+  "permissionMode": "default",
+  "sandbox_enabled": false,
+  "tools": 23,
+  "mcp_servers": []
+ },
+ "result": {
+  "subtype": "success",
+  "is_error": false,
+  "num_turns": 1,
+  "terminal_reason": "completed",
+  "total_cost_usd": 0.00015187,
+  "text": "OK"
+ },
+ "logged_in": true,
+ "stderr": "",
+ "tracked_processes": {
+  "claude.exe": 1,
+  "<defunct>": 3
+ },
+ "killed_leftovers": [],
+ "proxy2_seen": null,
+ "denial_count": 170,
+ "cfg_diff": []
+}

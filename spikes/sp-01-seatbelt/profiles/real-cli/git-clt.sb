@@ -1,0 +1,4 @@
+;; DEVIATION (looser): /usr/bin/git is an xcode-select shim; without this git cannot run at all under the profile
+;; (the CLI runs `git` at startup). Read+exec of the Command Line Tools tree, read of the xcode_select link.
+(allow file-read* process-exec* (subpath "/Library/Developer/CommandLineTools"))
+(allow file-read* (literal "/private/var/db/xcode_select_link"))

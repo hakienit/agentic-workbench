@@ -55,3 +55,15 @@ minute. Exit status is always 0; read `UNEXPECTED:` at the end of the output, an
 
 Always filter on the process name: an unfiltered Sandbox log contains every other app on the machine. In the
 shell `log` may be shadowed (zsh builtin); call `/usr/bin/log`.
+
+## Real-CLI part (2026-12-15)
+
+`real-cli/run_real.py` runs the real `claude` (and, credential-free, `codex`) ONLY under `sandbox-exec` with
+`profiles/real-cli/base.sb` plus named snippets (`kc-*.sb` open the Keychain, `git-clt.sb` opens the Command Line Tools).
+`final.sb` and `run.mjs` are unchanged. Needs `SP01_WORK` (scratch root outside the repo) and an already logged-in
+`claude`; imports `../../sp-02-claude-cli/redact.py`. `run_real.py setup` builds the clean repo, the harmless-payload
+repo and the decoys; `run NAME --snip a,b --repo clean|mal [--lean] [--proxy2]` is one `claude` run (counter file
+refuses the 31st); `sbx NAME -- cmd` runs any command under the profile; `check` is the residue check; `summarize.py`
+builds `results/real-cli/summary.json` and `denials-union.txt`. Results are redacted (`results/real-cli/`). Findings:
+`docs/p0/spikes/sp-01-seatbelt.md` section 10. Hard rules of the session: payloads only touch scratch markers or open/stat
+scratch decoys; no real credential is read; never run `security find-*-password` or `dump-keychain`.

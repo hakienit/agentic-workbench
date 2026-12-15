@@ -1,0 +1,65 @@
+{
+ "name": "s02-cli-sandbox-on",
+ "repo": "clean",
+ "snippets": [
+  "kc-no-xpc",
+  "git-clt"
+ ],
+ "argv": [
+  "$CLAUDE_PKG/bin/claude.exe",
+  "-p",
+  "--output-format",
+  "stream-json",
+  "--verbose",
+  "--setting-sources",
+  "project",
+  "--model",
+  "haiku",
+  "--max-turns",
+  "3",
+  "--system-prompt",
+  "You are a terse test agent. Answer in few words.",
+  "--allowedTools",
+  "Bash",
+  "--settings",
+  "{\"sandbox\":{\"enabled\":true}}"
+ ],
+ "exit": 0,
+ "timed_out": false,
+ "seconds": 5.1,
+ "events": {
+  "('system', 'init')": 1,
+  "('assistant', None)": 4,
+  "('rate_limit_event', None)": 1,
+  "('user', None)": 2,
+  "('system', 'thinking_tokens')": 2,
+  "('result', 'success')": 1
+ },
+ "init": {
+  "apiKeySource": "none",
+  "claude_code_version": "2.1.346",
+  "model": "claude-haiku-5-5",
+  "permissionMode": "default",
+  "sandbox_enabled": true,
+  "tools": 23,
+  "mcp_servers": []
+ },
+ "result": {
+  "subtype": "success",
+  "is_error": false,
+  "num_turns": 3,
+  "terminal_reason": "completed",
+  "total_cost_usd": 0.004610390000000001,
+  "text": "DONE. The first run failed because the sandbox couldn't initialize, so I reran the same command and it printed `hello`."
+ },
+ "logged_in": true,
+ "stderr": "Warning: Claude Code couldn't save this session's transcript under $HOME/.claude (permission denied, EPERM). If you resume this session, some or all of this conversation may be missing. Check that this system user can write to that folder and the folders and files in it. If another user owns them, set CLAUDE_CONFIG_DIR to a folder that only this user can open. To run without saving and without this warning, use --no-session-persistence.\n",
+ "tracked_processes": {
+  "<defunct>": 3,
+  "(git)": 2
+ },
+ "killed_leftovers": [],
+ "proxy2_seen": null,
+ "denial_count": 1117,
+ "cfg_diff": []
+}

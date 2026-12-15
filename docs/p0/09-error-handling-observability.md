@@ -234,7 +234,7 @@ Event chỉ của node (`NODE_REGISTERED`, `NODE_UNAVAILABLE`, ...) không thu�
 
 **Causation ID**: trỏ tới thứ gây ra bản ghi này: `eventId`, `command_id`, hoặc id của `AuditRecord` khi nguyên nhân là hành động của người (submit, huỷ, duyệt, quyết định cho task Suspended). Mọi id đều là UUIDv7 nên không trùng giữa các bảng. Chuỗi causation đi ngược từ một event bất kỳ về tới người đã submit.
 
-**Request ID**: mỗi request HTTP hoặc gRPC có một `request_id` (UUIDv7), trả trong header `X-Request-Id` và trong body lỗi của API (hình dạng body lỗi: mục 02). Dùng cho thao tác không thuộc run (đăng nhập, quản trị).
+**Request ID**: mỗi request HTTP hoặc gRPC có một `request_id` (UUIDv7), trả trong header `X-Request-Id` của mọi response, kể cả response lỗi. Không đưa vào body lỗi (sửa 2026-12-15 theo WB-003: body của các lần đăng nhập sai phải giống hệt nhau; hình dạng body lỗi: mục 02 §6.1). Dùng cho thao tác không thuộc run (đăng nhập, quản trị).
 
 ## 6. Log có cấu trúc
 

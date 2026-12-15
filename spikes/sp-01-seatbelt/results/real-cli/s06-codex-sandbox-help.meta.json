@@ -1,0 +1,25 @@
+{
+ "name": "s06-codex-sandbox-help",
+ "repo": "clean",
+ "snippets": [],
+ "argv": [
+  "$HOME/.codex/packages/standalone/releases/0.161.0-aarch64-apple-darwin/bin/codex",
+  "sandbox",
+  "--help"
+ ],
+ "exit": 0,
+ "timed_out": false,
+ "seconds": 0.6,
+ "events": {},
+ "init": null,
+ "result": null,
+ "logged_in": null,
+ "stderr": "",
+ "tracked_processes": {
+  "(sandbox-exec)": 1
+ },
+ "killed_leftovers": [],
+ "proxy2_seen": null,
+ "denial_count": 9,
+ "cfg_diff": []
+}

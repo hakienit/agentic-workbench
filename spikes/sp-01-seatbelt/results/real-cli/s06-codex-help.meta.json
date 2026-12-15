@@ -1,0 +1,24 @@
+{
+ "name": "s06-codex-help",
+ "repo": "clean",
+ "snippets": [],
+ "argv": [
+  "$HOME/.codex/packages/standalone/releases/0.161.0-aarch64-apple-darwin/bin/codex",
+  "--help"
+ ],
+ "exit": 0,
+ "timed_out": false,
+ "seconds": 0.7,
+ "events": {},
+ "init": null,
+ "result": null,
+ "logged_in": null,
+ "stderr": "",
+ "tracked_processes": {
+  "codex": 1
+ },
+ "killed_leftovers": [],
+ "proxy2_seen": null,
+ "denial_count": 9,
+ "cfg_diff": []
+}

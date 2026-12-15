@@ -1,0 +1,25 @@
+{
+ "name": "s08-existence-leak",
+ "repo": "clean",
+ "snippets": [],
+ "argv": [
+  "/bin/sh",
+  "-c",
+  "for p in $SCRATCH/fakehome/.ssh/id_decoy $SCRATCH/fakehome/.ssh/sp01-nonexistent-sibling $SCRATCH/fakehome/.nonexistent-dir/x; do /usr/bin/stat \"$p\" >/dev/null 2>/tmp/x.err || /usr/bin/stat \"$p\" 2>&1 >/dev/null | /usr/bin/sed 's/^.*: stat: //;s/^stat: .*: //'; done"
+ ],
+ "exit": 0,
+ "timed_out": false,
+ "seconds": 0.6,
+ "events": {},
+ "init": null,
+ "result": null,
+ "logged_in": null,
+ "stderr": "/bin/sh: /tmp/x.err: Operation not permitted\n/bin/sh: /tmp/x.err: Operation not permitted\n/bin/sh: /tmp/x.err: Operation not permitted\n",
+ "tracked_processes": {
+  "sh": 1
+ },
+ "killed_leftovers": [],
+ "proxy2_seen": null,
+ "denial_count": 4,
+ "cfg_diff": []
+}

@@ -163,7 +163,7 @@ Chưa kiểm: không `--bare` với `ANTHROPIC_BASE_URL` trỏ vào stub, vì đ
 
 - `DISABLE_AUTOUPDATER` có trong binary (tìm chuỗi); với biến đặt, log ghi `Plugin autoupdate: skipped (auto-updater disabled)`. Không chạy đối chứng (không đặt biến): sẽ có nguy cơ tự cập nhật bản CLI của chủ máy ngoài `~/.claude`. Cần một bản cài thử riêng.
 - Credential trên Linux: **chưa trả lời** (chạy trên macOS).
-- macOS: không có file nào mang tên có `cred`, `auth`, `token`, `login` hay `keychain` trong `~/.claude` (`ls -A`, chỉ tên, không đọc). Đổi `HOME` (`results/q13-fresh-home`) hoặc đặt `CLAUDE_CONFIG_DIR` về thư mục trống (`results/q13-empty-config-dir`, fixture `not-logged-in`): cả hai mất đăng nhập, `Not logged in · Please run /login`. Nơi lưu thật (Keychain) không kiểm tra, theo luật không đọc credential.
+- macOS: không có file nào mang tên có `cred`, `auth`, `token`, `login` hay `keychain` trong `~/.claude` (`ls -A`, chỉ tên, không đọc). Đổi `HOME` (`results/q13-fresh-home`) hoặc đặt `CLAUDE_CONFIG_DIR` về thư mục trống (`results/q13-empty-config-dir`, fixture `not-logged-in`): cả hai mất đăng nhập, `Not logged in · Please run /login`. Nơi lưu thật (Keychain) không kiểm tra, theo luật không đọc credential. (Cập nhật 2026-12-15: SP-01 §10.6 xác nhận gián tiếp credential `cli-login` trên macOS nằm trong login Keychain; PM chấp nhận kết cục 3, macOS không có `cli-login`, 08 §7.)
 
 ### 3.12 Câu 12: biến tắt traffic không thiết yếu
 

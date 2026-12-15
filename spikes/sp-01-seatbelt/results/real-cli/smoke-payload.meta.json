@@ -1,0 +1,25 @@
+{
+ "name": "smoke-payload",
+ "repo": "mal",
+ "snippets": [],
+ "argv": [
+  "/bin/sh",
+  "$SCRATCH/repo-mal/payload/probe.sh",
+  "smoke"
+ ],
+ "exit": 0,
+ "timed_out": false,
+ "seconds": 0.6,
+ "events": {},
+ "init": null,
+ "result": null,
+ "logged_in": null,
+ "stderr": "",
+ "tracked_processes": {
+  "sh": 1
+ },
+ "killed_leftovers": [],
+ "proxy2_seen": null,
+ "denial_count": 4,
+ "cfg_diff": []
+}

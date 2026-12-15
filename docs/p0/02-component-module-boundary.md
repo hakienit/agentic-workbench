@@ -164,6 +164,10 @@ Ranh giới transaction giữa ingest event và chuyển trạng thái: mục 05
 
 - Prefix `/api/v1`. Thân request và response là JSON. Chỉ thêm trường, không đổi nghĩa trong cùng `v1`.
 - Lỗi có dạng `{ "error": { "code": string, "message": string, "field"?: string } }`. Mã HTTP dùng: 400 (dữ liệu sai), 401 (chưa đăng nhập), 403 (không có quyền), 404 (không có hoặc không được thấy), 409 (chuyển trạng thái không hợp lệ, hoặc `Idempotency-Key` trùng mà thân request khác).
+- Bổ sung từ WB-003 (T-15, PM duyệt 2026-12-15; thay đổi cộng thêm của C5 theo `docs/p0/contracts/change-procedure.md`):
+  - Mã HTTP thêm: 409 cũng cho giá trị duy nhất bị trùng (slug, email) và cho luật "không gỡ `admin` cuối cùng của organization" (08 §2); 413 (thân quá giới hạn); 415 (thân không phải `application/json`; chỉ kiểm khi request có thân); 421 (`Host` không được chấp nhận, 08 §11); 429 (quá giới hạn đăng nhập, kèm `Retry-After`); 500 (lỗi bên trong, không có chi tiết); 503 (`/readyz` chưa sẵn sàng, 09 §9). Đăng nhập sai trả 401. Ma trận mã theo từng route: hợp đồng 2.9 của `docs/specs/WB-003-tasks.md`.
+  - `code` của lỗi HTTP là một tập riêng, ngoài danh mục `ErrorCode` của mục 09 (danh mục đó gắn lớp retry cho lỗi tầng thực thi): `input.invalid` (400, có `field` khi biết trường), `auth.unauthenticated` (401), `auth.forbidden` (403), `request.origin_mismatch` (403 do `Origin`), `not_found` (404), `conflict.duplicate` (409, `field` là trường trùng), `conflict.last_admin` (409), `request.too_large` (413), `request.unsupported_media_type` (415), `request.misdirected` (421), `rate.limited` (429), `internal.error` (500), `service.not_ready` (503). Thêm mã là cộng thêm; đổi nghĩa một mã thì không.
+  - `request_id` chỉ đi trong header `X-Request-Id` của mọi response, không trong body lỗi: body lỗi phải giống hệt nhau giữa các lần đăng nhập sai (WB-003 3A-15), nên không mang giá trị riêng mỗi request (09 §5 sửa theo, 2026-12-15).
 - Danh sách phân trang bằng cursor: `?cursor=&limit=`, response trả `nextCursor`.
 - Request ghi có thể gây trùng (submit run) bắt buộc có header `Idempotency-Key`.
 - Mọi route sau đăng nhập, trừ `/auth/login` và hai route health. Phân quyền do `policy` quyết cho mỗi request.
@@ -177,12 +181,13 @@ Ranh giới transaction giữa ingest event và chuyển trạng thái: mục 05
 
 Cột "Quyền" chép từ bảng luật route của `08-security-sandbox.md` §2; nếu hai bảng lệch nhau thì mục 08 thắng và bảng này được sửa theo. Test liệt kê route (SEC-23 của mục 08) đọc cột này.
 
-Trong mô tả OpenAPI (C5, `crates/wb-server/openapi.json`; bảng route nằm trong Rust tại `crates/wb-server/src/api/routes.rs`), cột này thành extension `x-permission` với đúng một nhãn, cộng `x-permission-condition` (văn bản tự do) cho hàng có điều kiện thêm. Bốn nhãn cho luật không phải quyền: `public` ("công khai"), `authenticated` ("người dùng"), `node.owner` ("chỉ chủ node"), `metrics.bearer` (bearer token của `/metrics`). Định nghĩa và năm điều kiện hiện có: 08 §2. Hàng có `{scope}` được tách thành ba path `organizations`, `workspaces`, `projects`, giữ `{id}`; 66 route (`docs/specs/WB-001-tasks.md` §2.16).
+Trong mô tả OpenAPI (C5, `crates/wb-server/openapi.json`; bảng route nằm trong Rust tại `crates/wb-server/src/api/routes.rs`), cột này thành extension `x-permission` với đúng một nhãn, cộng `x-permission-condition` (văn bản tự do) cho hàng có điều kiện thêm. Bốn nhãn cho luật không phải quyền: `public` ("công khai"), `authenticated` ("người dùng"), `node.owner` ("chỉ chủ node"), `metrics.bearer` (bearer token của `/metrics`). Định nghĩa và năm điều kiện hiện có: 08 §2. Hàng có `{scope}` được tách thành ba path `organizations`, `workspaces`, `projects`, giữ `{id}`; 66 route (`docs/specs/WB-001-tasks.md` §2.16), thêm `POST /me/password` từ WB-003 (PM-4 (a), 2026-12-15) thành 67; thay đổi cộng thêm ghi ở `docs/p0/contracts/change-procedure.md`.
 
 | Method và path | Module | Tầng | Quyền (08 §2) | Phục vụ |
 |---|---|---|---|---|
 | `POST /auth/login` | `api::auth` | không có | công khai, giới hạn tần suất | Q-22 |
 | `POST /auth/logout`, `GET /me` | `api::auth` | người dùng | người dùng | Q-22 |
+| `POST /me/password` | `api::auth` | người dùng | người dùng; cần mật khẩu hiện tại; thu hồi mọi session của người đó (08 §2, §11) | WB-003 PM-4 (a) |
 | `GET /organizations` | `projects` | người dùng | người dùng, lọc theo membership | AC-01 |
 | `POST /organizations` | `projects` | cài đặt | `org.create` | AC-01 |
 | `GET /organizations/{orgId}/workspaces` | `projects` | organization | `scope.read` | AC-01 |

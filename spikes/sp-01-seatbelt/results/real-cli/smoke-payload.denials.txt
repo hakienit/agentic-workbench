@@ -1,0 +1,4 @@
+   1  bash  file-read-data  /dev/dtracehelper
+   1  sh  file-read-data  /dev/dtracehelper
+   1  bash  mach-lookup  com.apple.logd
+   1  bash  mach-lookup  com.apple.system.notification_center
