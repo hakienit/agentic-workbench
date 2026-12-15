@@ -2,7 +2,7 @@
 //! walk of the real tree. A test file includes it with `mod ci_scan;`. Not a test target.
 //!
 //! The checks are text checks (docs/p0/02 section 4: "grep"). `mask` blanks comments (and, on
-//! request, string contents) so a doc comment that names `axum` or `wb_store::projects::...` never
+//! request, string contents; a raw identifier `r#name` reads as `name`) so a doc comment that names `axum` or `wb_store::projects::...` never
 //! counts, and every byte keeps its line, so a violation names the right line.
 #![allow(
     dead_code,
@@ -16,11 +16,14 @@ pub fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// Every `.rs` file under `crates/` as (repo-relative path with `/`, text), sorted by path.
-/// Directories named `target` are skipped. Unreadable input fails the test: scanning nothing
-/// must never pass.
+/// Every `.rs` file under `crates/` as (repo-relative path with `/`, text), sorted by path. That
+/// includes `build.rs`, `benches/` and `examples/`. Only the cargo output directory
+/// `crates/<crate>/target` is skipped, never another directory that happens to be named `target`
+/// (a `src/target/` module is source). Unreadable input fails the test: scanning nothing must
+/// never pass.
 pub fn rust_files(root: &Path) -> Vec<(String, String)> {
-    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+    // `depth` 0 lists `crates/`, so its entries are the crates and `depth` 1 lists one crate.
+    fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         let mut entries: Vec<_> = std::fs::read_dir(dir)
             .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
             .map(|e| e.expect("directory entry").path())
@@ -28,8 +31,9 @@ pub fn rust_files(root: &Path) -> Vec<(String, String)> {
         entries.sort();
         for p in entries {
             if p.is_dir() {
-                if p.file_name().is_some_and(|n| n != "target") {
-                    walk(&p, out);
+                let cargo_output = depth == 1 && p.file_name().is_some_and(|n| n == "target");
+                if !cargo_output {
+                    walk(&p, depth + 1, out);
                 }
             } else if p.extension().is_some_and(|e| e == "rs") {
                 out.push(p);
@@ -37,7 +41,7 @@ pub fn rust_files(root: &Path) -> Vec<(String, String)> {
         }
     }
     let mut paths = Vec::new();
-    walk(&root.join("crates"), &mut paths);
+    walk(&root.join("crates"), 0, &mut paths);
     assert!(!paths.is_empty(), "no .rs file under crates/");
     paths
         .iter()
@@ -52,6 +56,17 @@ pub fn rust_files(root: &Path) -> Vec<(String, String)> {
             (rel, text)
         })
         .collect()
+}
+
+/// A copy of `files` with `text` put before the first line of `path` (a new file when absent), so
+/// line `n` of `text` is line `n` of the result.
+pub fn with_text(files: &[(String, String)], path: &str, text: &str) -> Vec<(String, String)> {
+    let mut out = files.to_vec();
+    match out.iter_mut().find(|(p, _)| p == path) {
+        Some((_, t)) => *t = format!("{text}\n{t}"),
+        None => out.push((path.to_string(), text.to_string())),
+    }
+    out
 }
 
 fn is_ident_start(c: char) -> bool {
@@ -105,6 +120,15 @@ pub fn mask(src: &str, keep_strings: bool) -> String {
                 i += 1;
             }
             let word: String = c[start..i].iter().collect();
+            // A raw identifier `r#name` is the identifier `name`: blank the `r#`.
+            if word == "r"
+                && c.get(i) == Some(&'#')
+                && c.get(i + 1).copied().is_some_and(is_ident_start)
+            {
+                out.push_str("  ");
+                i += 1;
+                continue;
+            }
             out.push_str(&word);
             // A string prefix: r"..", r#".."#, b"..", br"..", c"..", cr"..".
             if matches!(word.as_str(), "r" | "b" | "br" | "c" | "cr") {
@@ -125,9 +149,10 @@ pub fn mask(src: &str, keep_strings: bool) -> String {
         } else if ch == '"' {
             i = string_body(&c, i, false, 0, keep_strings, &mut out);
         } else if ch == '\'' {
-            // A char literal ('a', '\n', '\u{..}', '"') or a lifetime ('a).
+            // A char literal ('a', '\n', '\u{..}', '"') or a lifetime ('a). After a backslash the
+            // closing quote is at `i + 3` or later: `i + 2` is the escaped char, which may be `'`.
             let close = if next == Some('\\') {
-                (i + 2..c.len().min(i + 12)).find(|&k| c[k] == '\'')
+                (i + 3..c.len().min(i + 12)).find(|&k| c[k] == '\'')
             } else if c.get(i + 2) == Some(&'\'') {
                 Some(i + 2)
             } else {

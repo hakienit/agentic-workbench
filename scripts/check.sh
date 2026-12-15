@@ -8,6 +8,9 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 # This command never blesses the proto baseline (a stale export would make A-12 pass trivially).
 unset WB_BLESS_PROTO_BASELINE
+# The environment must not move or replace the clippy configuration (the wb-workflow ban lives in
+# the committed clippy.toml): CLIPPY_CONF_DIR would point clippy at another directory.
+unset CLIPPY_CONF_DIR
 
 file_owner_mode() {  # prints "<uid> <octal mode>" of $1
   if stat -c '%u %a' "$1" 2>/dev/null; then return; fi
@@ -51,18 +54,29 @@ test_out="$PWD/target/check-cargo-test.out"  # cargo test output only: no secret
 CARGO_TERM_COLOR=never cargo test --workspace 2>&1 | tee "$test_out"
 
 # 3C-09: show that the acceptance criteria ran, per group. Runs only after a green cargo test.
-# EXPECTED PREFIXES (edit here; one entry per line, "GROUP=key"). A key is a test-name prefix
-# (t3aNN, t3bNN, t3cNN) or the prefix of a test binary or test name (ciNN, as in tests/ci02_modules.rs).
-# Each key needs at least one passing test.
-# 3B: 3B-18 and 3B-25 have no black-box test (unit level); 3B-24 is not required here.
+# EXPECTED PREFIXES (edit here; one entry per line, "GROUP=key" or "GROUP=key:min"). A key is a
+# test-name prefix (t3aNN, t3bNN, t3cNN) or the prefix of a test binary or test name (ciNN, as in
+# tests/ci02_modules.rs). Each key needs at least "min" passing tests (default 1). A key may appear
+# in two groups (CI-08 and CI-10 reuse t3b26, t3b27 and t3c06): each entry counts as its own criterion.
+# 3B: 3B-18 and 3B-25 have no black-box test (unit level).
+# CI-05 is keyed by the proto_check test binary (any passing test in it). CI-12 (Rust part: fmt and
+# clippy) has no key: the summary prints an informational line for it.
+# t3c08 (version flag) has the same 3 tests in each of wb-server, wb-daemon and wb-worker
+# (crates/*/tests/version.rs). The awk cannot tell the crate, so it requires 3 tests x 3 crates = 9
+# passing tests: a missing crate or a missing test gives fewer than 9.
+version_min=9
 expected=()
 i=1; while [ "$i" -le 33 ]; do expected+=("3A=t3a$(printf %02d "$i")"); i=$((i + 1)); done
 i=1; while [ "$i" -le 29 ]; do
-  case "$i" in 18|24|25) ;; *) expected+=("3B=t3b$(printf %02d "$i")") ;; esac
+  case "$i" in 18|25) ;; *) expected+=("3B=t3b$(printf %02d "$i")") ;; esac
   i=$((i + 1))
 done
-i=1; while [ "$i" -le 8 ]; do expected+=("3C=t3c$(printf %02d "$i")"); i=$((i + 1)); done
-expected+=("CI-01=ci01" "CI-02=ci02" "CI-03=ci03" "CI-06=ci06" "CI-07=ci07" "CI-11=ci11")
+i=1; while [ "$i" -le 8 ]; do
+  case "$i" in 8) expected+=("3C=t3c08:$version_min") ;; *) expected+=("3C=t3c$(printf %02d "$i")") ;; esac
+  i=$((i + 1))
+done
+expected+=("CI-01=ci01" "CI-02=ci02" "CI-03=ci03" "CI-06=ci06" "CI-07=ci07" "CI-11=ci11" "CI-05=ci05")
+expected+=("CI-08=t3b26" "CI-08=t3b27" "CI-10=t3c06")
 
 step "acceptance summary (3C-09)"
 awk -v expect="${expected[*]}" '
@@ -74,15 +88,18 @@ awk -v expect="${expected[*]}" '
     else if (match(n, /^ci[0-9][0-9]_t3c[0-9][0-9]_/)) seen[substr(n, 6, 5)]++
     if (n ~ /^ci[0-9][0-9]/)       seen[substr(n, 1, 4)]++
     else if (bin ~ /^ci[0-9][0-9]_/) seen[substr(bin, 1, 4)]++
+    if (bin == "proto_check") seen["ci05"]++
   }
   END {
     ne = split(expect, e, " ")
     for (j = 1; j <= ne; j++) {
       split(e[j], kv, "=")
+      split(kv[2], km, ":")
+      key = km[1]; min = (km[2] == "") ? 1 : km[2] + 0
       if (!(kv[1] in total)) order[++ng] = kv[1]
       total[kv[1]]++
-      if (seen[kv[2]] > 0) { hit[kv[1]]++; tests[kv[1]] += seen[kv[2]] }
-      else miss[kv[1]] = miss[kv[1]] " " kv[2]
+      if (seen[key] >= min) { hit[kv[1]]++; tests[kv[1]] += seen[key] }
+      else miss[kv[1]] = miss[kv[1]] " " key "(" seen[key] + 0 "/" min " tests)"
     }
     bad = 0
     for (g = 1; g <= ng; g++) {
@@ -90,6 +107,7 @@ awk -v expect="${expected[*]}" '
       printf "    %-6s %d/%d criteria with a passing test, %d passing tests\n", k, hit[k] + 0, total[k], tests[k] + 0
       if (miss[k] != "") { printf "check.sh: %s: no passing test for:%s\n", k, miss[k] > "/dev/stderr"; bad = 1 }
     }
+    print "    CI-12 (Rust part): shown by the fmt and clippy ==> lines above"
     exit bad
   }' "$test_out" || { echo "check.sh: 3C-09 failed: some expected acceptance tests did not run" >&2; exit 1; }
 step "wb-server openapi matches crates/wb-server/openapi.json"

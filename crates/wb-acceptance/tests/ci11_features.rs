@@ -5,15 +5,20 @@
 //! crate of their dependency tree (the binary crate itself included). An edit to the constants
 //! needs architect review.
 //!
-//! How the feature set is listed: `cargo tree -p <bin> -e normal,build --prefix none --format
-//! "{p} [{f}]"`, one line per package with the features enabled for it in that build. The text of
+//! How the feature set is listed: `cargo tree -p <bin> -e normal,build --target all --prefix none
+//! --format "{p} [{f}]"`, one line per package with the features enabled for it in that build. The text of
 //! the Q-05 task names `cargo tree -e features`; that form was tried and does not work for this
 //! purpose: it prints `feature "..."` nodes of dependencies only, and not the features of the root
 //! package, so a default feature `failpoints` of the binary would not show (checked with
 //! `-F failpoints` on `wb-server`: no `failpoints` line). `{f}` lists the root and every dependency.
 //! `normal,build` leaves out dev-dependencies: they are no part of a release artefact.
 //!
-//! `check` is a pure function over that text. The live tests run cargo on the real workspace
+//! A second listing covers the whole workspace (`--workspace`, same flags): no package line of it holds
+//! a `FORBIDDEN` feature (`WORKSPACE_ALLOWED` is empty), so a crate that is no binary cannot switch
+//! the feature on for the others. The feature list is the LAST ` [..]` of a line (the path of a
+//! package may hold one); a line may end with ` (*)`.
+//!
+//! `check` and `check_workspace` are pure functions over that text. The live tests run cargo on the real workspace
 //! (offline: the lock file holds every crate). A control run with `-F failpoints` on `wb-server`
 //! must be flagged, which proves the check reads real cargo output and names the crate.
 
@@ -22,31 +27,43 @@ use std::process::Command;
 
 const BINARIES: [&str; 3] = ["wb-server", "wb-daemon", "wb-worker"];
 const FORBIDDEN: [&str; 2] = ["failpoints", "temporal-spike"];
+/// (package, feature) pairs that the workspace listing may hold in spite of `FORBIDDEN`: a crate
+/// that is no part of a release artefact and needs the feature in its normal or build dependencies.
+/// None today. An edit needs architect review.
+const WORKSPACE_ALLOWED: [(&str, &str); 0] = [];
+
+/// One package line of a `{p} [{f}]` listing: (line number, package name, its features). The
+/// features are in the LAST ` [..]` of the line: the path of a package (`(/x/a [b]/crate)`) may hold
+/// one, and cargo may add ` (*)` or ` (proc-macro)` after the features.
+fn package_lines(listing: &str) -> Vec<(usize, &str, Vec<&str>)> {
+    listing
+        .lines()
+        .enumerate()
+        .filter_map(|(i, line)| {
+            let open = line.rfind(" [")?;
+            let close = open + line[open..].find(']')?;
+            let package = line[..open].split_whitespace().next()?;
+            let features = line[open + 2..close]
+                .split(',')
+                .map(str::trim)
+                .filter(|f| !f.is_empty())
+                .collect();
+            Some((i + 1, package, features))
+        })
+        .collect()
+}
 
 /// `{p} [{f}]` lines for `bin`. Violations as `line N: <package> enables <feature>`. Fails closed:
 /// no line for `bin` itself means the listing is not the tree of that binary.
 fn check(bin: &str, listing: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut saw_bin = false;
-    for (i, line) in listing.lines().enumerate() {
-        let Some(open) = line.find(" [") else {
-            continue; // not a package line
-        };
-        let Some(close) = line[open..].find(']') else {
-            continue;
-        };
-        let package = line[..open].split_whitespace().next().unwrap_or("?");
-        saw_bin |= package == bin;
-        for feature in line[open + 2..open + close].split(',').map(str::trim) {
-            if FORBIDDEN.contains(&feature) {
-                out.push(format!(
-                    "line {}: {package} enables feature `{feature}`",
-                    i + 1
-                ));
-            }
+    let lines = package_lines(listing);
+    for (n, package, features) in &lines {
+        for feature in features.iter().filter(|f| FORBIDDEN.contains(f)) {
+            out.push(format!("line {n}: {package} enables feature `{feature}`"));
         }
     }
-    if !saw_bin {
+    if !lines.iter().any(|(_, package, _)| *package == bin) {
         out.push(format!(
             "listing: no package line for {bin}: the check would pass without proof"
         ));
@@ -54,27 +71,43 @@ fn check(bin: &str, listing: &str) -> Vec<String> {
     out
 }
 
-fn cargo_tree(bin: &str, extra: &[&str]) -> String {
+/// The listing of the whole workspace (`--workspace`, every target): no package line holds a
+/// `FORBIDDEN` feature unless `WORKSPACE_ALLOWED` names it. Fails closed on the three binaries.
+fn check_workspace(listing: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let lines = package_lines(listing);
+    for (n, package, features) in &lines {
+        for feature in features.iter().filter(|f| FORBIDDEN.contains(f)) {
+            if !WORKSPACE_ALLOWED.contains(&(*package, *feature)) {
+                out.push(format!("line {n}: {package} enables feature `{feature}`"));
+            }
+        }
+    }
+    for bin in BINARIES {
+        if !lines.iter().any(|(_, package, _)| *package == bin) {
+            out.push(format!(
+                "listing: no package line for {bin}: the check would pass without proof"
+            ));
+        }
+    }
+    out
+}
+
+fn cargo_tree(selection: &[&str], extra: &[&str]) -> String {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let out = Command::new(env!("CARGO"))
-        .args([
-            "tree",
-            "--offline",
-            "-p",
-            bin,
-            "-e",
-            "normal,build",
-            "--prefix",
-            "none",
-        ])
+        .args(["tree", "--offline"])
+        .args(selection)
+        .args(["-e", "normal,build", "--target", "all", "--prefix", "none"])
         .args(["--format", "{p} [{f}]"])
         .args(extra)
         .current_dir(root)
+        .env("CARGO_TERM_COLOR", "never")
         .output()
         .expect("spawn cargo");
     assert!(
         out.status.success(),
-        "cargo tree -p {bin} failed:\n{}",
+        "cargo tree {selection:?} failed:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8(out.stdout).expect("cargo output is utf-8")
@@ -85,7 +118,7 @@ fn cargo_tree(bin: &str, extra: &[&str]) -> String {
 #[test]
 fn ci11_t3c04_default_build_of_each_binary_has_no_failpoints_or_temporal_spike() {
     for bin in BINARIES {
-        let listing = cargo_tree(bin, &[]);
+        let listing = cargo_tree(&["-p", bin], &[]);
         assert!(
             listing.lines().count() > 3,
             "{bin}: listing too short: {listing}"
@@ -102,7 +135,7 @@ fn ci11_t3c04_default_build_of_each_binary_has_no_failpoints_or_temporal_spike()
 #[test]
 fn ci11_t3c04_control_a_failpoints_build_of_the_server_is_flagged() {
     // The feature exists on `wb-server` (and `wb-store`): with it on, the check must flag both.
-    let listing = cargo_tree("wb-server", &["-F", "failpoints"]);
+    let listing = cargo_tree(&["-p", "wb-server"], &["-F", "failpoints"]);
     let v = check("wb-server", &listing);
     assert!(
         v.iter()
@@ -154,4 +187,97 @@ fn ci11_t3c04_an_empty_or_foreign_listing_fails_closed() {
         assert_eq!(v.len(), 1, "{listing:?}: {v:?}");
         assert!(v[0].contains("no package line for wb-server"));
     }
+}
+
+// ---- review round: the whole workspace, and the parse -------------------------------------------
+
+#[test]
+fn ci11_t3c04_no_package_of_the_workspace_enables_failpoints_or_temporal_spike() {
+    let listing = cargo_tree(&["--workspace"], &[]);
+    let lines = package_lines(&listing);
+    assert!(lines.len() > 20, "listing too short: {listing}");
+    // The listing is the whole workspace: the crates that are no binary are in it.
+    for krate in [
+        "wb-store",
+        "wb-domain",
+        "wb-proto",
+        "wb-workflow",
+        "wb-fake-agent",
+    ] {
+        assert!(
+            lines.iter().any(|(_, p, _)| *p == krate),
+            "{krate} is not in the workspace listing"
+        );
+    }
+    let v = check_workspace(&listing);
+    assert!(
+        v.is_empty(),
+        "CI-11 violations in the workspace:\n{}",
+        v.join("\n")
+    );
+}
+
+#[test]
+fn ci11_t3c04_control_a_failpoints_build_of_the_workspace_is_flagged() {
+    let listing = cargo_tree(&["--workspace"], &["--features", "wb-server/failpoints"]);
+    let v = check_workspace(&listing);
+    for krate in ["wb-server", "wb-store"] {
+        assert!(
+            v.iter()
+                .any(|m| m.contains(&format!("{krate} enables feature `failpoints`"))),
+            "{krate} is not flagged: {v:?}"
+        );
+    }
+}
+
+#[test]
+fn ci11_t3c04_the_feature_list_is_the_last_bracket_of_the_line() {
+    // A bracket in the path of a package is no feature list, before or after the real one.
+    let listing = "wb-server v0.1.0 (/x/a [failpoints]/wb-server) []\n\
+                   wb-daemon v0.1.0 (/x/a [b]/wb-daemon) [default]\n\
+                   wb-worker v0.1.0 (/x/[temporal-spike] y/wb-worker) [] (*)\n\
+                   wb-store v0.1.0 (/x/a [b]/wb-store) [failpoints] (*)\n\
+                   wb-proto v0.1.0 (/x) [grpc,temporal-spike] (proc-macro)\n";
+    let v = check_workspace(listing);
+    assert_eq!(v.len(), 2, "{v:?}");
+    assert!(v[0].starts_with("line 4:") && v[0].contains("wb-store enables feature `failpoints`"));
+    assert!(
+        v[1].starts_with("line 5:") && v[1].contains("wb-proto enables feature `temporal-spike`")
+    );
+    assert_eq!(
+        package_lines(listing)[0],
+        (1, "wb-server", Vec::<&str>::new())
+    );
+    // The per-binary check reads the same way.
+    assert_eq!(
+        check("wb-server", listing)[0],
+        "line 4: wb-store enables feature `failpoints`"
+    );
+}
+
+#[test]
+fn ci11_t3c04_the_workspace_listing_fails_closed_and_has_no_allowance_today() {
+    assert!(
+        WORKSPACE_ALLOWED.is_empty(),
+        "an allowance needs architect review"
+    );
+    for listing in [
+        "",
+        "error: x\n",
+        "wb-server v0.1.0 (/x) []\nwb-daemon v0.1.0 (/x) []\n",
+    ] {
+        let v = check_workspace(listing);
+        assert!(
+            v.iter()
+                .any(|m| m.contains("no package line for wb-worker"))
+                || v.iter()
+                    .any(|m| m.contains("no package line for wb-server")),
+            "{listing:?}: {v:?}"
+        );
+    }
+    let all = "wb-server v0.1.0 (/x) []\nwb-daemon v0.1.0 (/x) []\nwb-worker v0.1.0 (/x) []\n";
+    assert_eq!(check_workspace(all), Vec::<String>::new());
+    // Not a binary, and still refused: no crate of the workspace may switch the feature on.
+    let v = check_workspace(&format!("{all}wb-acceptance v0.1.0 (/x) [failpoints]\n"));
+    assert_eq!(v, ["line 4: wb-acceptance enables feature `failpoints`"]);
 }

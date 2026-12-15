@@ -1,6 +1,6 @@
 //! `wb-daemon`: `--version` only at M1 (docs/specs/WB-003-tasks.md 2.4).
 
-const USAGE: &str = "usage: wb-daemon <command>\n\n  --version  print version\n";
+const USAGE: &str = "usage: wb-daemon <command>\n\n  --version                                       print the version\n";
 
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();

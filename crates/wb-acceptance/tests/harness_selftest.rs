@@ -146,6 +146,171 @@ fn t3c06_a_seed_must_be_long_enough_to_scan() {
     );
 }
 
+/// 30 chars with a space and `> ? / + : ~`: its standard and URL-safe base64 differ, its percent
+/// form has `%3E`, `%3F`, `%2F`, `%2B`, `%3A` and a space.
+const LONG_SEED: &str = "Tk>>??~pw/w+rd LONG:0123456789";
+
+fn long_seeds() -> Seeds {
+    let seeds = Seeds::new();
+    seeds.add("long", LONG_SEED);
+    seeds
+}
+
+/// An independent percent-encoder for the tests (RFC 3986 unreserved set).
+fn pct(value: &str, lower: bool, plus: bool) -> String {
+    value
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (b as char).to_string()
+            }
+            b' ' if plus => "+".to_string(),
+            _ if lower => format!("%{b:02x}"),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+fn assert_found_once(place: &str, line: &str, seeds: &Seeds) {
+    let found = scan::scan_bytes("f.log", line.as_bytes(), seeds);
+    assert_eq!(found.len(), 1, "not found in `{place}` form");
+    assert_eq!(found[0].place, "f.log:1");
+}
+
+#[test]
+fn t3c06_scan_finds_seed_in_base64_standard_and_url_safe_with_and_without_padding() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+    let seeds = long_seeds();
+    let (std, url) = (STANDARD.encode(LONG_SEED), URL_SAFE.encode(LONG_SEED));
+    assert_ne!(std, url, "the seed must differ between the two alphabets");
+    for (place, text) in [
+        ("standard", std.clone()),
+        ("standard, no padding", STANDARD_NO_PAD.encode(LONG_SEED)),
+        ("url-safe", url.clone()),
+        ("url-safe, no padding", URL_SAFE_NO_PAD.encode(LONG_SEED)),
+    ] {
+        assert_found_once(place, &format!("{{\"msg\":\"got {text} ok\"}}"), &seeds);
+    }
+    // A seed of 8 bytes (the shortest) in all four forms.
+    let short = Seeds::new();
+    short.add("short", "pw/>?~+x");
+    for text in [
+        STANDARD.encode("pw/>?~+x"),
+        URL_SAFE_NO_PAD.encode("pw/>?~+x"),
+    ] {
+        assert_found_once("8 bytes", &format!("header {text}"), &short);
+    }
+}
+
+#[test]
+fn t3c06_scan_finds_seed_inside_a_longer_base64_text_at_every_offset() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    let seeds = long_seeds();
+    // `Authorization: Basic base64(user:password)`: the seed starts at any byte of a group.
+    for user in ["", "u", "us", "use", "user", "user2", "user23"] {
+        for suffix in ["", "x", "xy", "xyz"] {
+            let raw = format!("{user}:{LONG_SEED}{suffix}");
+            for text in [STANDARD.encode(&raw), URL_SAFE_NO_PAD.encode(&raw)] {
+                assert_found_once(
+                    &format!("user `{user}`, suffix `{suffix}`"),
+                    &format!("Authorization: Basic {text}"),
+                    &seeds,
+                );
+            }
+        }
+    }
+    // The text of a clean credential is not a hit.
+    let clean = STANDARD.encode("user:another-password-123456789");
+    assert!(scan::scan_bytes("f", clean.as_bytes(), &seeds).is_empty());
+}
+
+#[test]
+fn t3c06_scan_finds_seed_in_percent_encoded_form() {
+    let seeds = long_seeds();
+    for (place, text) in [
+        ("upper hex", pct(LONG_SEED, false, false)),
+        ("lower hex", pct(LONG_SEED, true, false)),
+        ("form, upper hex", pct(LONG_SEED, false, true)),
+        ("form, lower hex", pct(LONG_SEED, true, true)),
+    ] {
+        assert!(text.contains('%'), "{text}");
+        assert_found_once(place, &format!("GET /login?password={text}&x=1"), &seeds);
+    }
+    // A dump row holds the percent form too: the table is named.
+    let dump = format!(
+        "COPY public.audit_record (id, details) FROM stdin;\n1\tq={}\n\\.\n",
+        pct(LONG_SEED, false, false)
+    );
+    let found = scan::scan_dump(&dump, &seeds);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].place, "table public.audit_record");
+}
+
+#[test]
+fn t3c06_scan_finds_a_long_seed_cut_to_its_first_16_chars() {
+    let seeds = long_seeds();
+    let prefix: String = LONG_SEED.chars().take(16).collect();
+    assert_eq!(prefix.chars().count(), 16);
+    assert_found_once("16 chars", &format!("token={prefix}..."), &seeds);
+    // 15 chars is plain text, not a hit.
+    let shorter: String = LONG_SEED.chars().take(15).collect();
+    assert!(scan::scan_bytes("f", format!("token={shorter}...").as_bytes(), &seeds).is_empty());
+    // The prefix of the JSON-escaped form: a quote inside the first 16 chars.
+    let quoted = Seeds::new();
+    quoted.add("quoted", r#"ab"cd\ef-0123456789-LONG-seed"#);
+    assert_found_once("json prefix", r#"{"msg":"ab\"cd\\ef-0123456789"}"#, &quoted);
+    // A seed under 24 chars is found whole only: 16 chars of it are ordinary text.
+    let medium = Seeds::new();
+    medium.add("medium", "0123456789-abcdefghijk");
+    assert_eq!("0123456789-abcdefghijk".len(), 22);
+    assert!(scan::scan_bytes("f", b"x 0123456789-abcdef y", &medium).is_empty());
+    assert_found_once("whole", "x 0123456789-abcdefghijk y", &medium);
+    // Exactly 24 chars is long enough for the prefix.
+    let edge = Seeds::new();
+    edge.add("edge", "0123456789-abcdefghijklm");
+    assert_eq!("0123456789-abcdefghijklm".len(), 24);
+    assert_found_once("24 chars", "x 0123456789-abcde y", &edge);
+}
+
+#[test]
+fn t3c06_a_finding_never_holds_the_seed_or_one_of_its_encodings() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    let seeds = long_seeds();
+    let prefix: String = LONG_SEED.chars().take(16).collect();
+    let forms = [
+        LONG_SEED.to_string(),
+        STANDARD.encode(LONG_SEED),
+        URL_SAFE_NO_PAD.encode(LONG_SEED),
+        pct(LONG_SEED, false, false),
+        pct(LONG_SEED, true, true),
+        prefix,
+    ];
+    let dir = scratch("t3c06_encodings");
+    let log: String = forms.iter().map(|f| format!("leak {f}\n")).collect();
+    std::fs::write(dir.join("server-1.stdout.log"), &log).unwrap();
+    let found = scan::scan_dir(&dir, &seeds).unwrap();
+    assert_eq!(found.len(), forms.len(), "{found:?}");
+    for (i, f) in found.iter().enumerate() {
+        assert_eq!(f.place, format!("server-1.stdout.log:{}", i + 1));
+        let text = f.to_string();
+        for form in &forms {
+            assert!(
+                !text.contains(form.as_str()),
+                "the message holds a form of the seed"
+            );
+        }
+        assert!(text.contains("long"), "{text}");
+    }
+    // The same through the dump.
+    let dump = format!("COPY public.t (a) FROM stdin;\n{}\n\\.\n", forms[2]);
+    for f in scan::scan_dump(&dump, &seeds) {
+        assert!(!f.to_string().contains(&forms[2]));
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // 3A-32: the JSON-line check (no server)
 // ---------------------------------------------------------------------------------------------

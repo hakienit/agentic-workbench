@@ -11,6 +11,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// A seed shorter than this matches ordinary text, so a hit would prove nothing.
 pub const MIN_SEED_LEN: usize = 8;
 
+/// A seed of at least this many chars (a token, a cookie, a long password) is also found by its
+/// first `PREFIX_LEN` chars: a log that cuts the value short still leaks it.
+pub const PREFIX_MIN_LEN: usize = 24;
+pub const PREFIX_LEN: usize = 16;
+
 struct Seed {
     label: String,
     value: String,
@@ -62,20 +67,28 @@ impl Seeds {
     }
 
     /// Every byte form under which a seed may appear: as is, JSON-escaped (a password with a quote
-    /// or a backslash in a log line), and the `COPY` text (a `pg_dump` row) of both.
+    /// or a backslash in a log line), the `COPY` text (a `pg_dump` row) of both, base64 (standard
+    /// and URL-safe alphabet, no padding, at the three byte offsets a seed can have inside a longer
+    /// base64 text such as a `Basic` header), percent-encoded (upper and lower case hex, `+` for a
+    /// space), and the first `PREFIX_LEN` chars of a long seed.
     fn needles(&self) -> Vec<(String, Vec<u8>)> {
         let mut out = Vec::new();
         for seed in self.0.lock().unwrap().iter() {
             let json = serde_json::to_string(&seed.value).unwrap();
             let json = json[1..json.len() - 1].to_string();
-            let forms: BTreeSet<String> = [
+            let mut forms: BTreeSet<String> = [
                 copy_escape(&seed.value),
                 copy_escape(&json),
                 seed.value.clone(),
-                json,
+                json.clone(),
             ]
             .into_iter()
             .collect();
+            forms.extend(base64_forms(&seed.value));
+            forms.extend(percent_forms(&seed.value));
+            if seed.value.chars().count() >= PREFIX_MIN_LEN {
+                forms.extend([&seed.value, &json].map(|f| f.chars().take(PREFIX_LEN).collect()));
+            }
             out.extend(
                 forms
                     .into_iter()
@@ -84,6 +97,50 @@ impl Seeds {
         }
         out
     }
+}
+
+/// The parts of the base64 text of `value` that do not depend on the bytes around it. The text of
+/// `value` after `k` bytes of anything starts in the middle of a 3-byte group for `k % 3 != 0`, so
+/// the first chars of that group (2 after one byte, 3 after two) and the last char of an incomplete
+/// last group depend on the neighbours: they are cut. Both alphabets, no padding.
+fn base64_forms(value: &str) -> BTreeSet<String> {
+    use base64::Engine as _;
+    let bytes = value.as_bytes();
+    let mut out = BTreeSet::new();
+    for offset in 0..3 {
+        let mut buf = vec![0u8; offset];
+        buf.extend_from_slice(bytes);
+        let text = base64::engine::general_purpose::STANDARD_NO_PAD.encode(&buf);
+        let start = [0, 2, 3][offset];
+        let end = text.len() - usize::from(!(offset + bytes.len()).is_multiple_of(3));
+        if end > start {
+            let stable = &text[start..end];
+            out.insert(stable.to_string());
+            out.insert(stable.replace('+', "-").replace('/', "_"));
+        }
+    }
+    out
+}
+
+/// `value` percent-encoded: every byte but `A-Za-z0-9-._~` as `%XX`, in upper and in lower case
+/// hex, and with a space as `+` (a form body).
+fn percent_forms(value: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for (lower, plus) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut text = String::new();
+        for b in value.bytes() {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                    text.push(b as char)
+                }
+                b' ' if plus => text.push('+'),
+                _ if lower => text.push_str(&format!("%{b:02x}")),
+                _ => text.push_str(&format!("%{b:02X}")),
+            }
+        }
+        out.insert(text);
+    }
+    out
 }
 
 /// How `COPY ... TO` writes a text value: a backslash, tab, newline and carriage return escaped.
