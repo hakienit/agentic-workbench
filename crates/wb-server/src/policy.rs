@@ -1,6 +1,5 @@
 //! Permission function (docs/specs/WB-003-tasks.md 2.13; role table of docs/p0/08 section 2).
 //! Pure: no IO, no async. `api::guard::check` (B-08) loads the scope chain and calls `decide`.
-#![cfg_attr(not(test), expect(dead_code, reason = "used by B-08 guard"))]
 
 use crate::api::routes::Permission;
 use wb_domain::entity::MemberRole;

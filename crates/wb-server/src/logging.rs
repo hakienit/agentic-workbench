@@ -5,11 +5,6 @@
 //! ignored (M1 uses events only). Nothing here reads a request, a header or a secret: callers pass
 //! only the fields they want logged.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by B-08 (serve) and B-09 (main)")
-)]
-
 use std::io::Write;
 use std::panic::PanicHookInfo;
 
@@ -49,7 +44,6 @@ struct Logger {
 
 /// Installs the subscriber and the panic hook. Does nothing if a global subscriber exists already.
 /// Global state: no unit test calls it; Q-03 `a_logs_metrics` reads the real output.
-#[cfg_attr(test, expect(dead_code, reason = "used by B-09 (main); no unit test"))]
 pub fn init(
     format: LogFormat,
     level: Level,

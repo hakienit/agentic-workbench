@@ -149,6 +149,12 @@ pub fn parse_planned(text: &str) -> Result<Vec<(Method, &'static str)>, String> 
     Ok(out)
 }
 
+/// The rows of `ROUTES` that are not mounted yet, from the committed `planned-routes.txt`.
+pub fn planned() -> Vec<(Method, &'static str)> {
+    parse_planned(include_str!("planned-routes.txt"))
+        .expect("planned-routes.txt is a list of ROUTES rows")
+}
+
 #[cfg(test)]
 mod tests {
     use axum::body::Body;

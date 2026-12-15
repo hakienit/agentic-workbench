@@ -1,4 +1,4 @@
-//! `wb-server`. M0 has one subcommand, `openapi`, which prints the OpenAPI document (C5).
+//! `wb-server`: `serve`, `migrate`, `admin create`, `openapi`, `--version` (docs/specs/WB-003-tasks.md 2.4).
 
 mod api;
 mod config;
@@ -9,29 +9,283 @@ mod policy;
 mod projects;
 
 use std::ffi::OsString;
-use std::io::Write;
+use std::future::Future;
+use std::io::{BufRead, IsTerminal, Read, Write};
 use std::process::ExitCode;
 
-const USAGE: &str =
-    "usage: wb-server openapi\n\n  openapi    print the OpenAPI 3.1 document to stdout\n";
+use api::auth::handlers::admin_create;
+use api::auth::password::{Hasher, Secret};
+use api::{mounts, router, serve};
+use config::{Config, log_settings};
 
-/// Exit code 0 for `openapi`, 2 for anything else (no argument, an unknown one, or extra ones).
+const USAGE: &str = "usage: wb-server <command>\n\n  serve                                           start the HTTP server\n  migrate                                         apply the database migrations (owner role)\n  admin create --email <email> --display-name <name>\n                                                  create an installation admin; the password is read from stdin\n  openapi                                         print the OpenAPI 3.1 document to stdout\n  --version                                       print the version\n";
+
+/// Longest password line read from stdin. The password rule allows 1024 bytes, so a longer line is
+/// refused whatever it holds; the limit only bounds the memory of a hostile stdin.
+const MAX_PASSWORD_LINE_BYTES: u64 = 4096;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Command {
+    Serve,
+    Migrate,
+    AdminCreate { email: String, display_name: String },
+    OpenApi,
+    Version,
+}
+
+impl Command {
+    /// The words of the command line, for messages.
+    fn name(&self) -> &'static str {
+        match self {
+            Command::Serve => "serve",
+            Command::Migrate => "migrate",
+            Command::AdminCreate { .. } => "admin create",
+            Command::OpenApi => "openapi",
+            Command::Version => "--version",
+        }
+    }
+}
+
+/// `None` is a usage error: no argument, an unknown one, or extra ones.
+fn parse(args: &[OsString]) -> Option<Command> {
+    let words: Vec<&str> = args.iter().map(|a| a.to_str()).collect::<Option<_>>()?;
+    match words.as_slice() {
+        ["serve"] => Some(Command::Serve),
+        ["migrate"] => Some(Command::Migrate),
+        ["openapi"] => Some(Command::OpenApi),
+        ["--version"] => Some(Command::Version),
+        ["admin", "create", flags @ ..] => admin_create_flags(flags),
+        _ => None,
+    }
+}
+
+/// `--email <email> --display-name <name>`, in either order, each once, both required.
+fn admin_create_flags(flags: &[&str]) -> Option<Command> {
+    let (mut email, mut display_name) = (None, None);
+    let mut it = flags.iter();
+    while let Some(flag) = it.next() {
+        let slot = match *flag {
+            "--email" => &mut email,
+            "--display-name" => &mut display_name,
+            _ => return None,
+        };
+        let value = it.next()?;
+        if slot.replace((*value).to_owned()).is_some() {
+            return None;
+        }
+    }
+    Some(Command::AdminCreate {
+        email: email?,
+        display_name: display_name?,
+    })
+}
+
+/// Exit code 0 on success, 1 for a runtime or configuration error, 2 for a usage error.
 fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
-    match args {
-        [cmd] if cmd == "openapi" => match out.write_all(api::openapi::render().as_bytes()) {
-            Ok(()) => 0,
-            Err(_) => 1,
-        },
-        _ => {
+    let lookup = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned());
+    let command = parse(args);
+    // Logging is installed for the commands that talk to a database; `openapi` and `--version` print
+    // one thing on stdout and nothing else.
+    if let Some(c @ (Command::Serve | Command::Migrate | Command::AdminCreate { .. })) = &command
+        && let Err(code) = init_logging(&lookup, c.name(), err)
+    {
+        return code;
+    }
+    match command {
+        None => {
             let _ = err.write_all(USAGE.as_bytes());
             2
         }
+        Some(Command::OpenApi) => match out.write_all(api::openapi::render().as_bytes()) {
+            Ok(()) => 0,
+            Err(_) => 1,
+        },
+        Some(Command::Version) => match writeln!(out, "wb-server {}", env!("CARGO_PKG_VERSION")) {
+            Ok(()) => 0,
+            Err(_) => 1,
+        },
+        Some(Command::Serve) => serve_command(&lookup, err),
+        Some(Command::Migrate) => migrate_command(&lookup, err),
+        Some(Command::AdminCreate {
+            email,
+            display_name,
+        }) => {
+            let stdin = std::io::stdin();
+            let terminal = stdin.is_terminal();
+            let mut prompt = |text: &str| rpassword::prompt_password(text);
+            admin_create_command(
+                &lookup,
+                &email,
+                &display_name,
+                terminal,
+                &mut prompt,
+                &mut stdin.lock(),
+                err,
+            )
+        }
+    }
+}
+
+/// Runs one future on a runtime of its own; `main` is not async so that `openapi`, `--version` and
+/// usage start no runtime.
+fn block_on<F: Future>(f: F) -> std::io::Result<F::Output> {
+    Ok(tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(f))
+}
+
+/// The one way a command fails: the cause on stderr, and in the log when logging is installed.
+/// `cause` never holds a secret (configuration, store and migrate errors print names and codes).
+fn fail(err: &mut dyn Write, command: &'static str, cause: &dyn std::fmt::Display) -> u8 {
+    tracing::error!(kind = "command_failed", command, error = %cause, "command failed");
+    let _ = writeln!(err, "wb-server {command}: {cause}");
+    1
+}
+
+/// Installs logging (`WB_LOG_FORMAT`, `WB_LOG_LEVEL`). Global state: only `run` calls it, never a
+/// unit test of a command.
+fn init_logging(
+    lookup: &dyn Fn(&str) -> Option<String>,
+    command: &'static str,
+    err: &mut dyn Write,
+) -> Result<(), u8> {
+    let (format, level) = log_settings(lookup).map_err(|e| fail(err, command, &e))?;
+    logging::init(
+        format,
+        level,
+        "wb-server",
+        env!("CARGO_PKG_VERSION"),
+        uuid::Uuid::now_v7(),
+    );
+    Ok(())
+}
+
+fn serve_command(lookup: &dyn Fn(&str) -> Option<String>, err: &mut dyn Write) -> u8 {
+    let config = match Config::from_env(lookup) {
+        Ok(c) => c,
+        Err(e) => return fail(err, "serve", &e),
+    };
+    let mounts = mounts::all();
+    // Default deny (CI-08) at start: a mounted route that is not a row of the route table, or a
+    // row that is neither mounted nor planned, refuses the start before anything listens.
+    let mounted: Vec<_> = mounts.iter().map(|m| (m.method, m.path)).collect();
+    let problems = router::check_mounted(&mounted, &router::planned());
+    if !problems.is_empty() {
+        return fail(
+            err,
+            "serve",
+            &format!("route table: {}", problems.join("; ")),
+        );
+    }
+    match block_on(serve::run(config, mounts)) {
+        Ok(Ok(())) => 0,
+        Ok(Err(e)) => fail(err, "serve", &e),
+        Err(e) => fail(err, "serve", &format!("cannot start the runtime: {e}")),
+    }
+}
+
+fn migrate_command(lookup: &dyn Fn(&str) -> Option<String>, err: &mut dyn Write) -> u8 {
+    let Some(url) = lookup("WB_MIGRATION_DATABASE_URL") else {
+        return fail(err, "migrate", &"WB_MIGRATION_DATABASE_URL: is required");
+    };
+    match block_on(wb_store::migrate(&url)) {
+        Ok(Ok(report)) => {
+            tracing::info!(kind = "migrate", report = ?report, "migrations applied");
+            0
+        }
+        Ok(Err(e)) => fail(err, "migrate", &e),
+        Err(e) => fail(err, "migrate", &format!("cannot start the runtime: {e}")),
+    }
+}
+
+/// How the password reaches `admin create` (T-5): on a terminal, a prompt without echo asked twice
+/// (a mismatch is an error); otherwise one line of stdin with one trailing `\n` or `\r\n` removed
+/// and nothing else trimmed. The password is never an argument. The reasons are fixed texts.
+fn read_admin_password(
+    terminal: bool,
+    prompt: &mut dyn FnMut(&str) -> std::io::Result<String>,
+    stdin: &mut dyn BufRead,
+) -> Result<Secret, &'static str> {
+    if terminal {
+        let first = prompt("Password: ").map_err(|_| "cannot read the password")?;
+        let second = prompt("Confirm password: ").map_err(|_| "cannot read the password")?;
+        return if first == second {
+            Ok(Secret(first))
+        } else {
+            Err("the two passwords do not match")
+        };
+    }
+    let mut line = Vec::new();
+    stdin
+        .take(MAX_PASSWORD_LINE_BYTES)
+        .read_until(b'\n', &mut line)
+        .map_err(|_| "cannot read the password")?;
+    if line.is_empty() {
+        return Err("no password on stdin");
+    }
+    if line.last() == Some(&b'\n') {
+        line.pop();
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+    } else if line.len() as u64 >= MAX_PASSWORD_LINE_BYTES {
+        return Err("the password line is too long");
+    }
+    String::from_utf8(line)
+        .map(Secret)
+        .map_err(|_| "the password is not valid UTF-8")
+}
+
+/// `wb-server admin create`. The password is read before the database is touched, so a mismatch or
+/// a missing password exits 1 with nothing written.
+fn admin_create_command(
+    lookup: &dyn Fn(&str) -> Option<String>,
+    email: &str,
+    display_name: &str,
+    terminal: bool,
+    prompt: &mut dyn FnMut(&str) -> std::io::Result<String>,
+    stdin: &mut dyn BufRead,
+    err: &mut dyn Write,
+) -> u8 {
+    const COMMAND: &str = "admin create";
+    // `admin create` needs no public URL; a placeholder lets `Config::from_env` do the rest of its
+    // checks (the database URL, and the refusal of `WB_MIGRATION_DATABASE_URL`).
+    let with_public_url = |k: &str| match k {
+        "WB_PUBLIC_URL" => Some("http://127.0.0.1".to_owned()),
+        _ => lookup(k),
+    };
+    let config = match Config::from_env(&with_public_url) {
+        Ok(c) => c,
+        Err(e) => return fail(err, COMMAND, &e),
+    };
+    let password = match read_admin_password(terminal, prompt, stdin) {
+        Ok(p) => p,
+        Err(reason) => return fail(err, COMMAND, &reason),
+    };
+    let created = block_on(async {
+        let db = wb_store::Db::connect(config.database_url.expose(), 1)
+            .await
+            .map_err(|e| format!("WB_DATABASE_URL: {e}"))?;
+        admin_create(&db, &Hasher::new(), email, display_name, password)
+            .await
+            .map_err(|e| e.to_string())
+    });
+    match created {
+        Ok(Ok(user)) => {
+            tracing::info!(kind = "admin_created", user_id = %user.id, "installation admin created");
+            0
+        }
+        Ok(Err(e)) => fail(err, COMMAND, &e),
+        Err(e) => fail(err, COMMAND, &format!("cannot start the runtime: {e}")),
     }
 }
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let mut out = std::io::stdout().lock();
+    // Not `.lock()`: `serve` runs for the life of the process and its worker threads log to stdout,
+    // so a lock held here would block every log line.
+    let mut out = std::io::stdout();
     let code = run(&args, &mut out, &mut std::io::stderr());
     if out.flush().is_err() && code == 0 {
         return ExitCode::from(1);
@@ -50,6 +304,10 @@ mod tests {
         (code, out, err)
     }
 
+    fn words(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
     #[test]
     fn openapi_prints_the_document_and_exits_0() {
         let (code, out, err) = run_with(&["openapi"]);
@@ -59,13 +317,61 @@ mod tests {
     }
 
     #[test]
+    fn version_prints_the_name_the_version_and_a_newline_and_exits_0() {
+        let (code, out, err) = run_with(&["--version"]);
+        assert_eq!(code, 0);
+        assert!(err.is_empty());
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("wb-server {}\n", env!("CARGO_PKG_VERSION"))
+        );
+    }
+
+    #[test]
     fn no_argument_unknown_argument_and_extra_arguments_print_usage_and_exit_2() {
         for args in [
             &[][..],
-            &["serve"],
+            &["serve", "x"],
+            &["migrate", "x"],
             &["OPENAPI"],
             &["openapi", "x"],
+            &["--version", "x"],
             &["--help"],
+            &["admin"],
+            &["admin", "delete"],
+            &["admin", "create"],
+            &["admin", "create", "--email", "a@b.co"],
+            &["admin", "create", "--display-name", "A"],
+            &["admin", "create", "--email", "a@b.co", "--display-name"],
+            &[
+                "admin",
+                "create",
+                "--email",
+                "a@b.co",
+                "--display-name",
+                "A",
+                "x",
+            ],
+            &[
+                "admin",
+                "create",
+                "--email",
+                "a@b.co",
+                "--email",
+                "c@d.co",
+                "--display-name",
+                "A",
+            ],
+            &[
+                "admin",
+                "create",
+                "--password",
+                "x",
+                "--email",
+                "a@b.co",
+                "--display-name",
+                "A",
+            ],
         ] {
             let (code, out, err) = run_with(args);
             assert_eq!(code, 2, "{args:?}");
@@ -76,5 +382,197 @@ mod tests {
                     .starts_with("usage: wb-server")
             );
         }
+    }
+
+    #[test]
+    fn the_known_commands_parse() {
+        assert_eq!(parse(&words(&["serve"])), Some(Command::Serve));
+        assert_eq!(parse(&words(&["migrate"])), Some(Command::Migrate));
+        assert_eq!(parse(&words(&["openapi"])), Some(Command::OpenApi));
+        assert_eq!(parse(&words(&["--version"])), Some(Command::Version));
+        let create = Some(Command::AdminCreate {
+            email: "a@b.co".into(),
+            display_name: "Ada Lovelace".into(),
+        });
+        for args in [
+            [
+                "admin",
+                "create",
+                "--email",
+                "a@b.co",
+                "--display-name",
+                "Ada Lovelace",
+            ],
+            [
+                "admin",
+                "create",
+                "--display-name",
+                "Ada Lovelace",
+                "--email",
+                "a@b.co",
+            ],
+        ] {
+            assert_eq!(parse(&words(&args)), create, "{args:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_argument_that_is_not_utf8_is_a_usage_error() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = OsString::from_vec(vec![0x73, 0xff]);
+        assert_eq!(parse(&[bad]), None);
+    }
+
+    // ---- the password of `admin create` ----
+
+    fn from_stdin(bytes: &[u8]) -> Result<String, &'static str> {
+        let mut input = bytes;
+        let mut no_prompt =
+            |_: &str| -> std::io::Result<String> { panic!("no prompt off a terminal") };
+        read_admin_password(false, &mut no_prompt, &mut input).map(|s| s.0)
+    }
+
+    /// Exactly one trailing `\n` or `\r\n` is removed; nothing else is trimmed (T-5).
+    #[test]
+    fn stdin_loses_one_trailing_newline_and_nothing_else() {
+        assert_eq!(from_stdin(b"pw\n").unwrap(), "pw");
+        assert_eq!(from_stdin(b"pw\r\n").unwrap(), "pw");
+        assert_eq!(from_stdin(b"pw").unwrap(), "pw");
+        assert_eq!(from_stdin(b"  pw  \n").unwrap(), "  pw  ");
+        assert_eq!(from_stdin(b"pw\r\r\n").unwrap(), "pw\r");
+        assert_eq!(from_stdin(b"pw\r").unwrap(), "pw\r");
+        assert_eq!(from_stdin(b"a\tb c\n").unwrap(), "a\tb c");
+        assert_eq!(from_stdin("pässwörd\n".as_bytes()).unwrap(), "pässwörd");
+        assert_eq!(from_stdin(b"\n").unwrap(), "");
+        // only the first line is the password
+        assert_eq!(from_stdin(b"one\ntwo\n").unwrap(), "one");
+        assert_eq!(from_stdin(b"one\n\n").unwrap(), "one");
+    }
+
+    #[test]
+    fn stdin_without_a_line_a_long_line_or_invalid_utf8_is_refused() {
+        assert_eq!(from_stdin(b""), Err("no password on stdin"));
+        assert_eq!(
+            from_stdin(&vec![b'a'; 5000]),
+            Err("the password line is too long")
+        );
+        assert_eq!(
+            from_stdin(b"\xff\xfe\n"),
+            Err("the password is not valid UTF-8")
+        );
+    }
+
+    #[test]
+    fn a_terminal_prompts_twice_and_never_reads_stdin() {
+        let mut asked = Vec::new();
+        let mut prompt = |text: &str| -> std::io::Result<String> {
+            asked.push(text.to_owned());
+            Ok("correct horse battery".to_owned())
+        };
+        let mut stdin: &[u8] = b"ignored\n";
+        let got = read_admin_password(true, &mut prompt, &mut stdin).unwrap();
+        assert_eq!(got.0, "correct horse battery");
+        assert_eq!(asked, ["Password: ", "Confirm password: "]);
+        assert_eq!(stdin, b"ignored\n", "stdin is untouched");
+    }
+
+    #[test]
+    fn a_mismatch_on_a_terminal_is_an_error() {
+        let mut answers = ["correct horse battery", "correct horse batterY"].into_iter();
+        let mut prompt =
+            |_: &str| -> std::io::Result<String> { Ok(answers.next().unwrap().to_owned()) };
+        let got = read_admin_password(true, &mut prompt, &mut (&b""[..]));
+        assert_eq!(got.err(), Some("the two passwords do not match"));
+    }
+
+    /// A mismatch exits 1 with the reason on stderr, before the database is touched: the database
+    /// URL in this environment points at a port where nothing listens, so a connect attempt would
+    /// say so instead.
+    #[test]
+    fn a_mismatch_exits_1_and_nothing_connects() {
+        let lookup = |k: &str| match k {
+            "WB_DATABASE_URL" => Some("postgres://u:p@127.0.0.1:1/d".to_owned()),
+            _ => None,
+        };
+        let mut answers = ["first password 1", "first password 2"].into_iter();
+        let mut prompt =
+            |_: &str| -> std::io::Result<String> { Ok(answers.next().unwrap().to_owned()) };
+        let mut err = Vec::new();
+        let code = admin_create_command(
+            &lookup,
+            "a@b.co",
+            "A",
+            true,
+            &mut prompt,
+            &mut (&b""[..]),
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        let text = String::from_utf8(err).unwrap();
+        assert!(text.contains("the two passwords do not match"), "{text}");
+        assert!(!text.contains("WB_DATABASE_URL"), "{text}");
+    }
+
+    #[test]
+    fn admin_create_refuses_the_owner_url_and_a_missing_database_url_naming_the_variable() {
+        let mut no_prompt = |_: &str| -> std::io::Result<String> { panic!("not reached") };
+        for (env, want) in [
+            (
+                vec![
+                    ("WB_DATABASE_URL", "postgres://u:p@127.0.0.1:1/d"),
+                    (
+                        "WB_MIGRATION_DATABASE_URL",
+                        "postgres://o:s3cr3t@127.0.0.1:1/d",
+                    ),
+                ],
+                "WB_MIGRATION_DATABASE_URL",
+            ),
+            (vec![], "WB_DATABASE_URL"),
+        ] {
+            let lookup = |k: &str| {
+                env.iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| (*v).to_owned())
+            };
+            let mut err = Vec::new();
+            let code = admin_create_command(
+                &lookup,
+                "a@b.co",
+                "A",
+                false,
+                &mut no_prompt,
+                &mut (&b"correct horse battery\n"[..]),
+                &mut err,
+            );
+            assert_eq!(code, 1);
+            let text = String::from_utf8(err).unwrap();
+            assert!(text.contains(want), "{text}");
+            assert!(!text.contains("s3cr3t"), "{text}");
+        }
+    }
+
+    #[test]
+    fn serve_and_migrate_without_their_variables_exit_1_naming_them() {
+        let none = |_: &str| None::<String>;
+        let mut err = Vec::new();
+        assert_eq!(migrate_command(&none, &mut err), 1);
+        assert!(
+            String::from_utf8(err)
+                .unwrap()
+                .contains("WB_MIGRATION_DATABASE_URL")
+        );
+
+        let owner_set = |k: &str| match k {
+            "WB_DATABASE_URL" => Some("postgres://u:p@127.0.0.1:1/d".to_owned()),
+            "WB_PUBLIC_URL" => Some("http://127.0.0.1:3000".to_owned()),
+            "WB_MIGRATION_DATABASE_URL" => Some("postgres://o:s3cr3t@127.0.0.1:1/d".to_owned()),
+            _ => None,
+        };
+        let mut err = Vec::new();
+        assert_eq!(serve_command(&owner_set, &mut err), 1);
+        let text = String::from_utf8(err).unwrap();
+        assert!(text.contains("WB_MIGRATION_DATABASE_URL"), "{text}");
+        assert!(!text.contains("s3cr3t"), "{text}");
     }
 }

@@ -3,11 +3,6 @@
 //! `Config::from_env` is pure: the caller passes the lookup (`std::env::var` in `main`, a map in tests).
 //! A `ConfigError` names the variable and a fixed reason; it never carries a value.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by B-08 (serve) and B-09 (main)")
-)]
-
 use std::fmt;
 use std::net::SocketAddr;
 

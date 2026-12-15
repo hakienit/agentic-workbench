@@ -31,7 +31,6 @@ pub const REASON_EMAIL: &str = "password must not be the email address";
 const COMMON_PASSWORDS: &str = include_str!("common-passwords.txt");
 
 /// A password in transit. `Debug` redacts it; there is no `Display` and no `Serialize`.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by B-09 (auth handlers)"))]
 pub struct Secret(pub String);
 
 impl fmt::Debug for Secret {
@@ -42,14 +41,12 @@ impl fmt::Debug for Secret {
 
 /// Hashing failed (CSPRNG, parameters or a lost blocking task). Carries no detail on purpose.
 #[derive(Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "used by B-09 (auth handlers)"))]
 pub struct HashError;
 
 /// The reason a new password is refused; a fixed text, never the password.
 ///
 /// Rules: at least 12 Unicode scalar values, at most 1024 bytes, not only whitespace, not in the
 /// bundled list (compared lower-cased), not equal to the email (case-insensitive).
-#[cfg_attr(not(test), expect(dead_code, reason = "used by B-09 (auth handlers)"))]
 pub fn check_new(password: &str, email: &str) -> Result<(), &'static str> {
     if password.chars().count() < MIN_CHARS {
         return Err(REASON_TOO_SHORT);
@@ -105,20 +102,12 @@ fn verify_blocking(password: &str, phc: &str) -> bool {
 
 /// Hashes and verifies on the blocking pool, at most `available_parallelism()` at a time (each
 /// holds about 19 MiB). Without this a login flood would exhaust CPU and memory.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by B-08 (state) and B-09 (auth handlers)")
-)]
 pub struct Hasher {
     permits: Arc<Semaphore>,
     /// PHC string verified against when the email is unknown, so the time does not reveal it.
     dummy: Arc<str>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by B-08 (state) and B-09 (auth handlers)")
-)]
 impl Hasher {
     /// Makes the dummy PHC string (one hash, synchronously). It panics when the OS CSPRNG is
     /// unavailable: the server must not start without it.

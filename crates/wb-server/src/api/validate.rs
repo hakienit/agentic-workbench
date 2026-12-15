@@ -45,7 +45,6 @@ pub fn slug(field: &'static str, s: &str) -> Result<(), ApiError> {
 }
 
 /// 1 to 200 characters after trimming, no control and no bidi character. Returns the trimmed value.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by B-12 or B-13"))]
 pub fn name(field: &'static str, s: &str) -> Result<String, ApiError> {
     let t = s.trim();
     let n = t.chars().count();

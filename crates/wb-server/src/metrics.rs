@@ -3,11 +3,6 @@
 //! Two counter families at M1: `wb_http_requests_total{route,method,status}` and
 //! `wb_auth_logins_total{outcome}`.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by B-08 (serve) and B-09 (login handler)")
-)]
-
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::Mutex;

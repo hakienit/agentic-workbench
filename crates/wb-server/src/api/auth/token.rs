@@ -17,13 +17,6 @@ const TOKEN_CHARS: usize = 43;
 
 /// A session cookie value. Only `generate` and `parse` build one, so every value has the shape
 /// `^[A-Za-z0-9_-]{43}$`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by B-08 (session layer) and B-09 (auth handlers)"
-    )
-)]
 pub struct SessionToken(String);
 
 impl fmt::Debug for SessionToken {
@@ -32,13 +25,6 @@ impl fmt::Debug for SessionToken {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by B-08 (session layer) and B-09 (auth handlers)"
-    )
-)]
 impl SessionToken {
     /// A fresh token. An OS CSPRNG failure is an error (the caller answers 500); there is no weaker
     /// fallback.

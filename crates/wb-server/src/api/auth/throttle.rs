@@ -17,7 +17,6 @@ const MAX_DELAY_SECONDS: u64 = 900;
 const MAX_ENTRIES: usize = 100_000;
 
 #[derive(Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "used by B-09 (auth handlers)"))]
 pub enum Verdict {
     Allow,
     Limited { retry_after_seconds: u64 },
@@ -41,10 +40,6 @@ struct Inner {
     emails: HashMap<String, EmailState>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by B-08 (state) and B-09 (auth handlers)")
-)]
 pub struct Throttle {
     fail_limit: u32,
     addr_per_minute: u32,
@@ -52,10 +47,6 @@ pub struct Throttle {
     inner: Mutex<Inner>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "used by B-08 (state) and B-09 (auth handlers)")
-)]
 impl Throttle {
     pub fn new(fail_limit: u32, addr_per_minute: u32) -> Throttle {
         Throttle::with_cap(fail_limit, addr_per_minute, MAX_ENTRIES)
