@@ -25,7 +25,6 @@ fn is_plain_text(s: &str) -> bool {
 }
 
 /// `^[a-z][a-z0-9-]{0,62}$`.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by B-12 or B-13"))]
 pub fn slug(field: &'static str, s: &str) -> Result<(), ApiError> {
     let b = s.as_bytes();
     let ok = !b.is_empty()
@@ -59,7 +58,6 @@ pub fn name(field: &'static str, s: &str) -> Result<String, ApiError> {
 }
 
 /// At most 2000 characters after trimming, same character rule as `name`; empty means none.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by B-12 or B-13"))]
 pub fn description(field: &'static str, s: &str) -> Result<Option<String>, ApiError> {
     let t = s.trim();
     if t.chars().count() <= DESCRIPTION_MAX_CHARS && is_plain_text(t) {
@@ -87,7 +85,6 @@ pub fn email(field: &'static str, s: &str) -> Result<(), ApiError> {
 
 /// D29 (`wb_domain::command`, private there): absolute `https://`, host present, no user info,
 /// no fragment, no whitespace or control character, at most 2048 bytes.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by B-12 or B-13"))]
 pub fn repo_url(field: &'static str, s: &str) -> Result<(), ApiError> {
     let ok = s.len() <= URL_MAX_BYTES
         && !s.chars().any(|c| c.is_whitespace() || c.is_control())
@@ -112,7 +109,6 @@ pub fn repo_url(field: &'static str, s: &str) -> Result<(), ApiError> {
 }
 
 /// One of the four role names, else 400 with `field` `role`.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by B-12 or B-13"))]
 pub fn role(s: &str) -> Result<MemberRole, ApiError> {
     MemberRole::from_str(s).map_err(|_| {
         ApiError::invalid(

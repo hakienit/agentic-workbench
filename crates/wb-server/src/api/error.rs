@@ -70,7 +70,6 @@ impl ApiError {
         ApiError::new(StatusCode::NOT_FOUND, "not_found", "not found")
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by B-12 or B-13"))]
     pub fn not_found_field(field: &str) -> ApiError {
         ApiError {
             field: Some(field.to_owned()),
@@ -96,7 +95,6 @@ impl ApiError {
         )
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by B-12 or B-13"))]
     pub fn last_admin() -> ApiError {
         ApiError::new(
             StatusCode::CONFLICT,

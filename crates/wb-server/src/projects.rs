@@ -126,7 +126,6 @@ async fn guard_last_admin(
 
 /// `POST /organizations` (`org.create`). The creator gets an explicit `admin` membership in the
 /// same transaction (PM-2 (b)); the installation admin has no other access.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by B-12 or B-13"))]
 pub async fn create_organization(
     state: &AppState,
     caller: &Caller,
@@ -164,7 +163,6 @@ pub async fn create_organization(
 }
 
 /// `POST /organizations/{orgId}/workspaces` (`org.manage`). `chain` is the organization's, from the guard.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by B-12 or B-13"))]
 pub async fn create_workspace(
     state: &AppState,
     caller: &Caller,
@@ -213,7 +211,6 @@ fn project_input(req: &CreateProjectRequest) -> Result<ProjectInput, ApiError> {
 
 /// `POST /workspaces/{wsId}/projects` (`project.create`). `chain` is the workspace's, from the
 /// guard: the organization and workspace ids come from it, never from the body.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by B-12 or B-13"))]
 pub async fn create_project(
     state: &AppState,
     caller: &Caller,
@@ -255,7 +252,6 @@ pub async fn create_project(
 
 /// `PUT /{scope}/{id}/members/{userId}` (`member.manage`). `chain` is the scope's, from the guard.
 /// 400 `role`, 404 `userId` (no such user), 409 `conflict.last_admin` (T-16).
-#[cfg_attr(not(test), expect(dead_code, reason = "used by B-12 or B-13"))]
 pub async fn set_membership(
     state: &AppState,
     caller: &Caller,
@@ -305,7 +301,6 @@ pub async fn set_membership(
 
 /// `DELETE /{scope}/{id}/members/{userId}` (`member.manage`). 404 when the user has no membership
 /// at exactly that scope (unknown user included), 409 `conflict.last_admin` (T-16).
-#[expect(dead_code, reason = "used by B-12 or B-13")]
 pub async fn remove_membership(
     state: &AppState,
     caller: &Caller,

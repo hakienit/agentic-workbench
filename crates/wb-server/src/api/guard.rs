@@ -16,7 +16,6 @@ pub enum Target {
     /// Installation-wide permission (`user.manage`, `org.create`, `audit.read`, ...): no scope.
     Installation,
     /// The scope of the object, loaded from its stored row (never from the request body).
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by B-12 or B-13"))]
     Scope(wb_store::projects::ScopeRef),
 }
 
