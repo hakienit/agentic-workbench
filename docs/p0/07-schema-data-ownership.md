@@ -15,6 +15,7 @@ Nhãn đề xuất cục bộ của mục này: **ĐX-07-n**, giữ nguyên ở 
 - **Enum**: cột `text` có `CHECK`, không dùng kiểu enum của Postgres (ĐX-07-1). Lý do: thêm hoặc bỏ giá trị chỉ là sửa `CHECK` trong một migration mới; kiểu enum của Postgres không bỏ được giá trị.
 - **Tài liệu có schema riêng** (policy, spec, payload, output) dùng `jsonb`, có cột `schema_version` khi chủ schema là mục khác.
 - **Tên**: bảng số ít, snake_case. Entity `User` lưu ở bảng `app_user`, vì `user` là từ khoá của Postgres.
+- **Cột người tạo** (`created_by` của `project`, `agent_definition`, `workflow_definition`, `enrollment_token`, `secret_ref`; `submitted_by` của `workflow_run`) là `NOT NULL`: chỉ route API có người dùng đăng nhập ghi các hàng này (08 §2), và user không bị xoá cứng. `membership.created_by` rỗng được (membership đầu tiên có thể do lệnh của operator tạo). `workflow_run.idempotency_key` cũng `NOT NULL` (route submit bắt buộc header, R1 của 05 kiểm nó). WB-001 W2, D16.
 - **Không xoá cứng** hàng mà event hoặc evidence tham chiếu tới. Organization, workspace, project, định nghĩa thì dùng `archived_at`.
 - **Daemon và worker không bao giờ ghi DB.** Mọi ghi đi qua control plane (06).
 
@@ -24,6 +25,11 @@ Phân cấp: organization → workspace → project (goal §6, quyền 8 tầng 
 
 - Mọi bảng thuộc tenant có `organization_id`. Bảng nằm dưới project có thêm `workspace_id` và `project_id`, chép xuống để lọc và kiểm quyền không cần join.
 - **Khoá chép xuống được DB giữ nhất quán (ĐX-07-2).** `project` có ràng buộc duy nhất `(id, workspace_id, organization_id)`. Bảng con tham chiếu bằng khoá ngoại ghép `(project_id, workspace_id, organization_id) → project(id, workspace_id, organization_id)`. Không thể có hàng mang `project_id` của workspace này với `workspace_id` của workspace khác. Tương tự, `(workspace_id, organization_id) → workspace(id, organization_id)`.
+- **Tham chiếu chéo DB giữ (WB-001 §10, D23, D45).** Tham chiếu chọn quyền hạn (ai chạy, theo policy nào, theo định nghĩa nào) cũng là khoá ngoại ghép, để một hàng không trỏ được sang hàng của tenant khác:
+  - Theo organization `(x, organization_id)`: `node_id` của `node_project_consent`, `agent_execution`, `command`; `reenroll_node_id`, `used_by_node_id` của `enrollment_token` (tới `execution_node`); `agent_definition_id` của `workflow_task`, `agent_execution`; `workflow_run_id`, `agent_execution_id` của `command` (tới `workflow_run`, `agent_execution`, hai bảng có ràng buộc duy nhất `(id, organization_id)`).
+  - Theo project: `workflow_run (workflow_definition_id, project_id)`; `agent_execution (policy_snapshot_id, project_id, credential_mode)`; `execution_policy_snapshot (project_id, organization_id) → project`.
+  - Cột rỗng được là MATCH SIMPLE: giá trị rỗng không bị kiểm.
+  - DB không giữ, ứng dụng kiểm: hàng con cùng project mà bên ghi duy nhất tạo từ hàng cha trong cùng transaction (run, task, execution, approval, timer, evidence, `worker_instance`, `event_stream`); `secret_fetch` (không có cột tenancy, và `secret_ref` mức cài đặt có `organization_id` rỗng), do `FetchSecret` kiểm trong transaction của nó (06 §13); `last_rejected_node_id`, `worker_instance.node_id`, `secret_fetch.node_id`, do ingest và `FetchSecret` so với node của phiên.
 - Node thuộc organization. `workspace_id` của node rỗng nghĩa là phục vụ mọi workspace của organization. Khớp với ĐX-06-3: event chỉ của node không có workspace hay project.
 - `agent_framework` thuộc cả cài đặt, không thuộc tenant. `secret_ref` và `audit_record` có `organization_id` rỗng được cho phép, nghĩa là mức cài đặt (Q-15: một API key mỗi nhà cung cấp mỗi cài đặt).
 - P0 không dùng Row Level Security của Postgres (ĐX-07-3). `wb-store` buộc mọi hàm truy vấn bảng tenant nhận một ngữ cảnh tenant đã xác thực. Đổi sang RLS khi có SaaS đa tenant là việc cộng thêm, không đổi cột.
@@ -35,7 +41,7 @@ Ký hiệu: **PK** khoá chính, **UQ** duy nhất, **FK** khoá ngoại, **IX**
 ### 3.1 Tenancy và người dùng
 
 **`organization`** (entity Organization)
-- Cột: `id`, `slug`, `name`, `default_policy` (`jsonb`, trần policy tầng 1 của 08 §2; rỗng = baseline của cài đặt), `created_at`, `archived_at`.
+- Cột: `id`, `slug`, `name`, `default_policy` (`jsonb`, trần policy tầng 1 của 08 §2; rỗng = baseline của cài đặt, trừ phép kiểm trần của 08 §4: ở đó danh sách `tools.allow`, `shell.allow`, `mcpServers` chưa đặt không giới hạn, theo 08 §3 "Trần của organization chưa đặt", WB-001 P-1 (b)), `created_at`, `archived_at`.
 - PK `id`; UQ `slug`.
 
 **`workspace`** (entity Workspace)
@@ -134,6 +140,7 @@ Ký hiệu: **PK** khoá chính, **UQ** duy nhất, **FK** khoá ngoại, **IX**
 - Cột: `id` (= `workerId` = `streamId` của stream worker), `organization_id`, `agent_execution_id`, `attempt`, `fence`, `node_id`, `daemon_boot_id`, `isolation_profile`, `pid`, `started_at`, `exited_at`, `exit_code`, `exit_signal`, `resource_usage` (`jsonb`), `final_worker_seq`.
 - IX `agent_execution_id`; UQ `(agent_execution_id, fence)`: một `workerId` cho mỗi cặp (execution gốc, fence); hàng thứ hai là vi phạm giao thức (ADR-0015 điểm 8). `id` không được trùng một `event_stream.stream_id` đã có của loại khác (ingest kiểm, 06 §5 bước 4a).
 - Là bảng chiếu từ `WORKER_STARTED` và `WORKER_EXITED` (06). Tạo khi lần đầu thấy `workerId` (từ `WORKER_STARTED`, `WORKER_EXITED`, `EVENTS_DISCARDED`, event có `workerId` trên stream daemon, hoặc event đầu của stream worker), vì giữa các stream không có thứ tự; chỉ khi cặp (execution, fence) của message là một dispatch đã gửi cho chính node đó và cặp chưa có `workerId` khác (06 §5 bước 4a).
+- Vì hàng có thể được tạo trước `WORKER_STARTED`, ba cột `started_at`, `daemon_boot_id`, `isolation_profile` rỗng được cho tới khi `WORKER_STARTED` tới và điền chúng (`occurredAt`, id stream daemon = boot id, `isolation`). `attempt` lấy từ `input.attempt` của `DISPATCH_TASK` mà bước 4 đã khớp, nên vẫn bắt buộc (WB-001 W2, D17).
 
 ### 3.6 Event và command
 
@@ -210,7 +217,29 @@ Hệ quả kiểm được: test kiến trúc ở 10 có thể quét mã nguồn
 
 - `platform_event`, `audit_record`, `execution_policy_snapshot`: trigger `BEFORE UPDATE OR DELETE` ném lỗi. Role ứng dụng không có quyền `UPDATE`, `DELETE` trên ba bảng này. Sửa sai bằng event mới (source §3, ADR-0005 điểm 8).
 - `agent_definition`, `workflow_definition`: trigger chỉ cho đổi `archived_at`.
+- `agent_execution.policy_snapshot_id` và `credential_mode` chỉ được đặt một lần (WB-001 §10, D24):
+  - Trigger `BEFORE UPDATE` từ chối đổi khi `policy_snapshot_id` đã có giá trị.
+  - `CHECK` buộc hai cột cùng rỗng hoặc cùng có.
+  - Khoá ngoại ghép `(policy_snapshot_id, project_id, credential_mode)` buộc bản chép bằng `credential_mode` của snapshot, và snapshot thuộc đúng project.
+- Migration 0001 kết thúc bằng phép kiểm quyền hiệu lực của `wb_app` (WB-001 §10, D19, D45): sai thì 0001 thất bại và không để lại gì. Các trường hợp sai:
+  - `wb_app` có `CREATE` trên schema nào đó, trừ `pg_*` và `information_schema` (schema trùng tên role đứng đầu `search_path` và che tên bảng), hoặc `CREATE`/`TEMP` trên database;
+  - `wb_app` là thành viên của role nào đó;
+  - `wb_app` có `UPDATE`, `DELETE` hay `TRUNCATE` trên ba bảng bất biến và `schema_migration`, hoặc `TRUNCATE`, `TRIGGER` hay `REFERENCES` trên bảng nào đó của schema `public`;
+  - `wb_app` có `UPDATE` mức cột trên ba bảng bất biến và `schema_migration`, hoặc `INSERT` (mức bảng hay mức cột) trên `schema_migration`;
+  - `wb_app` có `DELETE` trên `agent_execution`;
+  - một mục default ACL (`ALTER DEFAULT PRIVILEGES`) cấp quyền cho `wb_app`;
+  - một mục parameter ACL (ví dụ `SET` trên `session_replication_role`, tắt mọi trigger) cấp quyền cho `wb_app`;
+  - `wb_app` sở hữu đối tượng nào đó (bảng, schema, database);
+  - role chạy migration không sở hữu database, hay không sở hữu `public` qua membership.
+
+  Không dựa vào việc `REVOKE` thành công, vì `REVOKE` không có tác dụng chỉ là WARNING. Hai phép kiểm default ACL và parameter ACL chỉ xét mục cấp cho chính `wb_app`; mục cấp cho `PUBLIC` không được kiểm.
 - Hai role Postgres (ĐX-07-9): role chủ sở hữu chạy migration; role ứng dụng chỉ có DML theo bảng trên. Tiến trình `wb-server` đang phục vụ chỉ có `WB_DATABASE_URL` (role ứng dụng) và không bao giờ giữ credential của role chủ sở hữu; thấy `WB_MIGRATION_DATABASE_URL` trong môi trường của mình thì từ chối khởi động (fail closed, CI-06 (e)). Migration chạy bằng lệnh riêng `wb-server migrate`, đọc `WB_MIGRATION_DATABASE_URL`, chạy một lần rồi thoát (01 mục 9.1, 10). Role chủ sở hữu tính lại được chuỗi audit, nên chuỗi dùng HMAC với khoá ngoài DB (08 §12).
+- Tên và quyền của hai role, cố định trong 0001 nên đóng băng cùng C6 (`docs/specs/WB-001-tasks.md` §2.11):
+  - Role ứng dụng tên là `wb_app`. Operator, file compose (M1) hoặc script cụm test tạo nó trước khi chạy migration, chỉ với `LOGIN`. 0001 thất bại ngay từ đầu, trước khi tạo gì, khi `wb_app` không tồn tại, khi migration chạy bằng chính `wb_app`, hoặc khi `wb_app` có `SUPERUSER`, `CREATEROLE`, `CREATEDB` hay `BYPASSRLS`.
+  - `wb_app` có `USAGE` trên schema `public` và DML trên mọi bảng của mục 3: `SELECT`, `INSERT`, `UPDATE`, `DELETE`, trừ các bảng sau. `agent_definition`, `workflow_definition`: không `DELETE` (định nghĩa có phiên bản). `agent_execution`: chỉ `SELECT`, `INSERT`, `UPDATE`, không `DELETE`, vì trigger đặt-một-lần của `policy_snapshot_id`/`credential_mode` chỉ thấy `UPDATE`, nên `DELETE` rồi `INSERT` lại cùng id sẽ gắn execution với snapshot khác (D45). `platform_event`, `audit_record`, `execution_policy_snapshot`: chỉ `SELECT`, `INSERT`. `schema_migration`: chỉ `SELECT`. Không có quyền DDL, không sở hữu gì.
+  - Role chủ sở hữu là role chạy `wb-server migrate`, không có tên cố định. Nó sở hữu database, không phải superuser. Nó tạo extension `citext` (extension trusted) với tư cách chủ database. 0001 thu hồi `CREATE` trên `public` và `TEMPORARY` trên database khỏi `PUBLIC`.
+  - Test dùng hai biến riêng `WB_TEST_OWNER_DATABASE_URL` (role `wb_owner`) và `WB_TEST_APP_DATABASE_URL` (role `wb_app`), không bao giờ đọc tên của production.
+  - Nhánh break-glass của 08 §12a không có trong 0001; nó đi bằng migration riêng về sau (thay đổi cộng thêm).
 - File trong kho nội dung artifact không bao giờ bị ghi đè (địa chỉ theo hash).
 
 ## 6. Lưu giữ
@@ -242,7 +271,16 @@ Mọi con số là đề xuất. Việc dọn do một sweeper trong `wb-server`
   3. Đổi mã sang dùng cột mới.
   4. Bỏ cột cũ trong một migration sau.
 - Migration đụng dữ liệu đã có là việc cấp `critical` khi chia task.
-- Thư viện chạy migration: ticket triển khai chọn. Yêu cầu: checksum, advisory lock, chỉ tiến.
+- Bộ chạy migration (WB-001 OQ-6 (a), `docs/specs/WB-001-tasks.md` §2.11): bộ chạy riêng trong `wb-store` (`migrate.rs`) trên `tokio-postgres`, không dùng thư viện migration. File SQL nhúng vào binary. Thứ tự:
+  1. Lấy advisory lock mức phiên `pg_advisory_lock(0x7762_5f6d_6967_7261)` trên một kết nối. Nếu phiên chưa đặt `lock_timeout` (giá trị `0`), bộ chạy đặt `10min` trước khi chờ lock và đặt lại sau khi lấy được; giá trị có sẵn, ví dụ `options=-c lock_timeout=...` trong URL, được giữ. Hết thời gian chờ thì trả lỗi SQLSTATE `55P03` "migration lock held by another session"; chạy lại được (WB-001 §10, D39). Không đặt `statement_timeout`, vì migration dữ liệu về sau có thể chạy lâu.
+  2. Tạo bảng theo dõi nếu chưa có: `schema_migration (version integer PRIMARY KEY, name text NOT NULL, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())`. Checksum là SHA-256 hex chữ thường của đúng các byte của file.
+  3. So mọi hàng đã ghi với các file của binary, trước khi áp gì: checksum lệch hoặc phiên bản lạ (binary không biết) thì dừng với lỗi.
+  4. Áp từng phiên bản còn thiếu trong transaction riêng của nó, cùng hàng theo dõi. File migration không có `BEGIN`, `COMMIT`.
+  5. Mở lock. Kết nối đóng thì lock cũng được nhả, nên crash không giữ lock.
+
+  Lỗi của một bước ngoài mọi migration (lock, bảng theo dõi, đọc bảng theo dõi) mang phiên bản 0; phiên bản thật bắt đầu từ 1 (WB-001 W2, D15).
+- Postgres: bản 17 là bản ghim, tối thiểu 15, vì 0001 dùng `NULLS NOT DISTINCT` và tự kiểm phiên bản (01 §8).
+- Sau G1, file `0001_baseline.sql` là hợp đồng C6 (`docs/p0/contracts/freeze.json`). Đổi schema bằng file mới theo `docs/p0/contracts/change-procedure.md`.
 
 ## 8. Artifact: metadata và kho nội dung
 

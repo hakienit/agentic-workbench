@@ -48,7 +48,7 @@ Việc chia task chi tiết (một chủ mỗi task, file rời nhau) làm theo 
 | C8 | Trait `WorkflowBackend` (mục 05 §9) | 05 | G3, sau spike SP-06 |
 
 Luật cổng:
-- **G1** (cuối M0): C1 đến C6 đã merge; CI bảo vệ chúng (`buf breaking`, drift OpenAPI, checksum migration; mục 6). Sau G1, đổi C1 đến C6 cần review của mục sở hữu và chỉ được cộng thêm (luật phiên bản của mục 06 §9, mục 07 §7).
+- **G1** (cuối M0): C1 đến C6 đã merge; CI bảo vệ chúng (kiểm breaking của proto, drift OpenAPI, checksum migration; mục 6). Ở M0 kiểm proto là các test dựa trên descriptor của WB-001 OQ-8 (b), so với descriptor gốc đã commit; `buf lint` và `buf breaking` được đánh giá lại ở M1. Sau G1, đổi C1 đến C6 cần review của mục sở hữu và chỉ được cộng thêm (luật phiên bản của mục 06 §9, mục 07 §7). **Trạng thái: G1 đã tuyên bố ngày 2026-12-15** (PM chấp nhận phần A của WB-001, OQ-2 (b)); C1 đến C6 là `frozen` trong `docs/p0/contracts/freeze.json`; chỉ R1 đến R4 của `docs/p0/contracts/change-procedure.md` mở lại được. M0 vẫn mở tới khi WB-002 đóng (§5).
 - **G2**: trước G2, C7 được đổi nhưng mọi đổi phải giữ bộ contract test xanh. Kết luận của SP-05 quyết G2 theo mục 03 §12.
 - **G3**: trước G3, C8 được đổi. Kết luận của SP-06 quyết G3 theo mục 05 §13.
 - C7 và C8 chưa đóng băng không chặn các workstream khác, vì chỉ `wb-worker::adapter` dùng C7 và chỉ `wb-workflow` thấy C8.
@@ -155,7 +155,7 @@ flowchart LR
 
 | Mốc | Nội dung | Workstream | Phép kiểm cuối mốc |
 |---|---|---|---|
-| M0 | SP-01, SP-02 (macOS), SP-03, SP-08 (Linux); viết C1 đến C6 | mọi WS (chủ hợp đồng), WS-05, WS-07 (spike) | Ghi chú spike đã merge; `buf lint` qua trên `proto/`; `wb-domain` biên dịch, mỗi dòng của ba bảng chuyển trạng thái (mục 05 §2, §3, §4) có một unit test của hàm chuyển; migration `0001` chạy được trên Postgres trống; G1 |
+| M0 | SP-01, SP-02 (macOS), SP-03, SP-08 (Linux); viết C1 đến C6 | mọi WS (chủ hợp đồng), WS-05, WS-07 (spike) | Ghi chú spike đã merge; test lint dựa trên descriptor (WB-001 OQ-8 (b); `buf` đánh giá lại ở M1) qua trên `proto/`; `wb-domain` biên dịch, mỗi dòng của ba bảng chuyển trạng thái (mục 05 §2, §3, §4) có một unit test của hàm chuyển; migration `0001` chạy được trên Postgres trống; G1. **Trạng thái 2026-12-15:** phần A (C1 đến C6, khung workspace, các phép kiểm M0; WB-001) PM đã chấp nhận, G1 đã tuyên bố; phần B còn mở dưới WB-002, chờ tài nguyên PM cấp: phần quyết định của SP-01, SP-02, chạy lại SP-03 trên Linux, SP-08, chạy các phép kiểm của phần A trên Linux, rồi đóng M0 |
 | M1 | Ba binary, CI đầy đủ, compose, đăng nhập, project | WS-01, WS-06 (khung), WS-08 (harness) | Mọi check CI ở mục 6 xanh; `compose up` local: `/healthz` và `/readyz` trả 200; `wb-server admin create` rồi đăng nhập; **AC-01 xanh** |
 | M2 | Enroll, `Connect`, heartbeat, capability, vô hiệu, gia hạn, reconnect, spool (chỉ event của daemon) | WS-04, WS-06, WS-07 (PKI) | **AC-02 xanh**; phần node của AC-03 (FI-04 không có execution) xanh; SEC-20, SEC-22, SEC-26 xanh |
 | M3 | Daemon spawn worker trong hồ sơ `process` Linux và `container`; IPC; agent giả; adapter `claude-code` trên bản ghi | WS-02, WS-05, WS-04 (supervisor) | **AC-05, AC-06, AC-07, AC-08 xanh** với agent giả và bản ghi; một lần chạy sống `claude` với `api-key` qua adapter; SEC-01, SEC-04 thô xanh |

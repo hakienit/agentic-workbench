@@ -67,6 +67,23 @@ G-24 và D-02 mới cho `taskId`, `executionId` tuỳ chọn với event của n
 
 Daemon biết workspace, project, run và task của một execution từ `DISPATCH_TASK`, nên tự điền.
 
+Trong P0 mọi loại event mà mục 4 cho đi trên stream daemon đều có fence, nên event của daemon luôn theo hàng "daemon, event về một execution". Event chỉ của node (`NODE_REGISTERED`, `NODE_UNAVAILABLE`, `NODE_AVAILABLE`) chỉ đi trên stream node. Hàng "daemon, event chỉ của node" là hình dạng của placeholder `quarantined` (mục 5): id mà node khai đã trượt kiểm tra, nên placeholder chỉ mang `organizationId` và `nodeId`; ingest ghi nó thẳng thành hàng `platform_event`, không qua hàm dựng event của domain (WB-001 W2, D1).
+
+Ngoài bảng trên, hàm dựng event của domain (`PlatformEvent::new`, C3) kiểm mọi luật thuần của một event: `sequence` và `schemaVersion` từ 1; `correlationId` theo mục 2; `source.type` theo bên ghi của loại stream (mục 3); fence trên stream run kéo theo `executionId`; tiền tố `_daemon/` của `EVIDENCE_CREATED`; trường chỉ của daemon (mục 4). Hàm dựng cũng kiểm thêm (WB-001 §10, D20 và D25):
+- `logicalPath` là đường dẫn tương đối:
+  - dài 1 đến 1024 byte; mỗi đoạn 1 đến 255 byte;
+  - không đoạn rỗng, `.` hay `..`;
+  - không backslash, không ký tự điều khiển.
+
+  Luật tiền tố so đoạn đầu với `_daemon`.
+- `sha256` của `EVIDENCE_CREATED` và `commandSha256` của `APPROVAL_REQUIRED` là 64 ký tự hex thường. `mediaType` không có ký tự điều khiển.
+- Mọi bộ đếm vào cột Postgres không vượt kiểu của cột:
+  - `sequence`, `fence`, `finalWorkerSeq`, `fromSeq`, `toSeq`, `sizeBytes` tối đa `i64::MAX`;
+  - `attempt` tối đa `i32::MAX`.
+- `fence` từ 1 trên stream worker và daemon. Trên stream run, fence 0 hợp lệ: execution ở Created hay Queued chưa được giao lần nào (E2).
+
+`recordedAt` mà node gửi bị bỏ khi chuyển từ proto (D26). Luật cần DB hoặc phiên (bước 0 đến 6 của mục 5) thuộc ingest (WB-001 W2, D2).
+
 ## 3. Stream và sequence (D-01, ADR-0005 điểm 1 và 2)
 
 | Loại stream | `streamId` | Bên ghi duy nhất | Sống bao lâu | Bộ đếm seq nằm ở |
@@ -113,7 +130,7 @@ Luật:
 | `APPROVAL_REJECTED` | run | có | `approvalId`, `reason` (`rejected`, `expired`, `cancelled`), người duyệt nếu có | T5, E7 |
 | ★ `WORKFLOW_RUN_STATE_CHANGED` | run | không | `from`, `to`, `subState`, `reason`, tác nhân, `cancelRequested` | R1 đến R10 |
 | ★ `WORKFLOW_TASK_STATE_CHANGED` | run | khi có execution | `taskId`, `from`, `to`, `executionId`, `attempt`, `reason`, tác nhân | T1 đến T13 |
-| ★ `EXECUTION_LEASE_EXPIRED` | run | có | `nodeId`, `decision` (`requeue`, `suspend`, `never_sent`) | E5(b), E10(b), T8 |
+| ★ `EXECUTION_LEASE_EXPIRED` | run | có | `nodeId`, `decision` (`requeue`, `suspend`, `never_sent`, `fail`: task idempotent hết ngân sách infrastructure, WB-001 W2 D13, hoặc task ghi `lease.expired` trong `non_retryable_errors`, WB-001 §10 D37, PM duyệt P-2 (a)) | E5(b), E10(b), T8; E9 và T12 với `fail` |
 | ★ `WORKER_STARTED` | daemon | có | `workerId`, hồ sơ cô lập thực tế, `pid` | Tạo `worker_instance` |
 | ★ `WORKER_EXITED` | daemon | có | `workerId`, `exitCode`, `signal`, thời lượng, resource usage đo bởi daemon, `finalWorkerSeq` | Đóng `worker_instance`; neo thứ tự (05 mục 4.1) |
 | ★ `NODE_AVAILABLE` | node | không | Node quay lại sau `NODE_UNAVAILABLE` | |
@@ -234,7 +251,7 @@ Gửi lại (ADR-0018 điểm 3): khi phiên mở lại, outbox gửi lại hàn
 | `START_WORKER` | Bỏ khỏi command của platform (D-08, đã duyệt). Daemon tự spawn worker khi nhận `DISPATCH_TASK` | |
 | `STOP_WORKER` | Giữ (D-08) | `workerId`, `executionId`, fence của worker đó, `reason` (`fenced`, `orphaned`, `cancel_unconfirmed`) |
 | `UPLOAD_ARTIFACT` | ĐX-06-8 (khác biệt D-11, ADR-0013): giữ tên trong danh mục, không cài trong P0. Upload do daemon tự khởi động sau `EVIDENCE_CREATED` và tự retry (G-21, Q-21, 04 §13); không bảng trạng thái nào của P0 kích hoạt command này. Dự định về sau: control plane yêu cầu daemon upload lại một evidence đã báo mà chưa `stored` hoặc hash sai | `artifactId`, `executionId`, `logicalPath`, `sha256` mong đợi |
-| `REQUEST_APPROVAL` | ĐX-06-9 (khác biệt D-11, ADR-0013): không phải command xuống node. Yêu cầu duyệt đi lên dưới dạng event `APPROVAL_REQUIRED`. Thay bằng command `RESOLVE_APPROVAL` (control plane → daemon → worker) mang quyết định. Nếu PM muốn giữ tên của source: dùng `REQUEST_APPROVAL` làm tên hành động nội bộ của orchestrator, không xuất hiện trên dây | `RESOLVE_APPROVAL`: `approvalId`, `approvalRequestId`, `executionId`, `fence`, `decision` (`granted`, `rejected`), `reason` |
+| `REQUEST_APPROVAL` | ĐX-06-9 (khác biệt D-11, ADR-0013): không phải command xuống node. Yêu cầu duyệt đi lên dưới dạng event `APPROVAL_REQUIRED`. Thay bằng command `RESOLVE_APPROVAL` (control plane → daemon → worker) mang quyết định. Nếu PM muốn giữ tên của source: dùng `REQUEST_APPROVAL` làm tên hành động nội bộ của orchestrator, không xuất hiện trên dây | `RESOLVE_APPROVAL`: `approvalId`, `approvalRequestId`, `executionId`, `fence`, `commandSha256` (hash mà người duyệt đã thấy; gate chỉ chạy argv có đúng hash này, 05 §7, 03 §6; WB-001 §10, D35), `decision` (`granted`, `rejected`), `reason` |
 
 ## 8. Luồng lease và fence trên dây (ADR-0005)
 
@@ -300,6 +317,11 @@ Daemon nối lại mà không liệt kê execution đó: control plane gia hạn
   - Đổi nghĩa, bỏ trường, đổi trường tuỳ chọn thành bắt buộc: tăng.
 - Event đã lưu không bao giờ bị viết lại (07). `wb-proto` giữ một hàm nâng cấp cho mỗi cặp (`eventType`, phiên bản cũ) sang hình dạng hiện tại trong bộ nhớ. API trả hình dạng hiện tại, kèm `schemaVersion` gốc.
 - Mã hoá: trên dây, `payload` là `oneof` các message có kiểu, mỗi `eventType` một message. Khi lưu, payload là JSONB theo ánh xạ JSON chuẩn của protobuf. Source định nghĩa `payload: Record<string, unknown>`; JSON khớp với hình dạng đó.
+- Dạng JSON lưu cụ thể (C3; WB-001 W2, D8): đúng thứ thư viện `pbjson` ghi cho message payload. Khoá lowerCamelCase; số nguyên 64 bit là chuỗi JSON, 32 bit là số; trường mang giá trị mặc định bị bỏ (vắng = mặc định), trường `optional` đã đặt thì luôn ghi; `Timestamp` là RFC 3339 với `+00:00` (spec protobuf cho bên ghi dùng `Z`; mọi bên đọc nhận cả hai, event đã lưu không bao giờ viết lại). Payload không có trường enum của proto (từ vựng đóng là chuỗi), nên tên `EVENT_TYPE_...` không vào payload; cột envelope của `platform_event` lấy từ giá trị domain. Trường JSON tự do (`output`, `context`, ...) là `google.protobuf.Struct`/`Value`: số là IEEE 754 double, số nguyên trên 2^53 mất chính xác (trần đã biết). `jsonb` viết lại số dạng mũ (`1.765e+18`) thành số nguyên, mà `pbjson` từ chối số nguyên từ 2^53. Vì vậy bên đọc (`payload_from_json`) đổi mọi số nguyên JSON ngoài ±(2^53 − 1) thành số thực trước khi giải mã. Việc này an toàn: số nguyên 64 bit của proto luôn được ghi thành chuỗi, nên số trần lớn như vậy chỉ có thể nằm trong trường tự do. Bên ghi không đổi (WB-001 §10, D21). Cột `command.payload` cũng là `jsonb`, nên `command_to_proto` áp đúng phép đổi đó cho `input` đã lưu của `DISPATCH_TASK` trước khi giải mã: số nguyên tự do từ 2^53 trong input của agent không bị từ chối khi đọc lại. `fence` là trường có kiểu, nằm ngoài `context` tự do, được ghi thành chuỗi nên không bị đổi thành số thực (WB-001 §10.5, D44).
+- Kiểu trên dây của C1 (`docs/specs/WB-001-tasks.md` §2.8): id là `string` chứa UUID chữ thường có gạch nối; thời điểm là `google.protobuf.Timestamp`; `sequence`, `fence`, `attempt` là `uint64`. Từ vựng đóng là trường `string`, domain kiểm giá trị. `EventType` và `CommandType` là enum proto, tên giá trị có tiền tố (`EVENT_TYPE_...`, `COMMAND_TYPE_...`), giá trị 0 là `..._UNSPECIFIED`. IPC của worker nằm cùng package (file `worker_ipc.proto`, message tiền tố `Ipc`, mục 04 §4.2).
+- Luật lint và luật phá vỡ của package (CI-05 khi chưa có `buf`, OQ-8 (b) của WB-001): danh sách L1 đến L7 và luật so với baseline ở `docs/specs/WB-001-tasks.md` §2.9, cộng luật đổi presence (proto3 `optional`) là phá vỡ (WB-001 §10, D31). Test trên `FILE_DESCRIPTOR_SET` kiểm chúng, so với baseline đã commit `crates/wb-proto/tests/baseline/workbench.node.v1.binpb` (thuộc C1). `buf lint` và `buf breaking` được đánh giá lại ở M1. Đổi C1 sau G1 theo `docs/p0/contracts/change-procedure.md`.
+- Message chứa secret (`EnrollRequest`, `FetchSecretResponse`) không có ánh xạ JSON: không bao giờ được ghi JSON, log hay lưu (WB-001 W2, D10).
+- Phần thêm của C1 so với phác thảo mục 13 (WB-001 W2, D9; mỗi trường có nguồn): `EnrollRequest {token_secret, csr_der, node_info}` và `NodeInfo {hostname, os, arch, daemon_version}` (08 §10, 07 §3.2); trường chứng chỉ của `EnrollResponse` và `RenewCertificateResponse` (08 §10); `Capacity` (04 §7.2); `AgentToolCallPayload.truncated`, `originalBytes` (mục 10); bộ đếm và `host`, `port`, `denials` của `ExecutionProgressPayload` (mục 4); `WorkspaceDescriptor {repoPath | repoUrl, revision}` (01 §5.4, 04 §9.1; control plane ghi `revision` và `context.repo.commit` của 03 §3.1 từ cùng một giá trị); `IpcStart.egressProxyUrl`, `sandboxCheckPaths` (04 §4.2). Payload của `CANCEL_EXECUTION`, `STOP_WORKER`, `RESOLVE_APPROVAL` chép `executionId` và `fence` của envelope (mục 7.2); hai bản phải bằng nhau. `reason` của `CANCEL_EXECUTION` là từ vựng đóng `user`, `timeout` (04 §4.2). `ResolveApprovalPayload` và `IpcResolveApproval` có `commandSha256`, với số trường mới (mục 7.2; WB-001 §10, D35).
 
 ## 10. Giới hạn kích thước
 

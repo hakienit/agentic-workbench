@@ -105,7 +105,9 @@ stateDiagram-v2
   Suspended --> Running: T9
   Suspended --> Failed: T10
   Running --> Completed: T11
+  WaitingForApproval --> Completed: T11
   Running --> Failed: T12
+  WaitingForApproval --> Failed: T12
   Running --> Cancelled: T13
   WaitingForApproval --> Cancelled: T13
   Retrying --> Cancelled: T13
@@ -126,10 +128,10 @@ stateDiagram-v2
 | T6 | Running, WaitingForApproval | Retrying | Attempt kết thúc hỏng (`EXECUTION_FAILED`, hoặc `EXECUTION_COMPLETED` mà output không đạt), hoặc lease hết hạn | Luật retry ở mục 6 cho phép, còn ngân sách. Hiệu ứng: E10 hoặc E9, đặt timer `retry_backoff`; `Approval` đang mở chuyển Cancelled | Workflow Orchestrator |
 | T7 | Retrying | Running | Timer `retry_backoff` nổ | Run không có cờ huỷ. Hiệu ứng: lớp infrastructure thì execution hiện tại (đã Queued) được phép dispatch; lớp framework và agent reasoning thì tạo `AgentExecution` mới (E1, E2) | Workflow Orchestrator |
 | T8 | Running, WaitingForApproval | Suspended | Kết quả không rõ, không được tự retry: lease hết hạn với task không idempotent (`EXECUTION_LEASE_EXPIRED`), hoặc worker thoát bất thường sau khi đã spawn (`WORKER_EXITED`, `EXECUTION_FAILED` của daemon) với task không idempotent | Fence giữ nguyên trong trường hợp lease (ADR-0005 điểm 7). `Approval` đang mở giữ Pending | Workflow Orchestrator |
-| T9 | Suspended | Running | (a) Chính daemon đó nối lại và báo execution vẫn chạy với fence hiện tại (handshake ở 06): gia hạn lease, tự động. Replay spool mang event kết thúc với fence hiện tại cũng đưa task về Running; ngay sau đó T11, T12 hoặc T6 áp như thường. (b) Người có quyền chọn "chạy lại", có audit; người đó chấp nhận rủi ro side effect lặp. Nếu execution còn sống (trường hợp lease): tăng fence, E10(c). Nếu execution đã Failed (worker đã chết, E9): tạo `AgentExecution` mới (E1, E2). (c) `TASK_REJECTED` (daemon, fence hiện tại), thường là `deadline_exceeded` cho `DISPATCH_TASK` gửi lại sau sự cố (ADR-0018 điểm 3): agent chưa chạy, nên E5(a) đưa execution về Queued và task về Running để dispatch lại, tự động, không trừ ngân sách | (a) daemon khớp `node_id`, fence khớp. (b) quyền `task.retry_suspended` (08); dispatcher kiểm lại điều kiện làm hẹp quyền như E3. (c) execution đang Assigned với fence đó | (a) Task Dispatcher gia hạn lease, rồi gọi Workflow Orchestrator. (b) API Gateway gọi Workflow Orchestrator |
-| T10 | Suspended | Failed | Người có quyền chọn "đánh dấu thất bại" | Có audit. Hiệu ứng: nếu execution còn sống thì đi đường huỷ (mục 5) trước khi task vào Failed | Workflow Orchestrator |
-| T11 | Running | Completed | `AgentExecution` hiện tại Completed | Output khớp `output_schema` của `AgentDefinition`; mọi evidence mà task bắt buộc đã ở trạng thái `stored` (07). Evidence chưa xong thì chờ, có timer `evidence_wait` | Workflow Orchestrator |
-| T12 | Running | Failed | Execution Failed mà không được retry hoặc hết ngân sách; output không đạt và hết ngân sách lớp agent reasoning; timer `evidence_wait` nổ (lỗi artifact upload, 09) | | Workflow Orchestrator |
+| T9 | Suspended | Running | (a) Chính daemon đó nối lại và báo execution vẫn chạy với fence hiện tại (handshake ở 06): gia hạn lease, tự động. Replay spool mang event kết thúc với fence hiện tại cũng đưa task về Running; ngay sau đó T11, T12 hoặc T6 áp như thường. (b) Người có quyền chọn "chạy lại", có audit; người đó chấp nhận rủi ro side effect lặp. Nếu execution còn sống (trường hợp lease): tăng fence, E10(c). Nếu execution đã Failed (worker đã chết, E9): tạo `AgentExecution` mới (E1, E2). (c) `TASK_REJECTED` (daemon, fence hiện tại), thường là `deadline_exceeded` cho `DISPATCH_TASK` gửi lại sau sự cố (ADR-0018 điểm 3): agent chưa chạy, nên E5(a) đưa execution về Queued và task về Running để dispatch lại, tự động, không trừ ngân sách | (a) daemon khớp `node_id`, fence khớp. (b) quyền `task.retry_suspended` (08); có audit (WB-001 §10, D36); dispatcher kiểm lại điều kiện làm hẹp quyền như E3. (c) execution đang Assigned với fence đó | (a) Task Dispatcher gia hạn lease, rồi gọi Workflow Orchestrator. (b) API Gateway gọi Workflow Orchestrator |
+| T10 | Suspended | Failed | Người có quyền chọn "đánh dấu thất bại" | Quyền `task.retry_suspended` (08) và có audit (WB-001 §10, D36). Hiệu ứng: nếu execution còn sống thì đi đường huỷ (mục 5) trước khi task vào Failed | Workflow Orchestrator |
+| T11 | Running, WaitingForApproval | Completed | `AgentExecution` hiện tại Completed (từ WaitingForApproval: E8 khi execution đang Waiting; `Approval` đang mở chuyển Cancelled cùng bước, như T6) | Output khớp `output_schema` của `AgentDefinition`; mọi evidence mà task bắt buộc đã ở trạng thái `stored` (07). Evidence chưa xong thì chờ, có timer `evidence_wait` | Workflow Orchestrator |
+| T12 | Running, WaitingForApproval | Failed | Execution Failed mà không được retry hoặc hết ngân sách; output không đạt và hết ngân sách lớp agent reasoning; timer `evidence_wait` nổ (lỗi artifact upload, 09). Từ WaitingForApproval: `Approval` đang mở chuyển Cancelled cùng bước (mục 7: "Worker chết trong lúc chờ: `Approval` chuyển Cancelled, rồi áp luật retry"; WB-001 W2, D12) | | Workflow Orchestrator |
 | T13 | Mọi trạng thái chưa cuối, trừ Pending | Cancelled | Huỷ run hoặc huỷ task (API), hoặc fail-fast | Không còn execution sống: vào ngay. Còn execution sống: đi đường huỷ, vào Cancelled khi execution tới trạng thái cuối | Workflow Orchestrator |
 
 Mỗi chuyển ghi `WORKFLOW_TASK_STATE_CHANGED` trên stream của run (06, đề xuất). Payload có `executionId`, `attempt` và tác nhân (người, timer, event gây ra).
@@ -179,7 +181,7 @@ stateDiagram-v2
 | E6 | Running | Waiting | `EXECUTION_WAITING` (worker, `reason = approval`) | Fence hiện tại. P0 chỉ có lý do approval | Workflow Orchestrator |
 | E7 | Waiting | Running | T5 | | Workflow Orchestrator |
 | E8 | Assigned, Running, Waiting | Completed | `EXECUTION_COMPLETED` (worker) | Fence hiện tại; áp dụng theo luật thứ tự giữa stream (mục 4.1) | Workflow Orchestrator |
-| E9 | Assigned, Running, Waiting; Queued chỉ với `policy.revoked` từ dispatcher (E3) | Failed | `EXECUTION_FAILED` (worker hoặc daemon), hoặc dispatcher thấy điều kiện làm hẹp quyền đã đổi (`policy.revoked`, lớp không retry; kéo theo T12), hoặc stream worker của chính node bị `Rejected` ở fence hiện tại (`limit.output` hoặc `policy.violation`, lớp không retry; kéo theo T12; mục 4.1, ADR-0015 điểm 10) | Luật retry (mục 6) không cho attempt mới. Gồm: lớp khác infrastructure; hết ngân sách infrastructure; task không idempotent mà worker đã spawn (kèm T8) | Workflow Orchestrator |
+| E9 | Assigned, Running, Waiting; Queued chỉ với `policy.revoked` từ dispatcher (E3) | Failed | `EXECUTION_FAILED` (worker hoặc daemon), hoặc dispatcher thấy điều kiện làm hẹp quyền đã đổi (`policy.revoked`, lớp không retry; kéo theo T12), hoặc stream worker của chính node bị `Rejected` ở fence hiện tại (`limit.output` hoặc `policy.violation`, lớp không retry; kéo theo T12; mục 4.1, ADR-0015 điểm 10), hoặc lease hết hạn với task idempotent khi hết ngân sách infrastructure hoặc khi task ghi `lease.expired` trong `non_retryable_errors` (`lease.expired`, mục 6.2, §8; D37, PM xác nhận P-2 (a); vẫn tăng fence ngay như E10(b); kéo theo T12; WB-001 W2, D13) | Luật retry (mục 6) không cho attempt mới. Gồm: lớp khác infrastructure; hết ngân sách infrastructure; task không idempotent mà worker đã spawn (kèm T8) | Workflow Orchestrator |
 | E10 | Assigned, Running, Waiting | Queued | (a) `EXECUTION_FAILED` lớp infrastructure; (b) lease hết hạn với task idempotent (`EXECUTION_LEASE_EXPIRED`); (c) T9(b) | (a) task idempotent, hoặc daemon khẳng định `worker_spawned = false`; còn ngân sách. (b) tăng fence NGAY để chặn worker cũ (ADR-0005 điểm 7). Execution chỉ được dispatch lại khi task về Running (T7) | Task Dispatcher (fence), Workflow Orchestrator (trạng thái) |
 | E11 | Mọi trạng thái chưa cuối | Cancelled | Created, Queued: huỷ, áp ngay. Assigned, Running, Waiting: `EXECUTION_CANCELLED` (worker, hoặc daemon khi phải kill), hoặc timer `cancel_grace` nổ mà chưa xác nhận | Timer `cancel_grace`: tăng fence, đánh dấu `cancel_unconfirmed`, xếp `STOP_WORKER` cho node. Ngoại lệ: việc huỷ do timer `execution_timeout` gây ra (`CANCEL_EXECUTION` với `reason = timeout`) không kết thúc ở Cancelled: xác nhận của nó (worker ghi `EXECUTION_FAILED limit.wall_clock` theo 03 §8, hoặc daemon kill) áp E9 với mã `limit.wall_clock` (09), rồi T12; timer `cancel_grace` của một lần huỷ do timeout nổ mà chưa xác nhận cũng áp E9 `limit.wall_clock` (vẫn tăng fence, `cancel_unconfirmed`, `STOP_WORKER`), không phải Cancelled | Workflow Orchestrator; Task Dispatcher tăng fence |
 
@@ -193,6 +195,11 @@ Subagent execution (D-07, Q-13) chỉ là bản ghi:
 Không có thứ tự toàn cục giữa các stream (ADR-0005 điểm 2). Khi worker thoát, daemon ghi event kết thúc attempt (`WORKER_EXITED`, và nếu cần `EXECUTION_FAILED`) trên stream của daemon. Event đó mang `final_worker_seq`: seq cuối cùng của stream worker mà daemon đã nhận vào spool.
 
 Orchestrator lưu event của daemon ngay. Nhưng nó chỉ áp chuyển trạng thái khi stream của worker đã được ingest tới `final_worker_seq`. Nếu chưa tới, chuyển trạng thái được hoãn; mỗi lần ingest stream worker sẽ kiểm lại. Nhờ vậy, `EXECUTION_COMPLETED` đang trên đường không bị một `EXECUTION_FAILED` đến trước giành mất.
+
+Trong guard, sự việc "thứ tự giữa stream đạt" nghĩa là: event không mang `finalWorkerSeq`, hoặc stream worker đã ingest tới đó, hoặc stream đó đã đóng (xem đoạn cuối mục này). Event của stream worker vì vậy luôn đạt. (WB-001 §10, D32.)
+- Sự việc này là guard của E8, của E9 và E10(a) khi trigger là `EXECUTION_FAILED`, và của E11 (hoặc E9 với huỷ do timeout) khi trigger là `EXECUTION_CANCELLED`.
+- Nó không là guard của timer `cancel_grace`, lease hết hạn, `policy.revoked` và `Rejected`.
+- Không đạt thì chuyển trạng thái được hoãn vào `deferred_exit` (07 §3.5). Đó không phải lỗi.
 
 Daemon chỉ tính `final_worker_seq` sau khi đã đọc stdout của worker tới EOF (04 §10): dữ liệu đã vào pipe vẫn còn sau khi worker chết. Event worker chưa kịp ghi vào pipe thì mất khi worker crash (ADR-0005 điểm 3); chúng không có seq trong spool, nên không chặn gì.
 
@@ -259,6 +266,7 @@ Event mang `error.code`. Control plane tra mã đó trong bảng của 09 để 
 - Việc control plane *chưa thấy* `EXECUTION_STARTED` không phải là bằng chứng, vì event có thể còn nằm trong spool hoặc đã mất theo worker.
 - Worker đã spawn rồi hỏng, hoặc lease hết hạn: T8 Suspended, người quyết. Worker đã chết thì `AgentExecution` Failed (E9). Lease hết hạn thì execution giữ nguyên trạng thái và fence, chờ daemon quay lại (ADR-0005 điểm 7).
 - Retry lớp framework và agent reasoning với task không idempotent phải bằng 0. Validating từ chối định nghĩa khác đi (mục 2.1).
+- Output bị từ chối (`EXECUTION_COMPLETED` mà output không đạt) chứng minh agent đã chạy. Vì vậy task không idempotent đi T12, không bao giờ T6, kể cả khi ngân sách khác 0. Đây là lớp chặn thứ hai sau Validating (WB-001 §10, D33).
 
 ## 7. Cổng duyệt (AC-17)
 
@@ -305,7 +313,7 @@ Theo ADR-0005 điểm 5 đến 7, cộng hai bổ sung:
 | Trạng thái execution | `idempotent = true` | `idempotent = false` |
 |---|---|---|
 | Assigned, command `DISPATCH_TASK` còn `pending` (khoá hàng, đặt `expired`) | E5, không trừ ngân sách | E5, không trừ ngân sách |
-| Assigned (command đã gửi), Running, Waiting | `EXECUTION_LEASE_EXPIRED`, tăng fence, E10, T6 (dispatch cũ thành `expired`, không gửi lại) | `EXECUTION_LEASE_EXPIRED`, fence giữ nguyên, T8 Suspended; `DISPATCH_TASK` chưa có biên nhận vẫn được gửi lại khi node quay lại (ADR-0018 điểm 3) |
+| Assigned (command đã gửi), Running, Waiting | `EXECUTION_LEASE_EXPIRED`, tăng fence, E10, T6 (dispatch cũ thành `expired`, không gửi lại); hết ngân sách infrastructure, hoặc task ghi `lease.expired` trong `non_retryable_errors` (WB-001 §10, D37; PM xác nhận 2026-12-15, P-2 (a): ghi đè được tôn trọng): tăng fence, E9 `lease.expired`, T12 (`decision = fail`) | `EXECUTION_LEASE_EXPIRED`, fence giữ nguyên, T8 Suspended, kể cả khi task ghi đè `lease.expired` (T8 không phải retry; attempt có thể còn chạy); `DISPATCH_TASK` chưa có biên nhận vẫn được gửi lại khi node quay lại (ADR-0018 điểm 3) |
 
 - **Bổ sung 1: đối soát khi daemon nối lại (ADR-0018 điểm 1).**
   - Daemon báo execution với fence cũ hơn fence hiện tại: control plane gửi `STOP_WORKER`; daemon kill worker và bỏ phần spool của stream đó (ADR-0005 điểm 6).

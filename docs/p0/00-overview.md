@@ -1,8 +1,10 @@
 # P0 Architecture Deep Dive: tổng quan, glossary, quyết định, bản đồ tài liệu
 
-Trạng thái: P0 Architecture Deep Dive v1.0: baseline đã duyệt 2026-12-14; chưa viết mã; việc kế tiếp: spike.
+Trạng thái: P0 Architecture Deep Dive v1.0: baseline đã duyệt 2026-12-14; hợp đồng C1 đến C6 và khung workspace đã viết (WB-001 phần A, PM chấp nhận 2026-12-15, G1 đã tuyên bố); việc kế tiếp: spike của M0 (WB-002, chờ tài nguyên PM cấp).
 
 Phạm vi của lần duyệt: PM duyệt mặc định Q-05 đến Q-24, D-01 đến D-17 và toàn bộ nhóm (i) của ĐX (2026-12-14); EM chấp nhận nhóm (ii). Ngày 2026-12-15 PM duyệt các điểm còn proposed của ADR-0001 đến ADR-0007 (AD-008, AD-009, AD-010 phần lõi, outbox, lease, bố cục repo) bằng ĐX-67 (`00-gaps.md`, mục "Chưa có câu trả lời duyệt"), giữ điều kiện spike của từng điểm. Nhóm (iii) chưa xác minh, chờ spike. Các quyết định có điều kiện spike ghi ở §3 và §6.
+
+Mốc (2026-12-15): PM chấp nhận phần A của WB-001, nên G1 đã tuyên bố (C1 đến C6 `frozen`, mục 10 §3); M0 còn mở tới khi WB-002 (phần quyết định của SP-01, SP-02, SP-03 chạy lại trên Linux, SP-08) đóng. Cùng câu trả lời, P-1 (b), P-2 (a), P-3 (b) của WB-001 được duyệt (`00-gaps.md`, duyệt lần 4).
 
 Phiên bản: v1.0, 2026-12-14 (trước đó: bản nháp phase 1). Nguồn: `docs/product-goal-v1.1.md` (gọi tắt "goal"), `docs/p0/source-details.md` (chi tiết từ văn bản gốc, gọi tắt "source"; khi digest và source khác nhau, source thắng), `docs/p0/research-notes.md`. Khoảng trống, câu hỏi PM và khác biệt có chủ đích so với source: `00-gaps.md` (mã G-xx, Q-xx, D-xx; đề xuất đã gộp ĐX-xx). PM duyệt mặc định Q-05 đến Q-24 và D-01 đến D-08 ngày 2026-12-14; cùng ngày, khi duyệt nhóm (i) của ĐX, PM duyệt thêm D-09 đến D-17. Truy vết: `00-traceability.md`. Quyết định: `docs/adr/`.
 

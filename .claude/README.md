@@ -33,15 +33,15 @@ Paths and tools referenced but not yet existing; noted as `chưa có: tạo ở 
 | Item | Exists? | Create at | Notes |
 |---|---|---|---|
 | `docs/specs/` folder | Yes | WB-001 | Specs are committed in the repo (PM approved 2026-12-15 via WB-001) |
-| Cargo workspace (`Cargo.toml`, crates) | No | M0 | ADR-0006: three product binaries (wb-server, wb-daemon, wb-worker) + `wb-fake-agent` + four shared libs + `wb-acceptance` in `crates/` |
-| `.proto` files (`proto/workbench/node/v1/`) | No | M0 (G1) | gRPC and IPC messages; descriptor tests for CI-05 (WB-001 OQ-8; `buf` re-evaluated at M1) |
-| Postgres migrations (`0001.sql`, ...) | No | M0 (G1) | `wb-server migrate` command; mutable by owner role only (CI-06) |
+| Cargo workspace (`Cargo.toml`, crates) | Yes (WB-001, 2026-12-15) | M0 | ADR-0006: three product binaries (wb-server, wb-daemon, wb-worker) + `wb-fake-agent` + four shared libs + `wb-acceptance` in `crates/` |
+| `.proto` files (`proto/workbench/node/v1/`) | Yes (WB-001, 2026-12-15) | M0 (G1) | gRPC and IPC messages; descriptor tests for CI-05 (WB-001 OQ-8; `buf` re-evaluated at M1) |
+| Postgres migrations (`0001.sql`, ...) | Yes (WB-001, 2026-12-15) | M0 (G1) | `wb-server migrate` command; mutable by owner role only (CI-06) |
 | `compose.yaml`, `.env.example` | No | M1 | Local dev: control plane, Postgres, test node; deploy/ replaces prior art |
 | `.github/workflows/` (CI pipeline) | No | M1 | cargo test, clippy, fmt; proto lint; Postgres migrate; e2e (Playwright, agent-giả); on Linux and macOS |
 | `Dockerfile`, `deploy/`, `entrypoint.sh` | No | M1 | Rust binaries (3 instead of 2). No vendor-specific paths. |
 | Migration tool (sqlx, refinery, ...?) | No | M1 | Docs say `wb-server migrate` command. Tool choice (WB-001 OQ-6, PM approved 2026-12-15): minimal runner in `wb-store` on `tokio-postgres`; the `wb-server migrate` command is wired at M1. Not sqlx (Rust compile-time check too strict for schema evolution). Consider just SQL files + Postgres advisory lock. |
 | Licence check (`cargo deny` or other) | No | M1? | Docs don't name one. If needed: `cargo deny`, `cargo-license`, or scan in CI. **EM decides if needed.** |
-| buf CLI for proto lint (CI-05) | No | M0 | Research says **Chưa xác minh**; spike may choose tool. Fallback: descriptor diff test (mục 06 §9, CI-05). |
+| buf CLI for proto lint (CI-05) | No | M1 (re-evaluate; M0 uses descriptor tests) | Research says **Chưa xác minh**; spike may choose tool. Fallback: descriptor diff test (mục 06 §9, CI-05). |
 | Agent giả (`wb-fake-agent` crate) | No | M3 | Test double for adapter contract tests (AC-06, AC-07, AC-08) |
 | `wb-acceptance` test harness | No | M1 | Failure injection, kịch bản tham chiếu tests, mục 10 §7 |
 | Playwright e2e setup | No | M1 | For AT-01..17; ADR-0006 point 5 says JS tooling not chosen yet, so no npm/yarn/Playwright as fact—verify when M1 task written |
@@ -56,7 +56,7 @@ Different from old "Gate 1/2" approval gates. These are contract freezes:
 
 | Gate | When | Contracts frozen | Notes |
 |---|---|---|---|
-| **G1** | End M0 | C1–C6: proto, domain types, policy snapshot schema, event schema, OpenAPI routes, migration 0001 | `buf lint`, drift checks enable; changes after G1 need owner review |
+| **G1** | End M0 | C1–C6: proto, domain types, policy snapshot schema, event schema, OpenAPI routes, migration 0001 | descriptor tests (`buf` at M1), drift checks enable; changes after G1 need owner review |
 | **G2** | After spike SP-05 (acp adapter) | C7: `AgentFrameworkAdapter` trait | Adapter abstraction verified; `acp` adapter passed contract test |
 | **G3** | After spike SP-06 (Temporal) | C8: `WorkflowBackend` trait | Orchestration backend trait verified; Temporal would pass tests without code change |
 

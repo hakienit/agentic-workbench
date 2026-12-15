@@ -132,8 +132,8 @@ Các check CI dạng grep là đề xuất của kiến trúc sư. Chúng rẻ v
   - `AgentFrameworkId` là newtype chuỗi đã kiểm định dạng, không phải enum đóng. Thêm framework không phải sửa `wb-domain` (mục 8.1).
 - **`wb-proto`**
   - Mã sinh từ `proto/`: package kênh node (service gRPC, mục 06) và package IPC giữa daemon và worker. Nội dung IPC: mục 04.
-  - `build.rs` (theo SP-03): sinh mã với `build_transport(false)`, vì RPC `Connect` va chạm với hàm `connect(dst)` mà `tonic-build` sinh khi bật transport (06 §13). Cũng xuất `FileDescriptorSet` nhúng vào binary để `node_gateway` sinh allowlist theo method (08 §10). SP-03 biên dịch proto bằng `protox` (thuần Rust, không cần `protoc`); ticket khung xương chọn `protox` hay `protoc`.
-  - Hàm chuyển đổi `TryFrom` giữa proto và `wb-domain`. Không có gì khác.
+  - `build.rs` (theo SP-03): sinh mã với `build_transport(false)`, vì RPC `Connect` va chạm với hàm `connect(dst)` mà `tonic-build` sinh khi bật transport (06 §13). Cũng xuất `FileDescriptorSet` nhúng vào binary để `node_gateway` sinh allowlist theo method (08 §10). Biên dịch proto bằng `protox` (thuần Rust, không cần `protoc`), như SP-03; WB-001 OQ-12 đã chọn `protox`.
+  - Hàm chuyển đổi giữa proto và `wb-domain` là các hàm tự do của module `convert` (`event_from_proto`, `command_to_proto`, ...; hợp đồng 2.10 của `docs/specs/WB-001-tasks.md`), không phải `TryFrom`. Không có gì khác.
   - Đặt IPC ở đây vì cả `wb-daemon` lẫn `wb-worker` dùng nó (đề xuất của kiến trúc sư).
 - **`wb-store`**
   - `Store` (pool kết nối) và `Tx` (một transaction). Mỗi nhóm bảng lộ hàm nhận `&mut Tx`, nên một bước chuyển trạng thái ghi được trạng thái, event của run và command trong một transaction (ADR-0004 điểm 2, ADR-0005 điểm 4).
@@ -177,6 +177,8 @@ Ranh giới transaction giữa ingest event và chuyển trạng thái: mục 05
 
 Cột "Quyền" chép từ bảng luật route của `08-security-sandbox.md` §2; nếu hai bảng lệch nhau thì mục 08 thắng và bảng này được sửa theo. Test liệt kê route (SEC-23 của mục 08) đọc cột này.
 
+Trong mô tả OpenAPI (C5, `crates/wb-server/openapi.json`; bảng route nằm trong Rust tại `crates/wb-server/src/api/routes.rs`), cột này thành extension `x-permission` với đúng một nhãn, cộng `x-permission-condition` (văn bản tự do) cho hàng có điều kiện thêm. Bốn nhãn cho luật không phải quyền: `public` ("công khai"), `authenticated` ("người dùng"), `node.owner` ("chỉ chủ node"), `metrics.bearer` (bearer token của `/metrics`). Định nghĩa và năm điều kiện hiện có: 08 §2. Hàng có `{scope}` được tách thành ba path `organizations`, `workspaces`, `projects`, giữ `{id}`; 66 route (`docs/specs/WB-001-tasks.md` §2.16).
+
 | Method và path | Module | Tầng | Quyền (08 §2) | Phục vụ |
 |---|---|---|---|---|
 | `POST /auth/login` | `api::auth` | không có | công khai, giới hạn tần suất | Q-22 |
@@ -201,7 +203,7 @@ Cột "Quyền" chép từ bảng luật route của `08-security-sandbox.md` §
 | `GET /projects/{projectId}/agent-definitions`, `GET /agent-definitions/{id}` | `agent_registry` | project, agent | `scope.read` | AC-06 |
 | `POST /projects/{projectId}/agent-definitions` | `agent_registry` | project, agent | `agent.edit` | AC-06 |
 | `GET /{scope}/{id}/execution-policy` với `scope` là `organizations`, `workspaces` hoặc `projects` | `policy` | tầng tương ứng | `scope.read` | AC-12; trần policy tầng 1 đến 3 (mục 08 §2) |
-| `PUT /{scope}/{id}/execution-policy` | `policy` | tầng tương ứng | `policy.edit` tại scope đó (organization: chỉ `admin`) | AC-12 |
+| `PUT /{scope}/{id}/execution-policy` | `policy` | tầng tương ứng | `policy.edit` tại scope đó (organization: chỉ `admin`, nghĩa là người gọi giữ `policy.edit` và là admin cài đặt `is_installation_admin`; vai trò `admin` của organization không đủ; PM duyệt 2026-12-15, WB-001 §10, P-3 (b); luật ở 08 §2. Điều kiện `organization scope admin only` đã đóng băng trong C5 vẫn đúng, không đổi) | AC-12 |
 | `GET /provider-keys`, `PUT, DELETE /provider-keys/{provider}` | `secrets` | cài đặt | `secret.write` (GET chỉ trả metadata, không bao giờ trả giá trị) | ADR-0007 |
 | `GET, PUT, DELETE /projects/{projectId}/git-credential` | `secrets` | project | `secret.write_project` (GET chỉ trả metadata) | Token git cho node dùng chung clone repo (`01-system-context-deployment.md` mục 5.4) |
 | `GET /projects/{projectId}/workflow-definitions` | `api` gọi `Orchestrator` | project | `scope.read` | AC-16 |

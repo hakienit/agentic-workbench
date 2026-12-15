@@ -1,0 +1,116 @@
+{
+  "procedure": "docs/p0/contracts/change-procedure.md",
+  "ticket": "WB-001",
+  "note": "G1 declared 2026-12-15: the PM accepted WB-001 part A (reply: \"Chấp nhận WB-001 phần A, 3 phần còn lại theo đề xuất của em\"; OQ-2 (b)), and the architect set C1 to C6 from candidate to frozen with the hashes unchanged. After G1 only additive change; R1 to R4 below are the only reopen conditions. Hash recipe: WB-001-tasks.md 2.15. Checker: crates/wb-acceptance/tests/freeze.rs.",
+  "reopen": [
+    {
+      "id": "R1",
+      "spike": "SP-03 Linux differs from macOS",
+      "fallback": "ADR-0014 fallback: a third listener only for Enroll; docs/p0/01 section 5.3 gets a row; compose publishes another port",
+      "effect": "C1: not stated whether Enroll stays in NodeGateway or moves to another service"
+    },
+    {
+      "id": "R2",
+      "spike": "SP-02 question 1: no stable delegate id",
+      "fallback": "AGENT_DELEGATED is tied by order of appearance; AC-08 asserts less",
+      "effect": "C1, C3: payload shape of AGENT_DELEGATED: not stated"
+    },
+    {
+      "id": "R3",
+      "spike": "SP-02 question 7: no approval gate inside the run and fallback A fails",
+      "fallback": "ĐX-09 (PM approved, conditional): add a WorkflowTask-level approval step before dispatch (docs/p0/05 section 7); design unwritten (PH-02)",
+      "effect": "C2: new transition and state in the WorkflowTask table; the guard of T2 would change; whether this is additive: not stated"
+    },
+    {
+      "id": "R4",
+      "spike": "SP-02 question 5: no usage per subagent",
+      "fallback": "attribution = ParentTotalOnly",
+      "effect": "not stated whether C3 carries this field (it is named in the adapter spec, C7)"
+    }
+  ],
+  "contracts": [
+    {
+      "id": "C1",
+      "name": "Node protocol: proto package workbench.node.v1 and its descriptor baseline",
+      "owners": [
+        "docs/p0/06-event-protocol.md",
+        "docs/p0/04-daemon-worker-process.md"
+      ],
+      "status": "frozen",
+      "paths": [
+        "proto/workbench/node/v1",
+        "crates/wb-proto/tests/baseline/workbench.node.v1.binpb"
+      ],
+      "sha256": "b83a17fb491e8b051b3d8ffcc423cf0c219e33f3880f7c6482c15d8da8bdfd5c"
+    },
+    {
+      "id": "C2",
+      "name": "Domain types: ids, values, entities, error catalogue, commands, state machines",
+      "owners": [
+        "docs/p0/02-component-module-boundary.md",
+        "docs/p0/05-workflow-state-machine-durable-execution.md",
+        "docs/p0/09-error-handling-observability.md"
+      ],
+      "status": "frozen",
+      "paths": [
+        "crates/wb-domain/src/lib.rs",
+        "crates/wb-domain/src/ids.rs",
+        "crates/wb-domain/src/values.rs",
+        "crates/wb-domain/src/entity.rs",
+        "crates/wb-domain/src/error.rs",
+        "crates/wb-domain/src/command.rs",
+        "crates/wb-domain/src/state"
+      ],
+      "sha256": "12776bf98666b5c9e737fb32b2ee01d1eb804c9e5b00f0f5ae85be95a4aef7ad"
+    },
+    {
+      "id": "C3",
+      "name": "Event schema: PlatformEvent envelope, event vocabulary and payload rules",
+      "owners": [
+        "docs/p0/06-event-protocol.md"
+      ],
+      "status": "frozen",
+      "paths": [
+        "crates/wb-domain/src/event.rs"
+      ],
+      "sha256": "0b52b0aa31424b6ac614bf20ffa0b982895a01061ce97603b5e042f53faa28ed"
+    },
+    {
+      "id": "C4",
+      "name": "Policy snapshot schema v1 and merge",
+      "owners": [
+        "docs/p0/08-security-sandbox.md"
+      ],
+      "status": "frozen",
+      "paths": [
+        "crates/wb-domain/src/policy.rs"
+      ],
+      "sha256": "c9ebacdf049ef3267cb4b5ad48ebc4a44863264ca8c27ceda832902f0cadc322"
+    },
+    {
+      "id": "C5",
+      "name": "HTTP API v1: routes and permissions (OpenAPI document)",
+      "owners": [
+        "docs/p0/02-component-module-boundary.md",
+        "docs/p0/08-security-sandbox.md"
+      ],
+      "status": "frozen",
+      "paths": [
+        "crates/wb-server/openapi.json"
+      ],
+      "sha256": "870021b5be054ee14c7033f21381b5fcca5391d65d723cddf1ef2160887fa062"
+    },
+    {
+      "id": "C6",
+      "name": "Baseline migration 0001",
+      "owners": [
+        "docs/p0/07-schema-data-ownership.md"
+      ],
+      "status": "frozen",
+      "paths": [
+        "crates/wb-store/migrations/0001_baseline.sql"
+      ],
+      "sha256": "b95c6855087fa99c555e8e25c1b67592b37b06d63cb247a9522bd5609c63625e"
+    }
+  ]
+}

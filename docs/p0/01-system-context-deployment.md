@@ -314,10 +314,10 @@ Dạng bảng; file compose thật là việc của ticket triển khai.
 
 | Service | Image | Cổng | Volume | Biến và secret |
 |---|---|---|---|---|
-| `postgres` | Postgres chính thức (bản chính xác do ticket triển khai ghim) | Không publish | `wb-pg-data` | Mật khẩu từ file secret của compose |
+| `postgres` | Postgres chính thức, major 17 (tối thiểu 15: migration 0001 dùng `NULLS NOT DISTINCT` và tự từ chối bản cũ hơn; WB-001 §2.11). Bản vá và digest do ticket compose (M1) ghim | Không publish | `wb-pg-data` | Mật khẩu từ file secret của compose |
 | `wb-server` | Image của repo, tag = phiên bản phát hành | `8080`, `8443` (local: chỉ publish lên `127.0.0.1`) | `wb-artifacts` tại `/var/lib/wb/artifacts` | Biến ở mục 9.1; khoá chủ từ file secret của compose |
 
-- Migration chạy bằng một service một lần `wb-migrate` (cùng image, lệnh `wb-server migrate`, chỉ nó nhận `WB_MIGRATION_DATABASE_URL` của role chủ sở hữu), xong rồi thoát. `wb-server` phụ thuộc service đó hoàn tất (`service_completed_successfully`), chỉ có `WB_DATABASE_URL` của role ứng dụng, kiểm phiên bản schema rồi mới mở listener (mục 07 §5, §7).
+- Migration chạy bằng một service một lần `wb-migrate` (cùng image, lệnh `wb-server migrate`, chỉ nó nhận `WB_MIGRATION_DATABASE_URL` của role chủ sở hữu), xong rồi thoát. Role ứng dụng `wb_app` (chỉ `LOGIN`) phải có trước khi `wb-migrate` chạy; role chủ sở hữu sở hữu database và không phải superuser (07 §5). `wb-server` phụ thuộc service đó hoàn tất (`service_completed_successfully`), chỉ có `WB_DATABASE_URL` của role ứng dụng, kiểm phiên bản schema rồi mới mở listener (mục 07 §5, §7).
 - Edge proxy không nằm trong compose của P0; operator tự đặt.
 - Sao lưu là một bộ ba, phải lấy cùng thời điểm: dump Postgres, volume `wb-artifacts`, và khoá chủ. Khoá chủ cất riêng, không để chung với bản dump. Mất khoá chủ thì không đọc lại được API key đã mã hoá.
 

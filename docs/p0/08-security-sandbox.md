@@ -33,7 +33,9 @@ Ba tầng đầu trả lời câu hỏi "người này được làm gì". Năm 
 | 7. tool | `tools`, `shell` của snapshot | Policy Engine | Allow, deny, chế độ shell, MCP server do platform cấp | Adapter (tư vấn); worker (phát hiện, cổng duyệt shell); sandbox (giới hạn thứ tool chạm tới) |
 | 8. resource | `filesystem`, `network`, `secrets`, `limits` của snapshot | Policy Engine | Đường dẫn, host, secret, CPU, bộ nhớ, thời gian, kích thước | Sandbox, egress proxy, watchdog của daemon, RPC lấy secret ở control plane |
 
-**Hai mức trên 8 tầng** (mục 02 dùng): "cài đặt" là cờ `is_installation_admin` của user (mục 07), giữ `user.manage`, `org.create`, `secret.write`, `audit.read`, `node.enroll_shared`. "Người dùng" là bất kỳ ai đã đăng nhập.
+**Hai mức trên 8 tầng** (mục 02 dùng): "cài đặt" là cờ `is_installation_admin` của user (mục 07), giữ `user.manage`, `org.create`, `secret.write`, `audit.read`, `node.enroll_shared`, và là người duy nhất sửa trần policy của organization (tầng 1; `PUT /organizations/{id}/execution-policy`, xem bảng route). "Người dùng" là bất kỳ ai đã đăng nhập.
+
+**Ai sửa trần policy của organization** (PM duyệt 2026-12-15: WB-001-tasks 10.3, P-3 (b)). Luật: ở scope organization, người gọi phải vừa giữ `policy.edit` tại organization đó (nhãn `x-permission`, không đổi) vừa là admin cài đặt (`is_installation_admin`; đây là nghĩa của điều kiện `organization scope admin only`); vai trò `admin` của organization mà không có cờ thì không đủ, và chỉ thu hẹp được bằng policy của workspace và project (tầng 2, 3). Lý do: trần mà chính đối tượng của nó nâng được thì không phải trần; ở cài đặt hosted dùng chung, operator đặt trần cho từng organization. Không có nhánh riêng cho local: user đầu tiên nhận `is_installation_admin` (mục 11), nên cài đặt local một admin vẫn đi qua cùng luật. Không thêm tên quyền. Chưa nêu: admin cài đặt có tự có membership (và vì vậy `policy.edit`, `scope.read`) ở mỗi organization hay không; thiếu membership thì luật 404 của route theo id ở dưới áp dụng. Ticket route policy của M1 chốt điểm này, security-reviewer xem.
 
 **Công tắc của cả cài đặt** là biến môi trường của `wb-server` do operator đặt, không đổi qua API (luật bề mặt cấu hình của mục 01 §9): `WB_CLI_LOGIN_ENABLED` (bật/tắt `cli-login`), `WB_API_KEY_TO_PERSONAL_NODES` và `WB_API_KEY_RELAY_VERIFIED` (mặc định `false`; operator bật khi SP-02 câu 10 đạt trên phiên bản ghim, ADR-0016 điểm 6). Trong mục này, tên ngắn `allow_personal_nodes` chỉ biến thứ hai, `relay_verified` chỉ biến thứ ba. Lúc khởi động, nếu giá trị khác giá trị trong `AuditRecord` `install.config_changed` gần nhất, control plane ghi một bản ghi mới.
 
@@ -76,7 +78,7 @@ Luật scope cho route chỉ có id đối tượng (`/approvals/{id}/*`, `/evid
 | `POST /nodes/{nodeId}/enable` | `node.revoke`; hoặc chủ node khi `disabled_by` là chủ node (chủ node không gỡ được việc vô hiệu của admin). Đưa node về `pending` (shared) hoặc `online` (personal); enroll lại không bao giờ gỡ `disabled` (ADR-0017 điểm 7); audit `node.enabled` |
 | `GET /nodes/{nodeId}/trust-grants` | chỉ chủ node. Không có route ghi: xác nhận chỉ được tạo và thu hồi tại máy node (mục 04 §16) |
 | `POST .../agent-definitions`, `POST .../workflow-definitions` | `agent.edit` |
-| `PUT .../execution-policy` | `policy.edit` |
+| `PUT .../execution-policy` | `policy.edit`; ở scope organization thêm điều kiện người gọi là admin cài đặt (`is_installation_admin`), vai trò `admin` của organization không đủ (02 §6.2; WB-001 §10, D40; PM duyệt P-3 (b), 2026-12-15; đoạn "Ai sửa trần policy của organization" ở trên) |
 | `GET, PUT, DELETE /provider-keys...` | `secret.write` (GET chỉ metadata) |
 | `GET, PUT, DELETE .../git-credential` | `secret.write_project` (GET chỉ metadata) |
 | `POST .../workflow-runs` | `run.submit` |
@@ -88,6 +90,24 @@ Luật scope cho route chỉ có id đối tượng (`/approvals/{id}/*`, `/evid
 | `GET /audit-records` | `audit.read` |
 | gRPC `Enroll` (listener node) | enrollment token hợp lệ (mục 10) |
 | gRPC còn lại (listener node) | chứng chỉ client hợp lệ, node không `disabled` (mục 10) |
+
+**Nhãn luật trong mô tả OpenAPI** (C5; `docs/specs/WB-001-tasks.md` §2.16). Mỗi operation của `crates/wb-server/openapi.json` có extension `x-permission` mang đúng một nhãn. Nhãn là tên quyền của bảng vai trò và của mức cài đặt ở trên. Bốn luật của bảng route không phải là quyền, nên có nhãn riêng; bốn nhãn này chỉ đặt tên cho luật đã có, không thêm quyền nào:
+- `public`: "công khai" (`POST /auth/login`, `GET /healthz`, `GET /readyz`).
+- `authenticated`: "người dùng".
+- `node.owner`: "chỉ chủ node" (`GET /nodes/{nodeId}/trust-grants`).
+- `metrics.bearer`: bearer token `WB_METRICS_TOKEN` của `GET /metrics`.
+
+Hàng có hai luật mang một nhãn, cộng extension `x-permission-condition`: văn bản tự do chép điều kiện thêm của bảng route. Văn bản này không phải luật máy đọc; router của M1 cài điều kiện theo bảng route. Năm điều kiện hiện có, chép đúng từ `openapi.json`:
+
+| Route | `x-permission` | `x-permission-condition` |
+|---|---|---|
+| `GET /organizations` | `authenticated` | `filtered by membership` |
+| `POST /node-enrollments` | `node.enroll_personal` | ``kind `shared`, or re-enrolling a shared node, needs node.enroll_shared; re-enrolling a personal node only by its owner`` |
+| `POST /nodes/{nodeId}/disable` | `node.revoke` | `or the node owner; writes disabled_by` |
+| `POST /nodes/{nodeId}/enable` | `node.revoke` | `or the node owner when disabled_by is the owner` |
+| `PUT /organizations/{id}/execution-policy` | `policy.edit` | `organization scope admin only` (WB-001 §10, D40). PM duyệt P-3 (b) ngày 2026-12-15: người gọi giữ `policy.edit` và là admin cài đặt (`is_installation_admin`). Văn bản đã đóng băng trong C5 vẫn đúng và không đổi, vì nó là văn bản tự do và không nói admin nào; router của M1 cài luật theo bảng route |
+
+Đổi nhãn hay điều kiện của một route là đổi C5: sửa bảng route ở đây trước, rồi 02 §6.2, theo `docs/p0/contracts/change-procedure.md`.
 
 Snapshot đóng băng khi tạo `AgentExecution` (mục 05, E2). Snapshot không bao giờ được nới, nhưng dispatcher kiểm lại các điều kiện làm HẸP quyền mỗi lần giao attempt (E3) và ở T9(b): công tắc cài đặt (`WB_CLI_LOGIN_ENABLED`, `WB_API_KEY_TO_PERSONAL_NODES`; với `api-key` khi `relay_verified` tắt: người submit còn giữ `secret.write`), người submit còn `active` và còn membership ở scope của run, trần isolation và credential mode của organization. Lệch thì execution Failed với `policy.revoked` (mục 09), không giao. Attempt đang chạy không bị dừng tự động; admin vẫn huỷ được (`run.cancel`). Daemon kiểm lại xác nhận quyền local ở mỗi `DISPATCH_TASK` (mục 04 §8.2), nên thu hồi xác nhận chặn attempt mới.
 
@@ -147,6 +167,16 @@ ExecutionPolicySnapshot:
 
 Luật gộp: danh sách allow lấy giao, danh sách deny lấy hợp, giới hạn số lấy nhỏ nhất, cờ boolean nới quyền chỉ `true` khi mọi tầng `true`. Tính toán là hàm thuần trong `wb-domain` (kiểu) và module `policy` của `wb-server`, không IO, test đơn vị được.
 
+Chi tiết của luật gộp (WB-001 W2, D5): `shell.mode` lấy giá trị chặt nhất theo thứ tự `deny` > `allowlist` > `approval` (mục 5: với `approval` lệnh ngoài `allow` chờ người duyệt, với `allowlist` nó là vi phạm); `repoAgentConfig = allow` chỉ khi mọi tầng có đặt đều `allow`; giao danh sách allow so khớp đúng từng phần tử (wildcard không được thu hẹp, nên kết quả chỉ hẹp hơn). Tầng không đặt một trường thì không ràng buộc trường đó. Với năm giá trị nới quyền (`allowIpLiterals`, `allowPrivateRanges`, `allowPlainHttp`, `repoAgentConfig`, `shell.mode`), giá trị mà `default_policy` của organization không đặt lấy mặc định ở trên (07 §3.1: rỗng = baseline của cài đặt), nên chúng chỉ nới khi tầng organization nới. Danh sách allow và giới hạn số không được điền như vậy; không tầng nào đặt thì dùng mặc định ở trên.
+
+**Trần của organization chưa đặt** trong phép kiểm "yêu cầu ⊆ trần" của mục 4 (PM duyệt 2026-12-15: WB-001-tasks 9.6, P-1 (b)). Khi organization không có policy, hoặc policy của nó không đặt một danh sách, tầng organization không giới hạn `tools.allow`, `shell.allow` (argv chính xác) và `mcpServers`: định nghĩa agent và tham số task quyết các danh sách đó, trong phạm vi tầng workspace và project nếu các tầng này có đặt. Phần còn lại vẫn đóng theo mặc định: `network.allow` lấy baseline ở trên (chỉ host của nhà cung cấp mô hình), và năm giá trị nới quyền (`allowIpLiterals`, `allowPrivateRanges`, `allowPlainHttp`, `repoAgentConfig`, `shell.mode`) lấy mặc định của organization như đoạn trên, nên host, chế độ shell và các cờ boolean chỉ mở khi tầng organization mở. Lý do: tool vẫn chạy trong sandbox, egress proxy và cổng shell; đọc chặt (phương án (a)) chặn lần chạy đầu của cài đặt mới mà không thêm an toàn so với các lớp đó. Luật này thuộc phép kiểm của Policy Engine (M1), không thuộc `merge`: `merge`, `policy.rs` và hash của C4 không đổi. `filesystem.readOnly` (danh sách allow thứ tư mà baseline để rỗng): câu trả lời của PM không nêu (câu đầu của phương án (b) đọc được là không giới hạn, câu cuối chỉ nêu ba danh sách trên). Đề xuất của kiến trúc sư, chờ PM: tới khi PM trả lời, Policy Engine áp đọc chặt cho trường này (trần chưa đặt = `[]`, fail closed).
+
+Phần tử của `network.allow` (WB-001 §10, D42): trước khi giao, `merge` sắp xếp và bỏ trùng `ports` của mỗi phần tử, nên `[443, 8443]` và `[8443, 443, 443]` là cùng một phần tử. Sau đó giao vẫn so khớp đúng cả phần tử (`host` và tập `ports`), không giao theo từng cổng: `{host, [443]}` và `{host, [443, 8443]}` không có phần chung. Validate snapshot không đổi.
+
+Tập ký tự (WB-001 §10, D28; thu hẹp để fail closed, nới về sau là thay đổi cộng thêm):
+- `abs-path` (của `readOnly`, `deny` và `repoPath` của `DISPATCH_TASK`) không chứa ký tự điều khiển (U+0000 đến U+001F, U+007F, U+0080 đến U+009F), `"`, backslash, và dấu hướng hay bidi (U+200E, U+200F, U+202A đến U+202E, U+2066 đến U+2069).
+- `tool-name` và `platform-server-id` khớp `^[a-z][a-z0-9_-]*(\.[a-z0-9_-]+)*$`, tối đa 128 byte. Lý do: tên chuẩn là từ vựng đóng của platform (03 §3.3).
+
 Subagent dùng chung snapshot của parent (G-13); không có snapshot riêng, nên không vượt quyền parent.
 
 **`secrets` trong P0 và sau P0** (SR-04). P0 không có loại secret nào được inject vào sandbox: key nhà cung cấp đi qua relay (ADR-0016) và token git chỉ dùng ngoài sandbox (mục 9a), nên mảng `secrets` luôn rỗng và Validating từ chối phần tử bất kỳ. Khi mở mảng này sau P0, luật lúc đóng băng là: mỗi `ref` là id (không theo tên), thuộc chính project của execution hoặc được chia sẻ tường minh cho nó, có mục đích inject hợp lệ, nằm trong trần của organization; `model_api_key` và `git_token` không bao giờ được inject qua `secrets`. `FetchSecret` kiểm lại cùng luật.
@@ -173,6 +203,8 @@ flowchart TD
   L -- không hỗ trợ --> X4[EXECUTION_FAILED, mã policy.unsupported]
   L -- được --> M[Chạy]
 ```
+
+Phép ∩ trên danh sách allow trong luồng này theo luật gộp của mục 3: danh sách allow giao theo đúng từng phần tử, `ports` của `network.allow` đã sắp xếp và bỏ trùng trước (D42). Trần của organization chưa đặt ở bước E: mục 3, đoạn "Trần của organization chưa đặt" (P-1 (b)).
 
 Lỗi policy phát hiện sớm (lúc Validating) chứ không đợi lúc chạy. Daemon kiểm lại vì control plane không tạo được xác nhận quyền local: xác nhận chỉ do người ngồi tại máy node ghi (mục 04 sở hữu luồng), nên control plane bị chiếm cũng không tự mở hồ sơ `process` được.
 
@@ -250,7 +282,7 @@ Chung cho mọi hồ sơ: daemon áp hồ sơ rồi mới exec worker; worker v�
 
 ### 6.2 `process` trên macOS
 
-- `sandbox-exec` với profile SBPL sinh từ snapshot: `(deny default)`; đọc đường dẫn hệ thống, thư mục cài CLI và runtime, workspace; ghi workspace và `TMPDIR` riêng; `process-exec` và `process-fork` chỉ dưới đường dẫn được đọc; `network-outbound` chỉ tới `localhost:<cổng proxy>`; không `network-bind` ra ngoài loopback; chặn `process-info*` và cổng task của tiến trình khác; `mach-lookup` theo danh sách trắng do spike ghi lại (cần cho Keychain khi dùng `cli-login`); chặn dịch vụ phân giải DNS hệ thống (mục 8). Profile nháp đã thử: `spikes/sp-01-seatbelt/profiles/final.sb` (ghi chú `docs/p0/spikes/sp-01-seatbelt.md` §5).
+- `sandbox-exec` với profile SBPL sinh từ snapshot: `(deny default)`; đọc đường dẫn hệ thống, thư mục cài CLI và runtime, workspace; ghi workspace và `TMPDIR` riêng; `process-exec` và `process-fork` chỉ dưới đường dẫn được đọc; `network-outbound` chỉ tới `localhost:<cổng proxy>`; không `network-bind` ra ngoài loopback; chặn `process-info*` và cổng task của tiến trình khác; `mach-lookup` theo danh sách trắng do spike ghi lại (cần cho Keychain khi dùng `cli-login`); chặn dịch vụ phân giải DNS hệ thống (mục 8). Profile nháp đã thử: `spikes/sp-01-seatbelt/profiles/final.sb` (ghi chú `docs/p0/spikes/sp-01-seatbelt.md` §5). Bộ sinh profile escape mọi đường dẫn chèn vào chuỗi SBPL. Đường dẫn nào nó không biểu diễn được thì nó từ chối (`policy.unsupported`), không bao giờ ghép thô. Tập ký tự ở mục 3 là lớp chặn đầu, không thay cho việc escape (WB-001 §10, D28).
 - **Chặn đọc env/argv của tiến trình khác (SP-01, S-08).** Từ bên trong sandbox, `sysctl` `KERN_PROCARGS2` đọc được môi trường và argv của mọi tiến trình cùng uid không phải platform binary (daemon, shell của người dùng, IDE, Node, Electron), tương đương `ps eww`. `(deny default)` một mình KHÔNG chặn được. Profile bắt buộc có đủ cả hai luật, thiếu một là môi trường vẫn đọc được (đã thử từng luật riêng):
   - `(deny process-info*)` rồi `(allow process-info* (target self))`;
   - `(deny sysctl-read (sysctl-name-prefix "kern.proc"))` (sau `(allow sysctl-read)` nếu có).
@@ -362,7 +394,7 @@ Theo ADR-0007; mục này thêm đường lấy và tiêm.
 
 Mục này sở hữu luật; mục 04 §9.1 và 01 §5.4 dẫn về đây. Clone chạy ngoài sandbox của agent nhưng vẫn là xử lý dữ liệu không tin cậy (URL do maintainer đặt, nội dung repo do bất kỳ ai đặt).
 
-- `project.repo_url` chỉ nhận `https://`. Control plane kiểm lúc lưu; daemon kiểm lại. Không `file://`, `ssh://`, `git://`, không đường dẫn cục bộ.
+- `project.repo_url` chỉ nhận `https://`. Control plane kiểm lúc lưu; daemon kiểm lại. Không `file://`, `ssh://`, `git://`, không đường dẫn cục bộ. Host không rỗng. Không userinfo (`user:token@`), không khoảng trắng hay ký tự điều khiển, tối đa 2048 byte. `WorkspaceDescriptor` của `DISPATCH_TASK` kiểm cùng luật (WB-001 §10, D29).
 - Host của URL đi qua cùng kiểm tra dải riêng của egress proxy (mục 8): DNS phân giải bởi proxy, kết quả rơi vào loopback, RFC1918, link-local, ULA hay metadata cloud bị từ chối. Clone chạy qua egress proxy với allowlist chỉ đúng host đó, cổng 443.
 - Tiến trình git chạy trong một hồ sơ hạn chế cùng công nghệ với hồ sơ `container` hoặc `process` của node: chỉ ghi `repo/` của attempt, không đọc thư mục dữ liệu của daemon hay home, mạng chỉ qua proxy.
 - Cấu hình git cố định, truyền bằng `-c` và biến môi trường, `GIT_CONFIG_NOSYSTEM=1`, `HOME` rỗng: `protocol.allow=never`, `protocol.https.allow=always`, `http.followRedirects=false`, `core.hooksPath=/dev/null`, `core.symlinks=true` (symlink được tạo như link, không theo), `submodule.recurse=false`, `GIT_LFS_SKIP_SMUDGE=1`, `GIT_TERMINAL_PROMPT=0`. Không clone đệ quy submodule.
@@ -442,7 +474,7 @@ Bảng `AuditRecord` (G-08, mục 07 sở hữu cột), tách khỏi event log: 
 
 ## 12a. Break-glass: xoá secret đã lọt vào dữ liệu bất biến (D-16, PM duyệt 2026-12-14: ĐX-64)
 
-Event, evidence và audit bất biến vĩnh viễn, nên một secret đã lọt qua cả hai lớp redaction ở lại mãi. Đề xuất: lệnh quản trị `wb-server break-glass redact --secret-ref <id>` (hoặc `--event <stream,seq>`, `--artifact <id>`), chạy bằng role chủ sở hữu qua `WB_MIGRATION_DATABASE_URL`, đòi lý do. Lệnh thay payload của event bằng tombstone `{redacted_by_break_glass, at, reason}` và thay blob artifact bằng tombstone, giữ nguyên `stream_id`, `seq`, `event_id` để seq vẫn liên tục; ghi `AuditRecord` `data.break_glass` trong chuỗi audit (chuỗi ghi lại hành động, không bị đứt). Trigger bất biến chỉ cho phép đúng phép thay này khi cả hai điều kiện đúng: `current_user` là role chủ sở hữu (không phải role của ứng dụng), và biến phiên `wb.break_glass` được đặt bởi lệnh đó. Role của ứng dụng tự đặt được biến phiên, nên chỉ kiểm biến phiên là không đủ. Đây là khác biệt với luật "event không sửa" của source §3 (D-16); nếu PM từ chối, P0 không có cách xoá và giới hạn này ghi ở mục 16.
+Event, evidence và audit bất biến vĩnh viễn, nên một secret đã lọt qua cả hai lớp redaction ở lại mãi. Đề xuất: lệnh quản trị `wb-server break-glass redact --secret-ref <id>` (hoặc `--event <stream,seq>`, `--artifact <id>`), chạy bằng role chủ sở hữu qua `WB_MIGRATION_DATABASE_URL`, đòi lý do. Lệnh thay payload của event bằng tombstone `{redacted_by_break_glass, at, reason}` và thay blob artifact bằng tombstone, giữ nguyên `stream_id`, `seq`, `event_id` để seq vẫn liên tục; ghi `AuditRecord` `data.break_glass` trong chuỗi audit (chuỗi ghi lại hành động, không bị đứt). Trigger bất biến chỉ cho phép đúng phép thay này khi cả hai điều kiện đúng: `current_user` là role chủ sở hữu (không phải role của ứng dụng), và biến phiên `wb.break_glass` được đặt bởi lệnh đó. Role của ứng dụng tự đặt được biến phiên, nên chỉ kiểm biến phiên là không đủ. Đây là khác biệt với luật "event không sửa" của source §3 (D-16); nếu PM từ chối, P0 không có cách xoá và giới hạn này ghi ở mục 16. Ngoại lệ break-glass trong trigger bất biến để sau, ở một migration riêng của ticket làm lệnh này: migration `0001` (WB-001) không có ngoại lệ nào, trigger của nó từ chối mọi UPDATE, DELETE và TRUNCATE trên `platform_event`, `audit_record` và `execution_policy_snapshot`.
 - Denial từ node tới control plane: tool bị từ chối đi trong `AGENT_TOOL_CALL` với quyết định `denied` (mục 06). Denial của proxy đi trong `EXECUTION_PROGRESS` với `kind = policy.denied` trên stream của daemon (host, cổng, số denial gộp; tối đa một event mỗi 10 s mỗi execution; mục 06 §4, mục 04 §9.5); chi tiết từng denial nằm trong log của node. Control plane ghi `AuditRecord` `policy.denied` gộp theo execution khi ingest event đó. Vượt `maxPolicyDenials` thì có `EXECUTION_FAILED` `policy.violation` như mọi vi phạm khác.
 
 ## 13. Prompt injection: nội dung repo là dữ liệu

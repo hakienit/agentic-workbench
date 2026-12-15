@@ -118,6 +118,10 @@ pub struct SubagentSpec { pub name: String, pub description: String, pub prompt:
 
 Luật:
 - `tools` và `permissions` là phép chiếu của policy snapshot, do control plane tính khi tạo `AgentExecution` (E2 của mục 05), cùng bước đóng băng snapshot (mục 08 §3). Dispatcher chỉ chép chúng vào `DISPATCH_TASK`. Worker không tự thêm. Mục 08 sở hữu schema snapshot; nếu tên trường ở đây lệch với mục 08 thì mục 08 thắng.
+- Snapshot là nguồn quyền duy nhất khi áp; sandbox, proxy và cổng shell đọc snapshot. Phép chiếu không bao giờ mở rộng quyền (WB-001 §10, D30):
+  - `policySnapshotId` và `credentialMode` của input phải bằng `id` và `credential.mode` của snapshot đi kèm. Chuyển đổi proto kiểm việc này.
+  - `authorization.policySnapshotId` của command, nếu có, cũng phải bằng `id` của snapshot.
+  - Worker runtime kiểm `tools` và `permissions` là tập con của snapshot trước `validate`. Ticket worker (M2) làm việc này.
 - `context` chứa tham chiếu project (ví dụ `repo.path`, `repo.commit`, `project.name`). Adapter đưa `context` vào prompt trong khối có nhãn "dữ liệu"; không bao giờ ghép làm chỉ thị hệ thống.
 - `agent_definition` là thêm mới: source chỉ có `agentDefinitionId`, mà adapter cần nội dung định nghĩa (model, subagent, schema output) và worker không truy cập control plane. Phương án thay là để daemon gửi định nghĩa trong IPC rồi adapter đọc qua context; cách đó giấu một đầu vào thật khỏi hợp đồng, nên không chọn.
 
@@ -354,7 +358,7 @@ Luật P0:
 4. **Chỉ subagent khai báo.** Subagent phải nằm trong `agent_definition.subagents`. Subagent do repo định nghĩa (ví dụ thư mục `.claude/agents` của repo) không được nạp; đó là nội dung repo, là dữ liệu. Cưỡng chế: daemon dời file cấu hình agent của repo khi chuẩn bị workspace (mục 11.2, danh sách ở mục 11.6).
 
 Bản ghi `AgentExecution` con (D-07):
-- Worker không ghi DB. Khi thấy một lần delegate, `SubagentRegistry` cấp id con và phát `AGENT_DELEGATED { childExecutionId, parentExecutionId, subagentName, delegationRef }`.
+- Worker không ghi DB. Khi thấy một lần delegate, `SubagentRegistry` cấp id con và phát `AGENT_DELEGATED { childExecutionId, parentExecutionId, purpose }` (payload của 06 §4, chủ của C3). `subagentName` và `delegationRef` thêm sau dưới dạng trường tuỳ chọn khi SP-02 câu 1 có kết quả (R2; thay đổi cộng thêm, PM quyết vì chạm 06); tới lúc đó adapter giữ `delegationRef` trong bảng nội bộ của nó (WB-001 W2, D3).
 - Worker sinh id con (UUIDv7, theo quy ước id của `07-schema-data-ownership.md` mục 1) đúng một lần, ghi vào event. Gửi lại at-least-once là gửi lại chính event đã spool, nên id không đổi; control plane dedupe event theo `(streamId, sequence)` và insert bản ghi con `ON CONFLICT DO NOTHING`. Adapter giữ bảng `delegationRef` sang id con để gắn các message sau của subagent; `delegationRef` là id của lời gọi delegate trong framework (Claude Code: id của tool_use; **Chưa xác minh** là có định danh ổn định).
 - Control plane tạo bản ghi con khi ingest `AGENT_DELEGATED`: cùng `task_id`, `node_id`, `worker_id` với parent; có `parent_execution_id`, `attempt` của parent; không lease, không fence riêng, không dispatch (ADR-0005 điểm 5). Control plane từ chối `AGENT_DELEGATED` có parent là một subagent (lỗi toàn vẹn, audit).
 - Event của con đi trên stream của worker parent, với `executionId` = id con (ADR-0005 điểm 1). `AGENT_STARTED` và `AGENT_COMPLETED` của con đánh dấu đầu và cuối.

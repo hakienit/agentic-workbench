@@ -107,7 +107,7 @@ Mục 08 (§6.4 và dòng B3 ở §14) đã được sửa theo mục này: pipe
 Daemon tới worker:
 - `Start`: `ipc_version`, `worker_id`, `stream_id`, `node_id`, `correlation_id`, `AgentExecutionInput` (mục 03 §3.1, không chứa secret), policy snapshot và hash của nó, mô tả endpoint egress proxy, các đường dẫn dùng để tự kiểm sandbox.
 - `Cancel`: `reason` (`user` | `timeout` | `node_shutdown`), `grace_ms`, `kill_grace_ms` (05 §5, mục 12). Với `CANCEL_EXECUTION`, daemon chép đúng `reason` của command (`user` hoặc `timeout`); `node_shutdown` chỉ do daemon đặt (mục 6, 14.2).
-- `ResolveApproval`: chép nguyên payload của command `RESOLVE_APPROVAL` (mục 06 §7): `approvalId`, `approvalRequestId`, `executionId`, `fence`, `decision` (`granted` | `rejected`), `reason`. Daemon chỉ chuyển khi fence khớp worker đang chạy.
+- `ResolveApproval`: chép nguyên payload của command `RESOLVE_APPROVAL` (mục 06 §7): `approvalId`, `approvalRequestId`, `executionId`, `fence`, `commandSha256` (WB-001 §10, D35), `decision` (`granted` | `rejected`), `reason`. Daemon chỉ chuyển khi fence khớp worker đang chạy.
 
 Worker tới daemon:
 - `Hello`: `ipc_version`, `build_version`, `pid`. Message đầu tiên, trước `Start`.
