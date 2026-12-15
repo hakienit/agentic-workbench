@@ -37,6 +37,14 @@ step "cargo clippy --workspace --all-targets -- -D warnings"
 cargo clippy --workspace --all-targets -- -D warnings
 step "cargo check --workspace --all-targets"
 cargo check --workspace --all-targets
+# The acceptance harness runs this binary. Own target dir: the failpoints build never shares the
+# default one (3C-04), so the default build never gets the feature (CI-11).
+acceptance_target="$PWD/target/wb-acceptance"
+step "cargo clippy -p wb-server --features failpoints -- -D warnings"
+cargo clippy -p wb-server --features failpoints --target-dir "$acceptance_target" -- -D warnings
+step "cargo build -p wb-server --features failpoints"
+cargo build -q -p wb-server --features failpoints --target-dir "$acceptance_target"
+export WB_SERVER_BIN="$acceptance_target/debug/wb-server"
 step "cargo test --workspace"
 cargo test --workspace
 step "wb-server openapi matches crates/wb-server/openapi.json"

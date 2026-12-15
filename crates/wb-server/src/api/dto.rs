@@ -1,6 +1,7 @@
 //! Request and response bodies of the full-body routes of contract 2.16 (C5): the AT-01 routes
-//! (1, 4 to 10) and the AT-16 routes (49, 51, 53, 59 to 61). Every other route declares a generic
-//! object body.
+//! (1, 4 to 10), the AT-16 routes (49, 51, 53, 59 to 61) and, since WB-003, the user, password,
+//! member and audit routes (`docs/specs/WB-003-tasks.md` 2.15). Every other route declares a
+//! generic object body.
 //!
 //! Rules:
 //! - JSON field names are camelCase.
@@ -21,7 +22,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::ToSchema;
 use utoipa::openapi::schema::{Object, ObjectBuilder, SchemaFormat, Type};
-use wb_domain::entity::{EventDisposition, EvidenceStatus};
+use wb_domain::entity::{
+    ActorType, AuditOutcome, EventDisposition, EvidenceStatus, MemberRole, UserStatus,
+};
 use wb_domain::event::{EventType, SourceType};
 use wb_domain::ids::*;
 use wb_domain::state::{AgentExecutionState, RunSubState, WorkflowRunState, WorkflowTaskState};
@@ -51,6 +54,10 @@ enum_schema!(execution_state_schema, AgentExecutionState);
 enum_schema!(credential_mode_schema, CredentialMode);
 enum_schema!(source_type_schema, SourceType);
 enum_schema!(evidence_status_schema, EvidenceStatus);
+enum_schema!(user_status_schema, UserStatus);
+enum_schema!(member_role_schema, MemberRole);
+enum_schema!(actor_type_schema, ActorType);
+enum_schema!(audit_outcome_schema, AuditOutcome);
 
 /// Lowercase hyphenated UUID text. `utoipa`'s `uuid` feature is off, so the format is named by hand.
 fn uuid_schema() -> Object {
@@ -138,6 +145,142 @@ pub struct UserDto {
     pub email: String,
     pub display_name: String,
     pub is_installation_admin: bool,
+    #[schema(schema_with = user_status_schema)]
+    pub status: UserStatus,
+}
+
+// ---- passwords and users (routes 3a, 11 to 14) ----
+
+// Hand-written `Debug` on the three password-bearing requests (D27): no password in a log.
+#[derive(Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChangePasswordRequest {
+    #[schema(format = Password)]
+    pub current_password: String,
+    #[schema(format = Password)]
+    pub new_password: String,
+}
+
+impl std::fmt::Debug for ChangePasswordRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChangePasswordRequest")
+            .field("current_password", &"[REDACTED]")
+            .field("new_password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateUserRequest {
+    #[schema(format = Email)]
+    pub email: String,
+    #[schema(min_length = 1, max_length = 200)]
+    pub display_name: String,
+    #[schema(format = Password)]
+    pub password: String,
+}
+
+impl std::fmt::Debug for CreateUserRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateUserRequest")
+            .field("email", &self.email)
+            .field("display_name", &self.display_name)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResetPasswordRequest {
+    #[schema(format = Password)]
+    pub password: String,
+}
+
+impl std::fmt::Debug for ResetPasswordRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResetPasswordRequest")
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+// ---- members (routes 15 to 23) ----
+
+/// A membership row exactly at one scope: `workspaceId` and `projectId` are set only for the
+/// scope they name.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MembershipDto {
+    #[schema(schema_with = uuid_schema)]
+    pub user_id: UserId,
+    #[schema(format = Email)]
+    pub email: String,
+    pub display_name: String,
+    #[schema(schema_with = member_role_schema)]
+    pub role: MemberRole,
+    #[schema(schema_with = uuid_schema)]
+    pub organization_id: OrganizationId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    #[schema(schema_with = uuid_schema)]
+    pub workspace_id: Option<WorkspaceId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    #[schema(schema_with = uuid_schema)]
+    pub project_id: Option<ProjectId>,
+    #[schema(format = DateTime)]
+    pub created_at: String,
+}
+
+/// The Rust field is a `String`, checked by `validate::role`, so a wrong value answers 400 with
+/// `field` `role`; the schema lists the four values.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PutMemberRequest {
+    #[schema(schema_with = member_role_schema)]
+    pub role: String,
+}
+
+// ---- audit records (route 62) ----
+
+/// A stored audit record. The hashes are not exposed at M1.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditRecordDto {
+    #[schema(schema_with = uuid_schema)]
+    pub id: AuditRecordId,
+    pub chain_seq: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    #[schema(schema_with = uuid_schema)]
+    pub organization_id: Option<OrganizationId>,
+    #[schema(format = DateTime)]
+    pub occurred_at: String,
+    #[schema(schema_with = actor_type_schema)]
+    pub actor_type: ActorType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    #[schema(schema_with = uuid_schema)]
+    pub actor_id: Option<uuid::Uuid>,
+    pub action: String,
+    pub target_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub target_id: Option<String>,
+    #[schema(schema_with = audit_outcome_schema)]
+    pub outcome: AuditOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    #[schema(schema_with = uuid_schema)]
+    pub correlation_id: Option<uuid::Uuid>,
+    /// Redacted before it is stored (08 section 12).
+    #[schema(value_type = Object)]
+    pub details: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub client_ip: Option<String>,
 }
 
 // ---- tenancy (routes 4 to 10) ----
@@ -532,6 +675,13 @@ macro_rules! page {
     };
 }
 
+page!(UserPage, UserDto);
+page!(MembershipPage, MembershipDto);
+page!(
+    /// Newest first (`chainSeq` descending).
+    AuditRecordPage,
+    AuditRecordDto
+);
 page!(OrganizationPage, OrganizationDto);
 page!(WorkspacePage, WorkspaceDto);
 page!(ProjectPage, ProjectDto);
@@ -555,5 +705,54 @@ mod tests {
             assert!(text.contains("[REDACTED]"), "{text}");
             assert!(text.contains("a@b.example"), "{text}");
         }
+    }
+
+    #[test]
+    fn password_bearing_requests_redact_every_password_in_debug() {
+        let change: ChangePasswordRequest = serde_json::from_str(
+            r#"{"currentPassword":"old-secret-1","newPassword":"new-secret-2"}"#,
+        )
+        .unwrap();
+        let create: CreateUserRequest = serde_json::from_str(
+            r#"{"email":"a@b.example","displayName":"A","password":"create-secret-3"}"#,
+        )
+        .unwrap();
+        let reset: ResetPasswordRequest =
+            serde_json::from_str(r#"{"password":"reset-secret-4"}"#).unwrap();
+        let texts = [
+            format!("{change:?}{change:#?}"),
+            format!("{create:?}{create:#?}"),
+            format!("{reset:?}{reset:#?}"),
+        ];
+        for text in &texts {
+            assert!(text.contains("[REDACTED]"), "{text}");
+            for secret in [
+                "old-secret-1",
+                "new-secret-2",
+                "create-secret-3",
+                "reset-secret-4",
+            ] {
+                assert!(!text.contains(secret), "{text}");
+            }
+        }
+        assert!(texts[1].contains("a@b.example"));
+    }
+
+    #[test]
+    fn new_requests_reject_unknown_fields() {
+        assert!(
+            serde_json::from_str::<ChangePasswordRequest>(
+                r#"{"currentPassword":"a","newPassword":"b","x":1}"#
+            )
+            .is_err()
+        );
+        assert!(serde_json::from_str::<ResetPasswordRequest>(r#"{"password":"a","x":1}"#).is_err());
+        assert!(serde_json::from_str::<PutMemberRequest>(r#"{"role":"admin","x":1}"#).is_err());
+        assert!(
+            serde_json::from_str::<CreateUserRequest>(
+                r#"{"email":"a@b.example","displayName":"A","password":"p","isInstallationAdmin":true}"#
+            )
+            .is_err()
+        );
     }
 }

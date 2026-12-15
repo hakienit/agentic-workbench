@@ -1,0 +1,1028 @@
+//! Self-test of the acceptance harness in `tests/support/` (task Q-02, criteria 3A-32 and 3C-06,
+//! mechanism only). No `wb-server` binary is needed. Three kinds of stand-in take its place:
+//!
+//! - fixed log text and fixed `pg_dump` text for the scan and the JSON-line check;
+//! - a one-thread TCP listener in this file for the `Client`;
+//! - a 60-line program compiled by `rustc` at test time (`STANDIN_SRC`) that behaves like
+//!   `wb-server migrate`, `serve` and `admin create` just enough to run the process helpers.
+//!
+//! The end-to-end proof against the real binary is Q-03. Tests that need a database use
+//! `TestDb` and need the cluster of `scripts/pg-test-cluster.sh`; a missing cluster fails them.
+
+mod support;
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use support::Client;
+use support::db::TestDb;
+use support::scan::{self, Seeds};
+use support::server::{self, Server, ServerOpts, admin_create_with, finish_commands};
+
+// ---------------------------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------------------------
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = server::workspace_root()
+        .join("target/wb-acceptance/selftest")
+        .join(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+const SEED: &str = "Planted-Seed-7f3a91c2";
+
+fn seeds() -> Seeds {
+    let seeds = Seeds::new();
+    seeds.add("planted", SEED);
+    seeds
+}
+
+const GOOD_LINE: &str = r#"{"ts":"2026-12-15T10:00:00.123Z","level":"info","service":"wb-server","version":"0.1.0","instance_id":"0193b5c0-0000-7000-8000-000000000000","kind":"startup","msg":"listening","target":"wb_server::api::serve","extra":1}"#;
+
+fn panic_text(err: tokio::task::JoinError) -> String {
+    assert!(err.is_panic(), "expected a panic, got {err}");
+    let payload = err.into_panic();
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3C-06: the seed scan (no server)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn t3c06_scan_names_file_and_line_of_a_planted_seed() {
+    let dir = scratch("t3c06_planted");
+    let log = format!("{GOOD_LINE}\n{GOOD_LINE}\n{{\"msg\":\"token={SEED}\"}}\n{GOOD_LINE}\n");
+    std::fs::write(dir.join("server-1.stdout.log"), log).unwrap();
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub/other.log"), "clean\n").unwrap();
+
+    let found = scan::scan_dir(&dir, &seeds()).unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].place, "server-1.stdout.log:3");
+    assert_eq!(found[0].label, "planted");
+    let message = found[0].to_string();
+    assert!(message.contains("planted") && message.contains("server-1.stdout.log:3"));
+    assert!(
+        !message.contains(SEED),
+        "the message must not hold the seed value"
+    );
+}
+
+#[test]
+fn t3c06_scan_passes_a_clean_log() {
+    let dir = scratch("t3c06_clean");
+    std::fs::write(
+        dir.join("server-1.stdout.log"),
+        format!("{GOOD_LINE}\n{GOOD_LINE}\n"),
+    )
+    .unwrap();
+    std::fs::write(dir.join("server-1.stderr.log"), "").unwrap();
+    assert_eq!(scan::scan_dir(&dir, &seeds()).unwrap(), vec![]);
+}
+
+#[test]
+fn t3c06_scan_finds_seed_in_a_log_that_is_not_utf8() {
+    let mut data = vec![0xff, 0xfe, b'\n'];
+    data.extend_from_slice(SEED.as_bytes());
+    data.push(b'\n');
+    let found = scan::scan_bytes("binary.log", &data, &seeds());
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].place, "binary.log:2");
+}
+
+#[test]
+fn t3c06_scan_finds_seed_in_its_json_escaped_form() {
+    let seeds = Seeds::new();
+    seeds.add("password", r#"pa"ss\word-123456"#);
+    let escaped = r#"{"msg":"pa\"ss\\word-123456"}"#;
+    assert_eq!(scan::scan_bytes("f", escaped.as_bytes(), &seeds).len(), 1);
+}
+
+#[test]
+fn t3c06_scan_dump_names_the_table() {
+    let dump = format!(
+        "SET x = 1;\nCOPY public.app_user (id, email) FROM stdin;\n1\ta@example.test\n\\.\nCOPY public.audit_record (id, details) FROM stdin;\n2\t{{\"k\":\"{SEED}\"}}\n\\.\nSELECT 1;\n"
+    );
+    let found = scan::scan_dump(&dump, &seeds());
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].place, "table public.audit_record");
+    assert!(!found[0].to_string().contains(SEED));
+    assert!(scan::scan_dump("COPY public.t (a) FROM stdin;\nclean\n\\.\n", &seeds()).is_empty());
+}
+
+#[test]
+fn t3c06_scan_dir_refuses_a_missing_directory_and_a_symlink() {
+    let dir = scratch("t3c06_dir_errors");
+    assert!(scan::scan_dir(&dir.join("absent"), &seeds()).is_err());
+    std::os::unix::fs::symlink(dir.join("absent"), dir.join("link")).unwrap();
+    let why = scan::scan_dir(&dir, &seeds()).unwrap_err();
+    assert!(why.contains("symlink"), "{why}");
+}
+
+#[test]
+fn t3c06_a_seed_must_be_long_enough_to_scan() {
+    let empty = std::panic::catch_unwind(|| Seeds::new().add("empty", ""));
+    let short = std::panic::catch_unwind(|| Seeds::new().add("short", "1234567"));
+    assert!(empty.is_err() && short.is_err());
+    let lenient = Seeds::new();
+    lenient.add_if_scannable("short", "1234567");
+    assert_eq!(lenient.len(), 0);
+    lenient.add_if_scannable("long", "12345678");
+    assert_eq!(lenient.len(), 1);
+    assert!(
+        !format!("{lenient:?}").contains("12345678"),
+        "Debug must not print a seed"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3A-32: the JSON-line check (no server)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn t3a32_json_line_check_accepts_log_lines() {
+    let text = format!("{GOOD_LINE}\n{GOOD_LINE}\n");
+    assert_eq!(scan::check_json_lines(text.as_bytes()), Ok(2));
+    assert_eq!(scan::check_json_lines(b""), Ok(0));
+}
+
+#[test]
+fn t3a32_json_line_check_names_the_bad_line_and_never_prints_it() {
+    let missing_msg = GOOD_LINE.replace("\"msg\":\"listening\",", "");
+    let bad_ts = GOOD_LINE.replace("10:00:00.123Z", "10:00:00Z");
+    let bad_level = GOOD_LINE.replace("\"info\"", "\"INFO\"");
+    let bad_id = GOOD_LINE.replace("0193b5c0-0000-7000-8000-000000000000", "not-a-uuid");
+    let number_key = GOOD_LINE.replace("\"wb-server\"", "5");
+    let cases: Vec<(String, &str)> = vec![
+        (
+            format!("{GOOD_LINE}\nplanted {SEED} not json\n"),
+            "line 2: not JSON",
+        ),
+        (
+            format!("{GOOD_LINE}\n[1,2]\n"),
+            "line 2: JSON, but not an object",
+        ),
+        (format!("{missing_msg}\n"), "line 1: missing key `msg`"),
+        (format!("{bad_ts}\n"), "line 1: `ts` is not RFC 3339"),
+        (format!("{bad_level}\n"), "line 1: `level`"),
+        (format!("{bad_id}\n"), "line 1: `instance_id` is not a UUID"),
+        (
+            format!("{number_key}\n"),
+            "line 1: key `service` is not a string",
+        ),
+        (format!("{GOOD_LINE}\n\n{GOOD_LINE}\n"), "line 2: not JSON"),
+        ("{\"ts\":\n".to_string(), "line 1: not JSON"),
+    ];
+    for (text, want) in cases {
+        let why = scan::check_json_lines(text.as_bytes()).unwrap_err();
+        assert!(why.starts_with(want), "wanted `{want}`, got `{why}`");
+        assert!(!why.contains(SEED), "the message must not print the line");
+    }
+    assert!(
+        scan::check_json_lines(&[0xff, b'\n'])
+            .unwrap_err()
+            .contains("not UTF-8")
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pure helpers of the process side (no server)
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn q02_binary_resolution_and_missing_binary_message() {
+    let ws = Path::new("/w");
+    assert_eq!(
+        server::resolve_bin(|_| None, ws),
+        PathBuf::from("/w/target/wb-acceptance/debug/wb-server")
+    );
+    let set = |k: &str| (k == "WB_SERVER_BIN").then(|| "/x/wb-server".to_string());
+    assert_eq!(server::resolve_bin(set, ws), PathBuf::from("/x/wb-server"));
+
+    let why = server::check_bin(Path::new("/nonexistent/wb-server")).unwrap_err();
+    assert!(why.contains(server::BUILD_HINT), "{why}");
+    assert!(why.contains("/nonexistent/wb-server"));
+    assert!(server::check_bin(&std::env::current_exe().unwrap()).is_ok());
+}
+
+#[test]
+fn q02_commands_get_only_the_variables_they_need() {
+    let opts = ServerOpts::from_urls(
+        "postgres://o:ownerpw@127.0.0.1:1/d",
+        "postgres://a:apppw@127.0.0.1:1/d",
+        "k",
+    )
+    .metrics_token("metrics-token-12345")
+    .failpoints("store.audit_fail")
+    .env("WB_LOGIN_FAIL_LIMIT", "3");
+    let serve = server::serve_env(&opts, 4000, "http://127.0.0.1:4000");
+    assert_eq!(serve["WB_DATABASE_URL"], "postgres://a:apppw@127.0.0.1:1/d");
+    assert!(
+        !serve.contains_key("WB_MIGRATION_DATABASE_URL"),
+        "serve refuses it (3A-01)"
+    );
+    assert_eq!(serve["WB_HTTP_ADDR"], "127.0.0.1:4000");
+    assert_eq!(serve["WB_PUBLIC_URL"], "http://127.0.0.1:4000");
+    assert_eq!(serve["WB_LOGIN_FAIL_LIMIT"], "3", "a test's variable wins");
+    assert_eq!(serve["WB_LOGIN_ADDR_PER_MINUTE"], "1000000");
+    assert_eq!(serve["WB_LOG_FORMAT"], "json");
+    assert_eq!(serve["WB_METRICS_TOKEN"], "metrics-token-12345");
+    assert_eq!(serve["WB_FAILPOINTS"], "store.audit_fail");
+
+    let migrate = server::migrate_env(&opts);
+    assert_eq!(
+        migrate["WB_MIGRATION_DATABASE_URL"],
+        "postgres://o:ownerpw@127.0.0.1:1/d"
+    );
+    assert!(!migrate.contains_key("WB_DATABASE_URL"));
+
+    let admin = server::admin_env(&opts);
+    assert!(
+        admin.contains_key("WB_DATABASE_URL") && !admin.contains_key("WB_MIGRATION_DATABASE_URL")
+    );
+    assert!(!serve.contains_key("WB_METRICS_TOKEN") || opts.metrics_token.is_some());
+
+    let hosted = ServerOpts::from_urls("o", "a", "k").hosted();
+    assert_eq!(hosted.public_url.as_deref(), Some("https://wb.test"));
+}
+
+#[test]
+fn q02_directory_names_are_safe() {
+    assert_eq!(server::sanitize("t3a01_x::y z/../q"), "t3a01_x__y_z____q");
+    assert_eq!(server::sanitize(""), "unnamed");
+}
+
+#[test]
+fn q02_pg_bin_comes_from_wb_pg_bin_or_the_cluster_default() {
+    let set = |k: &str| (k == "WB_PG_BIN").then(|| "/pg/bin".to_string());
+    assert_eq!(scan::pg_bin_dir(set), PathBuf::from("/pg/bin"));
+    assert_eq!(
+        scan::pg_bin_dir(|_| None),
+        PathBuf::from("/opt/homebrew/opt/postgresql@17/bin")
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Client against a one-thread TCP listener
+// ---------------------------------------------------------------------------------------------
+
+struct Stand {
+    addr: SocketAddr,
+    seen: Arc<Mutex<Vec<Vec<u8>>>>,
+    connections: Arc<AtomicUsize>,
+}
+
+/// Answers each connection once with `reply(index)` and keeps it open, so a client that reuses a
+/// connection would never get its second answer.
+fn stand_in(reply: impl Fn(usize) -> String + Send + 'static) -> Stand {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let connections = Arc::new(AtomicUsize::new(0));
+    let (seen2, conns2) = (seen.clone(), connections.clone());
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let index = conns2.fetch_add(1, Ordering::SeqCst);
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            let head_end = loop {
+                let n = stream.read(&mut chunk).unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break p + 4;
+                }
+                assert!(n > 0, "client closed before a full head");
+            };
+            let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+            let want: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .map_or(0, |v| v.trim().parse().unwrap());
+            while buf.len() < head_end + want {
+                let n = stream.read(&mut chunk).unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            seen2.lock().unwrap().push(buf);
+            stream.write_all(reply(index).as_bytes()).unwrap();
+            held.push(stream);
+        }
+    });
+    Stand {
+        addr,
+        seen,
+        connections,
+    }
+}
+
+fn ok(extra_headers: &str) -> String {
+    format!("HTTP/1.1 200 OK\r\n{extra_headers}Content-Length: 2\r\n\r\nok")
+}
+
+fn wire(stand: &Stand, i: usize) -> String {
+    String::from_utf8_lossy(&stand.seen.lock().unwrap()[i]).into_owned()
+}
+
+fn local_client(stand: &Stand) -> Client {
+    Client::new(stand.addr, &format!("http://{}", stand.addr), Seeds::new())
+}
+
+#[tokio::test]
+async fn q02_client_sets_host_and_origin_like_a_browser_and_keeps_an_explicit_host() {
+    let stand = stand_in(|_| ok(""));
+    let client = local_client(&stand);
+    let a = stand.addr;
+
+    client.get("/a").send().await;
+    client.post("/b").send().await;
+    client.post("/c").without("origin").send().await;
+    client
+        .post("/d")
+        .header("Origin", "https://evil.test")
+        .header("Host", "evil.test")
+        .send()
+        .await;
+
+    let get = wire(&stand, 0).to_ascii_lowercase();
+    assert!(get.starts_with("get /a http/1.1\r\n"), "{get}");
+    assert!(get.contains(&format!("host: {a}\r\n")));
+    assert!(
+        !get.contains("origin:"),
+        "a same-origin GET carries no Origin"
+    );
+    let post = wire(&stand, 1).to_ascii_lowercase();
+    assert!(post.contains(&format!("origin: http://{a}\r\n")), "{post}");
+    assert!(!wire(&stand, 2).to_ascii_lowercase().contains("origin:"));
+    let evil = wire(&stand, 3).to_ascii_lowercase();
+    assert!(
+        evil.contains("host: evil.test\r\n") && !evil.contains(&format!("host: {a}")),
+        "{evil}"
+    );
+    assert_eq!(evil.matches("host:").count(), 1, "one Host header only");
+    assert!(
+        evil.contains("origin: https://evil.test\r\n")
+            && !evil.contains(&format!("origin: http://{a}"))
+    );
+}
+
+#[tokio::test]
+async fn q02_client_hosted_form_sends_wb_test_over_plain_http() {
+    let stand = stand_in(|_| ok(""));
+    let client = Client::new(stand.addr, "https://wb.test", Seeds::new());
+    client.post("/x").send().await;
+    let post = wire(&stand, 0).to_ascii_lowercase();
+    assert!(
+        post.contains("host: wb.test\r\n") && post.contains("origin: https://wb.test\r\n"),
+        "{post}"
+    );
+}
+
+#[tokio::test]
+async fn q02_client_keeps_replays_and_forgets_the_session_cookie() {
+    let cookie = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ"; // 43 characters
+    let set = format!(
+        "Set-Cookie: wb_session={cookie}; HttpOnly; Secure; SameSite=Lax; Path=/\r\nSet-Cookie: other=1\r\n"
+    );
+    let clear = "Set-Cookie: wb_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0\r\n"
+        .to_string();
+    let stand = stand_in(move |i| match i {
+        0 => ok(&set),
+        2 => ok(&clear),
+        _ => ok(""),
+    });
+    let seeds = Seeds::new();
+    let client = Client::new(stand.addr, &format!("http://{}", stand.addr), seeds.clone());
+
+    let login = client.post("/login").send().await;
+    assert_eq!(
+        login.set_cookies().len(),
+        2,
+        "raw Set-Cookie lines, none merged"
+    );
+    assert!(login.set_cookies()[0].starts_with("wb_session=abcdef"));
+    assert_eq!(client.session().as_deref(), Some(cookie));
+    assert_eq!(
+        scan::scan_bytes("w", cookie.as_bytes(), &seeds).len(),
+        1,
+        "the cookie is a seed"
+    );
+
+    client.get("/me").send().await; // sends the cookie back
+    client.get("/logout").send().await; // sends it once more; the answer clears it
+    assert_eq!(client.session(), None);
+    client.get("/me").send().await;
+    client
+        .get("/me")
+        .header("Cookie", "wb_session=forged")
+        .send()
+        .await;
+
+    assert!(
+        wire(&stand, 0)
+            .to_ascii_lowercase()
+            .find("cookie:")
+            .is_none()
+    );
+    assert!(wire(&stand, 1).contains(&format!("cookie: wb_session={cookie}\r\n")));
+    assert!(wire(&stand, 2).contains(&format!("cookie: wb_session={cookie}\r\n")));
+    assert!(
+        !wire(&stand, 3).to_ascii_lowercase().contains("cookie:"),
+        "cleared"
+    );
+    assert!(wire(&stand, 4).contains("cookie: wb_session=forged\r\n"));
+    assert!(
+        !wire(&stand, 4).contains(cookie),
+        "an explicit Cookie replaces the kept one"
+    );
+}
+
+#[tokio::test]
+async fn q02_client_sends_any_method_and_raw_body_bytes() {
+    let stand = stand_in(|_| ok(""));
+    let client = local_client(&stand);
+    let raw = [0u8, 1, 2, 255, b'\r', b'\n'];
+    client
+        .request("BREW", "/pot?x=1")
+        .header("X-Teapot", "yes")
+        .body(&raw)
+        .send()
+        .await;
+    client
+        .post("/j")
+        .json(&serde_json::json!({"a": 1}))
+        .send()
+        .await;
+
+    let seen = stand.seen.lock().unwrap().clone();
+    let head = String::from_utf8_lossy(&seen[0]).to_ascii_lowercase();
+    assert!(head.starts_with("brew /pot?x=1 http/1.1\r\n"), "{head}");
+    assert!(head.contains("x-teapot: yes\r\n") && head.contains("content-length: 6\r\n"));
+    assert!(
+        !head.contains("content-type:"),
+        "a raw body carries no content type"
+    );
+    assert!(seen[0].ends_with(&raw), "the body arrives byte for byte");
+    let json = String::from_utf8_lossy(&seen[1]).to_ascii_lowercase();
+    assert!(json.contains("content-type: application/json\r\n") && json.ends_with("{\"a\":1}"));
+}
+
+#[tokio::test]
+async fn q02_client_follows_no_redirect_and_opens_a_connection_per_request() {
+    let stand = stand_in(|i| {
+        if i == 0 {
+            "HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\n\r\n".to_string()
+        } else {
+            ok("")
+        }
+    });
+    let client = local_client(&stand);
+    let first = client.get("/start").send().await;
+    assert_eq!(first.status.as_u16(), 302);
+    assert_eq!(first.header("location"), Some("/elsewhere"));
+    assert_eq!(
+        stand.seen.lock().unwrap().len(),
+        1,
+        "the redirect was not followed"
+    );
+
+    let second = client.get("/again").send().await;
+    assert_eq!(second.status.as_u16(), 200);
+    assert_eq!(second.text(), "ok");
+    assert_eq!(
+        stand.connections.load(Ordering::SeqCst),
+        2,
+        "no pooled connection is reused"
+    );
+}
+
+#[tokio::test]
+async fn q02_client_reports_a_refused_connection_without_hanging() {
+    let port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let client = Client::new(addr, &format!("http://{addr}"), Seeds::new());
+    assert!(client.get("/healthz").try_send().await.is_err());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Process helpers against a stand-in binary
+// ---------------------------------------------------------------------------------------------
+
+/// Behaves like `wb-server` for the commands the harness runs, and nothing else. It writes one
+/// line per run to `STANDIN_MARKS` (never a database URL), prints JSON log lines, and answers
+/// every HTTP request with its own pid.
+const STANDIN_SRC: &str = r##"
+use std::io::{Read, Write};
+use std::net::TcpListener;
+
+fn env(k: &str) -> Option<String> { std::env::var(k).ok() }
+fn mark(line: &str) {
+    if let Some(p) = env("STANDIN_MARKS") {
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(p).unwrap();
+        writeln!(f, "{line}").unwrap();
+    }
+}
+fn json(msg: &str) {
+    println!("{{\"ts\":\"2026-12-15T10:00:00.000Z\",\"level\":\"info\",\"service\":\"wb-server\",\"version\":\"0.0.0\",\"instance_id\":\"00000000-0000-4000-8000-000000000000\",\"kind\":\"startup\",\"msg\":\"{msg}\",\"target\":\"standin\"}}");
+}
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let flags = format!(
+        "has_migration_url={} has_database_url={} has_test_var={}",
+        env("WB_MIGRATION_DATABASE_URL").is_some(),
+        env("WB_DATABASE_URL").is_some(),
+        env("WB_TEST_OWNER_DATABASE_URL").is_some(),
+    );
+    match args.first().map(String::as_str) {
+        Some("migrate") => mark(&format!("migrate {flags}")),
+        Some("admin") => {
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).unwrap();
+            mark(&format!("admin {flags} args={} stdin={}", args.join(" "), line.trim_end()));
+            println!("created");
+        }
+        Some("serve") => serve(&flags),
+        _ => std::process::exit(2),
+    }
+}
+fn serve(flags: &str) {
+    mark(&format!(
+        "serve {flags} public_url={} fail_limit={} addr_limit={} failpoints={}",
+        env("WB_PUBLIC_URL").unwrap_or_default(),
+        env("WB_LOGIN_FAIL_LIMIT").unwrap_or_default(),
+        env("WB_LOGIN_ADDR_PER_MINUTE").unwrap_or_default(),
+        env("WB_FAILPOINTS").unwrap_or_default(),
+    ));
+    if env("WB_STANDIN_EXIT").is_some() {
+        if env("WB_STANDIN_BAD_LINE").is_some() { println!("refusal in plain text"); }
+        eprintln!("standin: refusing to start");
+        if env("WB_STANDIN_LEAK").is_some() { eprintln!("token {}", env("WB_METRICS_TOKEN").unwrap()); }
+        std::process::exit(1);
+    }
+    let listener = TcpListener::bind(env("WB_HTTP_ADDR").unwrap()).unwrap();
+    json("listening");
+    if env("WB_STANDIN_BAD_LINE").is_some() { println!("not json at all"); }
+    if env("WB_STANDIN_LEAK").is_some() { json(&format!("token {}", env("WB_METRICS_TOKEN").unwrap())); }
+    for stream in listener.incoming() {
+        let mut stream = stream.unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = stream.read(&mut buf);
+        let body = std::process::id().to_string();
+        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+    }
+}
+"##;
+
+fn standin() -> &'static Path {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let dir = scratch(&format!("standin-{}", std::process::id()));
+        let src = dir.join("standin.rs");
+        std::fs::write(&src, STANDIN_SRC).unwrap();
+        let bin = dir.join("standin");
+        let out = std::process::Command::new("rustc")
+            .args(["--edition", "2024", "-o"])
+            .arg(&bin)
+            .arg(&src)
+            .output()
+            .expect("rustc must be on PATH to build the stand-in");
+        assert!(
+            out.status.success(),
+            "stand-in did not compile: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        bin
+    })
+}
+
+/// Options for a stand-in run; `marks` receives one line per command run.
+fn standin_opts(db: &TestDb, marks: &Path) -> ServerOpts {
+    let mut opts = ServerOpts::for_db(db).env("STANDIN_MARKS", marks.to_str().unwrap());
+    opts.bin = Some(standin().to_path_buf());
+    opts
+}
+
+fn marks_of(marks: &Path, command: &str) -> Vec<String> {
+    std::fs::read_to_string(marks)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.split(' ').next() == Some(command))
+        .map(str::to_string)
+        .collect()
+}
+
+#[tokio::test]
+async fn q02_start_migrates_once_per_database_and_gives_serve_its_own_environment() {
+    let db = TestDb::create().await;
+    let marks = scratch("q02_start").join("marks.txt");
+
+    let mut first = Server::start(standin_opts(&db, &marks)).await;
+    let port = first.port();
+    let health = first.client().get("/healthz").send().await;
+    assert_eq!(health.status.as_u16(), 200);
+    assert_eq!(first.public_url(), format!("http://127.0.0.1:{port}"));
+    assert!(
+        first.stop().await.code().is_none(),
+        "the stand-in dies of SIGTERM: stop reports it"
+    );
+    let mut second = Server::start(standin_opts(&db, &marks)).await;
+
+    let migrates = marks_of(&marks, "migrate");
+    assert_eq!(
+        migrates.len(),
+        1,
+        "migrate ran once for two starts: {migrates:?}"
+    );
+    assert!(
+        migrates[0].contains("has_migration_url=true")
+            && migrates[0].contains("has_database_url=false")
+    );
+    let serves = marks_of(&marks, "serve");
+    assert_eq!(serves.len(), 2);
+    let serve = &serves[0];
+    assert!(
+        serve.contains("has_migration_url=false"),
+        "serve refuses the owner URL: {serve}"
+    );
+    assert!(serve.contains("has_database_url=true"));
+    assert!(serve.contains(&format!("public_url=http://127.0.0.1:{port}")));
+    assert!(serve.contains("fail_limit=1000000 addr_limit=1000000"));
+
+    let log_dir = first.log_dir().to_path_buf();
+    assert!(
+        log_dir
+            .ends_with("q02_start_migrates_once_per_database_and_gives_serve_its_own_environment")
+    );
+    assert!(
+        std::fs::read_dir(&log_dir).unwrap().count() >= 5,
+        "migrate, 2 x stdout and stderr"
+    );
+    second.stop().await;
+    first.finish().await;
+    second.finish().await;
+}
+
+#[tokio::test]
+async fn q02_restart_keeps_the_port_and_starts_a_new_process() {
+    let db = TestDb::create().await;
+    let marks = scratch("q02_restart").join("marks.txt");
+    let mut server = Server::start(standin_opts(&db, &marks)).await;
+    let before = server.client().get("/healthz").send().await.text();
+    let port = server.port();
+
+    server.restart().await;
+
+    let after = server.client().get("/healthz").send().await.text();
+    assert_eq!(server.port(), port);
+    assert_ne!(before, after, "a new process answers (its pid differs)");
+    assert_eq!(marks_of(&marks, "serve").len(), 2);
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn q02_hosted_start_answers_the_loopback_probe_and_sends_the_hosted_host() {
+    let db = TestDb::create().await;
+    let marks = scratch("q02_hosted").join("marks.txt");
+    let server = Server::start(standin_opts(&db, &marks).hosted()).await;
+    assert_eq!(server.public_url(), "https://wb.test");
+    assert!(marks_of(&marks, "serve")[0].contains("public_url=https://wb.test"));
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn q02_a_server_that_exits_at_start_is_tried_twice_then_fails_with_the_log_path() {
+    let db = TestDb::create().await;
+    let marks = scratch("q02_exit").join("marks.txt");
+    let opts = standin_opts(&db, &marks).env("WB_STANDIN_EXIT", "1");
+    let text = panic_text(
+        tokio::spawn(async move {
+            Server::start(opts).await;
+        })
+        .await
+        .unwrap_err(),
+    );
+    assert!(
+        text.contains("did not start") && text.contains("exited with"),
+        "{text}"
+    );
+    assert!(
+        text.contains("logs in") && text.contains("target/wb-acceptance/logs/"),
+        "{text}"
+    );
+    assert_eq!(marks_of(&marks, "serve").len(), 2, "one retry");
+}
+
+#[tokio::test]
+async fn t3c06_finish_fails_and_names_the_log_line_of_a_leaked_token() {
+    let db = TestDb::create().await;
+    let marks = scratch("t3c06_leak").join("marks.txt");
+    let token = "metrics-token-9f2b7d41";
+    let opts = standin_opts(&db, &marks)
+        .metrics_token(token)
+        .env("WB_STANDIN_LEAK", "1");
+    let server = Server::start(opts).await;
+    let text = panic_text(tokio::spawn(server.finish()).await.unwrap_err());
+    assert!(
+        text.contains("3C-06: log seed `metrics token` found at server-"),
+        "{text}"
+    );
+    assert!(text.contains(".stdout.log:2"), "{text}");
+    assert!(!text.contains(token), "the report must not print the seed");
+}
+
+#[tokio::test]
+async fn t3a32_finish_fails_on_a_stdout_line_that_is_not_json() {
+    let db = TestDb::create().await;
+    let marks = scratch("t3a32_bad").join("marks.txt");
+    let server = Server::start(standin_opts(&db, &marks).env("WB_STANDIN_BAD_LINE", "1")).await;
+    let text = panic_text(tokio::spawn(server.finish()).await.unwrap_err());
+    assert!(
+        text.contains("3A-32: server-") && text.contains("line 2: not JSON"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn t3c06_finish_passes_on_a_clean_run_and_scans_the_database_and_artifacts() {
+    let db = TestDb::create().await;
+    let marks = scratch("t3c06_clean_run").join("marks.txt");
+    let server = Server::start(standin_opts(&db, &marks)).await;
+    server.seed("test password", "a-test-password-2468");
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn t3c06_finish_fails_on_a_seed_in_the_database() {
+    let db = TestDb::create().await;
+    let marks = scratch("t3c06_db_leak").join("marks.txt");
+    let server = Server::start(standin_opts(&db, &marks)).await;
+    let password = "a-test-password-1357";
+    server.seed("test password", password);
+    let owner = db.owner().await;
+    owner
+        .batch_execute("CREATE TABLE leaked (note text)")
+        .await
+        .unwrap();
+    owner
+        .execute(
+            "INSERT INTO leaked VALUES ($1)",
+            &[&format!("pw={password}")],
+        )
+        .await
+        .unwrap();
+    let text = panic_text(tokio::spawn(server.finish()).await.unwrap_err());
+    assert!(
+        text.contains("3C-06: database seed `test password` found at table public.leaked"),
+        "{text}"
+    );
+    assert!(!text.contains(password));
+}
+
+#[tokio::test]
+async fn t3c06_finish_fails_on_a_seed_in_the_artifact_directory() {
+    let db = TestDb::create().await;
+    let marks = scratch("t3c06_artifact_leak").join("marks.txt");
+    let server = Server::start(standin_opts(&db, &marks)).await;
+    server.seed("test password", "a-test-password-9753");
+    let artifacts = server::workspace_root().join(
+        "target/wb-acceptance/artifacts/t3c06_finish_fails_on_a_seed_in_the_artifact_directory",
+    );
+    std::fs::write(
+        artifacts.join("evidence.txt"),
+        "x\nthe password is a-test-password-9753\n",
+    )
+    .unwrap();
+    let text = panic_text(tokio::spawn(server.finish()).await.unwrap_err());
+    assert!(
+        text.contains("3C-06: artifact seed `test password` found at evidence.txt:2"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn t3c06_dump_scan_reads_the_real_database_through_pg_dump() {
+    let db = TestDb::create().await;
+    let owner = db.owner().await;
+    owner
+        .batch_execute("CREATE TABLE planted (id int, note text)")
+        .await
+        .unwrap();
+    owner
+        .execute(
+            "INSERT INTO planted VALUES (1, $1)",
+            &[&format!("x {SEED} y")],
+        )
+        .await
+        .unwrap();
+    let dump = scan::pg_dump_data(&db.owner_url).await.unwrap();
+    let found = scan::scan_dump(&dump, &seeds());
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].place, "table public.planted");
+    assert!(
+        scan::scan_dump(&dump, &{
+            let other = Seeds::new();
+            other.add("absent", "Not-In-The-Database-1");
+            other
+        })
+        .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn q02_a_server_dropped_without_finish_panics() {
+    let db = TestDb::create().await;
+    let marks = scratch("q02_drop").join("marks.txt");
+    let opts = standin_opts(&db, &marks);
+    let text = panic_text(
+        tokio::spawn(async move {
+            let _server = Server::start(opts).await;
+        })
+        .await
+        .unwrap_err(),
+    );
+    assert!(text.contains("dropped without `finish().await`"), "{text}");
+}
+
+#[tokio::test]
+async fn q02_admin_create_puts_the_password_on_stdin_only_and_registers_it_as_a_seed() {
+    let db = TestDb::create().await;
+    let marks = scratch("q02_admin").join("marks.txt");
+    let password = "correct horse battery staple";
+    let opts = standin_opts(&db, &marks);
+
+    let out = admin_create_with(&opts, "admin@example.test", &format!("{password}\n")).await;
+
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "created");
+    let line = marks_of(&marks, "admin").remove(0);
+    let (head, stdin) = line.split_once(" stdin=").unwrap();
+    assert_eq!(
+        stdin, password,
+        "one line on stdin, without the doubled newline"
+    );
+    assert!(
+        !head.contains("correct"),
+        "the password is never an argument: {head}"
+    );
+    assert!(
+        head.contains("args=admin create --email admin@example.test --display-name Test Admin")
+    );
+    assert!(head.contains("has_database_url=true") && head.contains("has_migration_url=false"));
+
+    let seeds = scan::seeds_for(&db.name);
+    assert_eq!(
+        scan::scan_bytes("f", password.as_bytes(), &seeds).len(),
+        1,
+        "registered under the database name"
+    );
+    assert_eq!(scan::scan_bytes("f", b"app_pw", &seeds).len(), 0);
+}
+
+#[tokio::test]
+async fn q02_serve_once_returns_the_output_of_a_refused_start() {
+    let db = TestDb::create().await;
+    let marks = scratch("q02_once").join("marks.txt");
+    let out = server::serve_once(&standin_opts(&db, &marks).env("WB_STANDIN_EXIT", "1")).await;
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("refusing to start"));
+}
+
+#[tokio::test]
+async fn t3c06_finish_commands_scans_the_output_of_a_refused_start() {
+    let db = TestDb::create().await;
+    let marks = scratch("t3c06_once_leak").join("marks.txt");
+    let token = "metrics-token-5c8e0a17";
+    let opts = standin_opts(&db, &marks)
+        .metrics_token(token)
+        .env("WB_STANDIN_EXIT", "1")
+        .env("WB_STANDIN_LEAK", "1");
+    let out = server::serve_once(&opts).await;
+    assert_eq!(out.status.code(), Some(1));
+    let text = panic_text(
+        tokio::spawn(async move { finish_commands(&opts).await })
+            .await
+            .unwrap_err(),
+    );
+    assert!(
+        text.contains("3C-06: log seed `metrics token` found at once-"),
+        "{text}"
+    );
+    assert!(text.contains(".stderr.log:2"), "{text}");
+    assert!(!text.contains(token));
+}
+
+#[tokio::test]
+async fn t3a32_finish_commands_checks_the_stdout_of_a_refused_start_as_json() {
+    let db = TestDb::create().await;
+    let marks = scratch("t3a32_once_bad").join("marks.txt");
+    let opts = standin_opts(&db, &marks)
+        .env("WB_STANDIN_EXIT", "1")
+        .env("WB_STANDIN_BAD_LINE", "1");
+    server::serve_once(&opts).await;
+    let text = panic_text(
+        tokio::spawn(async move { finish_commands(&opts).await })
+            .await
+            .unwrap_err(),
+    );
+    assert!(
+        text.contains("3A-32: once-") && text.contains("line 1: not JSON"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn t3c06_finish_commands_passes_after_a_clean_admin_create() {
+    let db = TestDb::create().await;
+    let marks = scratch("t3c06_admin_clean").join("marks.txt");
+    let opts = standin_opts(&db, &marks);
+    admin_create_with(&opts, "admin@example.test", "a-test-password-8642").await;
+    finish_commands(&opts).await;
+}
+
+#[tokio::test]
+async fn t3c06_finish_commands_fails_when_a_password_reaches_the_admin_output() {
+    let db = TestDb::create().await;
+    let marks = scratch("t3c06_admin_leak").join("marks.txt");
+    let opts = standin_opts(&db, &marks);
+    let password = "a-test-password-7531";
+    admin_create_with(&opts, "admin@example.test", password).await;
+    // The stand-in prints "created" only; plant the password the way a leaking command would.
+    let dir = server::workspace_root()
+        .join("target/wb-acceptance/logs/t3c06_finish_commands_fails_when_a_password_reaches_the_admin_output");
+    std::fs::write(
+        dir.join("admin-99.stdout.log"),
+        format!("created {password}\n"),
+    )
+    .unwrap();
+    let text = panic_text(
+        tokio::spawn(async move { finish_commands(&opts).await })
+            .await
+            .unwrap_err(),
+    );
+    assert!(
+        text.contains("3C-06: log seed `admin password` found at admin-99.stdout.log:1"),
+        "{text}"
+    );
+    assert!(!text.contains(password));
+}
+
+#[tokio::test]
+async fn q02_a_hung_command_is_killed_at_its_deadline() {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    let why = server::wait_or_kill("hung", &mut child, std::time::Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    assert_eq!(why, "hung did not end within 1 s (killed)");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert!(
+        child.try_wait().unwrap().is_some(),
+        "the child is gone and reaped"
+    );
+}
+
+#[test]
+fn t3c06_scan_dump_finds_the_copy_escape_of_a_raw_seed() {
+    let seeds = Seeds::new();
+    seeds.add("password", "pa\\ss\tword-1234");
+    let dump = "COPY public.t (a) FROM stdin;\npa\\\\ss\\tword-1234\n\\.\n";
+    assert_eq!(scan::scan_dump(dump, &seeds).len(), 1);
+}
+
+#[tokio::test]
+async fn t3c06_dump_scan_finds_a_raw_seed_with_a_backslash_and_a_tab_in_a_text_column() {
+    let db = TestDb::create().await;
+    let owner = db.owner().await;
+    let raw = "pa\\ss\tword-1234";
+    owner
+        .batch_execute("CREATE TABLE planted (note text)")
+        .await
+        .unwrap();
+    owner
+        .execute("INSERT INTO planted VALUES ($1)", &[&raw])
+        .await
+        .unwrap();
+    let seeds = Seeds::new();
+    seeds.add("password", raw);
+    let dump = scan::pg_dump_data(&db.owner_url).await.unwrap();
+    let found = scan::scan_dump(&dump, &seeds);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].place, "table public.planted");
+}

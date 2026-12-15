@@ -1,4 +1,4 @@
-//! Q-07: OpenAPI contract tests (A-27, A-28).
+//! Q-07 and WB-003 Q-01: OpenAPI contract tests (A-27, A-28, 3B-29 declared statuses).
 //!
 //! The expected table below is transcribed by hand from `docs/p0/02` section 6.2 (routes) and
 //! `docs/p0/08` section 2 (rules), in the shape of `docs/specs/WB-001-tasks.md` 2.16. It is NOT
@@ -20,7 +20,7 @@ fn row(method: &str, path: &str, permission: &'static str, condition: bool) -> R
     (method.to_owned(), path.to_owned(), permission, condition)
 }
 
-/// The 66 rows of 2.16, in row order.
+/// The 67 rows of 2.16 (66) plus `POST /me/password` of WB-003 (PM-4 (a)), in row order.
 fn expected() -> Vec<Row> {
     let mut rows: Vec<Row> = Vec::new();
     let mut add = |method: &str, path: &str, permission: &'static str, condition: bool| {
@@ -37,6 +37,8 @@ fn expected() -> Vec<Row> {
     add("post", "/auth/login", "public", false);
     add("post", "/auth/logout", "authenticated", false);
     add("get", "/me", "authenticated", false);
+    // 67 (WB-003, PM-4 (a), 02 §6.2: any signed-in user, current password needed).
+    add("post", "/me/password", "authenticated", false);
     // 4 to 10: organizations, workspaces, projects.
     add("get", "/organizations", "authenticated", true); // filtered by membership
     add("post", "/organizations", "org.create", false);
@@ -218,7 +220,7 @@ fn expected() -> Vec<Row> {
         "evidence.read",
         false,
     );
-    // 62 to 66: audit, openapi, operations (the last three are outside the /api/v1 prefix).
+    // 62 to 66 of 2.16: audit, openapi, operations (the last three are outside the /api/v1 prefix).
     add("get", "/audit-records", "audit.read", false);
     add("get", "/openapi.json", "authenticated", false);
     add("get", "/healthz", "public", false);
@@ -293,12 +295,224 @@ fn operations(doc: &Value) -> BTreeMap<(String, String), &Value> {
     ops
 }
 
+/// `{scope}` form of a path without the prefix, so the three scoped copies share one entry.
+fn shape(path: &str) -> String {
+    let path = path.strip_prefix(API).unwrap_or(path);
+    for scope in SCOPES {
+        if let Some(rest) = path.strip_prefix(&format!("/{scope}/{{id}}")) {
+            return format!("/{{scope}}/{{id}}{rest}");
+        }
+    }
+    path.to_owned()
+}
+
+/// Operations whose request has a JSON body, transcribed from 02 §6.2 and WB-003 2.15 (not read
+/// from `routes.rs`).
+const WITH_BODY: [(&str, &str); 19] = [
+    ("post", "/auth/login"),
+    ("post", "/me/password"),
+    ("post", "/organizations"),
+    ("post", "/organizations/{orgId}/workspaces"),
+    ("post", "/workspaces/{wsId}/projects"),
+    ("post", "/users"),
+    ("post", "/users/{userId}/reset-password"),
+    ("put", "/{scope}/{id}/members/{userId}"),
+    ("post", "/node-enrollments"),
+    ("post", "/nodes/{nodeId}/activate"),
+    ("post", "/projects/{projectId}/agent-definitions"),
+    ("put", "/{scope}/{id}/execution-policy"),
+    ("put", "/provider-keys/{provider}"),
+    ("put", "/projects/{projectId}/git-credential"),
+    ("post", "/projects/{projectId}/workflow-definitions"),
+    ("post", "/projects/{projectId}/workflow-runs"),
+    ("post", "/workflow-tasks/{taskId}/resolve"),
+    ("post", "/approvals/{id}/grant"),
+    ("post", "/approvals/{id}/reject"),
+];
+
+/// Collection routes (`limit`, `cursor`), same source.
+const LISTS: [&str; 16] = [
+    "/agent-frameworks",
+    "/approvals",
+    "/audit-records",
+    "/nodes",
+    "/nodes/{nodeId}/trust-grants",
+    "/organizations",
+    "/organizations/{orgId}/workspaces",
+    "/{scope}/{id}/members",
+    "/projects/{projectId}/agent-definitions",
+    "/projects/{projectId}/workflow-definitions",
+    "/projects/{projectId}/workflow-runs",
+    "/provider-keys",
+    "/users",
+    "/workflow-runs/{runId}/events",
+    "/workflow-runs/{runId}/evidence",
+    "/workspaces/{wsId}/projects",
+];
+
+fn has_body(method: &str, path: &str) -> bool {
+    let key = shape(path);
+    WITH_BODY.iter().any(|(m, p)| *m == method && *p == key)
+}
+
+fn is_list(method: &str, path: &str) -> bool {
+    method == "get" && LISTS.contains(&shape(path).as_str())
+}
+
+/// Error and refusal statuses declared on an operation, by the matrix of WB-003 2.9, computed from
+/// the transcribed row alone.
+fn expected_statuses(method: &str, path: &str, permission: &str) -> BTreeSet<&'static str> {
+    let login = method == "post" && path == format!("{API}/auth/login");
+    let metrics = path == "/metrics";
+    let readyz = path == "/readyz";
+    let not_get = method != "get";
+    let mut want = BTreeSet::from(["421", "500"]);
+    let mut add_if = |cond: bool, status: &'static str| {
+        if cond {
+            want.insert(status);
+        }
+    };
+    add_if(has_body(method, path) || is_list(method, path), "400");
+    add_if(permission != "public" || login, "401");
+    add_if(
+        !matches!(permission, "public" | "authenticated" | "metrics.bearer") || not_get,
+        "403",
+    );
+    add_if(path.contains('{') || metrics, "404");
+    add_if(not_get, "409");
+    add_if(not_get, "413");
+    add_if(not_get, "415");
+    add_if(login, "429");
+    add_if(readyz, "503");
+    want
+}
+
+/// 3B-29 (declared): per operation, the 4xx and 5xx statuses are exactly those of the matrix.
 #[test]
-fn a27_transcribed_table_has_66_distinct_rows() {
+fn t3b29_declared_error_statuses_follow_the_matrix() {
+    let doc = parse(&run_openapi());
+    let ops = operations(&doc);
+    let mut bad = Vec::new();
+    for (method, path, permission, _) in expected() {
+        let Some(op) = ops.get(&(method.clone(), path.clone())) else {
+            bad.push(format!("{method} {path}: absent"));
+            continue;
+        };
+        let got: BTreeSet<&str> = op["responses"]
+            .as_object()
+            .expect("responses is an object")
+            .keys()
+            .map(String::as_str)
+            .filter(|s| s.starts_with('4') || s.starts_with('5'))
+            .collect();
+        let want = expected_statuses(&method, &path, permission);
+        if got != want {
+            bad.push(format!(
+                "{method} {path} ({permission}): want {want:?}, got {got:?}"
+            ));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// 3B-29: a declared refusal carries the one error body, never a bare description.
+#[test]
+fn t3b29_every_declared_error_is_the_error_response() {
+    let doc = parse(&run_openapi());
+    let mut bad = Vec::new();
+    for ((method, path), op) in operations(&doc) {
+        for (status, response) in op["responses"].as_object().expect("responses") {
+            if !(status.starts_with('4') || status.starts_with('5')) {
+                continue;
+            }
+            let reference = response["content"]["application/json"]["schema"]["$ref"].as_str();
+            if reference != Some("#/components/schemas/ErrorResponse") {
+                bad.push(format!("{method} {path} {status}: schema {reference:?}"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// 3B-29: login's 429 names the `Retry-After` header, and no other operation declares 429.
+#[test]
+fn t3b29_login_429_declares_retry_after() {
+    let doc = parse(&run_openapi());
+    let ops = operations(&doc);
+    let login = ops
+        .get(&("post".to_owned(), format!("{API}/auth/login")))
+        .expect("login present");
+    let header = &login["responses"]["429"]["headers"]["Retry-After"];
+    assert!(
+        header.is_object(),
+        "429 of login has no Retry-After header: {header}"
+    );
+    assert!(
+        header["schema"].is_object(),
+        "Retry-After carries a schema: {header}"
+    );
+    let others: Vec<_> = ops
+        .iter()
+        .filter(|(key, op)| {
+            **key != ("post".to_owned(), format!("{API}/auth/login"))
+                && op["responses"].get("429").is_some()
+        })
+        .map(|(key, _)| key)
+        .collect();
+    assert!(others.is_empty(), "429 declared outside login: {others:?}");
+}
+
+/// The transcribed body and list sets agree with the document's own `requestBody` and `limit`
+/// parameters, so the matrix test above cannot pass on a wrong transcription.
+#[test]
+fn t3b29_transcribed_body_and_list_sets_match_the_document() {
+    let doc = parse(&run_openapi());
+    let ops = operations(&doc);
+    let mut bad = Vec::new();
+    for (method, path, ..) in expected() {
+        let Some(op) = ops.get(&(method.clone(), path.clone())) else {
+            continue;
+        };
+        if op.get("requestBody").is_some() != has_body(&method, &path) {
+            bad.push(format!("{method} {path}: requestBody disagrees"));
+        }
+        let limit = op["parameters"]
+            .as_array()
+            .is_some_and(|p| p.iter().any(|x| x["name"] == "limit"));
+        if limit != is_list(&method, &path) {
+            bad.push(format!("{method} {path}: limit parameter disagrees"));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// Row 67 (WB-003, B-02): `changeMyPassword`, tag `auth`, typed body, 204.
+#[test]
+fn t3b29_row_67_change_my_password_shape() {
+    let doc = parse(&run_openapi());
+    let ops = operations(&doc);
+    let op = ops
+        .get(&("post".to_owned(), format!("{API}/me/password")))
+        .expect("POST /api/v1/me/password present");
+    assert_eq!(op["operationId"], "changeMyPassword");
+    assert_eq!(op["tags"][0], "auth");
+    assert_eq!(op["x-permission"], "authenticated");
+    assert_eq!(
+        op["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/ChangePasswordRequest"
+    );
+    assert!(
+        op["responses"].get("204").is_some(),
+        "success status is 204"
+    );
+}
+
+#[test]
+fn a27_transcribed_table_has_67_distinct_rows() {
     let rows = expected();
-    assert_eq!(rows.len(), 66, "2.16 lists 66 routes");
+    assert_eq!(rows.len(), 67, "2.16 lists 66 routes, WB-003 adds one");
     let keys: BTreeSet<_> = rows.iter().map(|(m, p, ..)| (m, p)).collect();
-    assert_eq!(keys.len(), 66, "no duplicate (method, path) in the table");
+    assert_eq!(keys.len(), 67, "no duplicate (method, path) in the table");
     for (_, _, permission, _) in &rows {
         assert!(LABELS.contains(permission), "unknown label {permission}");
     }
@@ -323,7 +537,7 @@ fn a27_method_path_set_equals_the_route_table() {
         missing.is_empty() && extra.is_empty(),
         "missing from document: {missing:?}\nnot in the route table: {extra:?}"
     );
-    assert_eq!(actual.len(), 66);
+    assert_eq!(actual.len(), 67);
 }
 
 #[test]

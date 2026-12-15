@@ -171,28 +171,71 @@ impl RouteSpec {
         self.path.contains('{')
     }
 
-    /// 400: the route has a request body.
+    // The status matrix of `docs/specs/WB-003-tasks.md` 2.9. Q-01 asserts it from a transcribed
+    // copy, independently of these predicates.
+
+    /// 400: the route has a request body, or is a list route (`limit`, `cursor`).
     pub fn answers_400(&self) -> bool {
-        self.request != Body::None
+        self.request != Body::None || self.list
     }
 
-    /// 401: every route except `public` and `metrics.bearer`.
+    /// 401: every route that needs a session, plus `login` (wrong credentials) and `getMetrics`
+    /// (wrong or missing bearer token).
     pub fn answers_401(&self) -> bool {
-        self.permission.needs_session()
+        self.permission.needs_session() || self.is("login") || self.is("getMetrics")
     }
 
-    /// 403: the rule can refuse a signed-in caller.
+    /// 403: the rule can refuse a signed-in caller, plus every method other than GET (the `Origin`
+    /// check).
     pub fn answers_403(&self) -> bool {
-        self.permission.can_refuse()
+        self.permission.can_refuse() || self.is_write()
     }
 
-    /// 404: the route has a path parameter.
+    /// 404: the route has a path parameter, plus `getMetrics` (token not configured).
     pub fn answers_404(&self) -> bool {
-        self.has_path_param()
+        self.has_path_param() || self.is("getMetrics")
     }
 
     /// 409: state-changing routes, which are every method except GET (02 section 6.1).
     pub fn answers_409(&self) -> bool {
+        self.is_write()
+    }
+
+    /// 413: body too large; every method other than GET.
+    pub fn answers_413(&self) -> bool {
+        self.is_write()
+    }
+
+    /// 415: content type is not JSON; every method other than GET.
+    pub fn answers_415(&self) -> bool {
+        self.is_write()
+    }
+
+    /// 421: `Host` not served; every operation.
+    pub fn answers_421(&self) -> bool {
+        true
+    }
+
+    /// 429 with a `Retry-After` header: the login throttle, `login` only.
+    pub fn answers_429(&self) -> bool {
+        self.is("login")
+    }
+
+    /// 500: every operation.
+    pub fn answers_500(&self) -> bool {
+        true
+    }
+
+    /// 503: not ready, `getReadyz` only.
+    pub fn answers_503(&self) -> bool {
+        self.is("getReadyz")
+    }
+
+    fn is(&self, operation_id: &str) -> bool {
+        self.operation_id == operation_id
+    }
+
+    fn is_write(&self) -> bool {
         self.method != Method::Get
     }
 
@@ -297,7 +340,7 @@ use Permission as P;
 
 const IN_ORG: &str = "organization scope admin only";
 
-/// The 66 operations of contract 2.16, in the order of its table. `{scope}` rows are expanded to
+/// The 67 operations of contract 2.16 plus `changeMyPassword`, in the order of its table. `{scope}` rows are expanded to
 /// `organizations`, `workspaces` and `projects`, keeping `{id}`.
 pub const ROUTES: &[RouteSpec] = &[
     // 1 to 3: session
@@ -308,7 +351,17 @@ pub const ROUTES: &[RouteSpec] = &[
         .req(Body::None)
         .res(Body::None)
         .status(204),
-    get("/api/v1/me", "getMe", "auth", P::Authenticated),
+    get("/api/v1/me", "getMe", "auth", P::Authenticated).res(Schema("UserDto")),
+    // 3a: change own password (PM-4 (a), 08 section 2: authenticated)
+    post(
+        "/api/v1/me/password",
+        "changeMyPassword",
+        "auth",
+        P::Authenticated,
+    )
+    .req(Schema("ChangePasswordRequest"))
+    .res(Body::None)
+    .status(204),
     // 4 to 10: tenancy
     get(
         "/api/v1/organizations",
@@ -370,21 +423,29 @@ pub const ROUTES: &[RouteSpec] = &[
     .res(Schema("ProjectDto"))
     .status(201),
     // 11 to 14: users
-    get("/api/v1/users", "listUsers", "users", P::UserManage).list(),
-    post("/api/v1/users", "createUser", "users", P::UserManage).status(201),
+    get("/api/v1/users", "listUsers", "users", P::UserManage)
+        .res(Schema("UserPage"))
+        .list(),
+    post("/api/v1/users", "createUser", "users", P::UserManage)
+        .req(Schema("CreateUserRequest"))
+        .res(Schema("UserDto"))
+        .status(201),
     post(
         "/api/v1/users/{userId}/disable",
         "disableUser",
         "users",
         P::UserManage,
     )
-    .req(Body::None),
+    .req(Body::None)
+    .res(Schema("UserDto")),
     post(
         "/api/v1/users/{userId}/reset-password",
         "resetUserPassword",
         "users",
         P::UserManage,
-    ),
+    )
+    .req(Schema("ResetPasswordRequest"))
+    .res(Schema("UserDto")),
     // 15 to 23: members, per scope
     get(
         "/api/v1/organizations/{id}/members",
@@ -392,6 +453,7 @@ pub const ROUTES: &[RouteSpec] = &[
         "members",
         P::ScopeRead,
     )
+    .res(Schema("MembershipPage"))
     .list(),
     get(
         "/api/v1/workspaces/{id}/members",
@@ -399,6 +461,7 @@ pub const ROUTES: &[RouteSpec] = &[
         "members",
         P::ScopeRead,
     )
+    .res(Schema("MembershipPage"))
     .list(),
     get(
         "/api/v1/projects/{id}/members",
@@ -406,25 +469,32 @@ pub const ROUTES: &[RouteSpec] = &[
         "members",
         P::ScopeRead,
     )
+    .res(Schema("MembershipPage"))
     .list(),
     put(
         "/api/v1/organizations/{id}/members/{userId}",
         "putOrganizationMember",
         "members",
         P::MemberManage,
-    ),
+    )
+    .req(Schema("PutMemberRequest"))
+    .res(Schema("MembershipDto")),
     put(
         "/api/v1/workspaces/{id}/members/{userId}",
         "putWorkspaceMember",
         "members",
         P::MemberManage,
-    ),
+    )
+    .req(Schema("PutMemberRequest"))
+    .res(Schema("MembershipDto")),
     put(
         "/api/v1/projects/{id}/members/{userId}",
         "putProjectMember",
         "members",
         P::MemberManage,
-    ),
+    )
+    .req(Schema("PutMemberRequest"))
+    .res(Schema("MembershipDto")),
     delete(
         "/api/v1/organizations/{id}/members/{userId}",
         "deleteOrganizationMember",
@@ -708,6 +778,7 @@ pub const ROUTES: &[RouteSpec] = &[
         "audit",
         P::AuditRead,
     )
+    .res(Schema("AuditRecordPage"))
     .list(),
     get(
         "/api/v1/openapi.json",
@@ -726,12 +797,28 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn there_are_66_routes_with_unique_method_and_path() {
-        assert_eq!(ROUTES.len(), 66);
+    fn there_are_67_routes_with_unique_method_and_path() {
+        assert_eq!(ROUTES.len(), 67);
         let keys: HashSet<_> = ROUTES.iter().map(|r| (r.method, r.path)).collect();
-        assert_eq!(keys.len(), 66);
+        assert_eq!(keys.len(), 67);
         let ops: HashSet<_> = ROUTES.iter().map(|r| r.operation_id).collect();
-        assert_eq!(ops.len(), 66, "operation ids are unique");
+        assert_eq!(ops.len(), 67, "operation ids are unique");
+    }
+
+    #[test]
+    fn route_67_is_change_my_password_after_get_me() {
+        let at = ROUTES
+            .iter()
+            .position(|r| r.operation_id == "getMe")
+            .unwrap();
+        let r = &ROUTES[at + 1];
+        assert_eq!((r.method, r.path), (Method::Post, "/api/v1/me/password"));
+        assert_eq!(r.operation_id, "changeMyPassword");
+        assert_eq!(r.tag, "auth");
+        assert_eq!(r.permission, Permission::Authenticated);
+        assert_eq!(r.request, Schema("ChangePasswordRequest"));
+        assert_eq!((r.response, r.success), (Body::None, 204));
+        assert!(!r.idempotency_key && !r.list && r.condition.is_none());
     }
 
     #[test]
@@ -786,13 +873,13 @@ mod tests {
     fn error_rules() {
         let login = &ROUTES[0];
         assert_eq!(login.path, "/api/v1/auth/login");
-        assert!(login.answers_400() && !login.answers_401() && !login.answers_403());
+        assert!(login.answers_400() && login.answers_401() && login.answers_403());
         assert!(!login.answers_404() && login.answers_409());
         let health = ROUTES.iter().find(|r| r.path == "/healthz").unwrap();
         assert!(!health.answers_400() && !health.answers_401() && !health.answers_403());
         assert!(!health.answers_404() && !health.answers_409());
         let metrics = ROUTES.iter().find(|r| r.path == "/metrics").unwrap();
-        assert!(!metrics.answers_401() && !metrics.answers_403());
+        assert!(metrics.answers_401() && !metrics.answers_403() && metrics.answers_404());
         let me = ROUTES.iter().find(|r| r.path == "/api/v1/me").unwrap();
         assert!(me.answers_401() && !me.answers_403());
         let get_project = ROUTES
@@ -803,6 +890,55 @@ mod tests {
             get_project.answers_401() && get_project.answers_403() && get_project.answers_404()
         );
         assert!(!get_project.answers_400() && !get_project.answers_409());
+    }
+
+    fn find(operation_id: &str) -> &'static RouteSpec {
+        ROUTES
+            .iter()
+            .find(|r| r.operation_id == operation_id)
+            .unwrap()
+    }
+
+    /// The status matrix of 2.9 for the rows where it differs from the plain rule labels.
+    #[test]
+    fn status_matrix_of_2_9() {
+        // 400 on a list route without a body.
+        let users = find("listUsers");
+        assert!(users.answers_400() && users.request == Body::None);
+        // 403 on a write whose rule cannot refuse (the Origin check): login, logout.
+        assert!(find("logout").answers_403() && find("changeMyPassword").answers_403());
+        // 401 and 404 only where named.
+        let health = find("getHealthz");
+        assert!(!health.answers_401() && !health.answers_404() && !health.answers_403());
+        // 413, 415 on every method other than GET.
+        for r in ROUTES {
+            let write = r.method != Method::Get;
+            assert_eq!(r.answers_413(), write, "{}", r.operation_id);
+            assert_eq!(r.answers_415(), write, "{}", r.operation_id);
+            assert_eq!(r.answers_409(), write, "{}", r.operation_id);
+            assert!(!write || r.answers_403(), "{}", r.operation_id);
+            // 421 and 500 on every operation.
+            assert!(r.answers_421() && r.answers_500(), "{}", r.operation_id);
+            // 429 login only, 503 getReadyz only.
+            assert_eq!(r.answers_429(), r.operation_id == "login");
+            assert_eq!(r.answers_503(), r.operation_id == "getReadyz");
+        }
+        // 404 on a path parameter, and on getMetrics only besides.
+        for r in ROUTES {
+            assert_eq!(
+                r.answers_404(),
+                r.path.contains('{') || r.operation_id == "getMetrics",
+                "{}",
+                r.operation_id
+            );
+        }
+        // 401: every route but the two without a session, and those two name it themselves.
+        let without: Vec<_> = ROUTES
+            .iter()
+            .filter(|r| !r.answers_401())
+            .map(|r| r.operation_id)
+            .collect();
+        assert_eq!(without, ["getHealthz", "getReadyz"]);
     }
 
     #[test]

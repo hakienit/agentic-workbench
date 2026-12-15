@@ -34,6 +34,15 @@ const JSON: &str = "application/json";
     ErrorBody,
     LoginRequest,
     UserDto,
+    UserPage,
+    ChangePasswordRequest,
+    CreateUserRequest,
+    ResetPasswordRequest,
+    MembershipDto,
+    MembershipPage,
+    PutMemberRequest,
+    AuditRecordDto,
+    AuditRecordPage,
     OrganizationDto,
     WorkspaceDto,
     ProjectDto,
@@ -148,6 +157,13 @@ fn error_response(description: &str) -> ResponseBuilder {
         .content(JSON, json_content(schema_ref("ErrorResponse")))
 }
 
+fn header(text: &str) -> utoipa::openapi::Header {
+    utoipa::openapi::HeaderBuilder::new()
+        .schema(string_schema())
+        .description(Some(text))
+        .build()
+}
+
 fn success_response(r: &RouteSpec) -> ResponseBuilder {
     let mut b = ResponseBuilder::new().description(match r.success {
         201 => "Created",
@@ -158,12 +174,6 @@ fn success_response(r: &RouteSpec) -> ResponseBuilder {
     if let Some((media_type, schema)) = body_schema(r.response) {
         b = b.content(media_type, json_content(schema));
     }
-    let header = |text: &str| {
-        utoipa::openapi::HeaderBuilder::new()
-            .schema(string_schema())
-            .description(Some(text))
-            .build()
-    };
     match r.operation_id {
         "login" => {
             b = b.header(
@@ -189,27 +199,61 @@ fn success_response(r: &RouteSpec) -> ResponseBuilder {
     b
 }
 
+/// The status matrix of `docs/specs/WB-003-tasks.md` 2.9, from the predicates of `RouteSpec`.
 fn responses(r: &RouteSpec) -> utoipa::openapi::Responses {
     let mut b = ResponsesBuilder::new().response(r.success.to_string(), success_response(r));
-    if r.answers_400() {
-        b = b.response("400", error_response("Invalid request"));
-    }
-    if r.answers_401() {
-        b = b.response("401", error_response("Not signed in"));
-    }
-    if r.answers_403() {
-        b = b.response("403", error_response("The caller lacks the permission"));
-    }
-    if r.answers_404() {
-        b = b.response(
+    let errors = [
+        (r.answers_400(), "400", "Invalid request"),
+        (
+            r.answers_401(),
+            "401",
+            "Not signed in, or the credentials were refused",
+        ),
+        (
+            r.answers_403(),
+            "403",
+            "The caller lacks the permission, or the Origin of the request is not allowed",
+        ),
+        (
+            r.answers_404(),
             "404",
-            error_response("Not found, or not visible to the caller"),
-        );
-    }
-    if r.answers_409() {
-        b = b.response(
+            "Not found, or not visible to the caller",
+        ),
+        (
+            r.answers_409(),
             "409",
-            error_response("Invalid state transition, or Idempotency-Key reused with another body"),
+            "State conflict: duplicate, last organization admin, invalid state transition, or \
+             Idempotency-Key reused with another body",
+        ),
+        (r.answers_413(), "413", "Request body too large"),
+        (
+            r.answers_415(),
+            "415",
+            "Content type is not application/json",
+        ),
+        (r.answers_421(), "421", "Host not served"),
+        (r.answers_500(), "500", "Internal error"),
+        (
+            r.answers_503(),
+            "503",
+            "Not ready: the failed checks are named in the message",
+        ),
+    ];
+    for (on, code, description) in errors {
+        if on {
+            b = b.response(code, error_response(description));
+        }
+    }
+    if r.answers_429() {
+        b = b.response(
+            "429",
+            error_response("Too many attempts").header(
+                "Retry-After",
+                utoipa::openapi::HeaderBuilder::new()
+                    .schema(ObjectBuilder::new().schema_type(Type::Integer))
+                    .description(Some("Seconds to wait before the next attempt."))
+                    .build(),
+            ),
         );
     }
     b.build()
@@ -349,13 +393,13 @@ mod tests {
     }
 
     #[test]
-    fn document_is_openapi_3_1_with_66_operations_and_one_permission_each() {
+    fn document_is_openapi_3_1_with_67_operations_and_one_permission_each() {
         let doc = document();
         assert_eq!(doc["openapi"], "3.1.0");
         let ops = operations(&doc);
-        assert_eq!(ops.len(), 66);
+        assert_eq!(ops.len(), 67);
         let keys: HashSet<_> = ops.iter().map(|(m, p, _)| (m.clone(), p.clone())).collect();
-        assert_eq!(keys.len(), 66);
+        assert_eq!(keys.len(), 67);
         let expected: HashSet<_> = ROUTES
             .iter()
             .map(|r| (r.method.as_str().to_owned(), r.path.to_owned()))
@@ -405,6 +449,12 @@ mod tests {
                 ("403", r.answers_403()),
                 ("404", r.answers_404()),
                 ("409", r.answers_409()),
+                ("413", r.answers_413()),
+                ("415", r.answers_415()),
+                ("421", r.answers_421()),
+                ("429", r.answers_429()),
+                ("500", r.answers_500()),
+                ("503", r.answers_503()),
             ] {
                 if on {
                     want.insert(code.to_owned());
@@ -419,6 +469,142 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn login_429_declares_retry_after_and_only_login_has_a_429() {
+        let doc = document();
+        let ok = &doc["paths"]["/api/v1/auth/login"]["post"]["responses"]["429"];
+        assert_eq!(ok["headers"]["Retry-After"]["schema"]["type"], "integer");
+        assert_eq!(
+            ok["content"][JSON]["schema"]["$ref"],
+            "#/components/schemas/ErrorResponse"
+        );
+        let with_429 = operations(&doc)
+            .into_iter()
+            .filter(|(_, _, op)| op["responses"].get("429").is_some())
+            .count();
+        assert_eq!(with_429, 1);
+    }
+
+    #[test]
+    fn change_my_password_is_route_67_with_a_204_and_a_typed_body() {
+        let doc = document();
+        let op = &doc["paths"]["/api/v1/me/password"]["post"];
+        assert_eq!(op["operationId"], "changeMyPassword");
+        assert_eq!(op["x-permission"], "authenticated");
+        assert_eq!(op["tags"], serde_json::json!(["auth"]));
+        assert_eq!(
+            op["requestBody"]["content"][JSON]["schema"]["$ref"],
+            "#/components/schemas/ChangePasswordRequest"
+        );
+        assert!(op["responses"]["204"].get("content").is_none());
+        let schema = &doc["components"]["schemas"]["ChangePasswordRequest"];
+        assert_eq!(schema["additionalProperties"], false);
+        assert_eq!(
+            schema["required"],
+            serde_json::json!(["currentPassword", "newPassword"])
+        );
+    }
+
+    #[test]
+    fn typed_bodies_of_part_a_and_b_user_member_and_audit_routes() {
+        let doc = document();
+        let schema_of = |path: &str, method: &str, status: &str| {
+            doc["paths"][path][method]["responses"][status]["content"][JSON]["schema"]["$ref"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let ref_of = |name: &str| format!("#/components/schemas/{name}");
+        assert_eq!(schema_of("/api/v1/me", "get", "200"), ref_of("UserDto"));
+        assert_eq!(schema_of("/api/v1/users", "get", "200"), ref_of("UserPage"));
+        assert_eq!(schema_of("/api/v1/users", "post", "201"), ref_of("UserDto"));
+        assert_eq!(
+            schema_of("/api/v1/users/{userId}/disable", "post", "200"),
+            ref_of("UserDto")
+        );
+        assert_eq!(
+            schema_of("/api/v1/users/{userId}/reset-password", "post", "200"),
+            ref_of("UserDto")
+        );
+        assert_eq!(
+            schema_of("/api/v1/audit-records", "get", "200"),
+            ref_of("AuditRecordPage")
+        );
+        for scope in ["organizations", "workspaces", "projects"] {
+            let members = format!("/api/v1/{scope}/{{id}}/members");
+            let member = format!("/api/v1/{scope}/{{id}}/members/{{userId}}");
+            assert_eq!(schema_of(&members, "get", "200"), ref_of("MembershipPage"));
+            assert_eq!(schema_of(&member, "put", "200"), ref_of("MembershipDto"));
+            assert_eq!(
+                doc["paths"][&member]["put"]["requestBody"]["content"][JSON]["schema"]["$ref"],
+                ref_of("PutMemberRequest")
+            );
+            assert!(
+                doc["paths"][&member]["delete"]["responses"]["204"]
+                    .get("content")
+                    .is_none()
+            );
+        }
+        let schemas = &doc["components"]["schemas"];
+        assert_eq!(
+            schemas["UserDto"]["properties"]["status"]["enum"],
+            serde_json::json!(["active", "disabled"])
+        );
+        assert!(
+            schemas["UserDto"]["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f == "status")
+        );
+        assert_eq!(
+            schemas["PutMemberRequest"]["properties"]["role"]["enum"],
+            serde_json::json!(["admin", "maintainer", "operator", "viewer"])
+        );
+        assert_eq!(
+            schemas["PutMemberRequest"]["properties"]["role"]["type"],
+            "string"
+        );
+        let membership = schemas["MembershipDto"]["required"].as_array().unwrap();
+        for f in [
+            "userId",
+            "email",
+            "displayName",
+            "role",
+            "organizationId",
+            "createdAt",
+        ] {
+            assert!(membership.iter().any(|x| x == f), "{f}");
+        }
+        for f in ["workspaceId", "projectId"] {
+            assert!(!membership.iter().any(|x| x == f), "{f}");
+        }
+        let audit = schemas["AuditRecordDto"]["properties"].as_object().unwrap();
+        for f in [
+            "id",
+            "chainSeq",
+            "organizationId",
+            "occurredAt",
+            "actorType",
+            "actorId",
+            "action",
+            "targetType",
+            "targetId",
+            "outcome",
+            "correlationId",
+            "details",
+            "clientIp",
+        ] {
+            assert!(audit.contains_key(f), "{f}");
+        }
+        assert!(!audit.contains_key("hash") && !audit.contains_key("prevHash"));
+        assert_eq!(audit["chainSeq"]["type"], "integer");
+        assert_eq!(
+            audit["outcome"]["enum"],
+            serde_json::json!(["success", "denied", "error"])
+        );
     }
 
     #[test]
@@ -539,7 +725,15 @@ mod tests {
     #[test]
     fn requests_reject_unknown_fields_and_responses_carry_no_secret_field() {
         let doc = document();
-        for name in ["LoginRequest", "SubmitRunRequest", "CreateProjectRequest"] {
+        for name in [
+            "LoginRequest",
+            "SubmitRunRequest",
+            "CreateProjectRequest",
+            "ChangePasswordRequest",
+            "CreateUserRequest",
+            "ResetPasswordRequest",
+            "PutMemberRequest",
+        ] {
             assert_eq!(
                 doc["components"]["schemas"][name]["additionalProperties"], false,
                 "{name}"

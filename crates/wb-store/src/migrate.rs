@@ -10,6 +10,8 @@ use std::fmt;
 use sha2::{Digest, Sha256};
 use tokio_postgres::{Client, Config, NoTls};
 
+use crate::db::{GenericClient, StoreError};
+
 /// Session advisory lock key: the ASCII bytes of `wb_migra`.
 const LOCK_KEY: i64 = 0x7762_5f6d_6967_7261;
 
@@ -270,6 +272,119 @@ async fn run(client: &mut Client, migrations: &[Migration]) -> Result<MigrateRep
         applied,
         already_applied,
     })
+}
+
+/// How the database compares with the migrations compiled into this binary (CI-06 (e)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaStatus {
+    Current,
+    /// No `schema_migration` table, or no row in it.
+    Missing,
+    Behind {
+        db: u32,
+        binary: u32,
+    },
+    /// The database has a version this binary does not know.
+    Ahead {
+        db: u32,
+        binary: u32,
+    },
+    ChecksumMismatch {
+        version: u32,
+    },
+}
+
+/// Pure part of `schema_status`: `recorded` is `(version, checksum)` of every row.
+fn status_of(recorded: &[(u32, String)], binary: &[Migration]) -> SchemaStatus {
+    let Some(db) = recorded.iter().map(|r| r.0).max() else {
+        return SchemaStatus::Missing;
+    };
+    let bin = binary.iter().map(|m| m.version).max().unwrap_or(0);
+    if recorded
+        .iter()
+        .any(|(v, _)| !binary.iter().any(|m| m.version == *v))
+    {
+        return SchemaStatus::Ahead { db, binary: bin };
+    }
+    let mismatch = recorded
+        .iter()
+        .filter(|(v, sum)| {
+            binary
+                .iter()
+                .any(|m| m.version == *v && checksum(&m.sql) != *sum)
+        })
+        .map(|r| r.0)
+        .min();
+    if let Some(version) = mismatch {
+        return SchemaStatus::ChecksumMismatch { version };
+    }
+    if binary
+        .iter()
+        .any(|m| !recorded.iter().any(|(v, _)| *v == m.version))
+    {
+        return SchemaStatus::Behind { db, binary: bin };
+    }
+    SchemaStatus::Current
+}
+
+/// Reads `schema_migration` (the app role has SELECT) and compares it with `embedded()`.
+pub async fn schema_status(c: &impl GenericClient) -> Result<SchemaStatus, StoreError> {
+    let rows = match c
+        .query("SELECT version, checksum FROM schema_migration", &[])
+        .await
+    {
+        Ok(rows) => rows,
+        // 42P01: the table does not exist, so nothing was ever migrated.
+        Err(e) if e.as_db_error().is_some_and(|d| d.code().code() == "42P01") => {
+            return Ok(SchemaStatus::Missing);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let mut recorded = Vec::with_capacity(rows.len());
+    for r in &rows {
+        let v: i32 = r.try_get(0)?;
+        let v =
+            u32::try_from(v).map_err(|_| StoreError::Other("negative migration version".into()))?;
+        recorded.push((v, r.try_get::<_, String>(1)?));
+    }
+    Ok(status_of(&recorded, &embedded()))
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    fn mig(version: u32, sql: &str) -> Migration {
+        Migration {
+            version,
+            name: format!("m{version}"),
+            sql: sql.into(),
+        }
+    }
+
+    fn rec(m: &Migration) -> (u32, String) {
+        (m.version, checksum(&m.sql))
+    }
+
+    #[test]
+    fn status_of_covers_every_variant() {
+        let (a, b) = (mig(1, "a"), mig(2, "b"));
+        let both = [a.clone(), b.clone()];
+        assert_eq!(status_of(&[], &both), SchemaStatus::Missing);
+        assert_eq!(status_of(&[rec(&a), rec(&b)], &both), SchemaStatus::Current);
+        assert_eq!(
+            status_of(&[rec(&a)], &both),
+            SchemaStatus::Behind { db: 1, binary: 2 }
+        );
+        assert_eq!(
+            status_of(&[rec(&a), rec(&b), rec(&mig(3, "c"))], &both),
+            SchemaStatus::Ahead { db: 3, binary: 2 }
+        );
+        assert_eq!(
+            status_of(&[rec(&a), (2, "00".into())], &both),
+            SchemaStatus::ChecksumMismatch { version: 2 }
+        );
+    }
 }
 
 #[cfg(test)]
