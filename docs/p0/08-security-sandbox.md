@@ -655,6 +655,17 @@ Thêm sau SP-01:
   - Admin organization ghim một user làm admin cuối (review D-1 và D-2, security M1 mức trung bình, 2026-12-15; không phải security M1 của review phần B, cái đã thành D-1): admin của một organization cấp vai trò `admin` cấp organization cho bất kỳ user active nào họ biết id (`PUT .../members/{userId}`, thêm theo id ở §2), rồi tự rời đi. User đó không vô hiệu được (409 `conflict.last_admin`, D-1), và theo PM-2 (b) admin cài đặt không thêm được admin khác. Cách kiềm chế duy nhất là đặt lại mật khẩu của user đó, việc này thu hồi mọi session của họ. EM quyết 2026-12-15: hạn chế đã ghi nhận ở M1, không sửa; QA thêm trong đợt sửa một test giữ hành vi hiện tại, `t3b15d_known_limit_an_org_admin_can_pin_a_user_as_last_admin`. Đề xuất cho sau (ĐX, số do EM gán; PM quyết sau, chưa cần trả lời): phương án (a), từ chối cấp vai trò `admin` cấp organization cho user chưa có membership nào trong organization đó.
   - Qua API, không organization còn sống nào bị để lại không có admin active (D-1, PM duyệt 2026-12-15). Trạng thái tới được ngoài API thì người vận hành sửa trong DB; `wb-server admin create` không cho quyền vào organization (PM-2 (b)).
   - Ghi `denied` theo cửa sổ (D-2): một user vẫn thêm được tới tám hàng `denied` mỗi phút (một cho mỗi hành động ghi), và restart thì đếm lại từ đầu.
+- Hạn chế đã biết của các CI guard ở M1, ghi sau review lại bảo mật đợt sửa phần C (WB-003, commit `737e0b6`, 2026-12-15; mục 10.3 của `docs/specs/WB-003-tasks.md`). Các check này đọc text nguồn và config của repo; chúng bắt lỗi vô ý. Việc cố ý lách của người trong nội bộ hay của agent bị inject do review của con người lo, không do các lần quét này. EM quyết: không sửa ở M1; đề xuất một ticket sau, WB-006 "CI guard hardening" (chưa có spec, PM quyết sau, chưa cần trả lời).
+  - M-1: macro nhận crate và tên hàm thành hai đối số riêng lách được CI-03 (`m!(wb_store, insert_user)`).
+  - M-2: writer viết thành method trong một `impl` của module store không bao giờ bị nêu tên ở chỗ gọi.
+  - M-3: SQL thô (`tx.execute("UPDATE ...")`) từ bất kỳ file nào của server vượt qua CI-03, vì `Tx` và `GenericClient` là public.
+  - L-1: các ngoại lệ `PURE_FNS` và `READER_NAMES` chỉ khoá theo tên; `test-support` không có trong danh sách `FORBIDDEN` của CI-11.
+  - L-2: ngoại lệ `include!` xét theo từng dòng; `use std::include as ..` không bị nêu tên.
+  - L-3: đổi config của repo tắt được gate: đổi tên dependency `axum`, `tonic`, `wb-proto` hay `wb-store` không bị CI-01 từ chối; `#![allow(clippy::disallowed_*)]` hay một file `.clippy.toml` trong `wb-workflow` không bị CI-07 nêu tên.
+  - L-4: `pub mod` viết inline trong `crates/wb-store/src/lib.rs` và các type ở gốc crate thoát khỏi việc phân loại store.
+  - L-5: lệnh cấm `use` của CI-03 chỉ phủ `src/` ở ngoài `wb-server`, trong khi CI-02 phủ rộng hơn.
+  - L-6: `scripts/check.sh` đếm mức tối thiểu của `t3c08` theo tổng mọi crate; không unset `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CLIPPY_ARGS`.
+  - Có thể báo nhầm ở M2 (không phải lỗ hổng): hàm của server đặt tên giống writer của store; `new` hay `as_str` inherent trong module store; `disallowed-types` `Instant` và `SystemTime` khi `wb-workflow` có logic; writer `wb_store::workflow` sau này chưa có chỗ gọi được phép. Cách xử lý: sửa bảng luật ở M2.
 
 ## Quyết định mở
 
