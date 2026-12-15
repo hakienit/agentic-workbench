@@ -39,16 +39,16 @@ Paths and tools referenced but not yet existing; noted as `chưa có: tạo ở 
 | `compose.yaml`, `.env.example` | No | M1 | Local dev: control plane, Postgres, test node; deploy/ replaces prior art |
 | `.github/workflows/` (CI pipeline) | No | M1 | cargo test, clippy, fmt; proto lint; Postgres migrate; e2e (Playwright, agent-giả); on Linux and macOS |
 | `Dockerfile`, `deploy/`, `entrypoint.sh` | No | M1 | Rust binaries (3 instead of 2). No vendor-specific paths. |
-| Migration tool (sqlx, refinery, ...?) | No | M1 | Docs say `wb-server migrate` command. Tool choice (WB-001 OQ-6, PM approved 2026-12-15): minimal runner in `wb-store` on `tokio-postgres`; the `wb-server migrate` command is wired at M1. Not sqlx (Rust compile-time check too strict for schema evolution). Consider just SQL files + Postgres advisory lock. |
+| Migration tool (sqlx, refinery, ...?) | Yes (runner WB-001; command WB-003 part A, 2026-12-15) | M1 | Built: runner in `crates/wb-store/src/migrate.rs` on `tokio-postgres` under a session advisory lock (WB-001); `wb-server migrate` wired in `crates/wb-server/src/main.rs` by WB-003 part A (3A-04; owner role through `WB_MIGRATION_DATABASE_URL`). Earlier note: docs say `wb-server migrate` command. Tool choice (WB-001 OQ-6, PM approved 2026-12-15): minimal runner in `wb-store` on `tokio-postgres`; the `wb-server migrate` command is wired at M1. Not sqlx (Rust compile-time check too strict for schema evolution). Consider just SQL files + Postgres advisory lock. |
 | Licence check (`cargo deny` or other) | No | M1? | Docs don't name one. If needed: `cargo deny`, `cargo-license`, or scan in CI. **EM decides if needed.** |
 | buf CLI for proto lint (CI-05) | No | M1 (re-evaluate; M0 uses descriptor tests) | Research says **Chưa xác minh**; spike may choose tool. Fallback: descriptor diff test (mục 06 §9, CI-05). |
 | Agent giả (`wb-fake-agent` crate) | No | M3 | Test double for adapter contract tests (AC-06, AC-07, AC-08) |
-| `wb-acceptance` test harness | No | M1 | Failure injection, kịch bản tham chiếu tests, mục 10 §7 |
+| `wb-acceptance` test harness | Yes (WB-003, 2026-12-15) | M1 | Native harness in `crates/wb-acceptance/tests/support/` (start, restart and stop `wb-server`, HTTP client, per-test log directory, secret seed scan for CI-10); failpoints as the `wb-server` cargo feature `failpoints`; server restart and Postgres stopped on a second test cluster (FJ-3, FJ-4; WB-003-tasks 3.1 item 10). Not yet: compose backend of the harness (WB-004), kịch bản tham chiếu tests and the other failure injections (mục 10 §7, later milestones) |
 | Playwright e2e setup | No | M1 | For AT-01..17; ADR-0006 point 5 says JS tooling not chosen yet, so no npm/yarn/Playwright as fact—verify when M1 task written |
 | apps/desktop (Tauri) | No | After DoD | ADR-0012, spike SP-07; not in P0 delivery (ĐX-62) |
 | `adapters/` (non-Rust agents) | No | P1 | P0 ships only `wb-worker::adapter` for `claude-code` and spike for `acp`; LangGraph etc. go here later |
 | Credential relay (ADR-0016 §6) | No | M5–M6 | Feature flag `WB_API_KEY_RELAY_VERIFIED` (default false); on hold pending SP-02 results |
-| Audit hash chain (ADR-0010, ĐX-62) | No | After DoD | Per-hour export of hash chain head; `WB_AUDIT_KEY_FILE` (outer DB) |
+| Audit hash chain (ADR-0010, ĐX-62) | No | After DoD | Per-hour export of hash chain head; `WB_AUDIT_KEY_FILE` (outer DB). The interim unkeyed chain of ADR-0020 (`chain_seq`, `prev_hash`, `hash`) exists since WB-003 part A, in `crates/wb-store/src/audit.rs`; it is not the keyed HMAC chain |
 
 ## Gate Names and Contracts (Frozen at Milestones)
 
@@ -69,20 +69,22 @@ P0 baseline approved 2026-12-14. See `docs/p0/00-gaps.md` for full list. When sp
 From `docs/p0/10-implementation-plan-acceptance-tests.md` §6:
 
 - **CI-01** (crate dependency matrix): M0 (WB-001)
-- **CI-02** (intra-crate modules): M1
-- **CI-03** (single writer of tables): M1
+- **CI-02** (intra-crate modules): M1, live in `scripts/check.sh` (WB-003 part C)
+- **CI-03** (single writer of tables): M1, live in `scripts/check.sh` (WB-003 part C; known limits in `docs/p0/08` §16)
 - **CI-04** (OpenAPI/TS sync): M0 OpenAPI half (WB-001); TS half moves to WB-005 (`apps/web`)
 - **CI-05** (proto lint): M0, descriptor-based Rust tests (WB-001 OQ-8)
-- **CI-06** (migration): M0 for (a), (b), (f), (g); (c) to (e) later; two Postgres roles (owner for migrate, app for server)
-- **CI-07** (orchestrator lint): M1
-- **CI-08** (route auth rules): M1
+- **CI-06** (migration): M0 for (a), (b), (f), (g); (c) and (e) live since WB-003; (d) later (needs a second release); two Postgres roles (owner for migrate, app for server)
+- **CI-07** (orchestrator lint): M1, live in `scripts/check.sh` (WB-003 part C, `crates/wb-workflow/clippy.toml`)
+- **CI-08** (route auth rules): M1, live in `scripts/check.sh` (WB-003 part B)
 - **CI-09** (adapter contract test): M3
-- **CI-10** (no secret seeds): M1
-- **CI-11** (failpoints off in release): M1
+- **CI-10** (no secret seeds): M1, live in `scripts/check.sh` (WB-003)
+- **CI-11** (failpoints off in release): M1, live in `scripts/check.sh` (WB-003 part C)
 - **CI-12** (cargo fmt, clippy; JS lint moves to WB-005): M1 (Rust half live in `scripts/check.sh`)
 - **CI-13** (AT-01..17, Linux): M6
 - **CI-14** (macOS, live claude): M6
-- **CI-15** (Mermaid diagrams): M1
+- **CI-15** (Mermaid diagrams): M1 (not built; WB-005)
+
+All "live" checks run only locally through `scripts/check.sh`; no hosted pipeline exists yet (`.github/workflows/`, WB-004).
 
 ## Workflow Scripts
 
@@ -106,4 +108,4 @@ Shared design system (`packages/ui`, React Aria Components, Tailwind, Lucide, In
 
 ---
 
-**Last updated**: 2026-12-14. See `CLAUDE.md` for PM/EM structure and rules.
+**Last updated**: 2026-12-16 (WB-003 accepted: migration tool, harness, M1 CI checks in `scripts/check.sh`). See `CLAUDE.md` for PM/EM structure and rules.
