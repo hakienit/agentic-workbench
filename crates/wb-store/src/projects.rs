@@ -15,7 +15,10 @@ pub enum ScopeRef {
 }
 
 /// The ancestors of a scope and the caller's membership role at each level (`None`: no row there).
+/// Only `scope_chain` builds one outside tests: a chain made elsewhere would carry ids that no
+/// stored row vouched for (`non_exhaustive`; the `test-support` feature adds `for_test`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ScopeChain {
     pub organization_id: Uuid,
     pub workspace_id: Option<Uuid>,
@@ -23,6 +26,28 @@ pub struct ScopeChain {
     pub org_role: Option<MemberRole>,
     pub workspace_role: Option<MemberRole>,
     pub project_role: Option<MemberRole>,
+}
+
+#[cfg(feature = "test-support")]
+impl ScopeChain {
+    /// A chain for a unit test that has no database. `roles` are the organization, workspace and
+    /// project roles, in that order.
+    pub fn for_test(
+        organization_id: Uuid,
+        workspace_id: Option<Uuid>,
+        project_id: Option<Uuid>,
+        roles: [Option<MemberRole>; 3],
+    ) -> ScopeChain {
+        let [org_role, workspace_role, project_role] = roles;
+        ScopeChain {
+            organization_id,
+            workspace_id,
+            project_id,
+            org_role,
+            workspace_role,
+            project_role,
+        }
+    }
 }
 
 /// One statement: the CTE `s(org, ws, prj)` resolves the object and its ancestors and drops it when

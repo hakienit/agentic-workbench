@@ -17,6 +17,8 @@ time.workspace = true
 
 [features]
 failpoints = []
+# Test-only constructors (`ScopeChain::for_test`); enabled by dev-dependencies, never by a build.
+test-support = []
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -1,6 +1,6 @@
 # WB-003: task split
 
-Spec: `docs/specs/WB-003.md`, approved by the PM on 2026-12-15 with every recommended default (PM-1 (a), PM-2 (b), PM-3 (b), PM-4 (a), T-1 to T-17). Written by solution-architect, 2026-12-15. Where this file differs from the spec, this file wins. Two differences: no type is added to `wb-domain`, because every `wb-domain` file is in the frozen C2 (the role function, the HTTP error codes and the secret wrappers live in `wb-server`); and the metrics are hand-written Prometheus text instead of the `prometheus` crate of T-10 (a), which needs the PM's confirmation (section 9 item 7). Updated 2026-12-15 with the W0 result: section 9 records each decision and its reason; the contracts of section 2 and the tasks of section 3 already read as decided. Updated again 2026-12-15 by task A-2 after part A was built: contract text that the code proved wrong is corrected in place with an "as built" or "corrected" note (2.3, 2.5, 2.6, 2.10, 2.14), section 3.1 records task status and the deviations, section 5 gains the new risks, and section 10 holds the review of part A. Updated again 2026-12-15 by the solution-architect with the EM's decisions after the part A reviews: section 10 lists the findings and their status; 2.1, 2.3, 2.8, 2.9, 2.10, 2.11, 2.15, section 5 and 6.7 carry dated notes. The 2.11 change was ratified by the PM on 2026-12-15, together with the acceptance of part A (`docs/specs/WB-003.md`, "Approval record").
+Spec: `docs/specs/WB-003.md`, approved by the PM on 2026-12-15 with every recommended default (PM-1 (a), PM-2 (b), PM-3 (b), PM-4 (a), T-1 to T-17). Written by solution-architect, 2026-12-15. Where this file differs from the spec, this file wins. Two differences: no type is added to `wb-domain`, because every `wb-domain` file is in the frozen C2 (the role function, the HTTP error codes and the secret wrappers live in `wb-server`); and the metrics are hand-written Prometheus text instead of the `prometheus` crate of T-10 (a), which needs the PM's confirmation (section 9 item 7). Updated 2026-12-15 with the W0 result: section 9 records each decision and its reason; the contracts of section 2 and the tasks of section 3 already read as decided. Updated again 2026-12-15 by task A-2 after part A was built: contract text that the code proved wrong is corrected in place with an "as built" or "corrected" note (2.3, 2.5, 2.6, 2.10, 2.14), section 3.1 records task status and the deviations, section 5 gains the new risks, and section 10 holds the review of part A. Updated again 2026-12-15 by the solution-architect with the EM's decisions after the part A reviews: section 10 lists the findings and their status; 2.1, 2.3, 2.8, 2.9, 2.10, 2.11, 2.15, section 5 and 6.7 carry dated notes. The 2.11 change was ratified by the PM on 2026-12-15, together with the acceptance of part A (`docs/specs/WB-003.md`, "Approval record"). Updated again 2026-12-15 by the solution-architect after the part B reviews: section 10.2 lists the findings, the EM's decisions and two proposals that wait for the PM (D-1, D-2); 2.5, 2.12, 2.13, 2.15, section 3.1 and section 5 carry dated notes. Until the PM answers D-1 and D-2, the contract text they would change (2.11, 2.15 disable, 3A-22, 3B-05, 3B-15) holds as written.
 
 Subagents cannot start other subagents, so the EM runs the waves in order. Within a wave every task touches files no other task touches. A task that finds it needs a file owned by another task, or a new dependency, stops and reports to the EM. It does not edit the file. Where a task in a wave calls a function that a sibling task of the same wave writes, the full signature is in section 2 and the dependency is named in the task; the EM merges the wave, then runs `cargo check --workspace --all-targets` before the next wave.
 
@@ -22,6 +22,8 @@ Parts A, B and C are accepted separately and in that order. Waves W1 to W4 build
 | W7 | C | B-14 `wb-workflow` lint and empty `orchestrator`, `--version` of daemon and worker; Q-05 guard checks (CI-02, CI-03, CI-06 (c), CI-07, CI-11, versions, seed scan, access log). Then EM check, reviews, PM accepts part C | part B accepted |
 
 Progress of part A (2026-12-15): W1 merged as `2296cbc`, W2 as `d44cbcd`, W3 as `acbf420`, W4 as `d50bf0c` (from the commit subjects); `scripts/check.sh` green at `d50bf0c` (EM report). A-2 done (section 3). Reviews done 2026-12-15 (section 10). Fix wave of section 10 merged as `e0624f5` (from the commit subject). **Part A: done and accepted by the PM on 2026-12-15**, with the 2.11 change ratified and the lockout of R-i1 kept for M1 (section 10, "PM decisions"; `docs/specs/WB-003.md`, "Approval record"). W5 may start. Per-task status and the deviations are in section 3.1.
+
+Progress of part B (2026-12-15): W5 (B-11) merged as `b158903`, W6 (B-12, B-13, Q-04) as `48b54a0` (from the commit subjects); `scripts/check.sh` green with 926 tests (EM report). Reviews done 2026-12-15: no critical or high finding (section 10.2). A fix wave for the findings marked "fix wave 2026-12-15" is in progress. Part B is not yet accepted: it waits for the fix wave, `scripts/check.sh` after it, and the PM's answers to D-1 and D-2.
 
 ## 2. Contracts
 
@@ -200,7 +202,7 @@ pub async fn commit(tx: Tx<'_>) -> Result<(), StoreError>;           // so calle
 
 (`Db::client` returns `Conn`.) A `Tx` dropped without `commit` rolls back. Every read takes `c: &impl GenericClient` (written `c` below); every write takes `tx: &Tx<'_>` (written `tx`), so no write runs outside a transaction. A caller passes `&tx` inside a transaction. Outside one it passes the pooled connection as `&conn` (`Conn` is `deadpool_postgres::Object`, which implements `deadpool_postgres::GenericClient` itself; `&*conn` does not compile: B-01 probed deadpool-postgres 0.14.2). B-04 states the form in the doc comment of `Conn`. Ids are UUIDv7, generated in the store.
 
-Naming rule for CI-03 (3C-02): a function that writes starts with `insert_`, `update_`, `upsert_`, `delete_`, `revoke_`, `set_` or `touch_`; readers start with `get_`, `list_`, `count_`, `latest_` or are `scope_chain`, `schema_status`, `append`. `audit::append` may be called from any module. Callers name write functions by full path (`wb_store::auth::insert_user(...)`); `use wb_store::auth` and `use wb_store::projects` (or of an item in them) are forbidden in `wb-server`, so CI-03 can find every call by text.
+Naming rule for CI-03 (3C-02): a function that writes starts with `insert_`, `update_`, `upsert_`, `delete_`, `revoke_`, `set_`, `touch_` or `lock_` (`lock_` added 2026-12-15 after the part B code review, L1: a row lock is part of a write, so `wb_store::projects::lock_organization(` is legal only where the other tenancy writers are, in `crates/wb-server/src/projects.rs`; Q-05 adds the prefix to CI-03); readers start with `get_`, `list_`, `count_`, `latest_` or are `scope_chain`, `schema_status`, `append`. `audit::append` may be called from any module. Callers name write functions by full path (`wb_store::auth::insert_user(...)`); `use wb_store::auth` and `use wb_store::projects` (or of an item in them) are forbidden in `wb-server`, so CI-03 can find every call by text.
 
 `failpoint.rs`:
 
@@ -278,6 +280,8 @@ pub async fn scope_chain(c, user_id: Uuid, scope: ScopeRef) -> Result<Option<Sco
     // None: the object does not exist or is archived. The roles are the caller's membership rows at each level.
 ```
 
+Decision (2026-12-15, part B security review, low 5): a `ScopeChain` cannot be constructed outside `wb-store`; `scope_chain` is the only way to get one. Callers read its fields. So `list_members` and every function that takes a chain receive one that the store built from stored rows, never one assembled from request values. The fix wave chooses the Rust form.
+
 `projects.rs` writes and lists (B-11, W5; writers called only from `crate::projects`):
 
 ```rust
@@ -292,7 +296,11 @@ pub async fn upsert_membership(tx, user: Uuid, org: Uuid, ws: Option<Uuid>, proj
     //  Postgres 15 and 17 source, not stated in the docs, so B-11's store test is the proof)
 pub async fn delete_membership(tx, user: Uuid, org: Uuid, ws: Option<Uuid>, project: Option<Uuid>) -> Result<Option<MembershipRow>, StoreError>;
 pub async fn lock_organization(tx, org: Uuid) -> Result<bool, StoreError>;   // SELECT ... FOR NO KEY UPDATE (EM 2026-12-15: does not block FK inserts)
+    // false: no such organization, or archived. Taken first in the transaction, before any other lock and before audit::append.
 pub async fn count_org_admins(tx, org: Uuid) -> Result<i64, StoreError>;     // org-level rows with role admin
+pub async fn get_membership(c, user: Uuid, org: Uuid, ws: Option<Uuid>, project: Option<Uuid>) -> Result<Option<MembershipRow>, StoreError>;
+    // the row exactly at that scope (not inherited); added by B-11 (the last-admin rule needs the role a change replaces),
+    // listed here 2026-12-15 after the part B code review (L1)
 pub async fn get_project(c, id: Uuid) -> Result<Option<ProjectRow>, StoreError>;
 pub async fn list_organizations_for(c, user: Uuid, after: Option<Uuid>, limit: i64) -> Result<Vec<OrgRow>, StoreError>;
     // organizations where the user has a membership at any level; id ascending
@@ -303,6 +311,10 @@ pub async fn list_members(c, scope: &ScopeChain, after: Option<Uuid>, limit: i64
 ```
 
 Rows are plain structs with the table columns (B-11 defines `OrgRow`, `WorkspaceRow`, `ProjectRow`, `MembershipRow` with `email` and `display_name`).
+
+Why `FOR NO KEY UPDATE` (recorded 2026-12-15 after the part B reviews; the lock form was the EM's choice during B-11). The lock serialises every change that can remove an organization-level admin: two such transactions on one organization queue on the row, so the second one counts the admins after the first commits (T-16). `FOR UPDATE` would also do that, but it conflicts with the `FOR KEY SHARE` lock that Postgres takes on the referenced `organization` row for every foreign-key insert (a new workspace, project or membership of that organization). `FOR NO KEY UPDATE` does not conflict with `FOR KEY SHARE`, so creating workspaces, projects and memberships never waits for an admin change. Two admin changes still conflict with each other, because `FOR NO KEY UPDATE` conflicts with itself.
+
+Admin re-check under the lock (2026-12-15, part B security review low 4 and code review L4). `guard::check` reads the caller's roles before the write transaction opens. A concurrent change can demote or remove the caller in between. So for a change of an organization-level membership, `set_membership` and `remove_membership` of `crate::projects` take `lock_organization` first and then read the caller's organization-level role again inside the transaction; if the caller is no longer an organization `admin`, the answer is 403 and nothing changes. That 403 is a 403 on a write route, so 3B-05 and 2.11 apply to it as to a guard `Deny`: one `denied` record in its own transaction after the refused one rolled back (the guard wrote none, because it allowed). Changes of workspace-level and project-level memberships take no organization lock and are not re-checked; a concurrent demotion of the caller there races as any read-then-write does. Whether that stays a limit for M1 is open for the EM (section 10.2).
 
 Schema check (`migrate.rs`, B-04):
 
@@ -469,6 +481,8 @@ Timeouts (added 2026-12-15 after the part A reviews, EM decision (e); the fix wa
 - `IdPath`: path parameters read with `axum::extract::RawPathParams` (no feature needed) and parsed with `Uuid::parse_str`; not a UUID, or any rejection, is 404.
 - `ClientIp(IpAddr)`: from `ConnectInfo<SocketAddr>`.
 - `validate.rs` (pure, unit-tested): `slug(field, s)`: `^[a-z][a-z0-9-]{0,62}$`; `name(field, s)`: 1 to 200 Unicode scalar values after trimming, no control and no bidi characters (the set of `docs/p0/08` §3 `abs-path`), stored trimmed; `description`: at most 2000, same character rule, empty means none; `email`: 3 to 254 bytes, exactly one `@`, no whitespace, no control characters, stored as given (the column is `citext`); `repo_url`: the D29 rules of `wb_domain::command` (absolute `https://`, host present, no user info, no fragment), reimplemented here because that function is private in the frozen C2; `role(s)`: one of the four role names, else 400 `field` `role`.
+- `repo_url` tightened (2026-12-15, part B security review, low 3; EM decision): on top of the D29 rules, `validate::repo_url` also refuses bidi characters (the same set as `name`), an unclosed `[` in the host (a broken IPv6 literal), and any query (`?`); a fragment (`#`) stays refused as D29 says; each is 400 with `field` `repoUrl`. This tightens the input rule of 3B-22 at the `wb-server` layer only: `wb_domain::command` (D29, frozen C2) is not changed, so the daemon's own check of `docs/p0/08` §9a stays as D29 says until a C2 change aligns it. Not refused at save time: an IP-literal host or a host that resolves to a private range; that is the clone-time network check of `docs/p0/08` §9a (M2 and later).
+- Cursor validity (2026-12-15, part B code review, M4): a cursor is accepted when it decodes as above (right length and encoding). A well-formed cursor that no earlier answer produced is accepted as a position in the order of the list; it reveals nothing, because the list is still filtered by the caller's memberships. So "a cursor that is not from a previous answer" in 3B-23 means "not decodable as a cursor of this section". Signed or opaque cursors are out of M1.
 
 ### 2.13 Permission check (B-06, B-08)
 
@@ -493,6 +507,8 @@ pub async fn check(state: &AppState, caller: &Caller, perm: Permission, target: 
 ```
 
 It loads the chain with `wb_store::projects::scope_chain` (object missing: 404), calls `policy::decide`, maps `Deny` to 403 and `Hidden` to 404, and on `Deny` with `deny_action` set appends the `denied` record of 2.11 in its own transaction (append failure: 500). Handlers pass `deny_action` on state-changing routes and `None` on reads. It returns the chain on `Allow` so the handler uses the stored organization and workspace ids, never ids from the body (3B-01, 3B-19).
+
+Note (2026-12-15, part B code review, M6; EM decision): the fix wave merges duplicate helpers, among them a `guard::check_scope` for scope targets. For the rule "one `guard::check` per handler" (section 5), a call of `guard::check_scope` counts as that one call; code-reviewer reads it so.
 
 ### 2.14 Router, mounts, planned routes (B-08, B-09, B-12)
 
@@ -626,6 +642,11 @@ DELETE /api/v1/{scope}/{id}/members/{userId}    Permission: member.manage
 204. Last org-level admin: 409 conflict.last_admin
 Errors: 401, 403 (audited denied membership.removed), 404 (no role on the scope; unknown user; no such membership), 409
 Audit: membership.removed
+Org-level PUT and DELETE (2026-12-15, part B reviews): under the organization lock the caller's own org-level
+        role is read again; no longer admin: 403, audited denied as above (2.5, "Admin re-check under the lock").
+Enrolment by id (2026-12-15, part B security review; by design, docs/p0/08 §2): an admin of the scope may PUT
+        any existing user id, member of the organization or not, and the 200 answer and GET .../members show that
+        user's email and display name.
 ```
 
 New or changed DTOs (B-02, `dto.rs`; schema names are part of C5):
@@ -815,7 +836,7 @@ impl Metrics {
 - Note (2026-12-15): the R2 change (entry 2 of "Changes recorded after G1" in `change-procedure.md`) changes the C1 and C3 hashes and has its own red window. If it lands before A-2, a C1 or C3 difference at A-2 belongs to entry 2, not to an unreviewed change; A-2 still copies only C5, and the live freeze test turns green only after both updates.
 - Status: done 2026-12-15 (not committed), in a changed form. The EM had already written the C5 hash `7f023b05...adb4c` into `freeze.json` after B-02 (EM report; the commit was not checked), so the red window closed before A-2, and A-2 did not copy or recompute a hash. A-2 recorded the change as built in entry 1 of `change-procedure.md` (status "built, reviews pending", the new hash, the exception that the EM wrote it), added a `note` to the C5 entry of `freeze.json` (the checker ignores that key), and corrected the contract text that W2 to W4 proved wrong (sections 2.3, 2.5, 2.6, 2.10, 2.14; ADR-0020 note; `docs/p0/01` §9.1; WB-003.md 3A-02 note). A-2 had no shell: it did not run `cargo test -p wb-acceptance --test freeze` or `scripts/check.sh` after its edits. Its only edit under a checked file is the `note` key; the EM reruns `scripts/check.sh` before review.
 
-### 3.1 Part A: task status and deviations (2026-12-15)
+### 3.1 Task status and deviations, parts A and B (2026-12-15)
 
 Status. Commit ids are the merge commits of each wave, read from the log subjects; per-task file contents were not re-read against each commit.
 - B-01: done, `2296cbc` (W1).
@@ -826,7 +847,10 @@ Status. Commit ids are the merge commits of each wave, read from the log subject
 - A-1, R-01: done earlier (their blocks). E-1: the EM's.
 - Fix wave of section 10: merged as `e0624f5` (from the commit subject).
 - Part A: accepted by the PM on 2026-12-15 (`docs/specs/WB-003.md`, "Approval record").
-- Not started: B-11 to B-14, Q-04, Q-05 (parts B and C). W5 may start.
+- B-11: done, `b158903` (W5).
+- B-12, B-13, Q-04: done, `48b54a0` (W6). `scripts/check.sh` green with 926 tests after W6 (EM report).
+- Part B reviews: done 2026-12-15 (section 10.2). Fix wave of section 10.2: in progress. Part B: not yet accepted (waits for the fix wave and the PM's answers to D-1 and D-2).
+- Not started: B-14, Q-05 (part C).
 
 Deviations from section 2: the list the EM passed on from the engineers' reports, each stated as the code at `d50bf0c` shows it (A-2 did not see the engineers' reports themselves). Each one either is folded into the contract text above (marked "as built") or needs nothing more. None changes a criterion.
 1. **`route_layer` and the method fallback (B-08).** `Router::route_layer` also wraps a MethodRouter's own fallback, so the session layer runs for a method that is not mounted on a mounted path. Fix: the layer acts only on a `ROUTES` row that is mounted (`SessionState.mounted`, built by `router::build`); otherwise it passes the request to the 404 fallback. Folded into 2.10 step 6 and 2.14. Unit test in `router.rs`: `an_unmounted_method_of_a_mounted_path_is_404_even_when_its_row_needs_a_session`.
@@ -842,6 +866,11 @@ Deviations from section 2: the list the EM passed on from the engineers' reports
 11. **Extra file outside Q-03's list.** `crates/wb-acceptance/tests/a_common/mod.rs` holds the helpers the part A files share, including the independent audit chain verifier (`canonical_json`, `verify_chain`). It does not change `support/` (Q-02).
 12. **C5 hash written by the EM after B-02 (EM report; the commit that carries it was not checked).** The planned red window closed before A-2; recorded as an exception in entry 1 of `change-procedure.md`.
 13. **3A-02 "lower" case.** The binary embeds only migration 1, so "lower" is the schema-missing case. Spec gap, low, recorded under 3A-02 in `WB-003.md`; the criterion is not reworded.
+
+Part B deviations (2026-12-15, from the reviews; the architect did not read the W5 and W6 diffs):
+14. **`crate::projects` depends on `api` (B-11; code review M2).** `crates/wb-server/src/projects.rs` imports `api::{dto, error, state, validate}`, while `docs/p0/02` §5 says `api` calls `projects`, not the reverse. Kept for M1 (no criterion depends on it); a follow-up refactor ticket gives `crate::projects` plain values in and an error enum out, and `api` maps them to DTOs and `ApiError` (section 10.2, row M2).
+15. **`get_membership` outside 2.5 (B-11; code review L1).** Added to 2.5.
+16. **`lock_` prefix (B-11; code review L1).** `lock_organization` is a writer for CI-03; added to the 2.5 naming rule.
 
 ## 4. Coverage
 
@@ -920,6 +949,12 @@ Counts: 33 + 29 + 9 = 71. Criteria without a QA black-box test, by construction:
 | `planned-routes.txt` that does not parse makes `planned()` panic at `serve` start (exit code of a panic, not 1) (added 2026-12-15) | B-08, B-09 | low: the file is compiled in and the unit tests of `mounts.rs` parse it, so a build that passed `scripts/check.sh` cannot carry a bad file |
 | The second cluster of `a_postgres_down` needs port 54331 free; a busy port fails that test, not the others (added 2026-12-15) | Q-03 | EM, when the Linux CI runner arrives (section 8); the proxy variant proves 3A-05 and 3A-06 without it |
 | A default build of `wb-server` used by hand fails 3A-27 (added 2026-12-15) | Q-03, D-01 | by design: the test fails with the build command and never passes silently; `scripts/check.sh` always uses the `failpoints` build |
+| An organization ends with no admin who can log in: the last-admin count includes disabled users, and disabling a user ignores memberships; recovery needs database access, because the installation admin is not an implicit member (PM-2 (b)) (added 2026-12-15, part B reviews) | B-10 disable, B-11 `count_org_admins` | **chờ PM: D-1** (section 10.2). If approved: security-reviewer and code-reviewer read the disable transaction (lock order) and the new count; QA adds the cases. If not: recorded limit in `docs/p0/08` §16 |
+| Any signed-in user floods `audit_record` with `denied` rows through 403s on write routes, each under the one global audit lock, which grows the table and starves the pool (the part A R-b class) (added 2026-12-15, part B reviews) | B-08 guard | **chờ PM: D-2** (section 10.2). If approved: security-reviewer reads the window and the metric label set; QA changes the 3B-05 assertions. If not: recorded limit for M1 |
+| A caller demoted at the organization level between the guard and the write still changes a membership (added 2026-12-15) | B-11, B-13 | fix wave 2026-12-15 for org-level changes (2.5, "Admin re-check under the lock"); the re-check's 403 must append its `denied` record (3B-05); workspace and project level: open (EM) |
+| A scope admin enrols any user whose id they know and sees that user's email and display name (added 2026-12-15) | B-13 | by design (`docs/p0/08` §2): only `member.manage` holders can do it, and only `GET /users` (installation admin) lists every user |
+| `repo_url` with an IP-literal or private-range host is stored (added 2026-12-15) | B-11 `validate::repo_url` | by design at M1: nothing clones before M2; the clone-time network check of `docs/p0/08` §9a refuses it |
+| `crate::projects` imports `api` types, the reverse of the layering in `docs/p0/02` §5 (added 2026-12-15) | B-11 | recorded limit; follow-up refactor ticket (section 10.2, M2) |
 
 Security-reviewer reads before part A acceptance: B-04 (`append`, sessions), B-05, B-08, B-09, B-10, Q-02 (scan), and the C5 diff of entry 1 of `change-procedure.md` (the statuses from security rules: 401, 403, 421, 429). Before part B: B-06, B-11, B-12, B-13. Before part C: Q-05 (CI-02, CI-03), D-01. Code-reviewer reads every diff.
 
@@ -1024,3 +1059,82 @@ PM decisions (decided 2026-12-15). The EM proposed, verbatim: "Chấp nhận WB-
 2. Email-delay lockout of a known email (R-i1): kept as is for M1. Keying the delay on (email, address prefix) stays a candidate for a later ticket.
 
 Outcome: **part A accepted by the PM on 2026-12-15** (`docs/specs/WB-003.md`, "Approval record"). The conditions above (fix wave merged, `scripts/check.sh` green after it, the reviewers' reading of the fix diff, the QA updates) rest on the EM's report behind the proposal; the architect did not see that report.
+
+### 10.2 Review of part B
+
+(Everything in section 10 above this sub-heading is the review of part A; references to "section 10" in part A notes mean that text.)
+
+Scope (section 5): security-reviewer read B-06, B-11, B-12, B-13; code-reviewer read the diffs of `b158903` (W5: B-11) and `48b54a0` (W6: B-12, B-13, Q-04). `scripts/check.sh` was green with 926 tests before the reviews (EM report). Neither review found a critical or high finding. Recorded by the solution-architect on 2026-12-15 from the EM's handover; the architect did not read the two reports or the fix diff. Finding ids and severities are as the EM passed them on ("code" = code-reviewer, "security" = security-reviewer; M medium, L low); where the EM gave none, the cell reads "_EM_". Status values: "fix wave 2026-12-15" = fixed in code by the fix wave now in progress, not yet merged or checked by `scripts/check.sh`; "done (docs)" = changed in `docs/` by this record; "recorded limit" = not fixed in M1, written down here, in section 5 and where named; "chờ PM" = a proposal that waits for the PM's reply (below).
+
+| Finding | Reviewer, severity | Decision | Status |
+|---|---|---|---|
+| `crates/wb-server/src/api/members.rs` breaks the import rule of 2.5 | code M1 | Fix in code | fix wave 2026-12-15 |
+| Layering inversion: `crate::projects` imports `api::{dto, error, state, validate}`, while `docs/p0/02` §5 says `api` calls `projects` | code M2 | Not in M1. Follow-up refactor ticket (number assigned by the EM): `crate::projects` takes plain values and returns its own error enum; `api` maps DTOs and `ApiError` (section 3.1 item 14) | recorded limit; follow-up ticket |
+| Test gaps | code M3, L3, L6 | Add the missing tests | fix wave 2026-12-15 |
+| 3B-23 "a cursor that is not from a previous answer" is not testable as written: cursors are unsigned | code M4 | Means "not decodable as a 2.12 cursor"; signed cursors are out of M1. Dated note under 3B-23 and in 2.12 | done (docs) |
+| Last-admin rule counts organization-level admin rows of disabled users, and `POST /users/{userId}/disable` ignores memberships: an organization can end with no admin who can log in | security M1, code M5 | Proposal D-1 below | chờ PM |
+| Every 403 on a write route appends one permanent `denied` row under the global audit lock: any signed-in user can flood `audit_record` and starve the pool (the part A R-b class) | security M2 | Proposal D-2 below | chờ PM |
+| Duplicate helpers | code M6 | Merge: `ApiError::internal_logged`, one shared RFC 3339 helper, `guard::check_scope` (counts as the handler's one guard call, 2.13 note) | fix wave 2026-12-15 |
+| CI-03 writer prefixes lack `lock_`; `get_membership` is not listed in 2.5 | code L1 | `lock_` added to the 2.5 naming rule (Q-05 adds it to CI-03 in part C); `get_membership` listed in 2.5 | done (docs) |
+| `dto.rs` carries a blanket lint `allow` | code L2 | Remove it; one `expect` with a reason per DTO that needs it | fix wave 2026-12-15 |
+| The guard reads the caller's role before the write transaction; a concurrent demotion of the caller is not seen | security low 4, code L4 | For org-level membership changes, re-read the caller's org-level role under the organization lock (2.5, "Admin re-check under the lock"; 2.15). Workspace and project levels are not re-checked | fix wave 2026-12-15 (org level); open (EM) for the other levels |
+| Section 3.1 statuses out of date | code L5 | B-11, B-12, B-13, Q-04 done; commits `b158903`, `48b54a0` | done (docs) |
+| `repo_url` input rule should be stricter | security low 3 | Refuse bidi characters, an unclosed `[`, any query and any fragment at the `wb-server` layer (2.12 note; tightening of the 3B-22 input rule; `wb-domain` C2 frozen, so D29 is unchanged) | fix wave 2026-12-15; docs done |
+| `ScopeChain` can be built outside `wb-store` | security low 5 | Not constructible outside `wb-store` (2.5 note) | fix wave 2026-12-15 |
+| `docs/p0/08` §2 layer table says "Bên cấp: maintainer" for project memberships; the role table gives `member.manage` to `admin` only (3B-11) | security, remark | Row 3 split: memberships by the scope's `admin` (`member.manage`); project policy and repo source by `maintainer` | done (docs) |
+| Why `lock_organization` uses `FOR NO KEY UPDATE` was not written down | _EM_ | Explained in 2.5 and `docs/p0/08` §2: serialises admin changes, does not block foreign-key inserts | done (docs) |
+| A scope admin can enrol any user whose id they know and then sees that user's email and display name | security, _EM_ | By design; recorded in `docs/p0/08` §2 and 2.15 | recorded limit (by design) |
+| `repo_url` with an IP-literal or private-range host is stored | security, _EM_ | Refused by the clone-time network check of `docs/p0/08` §9a (M2 and later), not at save time | recorded limit |
+| Architect, found while recording: in the working tree on 2026-12-15 (fix wave in progress), the comment of `guard_org_change` in `crates/wb-server/src/projects.rs` says the guard "already audited the attempt" for the under-lock 403; the guard allowed, so no `denied` record exists for that 403 | architect | Follows from the approved 3B-05 (2.5 note): one `denied` record in its own transaction | follows from 3B-05; the fix wave must cover it; the EM routes it |
+| Architect, found while recording: `docs/p0/08` §2 layer row 1 says "Bên cấp: admin cài đặt" for organization memberships; under PM-2 (b) the organization's `admin` grants them, the installation admin only creates the organization and sets its policy ceiling | architect | Same fix as row 3 if the EM agrees; not changed by this record | open (EM) |
+
+Contract text updated on 2026-12-15 by this record: 2.5 (naming rule, `ScopeChain`, `get_membership`, lock reason, admin re-check), 2.12 (`repo_url`, cursor), 2.13 (`check_scope`), 2.15 (members), section 3.1, section 5; `docs/specs/WB-003.md` notes under 3B-22 and 3B-23; `docs/p0/08` §2 (layer row 3, lock reason, enrolment by id) and §9a (save-time and clone-time checks).
+
+Test expectations that change with the fix wave (QA):
+- 3B-22: add the four `repo_url` cases (bidi, unclosed `[`, query, fragment): 400 with `field` `repoUrl`, no row.
+- 3B-11 or 3B-13: an org-level change by a caller demoted after the guard (needs a failpoint or a store-level test to hold the window open) answers 403 and appends one `denied` record.
+- 3B-23: unchanged; a well-formed cursor that no answer produced is not a 400 case.
+
+#### Proposals waiting for the PM (chờ PM)
+
+**D-1. Do not disable the last active admin of an organization** (security M1, code M5). Status: chờ PM.
+
+Problem. `count_org_admins` counts every organization-level `admin` row, rows of disabled users included, and `POST /users/{userId}/disable` does not look at memberships. So the only active admin of an organization can be disabled, or two admins can be reduced to one disabled one, and the organization keeps no admin who can log in. Recovery then needs database access: under PM-2 (b) the installation admin is not an implicit member, and `wb-server admin create` makes an installation admin with no membership, so it does not restore access to an organization (tasks 6.7 and `docs/p0/08` §16 cover the installation admin only).
+
+Proposal (the EM's).
+1. `count_org_admins` counts only organization-level `admin` rows whose user is `active`.
+2. `POST /users/{userId}/disable` is refused with 409 `conflict.last_admin` when the user is the last active organization-level admin of any live organization; nothing changes. The disable transaction locks those organization rows first, in id order, before the user update.
+3. `reset-password` is unaffected.
+
+Placement (architect, follows from 2.5): `lock_organization` may be called only from `crates/wb-server/src/projects.rs` (CI-03), so the check lives in one new `crate::projects` function that takes the open transaction and is called by the disable handler of `api/auth/users.rs` before the user update; the reader that lists the user's admin organizations is a new `wb_store::projects::list_...` function.
+
+Build notes for the EM and security-reviewer (architect; not part of what the PM approves, decided when the fix is split). Locking only the organizations listed at the start leaves a window: a promotion of the user in another organization that commits after the listing, followed by a demotion of that organization's other admin that counts the user as still active, can still leave that organization with a disabled admin only. Two additions close it: `count_org_admins` reads the counted `app_user` rows `FOR SHARE`, so a count waits for an uncommitted disable and then sees the user disabled; and after the user update the disable transaction lists again and locks and checks any organization it did not lock before. A deadlock on that rare second path aborts one transaction (SQLSTATE 40P01, answered 500, retryable). A store test runs a disable and a demotion concurrently.
+
+Consequences. A new status on an existing operation: 409 on `disableUser` changes `crates/wb-server/openapi.json`, so a line with the new C5 hash goes under entry 1 of `docs/p0/contracts/change-procedure.md` (additive, T-15) and Q-01's status matrix gains it. No migration. Security-reviewer and code-reviewer read the lock order; a store test runs a disable and a demotion concurrently.
+
+Text that lands on approval (the architect writes it after the reply):
+- 3A-22 note: the criterion holds as written; disabling the last active organization-level admin of a live organization answers 409 `conflict.last_admin`, changes nothing and leaves the sessions live; reset-password is unaffected.
+- 3B-15 note: "the only `admin`" means the only active organization-level admin; an `admin` row of a disabled user does not count.
+- 2.5 (`count_org_admins`, the new reader), 2.15 (`POST /users/{userId}/disable`: 409), `docs/p0/08` §2 (last-admin bullet), and a recovery sentence in `docs/p0/08` §16 next to the 6.7 line: "Through the API no live organization is left without an active admin (D-1). A state reached outside the API is repaired in the database by the operator; `wb-server admin create` does not give access to an organization (PM-2 (b))."
+- `docs/p0/00-gaps.md`: the next "Duyệt lần" entry.
+
+Exact reply to approve: **Duyệt D-1: không vô hiệu hoá admin cuối của tổ chức**
+
+Alternative: **D-1: ghi nhận giới hạn**. Then nothing in the code changes; a line in `docs/p0/08` §16 and the section 5 row record the limit and the database-only recovery.
+
+**D-2. Audit refusals per window** (security M2). Status: chờ PM.
+
+Problem. Every 403 on a write route appends one permanent `denied` row in its own transaction under the one global audit lock (2.11, 3B-05). Any signed-in user can send 403s in a loop: the immutable table grows without bound and every audited write in the installation queues behind those appends, the same class as R-b of part A.
+
+Proposal. The transition rule of R-b, applied per (actor id, action):
+1. The first 403 of a window per (actor id, attempted action) appends the `denied` record as today; later 403s of the same actor and action inside the window append nothing. Window: 60 s, a named constant (no new environment variable at M1; one can be added later without changing the rule).
+2. Every 403 on a write route, audited or not, counts in a new metric `wb_authz_denied_total{action}`, hand-written like the part A metrics (2.16); the label takes only the action names of 2.11, so its set is fixed.
+3. The answer stays 403; never 429.
+4. Scope: the guard's `Deny` on a write route and the under-lock 403 of 2.5. A throttled or wrong-password `POST /me/password` keeps its own rule of 2.11.
+5. The window state is in memory, per process, bounded by users times the fixed action list, purged like the throttle maps (2.8); a restart audits the first 403 again. M1 runs one instance.
+
+Consequences. Changes the approved criterion 3B-05 ("one record per 403") and contract 2.11; after approval the architect adds dated notes to 2.11, 3B-05, 2.16, `docs/p0/08` §12 and `docs/p0/09` §7, and the next "Duyệt lần" entry in `docs/p0/00-gaps.md`. No C5 change (the 403 bodies stay), no migration. QA changes 3B-05: a first 403 appends one record; a second one by the same actor and action inside the window appends none and raises the metric; a different action appends again. Security-reviewer reads the window key and the label set.
+
+Exact reply to approve: **Duyệt D-2: ghi kiểm toán từ chối theo cửa sổ**
+
+Alternative: **D-2: giữ như hiện tại**. Then 3B-05 holds as written and the flood is a recorded limit for M1 in `docs/p0/08` §12 and section 5.

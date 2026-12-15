@@ -553,6 +553,153 @@ async fn t3b05_a_403_on_a_write_route_is_audited_as_denied_and_401_404_are_not()
     w.server.finish().await;
 }
 
+/// 3B-05 and 3B-03/3B-04, guard before body (contract 2.10 step 7, review item M3): a caller who is
+/// refused gets the refusal, never the 400 of a body that would be invalid. For each create route
+/// (organization, workspace, project) the caller is refused (a user who is not an installation admin,
+/// a viewer, a non-member) and the body is invalid in five ways: a bad slug and name, an unknown
+/// field (`organizationId`), JSON text that does not parse, JSON of the wrong shape, invalid UTF-8.
+/// Expected: 403 `auth.forbidden` with one `denied` record per request, or 404 `not_found` with no
+/// record; never 400, and no row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t3b05_a_refused_caller_gets_403_or_404_even_when_the_body_is_invalid() {
+    let w = world().await;
+    let org = mk_org(&w.admin, "guard-first-org").await;
+    let ws = mk_ws(&w.admin, &org, "guard-first-ws").await;
+    let (plain, plain_client) = w.user("plain").await;
+    let (org_viewer, org_viewer_client) = w.user("org-viewer").await;
+    w.grant(&org_viewer, &org, None, None, "viewer").await;
+    let (ws_viewer, ws_viewer_client) = w.user("ws-viewer").await;
+    w.grant(&ws_viewer, &org, Some(&ws), None, "viewer").await;
+    let (_, outsider) = w.user("outsider").await;
+
+    let bodies: Vec<(&str, Vec<u8>)> = vec![
+        ("bad slug and name", br#"{"slug":"BAD","name":""}"#.to_vec()),
+        (
+            "unknown field organizationId",
+            format!(r#"{{"slug":"ok","name":"Ok","organizationId":"{org}"}}"#).into_bytes(),
+        ),
+        ("JSON that does not parse", b"this is not json".to_vec()),
+        ("JSON array", b"[]".to_vec()),
+        (
+            "invalid UTF-8",
+            b"{\"slug\":\"ok\",\"name\":\"\xff\xfe\"}".to_vec(),
+        ),
+    ];
+    let orgs_path = format!("{API}/organizations");
+    let ws_path = format!("{API}/organizations/{org}/workspaces");
+    let project_path = format!("{API}/workspaces/{ws}/projects");
+    // (who, caller, actor id, path, action, expected status)
+    let cases: Vec<(&str, &Client, &str, &str, &str, u16)> = vec![
+        (
+            "user who is not an installation admin",
+            &plain_client,
+            &plain,
+            &orgs_path,
+            "organization.created",
+            403,
+        ),
+        (
+            "organization viewer",
+            &org_viewer_client,
+            &org_viewer,
+            &ws_path,
+            "workspace.created",
+            403,
+        ),
+        (
+            "non-member",
+            &outsider,
+            "",
+            &ws_path,
+            "workspace.created",
+            404,
+        ),
+        (
+            "workspace viewer",
+            &ws_viewer_client,
+            &ws_viewer,
+            &project_path,
+            "project.created",
+            403,
+        ),
+        (
+            "organization viewer",
+            &org_viewer_client,
+            &org_viewer,
+            &project_path,
+            "project.created",
+            403,
+        ),
+        (
+            "non-member",
+            &outsider,
+            "",
+            &project_path,
+            "project.created",
+            404,
+        ),
+    ];
+
+    let tables = ["organization", "workspace", "project"];
+    let before = table_counts(&w.owner, &tables).await;
+    for (who, client, actor, path, action, expected) in cases {
+        for (what, body) in &bodies {
+            let denied_before = audit_of(&w.owner, action, "denied").await.len();
+            let total_before = audit_total(&w.owner).await;
+            let r = client
+                .request("POST", path)
+                .header("content-type", "application/json")
+                .body(body.as_slice())
+                .send()
+                .await;
+            assert_ne!(
+                status(&r),
+                400,
+                "{who}: {what}: the body was read before the guard: {}",
+                r.text()
+            );
+            assert_eq!(status(&r), expected, "{who}: {what}: {}", r.text());
+            let code = if expected == 403 {
+                "auth.forbidden"
+            } else {
+                "not_found"
+            };
+            assert_eq!(error_of(&r), (code.to_string(), None), "{who}: {what}");
+            let denied = audit_of(&w.owner, action, "denied").await;
+            if expected == 403 {
+                assert_eq!(
+                    denied.len(),
+                    denied_before + 1,
+                    "{who}: {what}: one denied record"
+                );
+                assert_eq!(
+                    denied.last().expect("a denied record").0.as_deref(),
+                    Some(actor),
+                    "{who}: {what}: actor_id"
+                );
+                assert_eq!(
+                    audit_total(&w.owner).await,
+                    total_before + 1,
+                    "{who}: {what}"
+                );
+            } else {
+                assert_eq!(
+                    denied.len(),
+                    denied_before,
+                    "{who}: {what}: a 404 is not audited"
+                );
+                assert_eq!(audit_total(&w.owner).await, total_before, "{who}: {what}");
+            }
+        }
+    }
+    assert_eq!(
+        table_counts(&w.owner, &tables).await,
+        before,
+        "a refused request wrote a row"
+    );
+    w.server.finish().await;
+}
+
 // ---------------------------------------------------------------------------------------------
 // 3B-06
 // ---------------------------------------------------------------------------------------------

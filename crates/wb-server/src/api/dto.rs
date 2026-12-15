@@ -14,10 +14,6 @@
 //!   `Idempotency-Key` header, never from the body.
 //! - D8: `EventDto` is built from the stored row, never from pbjson JSON.
 
-// ponytail: nothing serves these types at M0, so most are only reached through the schema; the M1
-// handlers construct them. Remove this when the first handler lands.
-#![allow(dead_code)]
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::ToSchema;
@@ -529,6 +525,10 @@ pub struct AgentExecutionDto {
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[expect(
+    dead_code,
+    reason = "route submitWorkflowRun, M4 (no handler reads it yet)"
+)]
 pub struct SubmitRunRequest {
     #[schema(schema_with = uuid_schema)]
     pub workflow_definition_id: WorkflowDefinitionId,

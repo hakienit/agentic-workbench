@@ -27,3 +27,6 @@ time = { workspace = true, features = ["formatting"] }
 
 [features]
 failpoints = ["wb-store/failpoints"]
+
+[dev-dependencies]
+wb-store = { workspace = true, features = ["test-support"] }

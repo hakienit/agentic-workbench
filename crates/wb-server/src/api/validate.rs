@@ -83,27 +83,30 @@ pub fn email(field: &'static str, s: &str) -> Result<(), ApiError> {
     }
 }
 
-/// D29 (`wb_domain::command`, private there): absolute `https://`, host present, no user info,
-/// no fragment, no whitespace or control character, at most 2048 bytes.
+/// D29 (`wb_domain::command`, private there): absolute `https://`, host present (a bracketed host
+/// needs its `]`), no user info, no query string and no fragment (a token must never travel in the
+/// URL: docs/p0/08 section 8), no whitespace, control or bidi character, at most 2048 bytes.
 pub fn repo_url(field: &'static str, s: &str) -> Result<(), ApiError> {
     let ok = s.len() <= URL_MAX_BYTES
-        && !s.chars().any(|c| c.is_whitespace() || c.is_control())
-        && !s.contains('#')
+        && is_plain_text(s)
+        && !s.contains(char::is_whitespace)
+        && !s.contains(['#', '?'])
         && s.strip_prefix("https://").is_some_and(|rest| {
-            let authority = rest.split(['/', '?']).next().unwrap_or("");
-            let host = if authority.starts_with('[') {
-                authority
-            } else {
-                authority.split(':').next().unwrap_or("")
+            let authority = rest.split('/').next().unwrap_or("");
+            let host = match authority.strip_prefix('[') {
+                Some(v6) => v6.split_once(']').and_then(|(host, after)| {
+                    (after.is_empty() || after.starts_with(':')).then_some(host)
+                }),
+                None => authority.split(':').next(),
             };
-            !host.is_empty() && !authority.contains('@')
+            host.is_some_and(|h| !h.is_empty()) && !authority.contains('@')
         });
     if ok {
         Ok(())
     } else {
         Err(ApiError::invalid(
             Some(field),
-            "must be an https URL with a host, without user info or fragment",
+            "must be an https URL with a host, without user info, query or fragment",
         ))
     }
 }
@@ -233,8 +236,9 @@ mod tests {
     fn repo_url_follows_d29() {
         for ok in [
             "https://github.com/a/b.git",
-            "https://h:8443/x?y=1",
+            "https://h:8443/x",
             "https://[::1]/r",
+            "https://[::1]:8443/r",
         ] {
             assert!(repo_url("repoUrl", ok).is_ok(), "{ok}");
         }
@@ -249,8 +253,18 @@ mod tests {
             "https://u@h/x",
             "https://u:p@h/x",
             "https://h/x#f",
+            "https://h/x?token=abc",
+            "https://h?x",
             "https://h/ x",
             "https://h/\u{7}",
+            "https://h/\u{202E}x",
+            "https://h/\u{200F}",
+            "https://[::1/r",
+            "https://[/r",
+            "https://[]/r",
+            "https://[::1]x/r",
+            "https://:8443/x",
+            "https://[::1]@h/x",
             "//h/x",
             long.as_str(),
         ] {

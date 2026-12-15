@@ -10,7 +10,6 @@ use axum::http::{StatusCode, Uri};
 use axum::response::Response;
 use axum::routing::{get, post};
 use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 use wb_domain::ids::{OrganizationId, ProjectId, UserId, WorkspaceId};
 
 use crate::api::dto::{
@@ -18,7 +17,7 @@ use crate::api::dto::{
     OrganizationPage, ProjectDto, ProjectPage, WorkspaceDto, WorkspacePage,
 };
 use crate::api::error::ApiError;
-use crate::api::extract::{ApiBody, IdPath, PageQuery, encode_uuid_cursor, json_response};
+use crate::api::extract::{ApiBody, IdPath, PageQuery, encode_uuid_cursor, json_response, rfc3339};
 use crate::api::guard::{self, Target};
 use crate::api::router::Mount;
 use crate::api::routes::{Method, Permission};
@@ -66,18 +65,6 @@ pub fn mounts() -> Vec<Mount> {
     ]
 }
 
-/// A failure that has no body worth sending: the detail goes to the log, never a value.
-fn internal(what: &'static str) -> ApiError {
-    tracing::error!(kind = "handler_error", what, "request failed");
-    ApiError::internal()
-}
-
-/// A stored time that cannot be shown is a stored-data fault: 500, not a wrong body.
-fn rfc3339(t: OffsetDateTime) -> Result<String, ApiError> {
-    t.format(&Rfc3339)
-        .map_err(|_| internal("stored time not formattable"))
-}
-
 fn rfc3339_opt(t: Option<OffsetDateTime>) -> Result<Option<String>, ApiError> {
     t.map(rfc3339).transpose()
 }
@@ -118,17 +105,11 @@ fn project_dto(r: &wb_store::projects::ProjectRow) -> Result<ProjectDto, ApiErro
     })
 }
 
-/// The chain `guard::check` returns for a `Target::Scope` that was allowed. `None` there is a
-/// programming error of the handler, not a caller error.
-fn scoped(chain: Option<ScopeChain>) -> Result<ScopeChain, ApiError> {
-    chain.ok_or_else(|| internal("guard returned no scope chain for a scoped route"))
-}
-
 /// The workspace id of a workspace or project chain.
 fn workspace_of(chain: &ScopeChain) -> Result<uuid::Uuid, ApiError> {
     chain
         .workspace_id
-        .ok_or_else(|| internal("scope chain without a workspace"))
+        .ok_or_else(|| ApiError::internal_logged("scope chain without a workspace"))
 }
 
 // ---- organizations ----
@@ -179,16 +160,14 @@ async fn list_workspaces(
     IdPath([org_id]): IdPath<1>,
     uri: Uri,
 ) -> Result<Response, ApiError> {
-    let chain = scoped(
-        guard::check(
-            &state,
-            &caller,
-            Permission::ScopeRead,
-            Target::Scope(wb_store::projects::ScopeRef::Organization(org_id)),
-            None,
-        )
-        .await?,
-    )?;
+    let chain = guard::check_scope(
+        &state,
+        &caller,
+        Permission::ScopeRead,
+        None,
+        wb_store::projects::ScopeRef::Organization(org_id),
+    )
+    .await?;
     let page = PageQuery::from_uri(&uri)?;
     let after = page.uuid_cursor()?;
     let conn = state.db.client().await?;
@@ -211,16 +190,14 @@ async fn create_workspace(
     IdPath([org_id]): IdPath<1>,
     body: ApiBody,
 ) -> Result<Response, ApiError> {
-    let chain = scoped(
-        guard::check(
-            &state,
-            &caller,
-            Permission::OrgManage,
-            Target::Scope(wb_store::projects::ScopeRef::Organization(org_id)),
-            Some("workspace.created"),
-        )
-        .await?,
-    )?;
+    let chain = guard::check_scope(
+        &state,
+        &caller,
+        Permission::OrgManage,
+        Some("workspace.created"),
+        wb_store::projects::ScopeRef::Organization(org_id),
+    )
+    .await?;
     let req: CreateWorkspaceRequest = body.parse()?;
     let ws = crate::projects::create_workspace(&state, &caller, &chain, &req).await?;
     Ok(json_response(StatusCode::CREATED, &workspace_dto(&ws)?))
@@ -234,16 +211,14 @@ async fn list_projects(
     IdPath([ws_id]): IdPath<1>,
     uri: Uri,
 ) -> Result<Response, ApiError> {
-    let chain = scoped(
-        guard::check(
-            &state,
-            &caller,
-            Permission::ScopeRead,
-            Target::Scope(wb_store::projects::ScopeRef::Workspace(ws_id)),
-            None,
-        )
-        .await?,
-    )?;
+    let chain = guard::check_scope(
+        &state,
+        &caller,
+        Permission::ScopeRead,
+        None,
+        wb_store::projects::ScopeRef::Workspace(ws_id),
+    )
+    .await?;
     let ws = workspace_of(&chain)?;
     let page = PageQuery::from_uri(&uri)?;
     let after = page.uuid_cursor()?;
@@ -265,19 +240,17 @@ async fn get_project(
     caller: Caller,
     IdPath([project_id]): IdPath<1>,
 ) -> Result<Response, ApiError> {
-    let chain = scoped(
-        guard::check(
-            &state,
-            &caller,
-            Permission::ScopeRead,
-            Target::Scope(wb_store::projects::ScopeRef::Project(project_id)),
-            None,
-        )
-        .await?,
-    )?;
+    let chain = guard::check_scope(
+        &state,
+        &caller,
+        Permission::ScopeRead,
+        None,
+        wb_store::projects::ScopeRef::Project(project_id),
+    )
+    .await?;
     let id = chain
         .project_id
-        .ok_or_else(|| internal("project chain without a project"))?;
+        .ok_or_else(|| ApiError::internal_logged("project chain without a project"))?;
     let conn = state.db.client().await?;
     // Gone between the guard and the read: the same answer as an object that never existed.
     let project = wb_store::projects::get_project(&conn, id)
@@ -292,16 +265,14 @@ async fn create_project(
     IdPath([ws_id]): IdPath<1>,
     body: ApiBody,
 ) -> Result<Response, ApiError> {
-    let chain = scoped(
-        guard::check(
-            &state,
-            &caller,
-            Permission::ProjectCreate,
-            Target::Scope(wb_store::projects::ScopeRef::Workspace(ws_id)),
-            Some("project.created"),
-        )
-        .await?,
-    )?;
+    let chain = guard::check_scope(
+        &state,
+        &caller,
+        Permission::ProjectCreate,
+        Some("project.created"),
+        wb_store::projects::ScopeRef::Workspace(ws_id),
+    )
+    .await?;
     let req: CreateProjectRequest = body.parse()?;
     let project = crate::projects::create_project(&state, &caller, &chain, &req).await?;
     Ok(json_response(StatusCode::CREATED, &project_dto(&project)?))
@@ -339,14 +310,12 @@ mod tests {
     }
 
     fn chain(ws: Option<u128>, project: Option<u128>) -> ScopeChain {
-        ScopeChain {
-            organization_id: Uuid::from_u128(100),
-            workspace_id: ws.map(Uuid::from_u128),
-            project_id: project.map(Uuid::from_u128),
-            org_role: Some(MemberRole::Admin),
-            workspace_role: None,
-            project_role: None,
-        }
+        ScopeChain::for_test(
+            Uuid::from_u128(100),
+            ws.map(Uuid::from_u128),
+            project.map(Uuid::from_u128),
+            [Some(MemberRole::Admin), None, None],
+        )
     }
 
     // ---- mounts ----
@@ -446,19 +415,10 @@ mod tests {
         assert!(!v.to_string().to_lowercase().contains("credential"));
     }
 
-    #[test]
-    fn a_time_outside_rfc3339_is_a_500_not_a_wrong_body() {
-        // RFC 3339 has four year digits and no sign: year -1 cannot be shown.
-        let far = OffsetDateTime::from_unix_timestamp(-62_167_219_201).unwrap();
-        assert_eq!(rfc3339(far).unwrap_err(), ApiError::internal());
-    }
-
     // ---- guard result helpers ----
 
     #[test]
-    fn a_missing_chain_or_workspace_is_a_programming_error_500() {
-        assert_eq!(scoped(None).unwrap_err(), ApiError::internal());
-        assert_eq!(scoped(Some(chain(None, None))).unwrap(), chain(None, None));
+    fn a_chain_without_a_workspace_is_a_programming_error_500() {
         assert_eq!(
             workspace_of(&chain(None, None)).unwrap_err(),
             ApiError::internal()
@@ -499,15 +459,15 @@ mod tests {
     /// query are reachable: the path parameter and the query of `GET /organizations`. A refusal on
     /// a write route appends a `denied` record, so the 403 and 404 answers of the guard are proved
     /// against a migrated database by the acceptance tests (Q-04), not here.
-    async fn app() -> Router {
+    async fn app(admin: bool) -> Router {
         let mut router = Router::new();
         for m in mounts() {
             router = router.route(m.path, m.handler);
         }
         router
             .layer(middleware::from_fn(
-                |mut req: Request, next: Next| async move {
-                    req.extensions_mut().insert(caller(true));
+                move |mut req: Request, next: Next| async move {
+                    req.extensions_mut().insert(caller(admin));
                     next.run(req).await
                 },
             ))
@@ -515,11 +475,15 @@ mod tests {
     }
 
     async fn send(method: &str, uri: &str, body: &str) -> (u16, serde_json::Value) {
+        send_as(true, method, uri, body).await
+    }
+
+    async fn send_as(admin: bool, method: &str, uri: &str, body: &str) -> (u16, serde_json::Value) {
         let req = request(method, uri)
             .header("content-type", "application/json")
             .body(Body::from(body.to_owned()))
             .unwrap();
-        let res = app().await.oneshot(req).await.unwrap();
+        let res = app(admin).await.oneshot(req).await.unwrap();
         (res.status().as_u16(), body_json(res).await)
     }
 
@@ -579,6 +543,48 @@ mod tests {
             assert_eq!(status, 400, "{body}");
             assert_eq!(got["error"]["code"], "input.invalid", "{body}");
             assert_eq!(got["error"]["field"].as_str(), field, "{body}");
+        }
+    }
+
+    /// The guard runs before the body is read on the three create routes: with the store unable
+    /// to answer (no tables), a body that is refused (unknown field, bad slug, not JSON) still
+    /// answers the guard's 500, never a 400 that confirms the input shape to a caller the guard
+    /// has not let in (2.10 step 7). A non-admin caller of `POST /organizations` is refused by
+    /// the guard and its `denied` append fails the same way; for the scoped routes the scope
+    /// lookup fails first. The id is a valid UUID, so the path extractor passes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_guard_runs_before_the_body_on_the_create_routes() {
+        let id = Uuid::from_u128(1);
+        for (uri, body) in [
+            (
+                "/api/v1/organizations".to_owned(),
+                r#"{"slug":"a","name":"A","x":1}"#,
+            ),
+            ("/api/v1/organizations".to_owned(), "not json"),
+            (
+                format!("/api/v1/organizations/{id}/workspaces"),
+                r#"{"slug":"Bad Slug","name":"W","x":1}"#,
+            ),
+            (format!("/api/v1/organizations/{id}/workspaces"), "not json"),
+            (
+                format!("/api/v1/workspaces/{id}/projects"),
+                r#"{"slug":"p","name":"P","organizationId":"x"}"#,
+            ),
+            (format!("/api/v1/workspaces/{id}/projects"), "not json"),
+        ] {
+            // an installation admin has no scope role, a plain user has none either: the guard
+            // answers first in both cases (here its store is down: 500)
+            let admin_ok_for_org_create = uri == "/api/v1/organizations";
+            for admin in [false, true] {
+                let (status, got) = send_as(admin, "POST", &uri, body).await;
+                if admin && admin_ok_for_org_create {
+                    // `org.create` allows the installation admin without a query: the body is read
+                    assert_eq!(status, 400, "{uri} {body}");
+                } else {
+                    assert_eq!(status, 500, "{uri} {body} admin={admin}");
+                    assert_eq!(got["error"]["code"], "internal.error", "{uri} {body}");
+                }
+            }
         }
     }
 }

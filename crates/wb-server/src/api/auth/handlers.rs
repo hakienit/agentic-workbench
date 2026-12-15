@@ -78,11 +78,6 @@ fn clear_session(status: StatusCode) -> Response {
     res
 }
 
-fn internal(what: &'static str) -> ApiError {
-    tracing::error!(kind = "handler_error", what, "request failed");
-    ApiError::internal()
-}
-
 // ---- login ----
 
 /// Input rules of login. The email is checked before the throttle sees it, so its map keys stay
@@ -196,7 +191,7 @@ async fn attempt_login(
         }
     };
 
-    let token = SessionToken::generate().map_err(|_| internal("session token"))?;
+    let token = SessionToken::generate().map_err(|_| ApiError::internal_logged("session token"))?;
     let prior = session_token(headers).map(|t| t.session_id());
     let mut conn = state.db.client().await?;
     let tx = wb_store::db::begin(&mut conn).await?;
@@ -367,7 +362,7 @@ async fn change_password_checked(
         .hasher
         .hash(Secret(new_password))
         .await
-        .map_err(|_| internal("password hash"))?;
+        .map_err(|_| ApiError::internal_logged("password hash"))?;
 
     let mut conn = state.db.client().await?;
     let tx = wb_store::db::begin(&mut conn).await?;

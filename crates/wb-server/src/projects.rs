@@ -18,6 +18,7 @@ use crate::api::dto::{
     CreateOrganizationRequest, CreateProjectRequest, CreateWorkspaceRequest, PutMemberRequest,
 };
 use crate::api::error::ApiError;
+use crate::api::guard;
 use crate::api::state::{AppState, Caller};
 use crate::api::validate;
 
@@ -56,12 +57,6 @@ impl Level {
     }
 }
 
-/// A failure that has no body worth sending: the detail goes to the log, never a value.
-fn internal(what: &'static str) -> ApiError {
-    tracing::error!(kind = "handler_error", what, "request failed");
-    ApiError::internal()
-}
-
 /// A success record of the caller. `target_type` and `target_id` name the object; the organization
 /// is the stored one (`None` is never used here: every tenancy action belongs to an organization).
 fn audit<'a>(
@@ -98,13 +93,25 @@ fn demotes_admin(current: Option<MemberRole>, new: Option<MemberRole>) -> bool {
     current == Some(MemberRole::Admin) && new != Some(MemberRole::Admin)
 }
 
-/// T-16: under the organization row lock, an organization-level change that takes `admin` away
-/// from the only admin answers 409. A no-op for the other levels and for changes that keep or
-/// give the role. Returns `404` when the organization is gone (archived since the guard ran).
-/// `tx` must have run nothing else yet: the lock is the first statement.
-async fn guard_last_admin(
+/// The caller's authorization, checked again under the organization lock: the guard read the
+/// caller's role before the lock, and a concurrent change may have taken `admin` away since.
+fn is_org_admin(role: Option<MemberRole>) -> bool {
+    role == Some(MemberRole::Admin)
+}
+
+/// For an organization-level change, under the organization row lock:
+/// - the caller must still hold the organization `admin` role, else 403 (same body as the guard's
+///   deny). The guard allowed this request, so it wrote no `denied` record: the caller of this
+///   function appends it with `audit_refused_recheck` after the transaction is dropped;
+/// - T-16: a change that takes `admin` away from the only admin answers 409.
+///
+/// A no-op for the other levels and for changes that keep or give the role. Returns `404` when
+/// the organization is gone (archived since the guard ran). `tx` must have run nothing else yet:
+/// the lock is the first statement.
+async fn guard_org_change(
     tx: &wb_store::db::Tx<'_>,
     chain: &ScopeChain,
+    caller: Uuid,
     user: Uuid,
     new: Option<MemberRole>,
 ) -> Result<(), ApiError> {
@@ -114,10 +121,16 @@ async fn guard_last_admin(
     if !wb_store::projects::lock_organization(tx, chain.organization_id).await? {
         return Err(ApiError::not_found());
     }
-    let current =
-        wb_store::projects::get_membership(tx, user, chain.organization_id, None, None).await?;
+    let org = chain.organization_id;
+    let caller_role = wb_store::projects::get_membership(tx, caller, org, None, None)
+        .await?
+        .map(|m| m.role);
+    if !is_org_admin(caller_role) {
+        return Err(ApiError::forbidden());
+    }
+    let current = wb_store::projects::get_membership(tx, user, org, None, None).await?;
     if demotes_admin(current.map(|m| m.role), new)
-        && wb_store::projects::count_org_admins(tx, chain.organization_id).await? <= 1
+        && wb_store::projects::count_org_admins(tx, org).await? <= 1
     {
         return Err(ApiError::last_admin());
     }
@@ -220,7 +233,7 @@ pub async fn create_project(
     let input = project_input(req)?;
     let ws = chain
         .workspace_id
-        .ok_or_else(|| internal("project create without a workspace scope"))?;
+        .ok_or_else(|| ApiError::internal_logged("project create without a workspace scope"))?;
     let mut conn = state.db.client().await?;
     let tx = wb_store::db::begin(&mut conn).await?;
     let project = wb_store::projects::insert_project(
@@ -250,8 +263,34 @@ pub async fn create_project(
     Ok(project)
 }
 
+/// The audit action of a refused `set_membership`, the same one the guard writes for that route.
+const SET_DENY_ACTION: &str = "membership.set";
+/// The audit action of a refused `remove_membership`.
+const REMOVE_DENY_ACTION: &str = "membership.removed";
+
+/// 3B-05: one `denied` record per 403 on a write route. A 403 from the recheck of `guard_org_change`
+/// is audited here exactly like the guard's: `guard::append_denied`, its own transaction. Call it
+/// only after the write transaction was dropped (rolled back), so the record never shares the
+/// aborted transaction and the organization lock is no longer held. A failed append answers 500,
+/// as in the guard. Any other result passes through untouched.
+async fn audit_refused_recheck<T>(
+    state: &AppState,
+    caller: &Caller,
+    chain: &ScopeChain,
+    action: &'static str,
+    result: Result<T, ApiError>,
+) -> Result<T, ApiError> {
+    match result {
+        Err(e) if e == ApiError::forbidden() => {
+            guard::append_denied(state, caller, Some(chain), action).await?;
+            Err(e)
+        }
+        other => other,
+    }
+}
+
 /// `PUT /{scope}/{id}/members/{userId}` (`member.manage`). `chain` is the scope's, from the guard.
-/// 400 `role`, 404 `userId` (no such user), 409 `conflict.last_admin` (T-16).
+/// 400 `role`, 403 (organization level: the caller lost `admin` since the guard), 404 `userId` (no such user), 409 `conflict.last_admin` (T-16).
 pub async fn set_membership(
     state: &AppState,
     caller: &Caller,
@@ -260,9 +299,21 @@ pub async fn set_membership(
     req: &PutMemberRequest,
 ) -> Result<wb_store::projects::MembershipRow, ApiError> {
     let role = validate::role(&req.role)?;
+    // The transaction lives inside `set_membership_tx`: it is gone when the refusal is audited.
+    let result = set_membership_tx(state, caller, chain, user, role).await;
+    audit_refused_recheck(state, caller, chain, SET_DENY_ACTION, result).await
+}
+
+async fn set_membership_tx(
+    state: &AppState,
+    caller: &Caller,
+    chain: &ScopeChain,
+    user: Uuid,
+    role: MemberRole,
+) -> Result<wb_store::projects::MembershipRow, ApiError> {
     let mut conn = state.db.client().await?;
     let tx = wb_store::db::begin(&mut conn).await?;
-    guard_last_admin(&tx, chain, user, Some(role)).await?;
+    guard_org_change(&tx, chain, caller.user_id, user, Some(role)).await?;
     let member = wb_store::projects::upsert_membership(
         &tx,
         user,
@@ -307,9 +358,19 @@ pub async fn remove_membership(
     chain: &ScopeChain,
     user: Uuid,
 ) -> Result<(), ApiError> {
+    let result = remove_membership_tx(state, caller, chain, user).await;
+    audit_refused_recheck(state, caller, chain, REMOVE_DENY_ACTION, result).await
+}
+
+async fn remove_membership_tx(
+    state: &AppState,
+    caller: &Caller,
+    chain: &ScopeChain,
+    user: Uuid,
+) -> Result<(), ApiError> {
     let mut conn = state.db.client().await?;
     let tx = wb_store::db::begin(&mut conn).await?;
-    guard_last_admin(&tx, chain, user, None).await?;
+    guard_org_change(&tx, chain, caller.user_id, user, None).await?;
     let member = wb_store::projects::delete_membership(
         &tx,
         user,
@@ -353,14 +414,12 @@ mod tests {
     }
 
     fn chain(ws: Option<u128>, project: Option<u128>) -> ScopeChain {
-        ScopeChain {
-            organization_id: Uuid::from_u128(100),
-            workspace_id: ws.map(Uuid::from_u128),
-            project_id: project.map(Uuid::from_u128),
-            org_role: Some(MemberRole::Admin),
-            workspace_role: None,
-            project_role: None,
-        }
+        ScopeChain::for_test(
+            Uuid::from_u128(100),
+            ws.map(Uuid::from_u128),
+            project.map(Uuid::from_u128),
+            [Some(MemberRole::Admin), None, None],
+        )
     }
 
     fn invalid_field(e: ApiError) -> Option<String> {
@@ -394,6 +453,16 @@ mod tests {
         for from in [Maintainer, Operator, Viewer] {
             assert!(!demotes_admin(Some(from), None), "{from:?}");
             assert!(!demotes_admin(Some(from), Some(Viewer)), "{from:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_admin_role_still_authorizes_an_organization_member_change() {
+        use MemberRole::*;
+        assert!(is_org_admin(Some(Admin)));
+        assert!(!is_org_admin(None));
+        for role in [Maintainer, Operator, Viewer] {
+            assert!(!is_org_admin(Some(role)), "{role:?}");
         }
     }
 
@@ -464,6 +533,7 @@ mod tests {
             "http://git.example/x",
             "https://u:p@git.example/x",
             "https://git.example/x#f",
+            "https://git.example/x?token=t",
             "",
         ] {
             let field = invalid_field(project_input(&req(None, Some(url))).unwrap_err());
@@ -471,6 +541,57 @@ mod tests {
         }
         let field = invalid_field(project_input(&req(Some("a\u{7}b"), None)).unwrap_err());
         assert_eq!(field.as_deref(), Some("description"));
+    }
+
+    // The recheck refusal is audited through `guard::append_denied`. The database behind `state()`
+    // has no tables, so the append fails: a 500 proves the append ran, as in the guard's own test.
+    // No migrated database is available to wb-server unit tests, so the one-record and
+    // no-membership-change proof against real tables is not made here.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_recheck_is_audited_and_a_failed_append_answers_500() {
+        let state = state().await;
+        for action in [SET_DENY_ACTION, REMOVE_DENY_ACTION] {
+            let e = audit_refused_recheck::<()>(
+                &state,
+                &caller(),
+                &chain(None, None),
+                action,
+                Err(ApiError::forbidden()),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(e, ApiError::internal(), "{action}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn other_results_pass_the_recheck_audit_untouched_and_write_nothing() {
+        // A success, a 409 or a 404 appends no record: no database use, so no 500.
+        let state = state().await;
+        let c = chain(None, None);
+        assert_eq!(
+            audit_refused_recheck(&state, &caller(), &c, SET_DENY_ACTION, Ok(7)).await,
+            Ok(7)
+        );
+        for e in [ApiError::last_admin(), ApiError::not_found()] {
+            let got = audit_refused_recheck::<()>(
+                &state,
+                &caller(),
+                &c,
+                REMOVE_DENY_ACTION,
+                Err(e.clone()),
+            )
+            .await;
+            assert_eq!(got, Err(e));
+        }
+    }
+
+    #[test]
+    fn the_recheck_deny_actions_are_the_routes_guard_actions() {
+        assert_eq!(
+            [SET_DENY_ACTION, REMOVE_DENY_ACTION],
+            ["membership.set", "membership.removed"]
+        );
     }
 
     // The three tests below reach the functions themselves. The database behind `state()` has no

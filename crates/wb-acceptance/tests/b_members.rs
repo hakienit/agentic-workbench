@@ -534,6 +534,7 @@ async fn t3b15_the_last_admin_of_an_organization_cannot_leave_or_be_demoted() {
 async fn t3b15_two_concurrent_removals_of_the_last_two_admins_leave_one() {
     let w = world().await;
     let (second, second_client) = w.user("racing-admin").await;
+    let mut conflicts = 0;
     for round in 0..8 {
         let org = mk_org(&w.admin, &format!("race-org-{round}")).await;
         let scope = Scope {
@@ -561,7 +562,16 @@ async fn t3b15_two_concurrent_removals_of_the_last_two_admins_leave_one() {
                 scope.delete(&second_client, &second)
             )
         };
+        // The invariant first, after every round: exactly one admin is left, never zero.
         let mut statuses = [status(&a), status(&b)];
+        assert_eq!(
+            org_admin_rows(&w.owner, &org).await,
+            1,
+            "round {round}: exactly one admin must be left, got answers {statuses:?} \
+             (a: {} / b: {})",
+            a.text(),
+            b.text()
+        );
         statuses.sort_unstable();
         let expected = if round % 2 == 0 {
             [204, 409]
@@ -576,15 +586,109 @@ async fn t3b15_two_concurrent_removals_of_the_last_two_admins_leave_one() {
             a.text(),
             b.text()
         );
-        assert_eq!(
-            org_admin_rows(&w.owner, &org).await,
-            1,
-            "round {round}: exactly one admin must be left, got answers {statuses:?}"
-        );
         for r in [&a, &b] {
             if status(r) == 409 {
                 assert_eq!(error_of(r).0, "conflict.last_admin", "round {round}");
+                conflicts += 1;
             }
+        }
+    }
+    assert!(
+        conflicts >= 1,
+        "no round answered 409: the last-admin rule never ran"
+    );
+    w.server.finish().await;
+}
+
+/// 3B-15, a removed admin: admin A demotes admin B and makes a third user an admin while B removes A,
+/// all at the same time. The requests meet the same organization lock; whichever runs second finds
+/// the world changed. Only the invariant is asserted, not the order: the organization keeps at least
+/// one admin (never zero); each answer is an allowed one (the in-flight write of the removed admin
+/// completes before the removal or is refused with 403, 404 or 409, never a 5xx); the audit chain
+/// holds no `membership.set` of A after the removal of A; and once A is removed, a later `PUT` by A
+/// answers 404 and changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t3b15_an_admin_removed_by_another_admin_cannot_keep_writing() {
+    let w = world().await;
+    let (second, second_client) = w.user("remover").await;
+    let (bystander, _) = w.user("bystander").await;
+    for round in 0..6 {
+        let org = mk_org(&w.admin, &format!("removed-org-{round}")).await;
+        let scope = Scope {
+            name: "organizations",
+            id: org.clone(),
+            org: org.clone(),
+            ws: None,
+            project: None,
+        };
+        scope.grant(&w, &second, "admin").await;
+
+        // A (the creator) demotes B and makes the bystander an admin; B removes A.
+        let (demotion, promotion, removal) = tokio::join!(
+            scope.put(&w.admin, &second, "viewer"),
+            scope.put(&w.admin, &bystander, "admin"),
+            scope.delete(&second_client, &w.admin_id)
+        );
+        let (put, del) = (status(&demotion), status(&removal));
+        assert!(
+            org_admin_rows(&w.owner, &org).await >= 1,
+            "round {round}: the organization has no admin left (demotion {put}: {} / removal {del}: {})",
+            demotion.text(),
+            removal.text()
+        );
+        assert!(
+            [200, 403, 404, 409].contains(&put),
+            "round {round}: demotion by A answered {put}: {}",
+            demotion.text()
+        );
+        assert!(
+            [204, 403, 409].contains(&del),
+            "round {round}: removal of A answered {del}: {}",
+            removal.text()
+        );
+        assert!(
+            [200, 403, 404].contains(&status(&promotion)),
+            "round {round}: promotion by A answered {}: {}",
+            status(&promotion),
+            promotion.text()
+        );
+        assert!(
+            !(put == 200 && del == 204),
+            "round {round}: both succeeded, so no admin is left"
+        );
+        // Order of the audit chain (the records are appended under the organization lock): the
+        // removed admin has no `membership.set` record after the removal that took its row.
+        let late_writes = w
+            .count(&format!(
+                "SELECT count(*) FROM audit_record s
+                 WHERE s.action = 'membership.set' AND s.outcome = 'success'
+                   AND s.organization_id = '{org}'::uuid AND s.actor_id = '{}'::uuid
+                   AND s.chain_seq > (SELECT min(r.chain_seq) FROM audit_record r
+                         WHERE r.action = 'membership.removed' AND r.outcome = 'success'
+                           AND r.organization_id = '{org}'::uuid AND r.actor_id = '{second}'::uuid)",
+                w.admin_id
+            ))
+            .await;
+        assert_eq!(
+            late_writes, 0,
+            "round {round}: the removed admin wrote after its removal"
+        );
+        if del == 204 {
+            assert_eq!(scope.rows(&w, &w.admin_id).await, 0, "round {round}");
+            // A is no longer a member: the next write is hidden, not served, and changes nothing.
+            let rows_before = scope.rows(&w, &bystander).await;
+            let r = scope.put(&w.admin, &bystander, "admin").await;
+            assert_eq!(
+                status(&r),
+                404,
+                "round {round}: a removed admin still writes: {}",
+                r.text()
+            );
+            assert_eq!(
+                scope.rows(&w, &bystander).await,
+                rows_before,
+                "round {round}"
+            );
         }
     }
     w.server.finish().await;

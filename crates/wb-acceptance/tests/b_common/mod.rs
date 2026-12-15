@@ -336,11 +336,14 @@ pub async fn get(c: &Client, path: &str) -> Response {
     c.get(path).send().await
 }
 
+/// Most pages `walk` follows before it fails: a `nextCursor` that never ends must not hang a test.
+const WALK_MAX_PAGES: usize = 1000;
+
 /// The ids of every item of a list route, followed through `nextCursor` with `limit`.
 pub async fn walk(c: &Client, path: &str, limit: u32) -> Vec<String> {
     let mut ids = Vec::new();
     let mut cursor: Option<String> = None;
-    loop {
+    for _ in 0..WALK_MAX_PAGES {
         let mut url = format!("{path}?limit={limit}");
         if let Some(cur) = &cursor {
             url.push_str(&format!("&cursor={cur}"));
@@ -356,6 +359,9 @@ pub async fn walk(c: &Client, path: &str, limit: u32) -> Vec<String> {
             None => return ids,
         }
     }
+    panic!(
+        "GET {path}?limit={limit}: no last page after {WALK_MAX_PAGES} pages (a nextCursor that never ends)"
+    );
 }
 
 pub fn ids_of(page: &serde_json::Value, key: &str) -> Vec<String> {

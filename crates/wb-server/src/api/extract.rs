@@ -14,6 +14,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
 use crate::api::error::ApiError;
@@ -42,6 +44,13 @@ pub fn json_response<T: Serialize>(status: StatusCode, body: &T) -> Response {
             ApiError::internal().into_response()
         }
     }
+}
+
+/// A stored time as RFC 3339. A time that cannot be shown (outside years 0 to 9999) is a
+/// stored-data fault: 500, not a wrong body.
+pub fn rfc3339(t: OffsetDateTime) -> Result<String, ApiError> {
+    t.format(&Rfc3339)
+        .map_err(|_| ApiError::internal_logged("stored time not formattable"))
 }
 
 /// The raw request body, at most 64 KiB. It is parsed by the handler after `guard::check`, so
@@ -272,6 +281,17 @@ mod tests {
     use axum::routing::get;
     use serde::Deserialize;
     use tower::ServiceExt;
+
+    #[test]
+    fn rfc3339_shows_a_time_and_answers_500_for_one_outside_the_format() {
+        assert_eq!(
+            rfc3339(OffsetDateTime::UNIX_EPOCH).unwrap(),
+            "1970-01-01T00:00:00Z"
+        );
+        // RFC 3339 has four year digits and no sign: year -1 cannot be shown.
+        let far = OffsetDateTime::from_unix_timestamp(-62_167_219_201).unwrap();
+        assert_eq!(rfc3339(far).unwrap_err(), ApiError::internal());
+    }
 
     #[derive(Debug, Deserialize, PartialEq)]
     #[serde(deny_unknown_fields)]

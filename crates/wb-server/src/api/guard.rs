@@ -119,8 +119,23 @@ pub async fn check(
     }
 }
 
-/// The `denied` record, appended in its own transaction.
-async fn append_denied(
+/// `check` for a scoped route: the chain of the stored rows, never an `Option`. `check` returns a
+/// chain for every `Target::Scope`; none is a programming error of the guard, answered 500.
+pub async fn check_scope(
+    state: &AppState,
+    caller: &Caller,
+    perm: Permission,
+    deny_action: Option<&'static str>,
+    scope: wb_store::projects::ScopeRef,
+) -> Result<wb_store::projects::ScopeChain, ApiError> {
+    check(state, caller, perm, Target::Scope(scope), deny_action)
+        .await?
+        .ok_or_else(|| ApiError::internal_logged("guard returned no scope chain for a scope"))
+}
+
+/// The `denied` record, appended in its own transaction. Also used by `projects` for the 403 of
+/// the recheck under the organization lock (3B-05).
+pub(crate) async fn append_denied(
     state: &AppState,
     caller: &Caller,
     chain: Option<&wb_store::projects::ScopeChain>,

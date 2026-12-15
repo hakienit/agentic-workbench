@@ -48,12 +48,6 @@ pub fn mounts() -> Vec<Mount> {
     ]
 }
 
-/// A failure that has no body worth sending: the detail goes to the log, never a value.
-fn internal(what: &'static str) -> ApiError {
-    tracing::error!(kind = "handler_error", what, "request failed");
-    ApiError::internal()
-}
-
 /// The audit record of a successful user action: `actor` is the caller, the target is the user.
 fn user_audit<'a>(
     caller: &Caller,
@@ -131,7 +125,7 @@ async fn create_user(
         .hasher
         .hash(Secret(req.password))
         .await
-        .map_err(|_| internal("password hash failed"))?;
+        .map_err(|_| ApiError::internal_logged("password hash failed"))?;
     let mut conn = state.db.client().await?;
     let tx = wb_store::db::begin(&mut conn).await?;
     // A unique violation on the email answers 409 `duplicate` through `From<StoreError>`.
@@ -213,7 +207,7 @@ async fn reset_user_password(
         .hasher
         .hash(Secret(req.password))
         .await
-        .map_err(|_| internal("password hash failed"))?;
+        .map_err(|_| ApiError::internal_logged("password hash failed"))?;
     let mut conn = state.db.client().await?;
     let tx = wb_store::db::begin(&mut conn).await?;
     let user = wb_store::auth::set_password_hash(&tx, user_id, &hash)

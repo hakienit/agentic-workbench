@@ -146,6 +146,13 @@ impl ApiError {
         )
     }
 
+    /// A failure with no body worth sending: `what` goes to the log (never a value), the caller
+    /// gets the plain 500.
+    pub fn internal_logged(what: &str) -> ApiError {
+        tracing::error!(kind = "handler_error", what, "request failed");
+        ApiError::internal()
+    }
+
     /// `checks` are the failed check names, comma-separated (M1: `database`).
     pub fn not_ready(checks: &'static str) -> ApiError {
         ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "service.not_ready", checks)

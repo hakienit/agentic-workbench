@@ -438,21 +438,33 @@ async fn concurrent_identical_upserts_leave_one_row_at_organization_and_workspac
     }
 }
 
-/// The sequence of `crate::projects` (T-16), written out: lock the organization row, count the
-/// organization-level admins, delete only when another admin remains. `true`: this task deleted.
+/// A replay of the sequence of `wb-server`'s `projects::guard_last_admin` + `remove_membership`
+/// (T-16): lock the organization row, read the row the change takes away, count the organization
+/// admins, delete only when that is not the last admin. `true`: this task deleted.
+///
+/// `wb-server` is a binary: `crate::projects` cannot be called from here, so this is a copy of the
+/// store calls in the server's order, and it proves the store side only (the lock serialises the
+/// two transactions and the count is stable under it). The real proof that the server removes at
+/// most one of two concurrent last admins is the black-box acceptance test
+/// `t3b15_two_concurrent_removals_of_the_last_two_admins_leave_one` in
+/// `crates/wb-acceptance/tests/b_members.rs`; keep this replay in step with the server.
 async fn remove_unless_last_admin(db: &Db, org: Uuid, user: Uuid) -> bool {
     let mut conn = db.client().await.unwrap();
     let tx = begin(&mut conn).await.unwrap();
     assert!(projects::lock_organization(&tx, org).await.unwrap());
-    let deleted = if projects::count_org_admins(&tx, org).await.unwrap() > 1 {
+    let current = projects::get_membership(&tx, user, org, None, None)
+        .await
+        .unwrap()
+        .expect("the admin row exists");
+    let last = current.role == MemberRole::Admin
+        && projects::count_org_admins(&tx, org).await.unwrap() <= 1;
+    let deleted = if last {
+        false
+    } else {
         projects::delete_membership(&tx, user, org, None, None)
             .await
             .unwrap()
-            .expect("the admin row exists")
-            .role
-            == MemberRole::Admin
-    } else {
-        false
+            .is_some()
     };
     commit(tx).await.unwrap();
     deleted
@@ -535,6 +547,147 @@ async fn org_admin_count_and_lock_see_organization_level_admin_rows_of_live_orga
         .unwrap();
     let tx = begin(&mut conn).await.unwrap();
     assert!(!projects::lock_organization(&tx, o.id).await.unwrap());
+}
+
+/// Waits (at most 10 s) until backend `pid` is waiting for a lock that is not granted, seen from the
+/// owner session through `pg_locks` (visible to every role). The pid filter keeps the probe to this
+/// test: other tests run at the same time on the same cluster, in their own databases.
+async fn wait_until_blocked(t: &TestDb, pid: i32) {
+    let owner = t.owner().await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let waiting: i64 = owner
+                .query_one(
+                    "SELECT count(*) FROM pg_locks WHERE pid = $1 AND NOT granted",
+                    &[&pid],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waiting > 0 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("backend never waited for a lock: the statement did not block");
+}
+
+async fn backend_pid(conn: &wb_store::db::Conn) -> i32 {
+    conn.query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0)
+}
+
+const TEN_SECONDS: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// T-16, (a): while transaction A holds `lock_organization`, the same call in transaction B waits,
+/// and it returns only after A commits. No sleep decides the result: `pg_locks` shows B waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_organization_lock_makes_a_second_locker_wait_until_the_first_commits() {
+    let (t, db) = setup().await;
+    let o = org_with_two_admins(&t, &db, "lock-a").await;
+    let mut conn_a = db.client().await.unwrap();
+    let tx_a = begin(&mut conn_a).await.unwrap();
+    assert!(projects::lock_organization(&tx_a, o.id).await.unwrap());
+
+    let conn_b = db.client().await.unwrap();
+    let pid_b = backend_pid(&conn_b).await;
+    let org = o.id;
+    let b = tokio::spawn(async move {
+        let mut conn = conn_b;
+        let tx = begin(&mut conn).await.unwrap();
+        let locked = projects::lock_organization(&tx, org).await.unwrap();
+        commit(tx).await.unwrap();
+        locked
+    });
+    wait_until_blocked(&t, pid_b).await;
+    assert!(!b.is_finished(), "B returned while A still holds the lock");
+
+    commit(tx_a).await.unwrap();
+    let locked = tokio::time::timeout(TEN_SECONDS, b)
+        .await
+        .expect("B is still blocked after A committed")
+        .unwrap();
+    assert!(locked, "B locks the live organization once A is done");
+}
+
+/// T-16, (b): the lock is `FOR NO KEY UPDATE`, so while A holds it the inserts that only take a
+/// foreign-key `KEY SHARE` on the organization row (a workspace, a project, a membership) complete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_organization_lock_does_not_block_foreign_key_inserts_for_that_organization() {
+    let (t, db) = setup().await;
+    let o = org_with_two_admins(&t, &db, "lock-b").await;
+    let member = seed_user(&*t.owner().await, "member@example.test").await;
+    let mut conn_a = db.client().await.unwrap();
+    let tx_a = begin(&mut conn_a).await.unwrap();
+    assert!(projects::lock_organization(&tx_a, o.id).await.unwrap());
+
+    let inserts = async {
+        let mut conn = db.client().await.unwrap();
+        let tx = begin(&mut conn).await.unwrap();
+        let ws = projects::insert_workspace(&tx, o.id, "w2", "W2")
+            .await
+            .unwrap();
+        projects::insert_project(&tx, o.id, ws.id, "p", "P", None, None, o.admin_a)
+            .await
+            .unwrap();
+        projects::upsert_membership(&tx, member, o.id, None, None, MemberRole::Viewer, o.admin_a)
+            .await
+            .unwrap();
+        commit(tx).await.unwrap();
+    };
+    tokio::time::timeout(TEN_SECONDS, inserts).await.expect(
+        "a foreign-key insert waits for the organization lock: it is not FOR NO KEY UPDATE",
+    );
+
+    commit(tx_a).await.unwrap();
+    for (table, rows) in [("workspace", 2), ("project", 1), ("membership", 3)] {
+        assert_eq!(
+            count(&t, &format!("SELECT count(*) FROM {table}"), &[]).await,
+            rows,
+            "{table}"
+        );
+    }
+}
+
+/// Control for (b): the probe can tell the two lock modes apart. With a plain `FOR UPDATE` on the
+/// organization row (what a stronger lock would be), the same workspace insert does wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_a_for_update_lock_on_the_organization_does_block_a_workspace_insert() {
+    let (t, db) = setup().await;
+    let o = org_with_two_admins(&t, &db, "lock-c").await;
+    let owner = t.owner().await;
+    owner.batch_execute("BEGIN").await.unwrap();
+    owner
+        .query_one(
+            "SELECT id FROM organization WHERE id = $1 FOR UPDATE",
+            &[&o.id],
+        )
+        .await
+        .unwrap();
+
+    let conn_b = db.client().await.unwrap();
+    let pid_b = backend_pid(&conn_b).await;
+    let org = o.id;
+    let b = tokio::spawn(async move {
+        let mut conn = conn_b;
+        let tx = begin(&mut conn).await.unwrap();
+        projects::insert_workspace(&tx, org, "w2", "W2")
+            .await
+            .unwrap();
+        commit(tx).await.unwrap();
+    });
+    wait_until_blocked(&t, pid_b).await;
+    assert!(!b.is_finished());
+
+    owner.batch_execute("ROLLBACK").await.unwrap();
+    tokio::time::timeout(TEN_SECONDS, b)
+        .await
+        .expect("B is still blocked after the rollback")
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -803,14 +956,19 @@ async fn list_members_returns_only_the_rows_exactly_at_the_scope_with_email_and_
     .unwrap();
     commit(tx).await.unwrap();
 
-    let chain = |ws, project| ScopeChain {
-        organization_id: o.id,
-        workspace_id: ws,
-        project_id: project,
-        org_role: None,
-        workspace_role: None,
-        project_role: None,
+    // `ScopeChain` is non-exhaustive: the chains come from the store, read as the organization admin.
+    let chain_of = |scope| {
+        let conn = &conn;
+        async move {
+            projects::scope_chain(conn, o.admin_a, scope)
+                .await
+                .unwrap()
+                .unwrap()
+        }
     };
+    let org_chain = chain_of(ScopeRef::Organization(o.id)).await;
+    let ws_chain = chain_of(ScopeRef::Workspace(o.ws)).await;
+    let project_chain = chain_of(ScopeRef::Project(project)).await;
     let rows = |c: ScopeChain, after: Option<Uuid>, limit| {
         let conn = &conn;
         async move {
@@ -819,7 +977,7 @@ async fn list_members_returns_only_the_rows_exactly_at_the_scope_with_email_and_
                 .unwrap()
         }
     };
-    let org_rows = rows(chain(None, None), None, 50).await;
+    let org_rows = rows(org_chain.clone(), None, 50).await;
     assert_eq!(
         org_rows.iter().map(|m| m.user_id).collect::<Vec<_>>(),
         sorted(vec![o.admin_a, o.admin_b])
@@ -834,13 +992,13 @@ async fn list_members_returns_only_the_rows_exactly_at_the_scope_with_email_and_
         (a.email.as_str(), a.display_name.as_str(), a.role),
         ("a-mem@example.test", "Test User", MemberRole::Admin)
     );
-    let ws_rows = rows(chain(Some(o.ws), None), None, 50).await;
+    let ws_rows = rows(ws_chain.clone(), None, 50).await;
     assert_eq!(ws_rows.len(), 1);
     assert_eq!(
         (ws_rows[0].user_id, ws_rows[0].role),
         (ws_user, MemberRole::Operator)
     );
-    let project_rows = rows(chain(Some(o.ws), Some(project)), None, 50).await;
+    let project_rows = rows(project_chain.clone(), None, 50).await;
     assert_eq!(
         project_rows
             .iter()
@@ -856,9 +1014,9 @@ async fn list_members_returns_only_the_rows_exactly_at_the_scope_with_email_and_
         }
     );
     // Pages of one, by user id.
-    let first = rows(chain(None, None), None, 1).await;
-    let second = rows(chain(None, None), first.last().map(|m| m.user_id), 1).await;
-    let third = rows(chain(None, None), second.last().map(|m| m.user_id), 1).await;
+    let first = rows(org_chain.clone(), None, 1).await;
+    let second = rows(org_chain.clone(), first.last().map(|m| m.user_id), 1).await;
+    let third = rows(org_chain.clone(), second.last().map(|m| m.user_id), 1).await;
     assert_eq!((first.len(), second.len(), third.len()), (1, 1, 0));
     assert_ne!(first[0].user_id, second[0].user_id);
 }

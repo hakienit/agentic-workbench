@@ -7,14 +7,13 @@ use axum::http::{StatusCode, Uri};
 use axum::response::Response;
 use axum::routing::get;
 use serde_json::json;
-use time::format_description::well_known::Rfc3339;
 use wb_domain::entity::{ActorType, AuditOutcome};
 use wb_domain::ids::{AuditRecordId, OrganizationId};
 use wb_store::audit::{AuditRow, NewAudit};
 
 use crate::api::dto::{AuditRecordDto, AuditRecordPage};
 use crate::api::error::ApiError;
-use crate::api::extract::{PageQuery, encode_seq_cursor, json_response};
+use crate::api::extract::{PageQuery, encode_seq_cursor, json_response, rfc3339};
 use crate::api::guard::{self, Target};
 use crate::api::router::Mount;
 use crate::api::routes::{Method, Permission};
@@ -31,22 +30,12 @@ pub fn mounts() -> Vec<Mount> {
 /// The stored record without its hashes (not exposed at M1). A value that cannot be shown (a
 /// negative `chain_seq`, a time outside RFC 3339) is a stored-data fault: 500, not a wrong body.
 fn audit_dto(r: &AuditRow) -> Result<AuditRecordDto, ApiError> {
-    let fault = |what: &'static str| {
-        tracing::error!(
-            kind = "handler_error",
-            what,
-            "audit record not representable"
-        );
-        ApiError::internal()
-    };
     Ok(AuditRecordDto {
         id: AuditRecordId::from_uuid(r.id),
-        chain_seq: u64::try_from(r.chain_seq).map_err(|_| fault("chain_seq below 0"))?,
+        chain_seq: u64::try_from(r.chain_seq)
+            .map_err(|_| ApiError::internal_logged("audit chain_seq below 0"))?,
         organization_id: r.organization_id.map(OrganizationId::from_uuid),
-        occurred_at: r
-            .occurred_at
-            .format(&Rfc3339)
-            .map_err(|_| fault("occurred_at not formattable"))?,
+        occurred_at: rfc3339(r.occurred_at)?,
         actor_type: r.actor_type,
         actor_id: r.actor_id,
         action: r.action.clone(),

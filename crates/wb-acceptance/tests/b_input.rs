@@ -258,6 +258,12 @@ async fn t3b21_two_concurrent_identical_creates_make_one_row() {
 // 3B-22
 // ---------------------------------------------------------------------------------------------
 
+/// An `https` URL of exactly `len` bytes (D29: at most 2048).
+fn repo_url_of_len(len: usize) -> String {
+    let head = "https://example.test/";
+    format!("{head}{}", "a".repeat(len - head.len()))
+}
+
 fn pad_to(json_text: &str, len: usize) -> Vec<u8> {
     assert!(json_text.len() <= len);
     let mut bytes = json_text.as_bytes().to_vec();
@@ -359,7 +365,27 @@ async fn t3b22_malformed_input_is_refused_and_writes_no_row() {
                 ),
                 (
                     "repoUrl with a fragment",
-                    json!({"slug": ok_slug, "name": ok_name, "repoUrl": "https://example.test/r.git#x"}),
+                    json!({"slug": ok_slug, "name": ok_name, "repoUrl": "https://example.com/r.git#x"}),
+                    "repoUrl",
+                ),
+                (
+                    "repoUrl with a query string (a token can hide there)",
+                    json!({"slug": ok_slug, "name": ok_name, "repoUrl": "https://example.com/r.git?private_token=abc"}),
+                    "repoUrl",
+                ),
+                (
+                    "repoUrl with a bidi override",
+                    json!({"slug": ok_slug, "name": ok_name, "repoUrl": "https://example.com/r\u{202e}.git"}),
+                    "repoUrl",
+                ),
+                (
+                    "repoUrl with an unclosed bracket host",
+                    json!({"slug": ok_slug, "name": ok_name, "repoUrl": "https://[/x"}),
+                    "repoUrl",
+                ),
+                (
+                    "repoUrl of 2049 bytes",
+                    json!({"slug": ok_slug, "name": ok_name, "repoUrl": repo_url_of_len(2049)}),
                     "repoUrl",
                 ),
             ] {
@@ -510,6 +536,23 @@ async fn t3b22_values_on_the_limit_are_accepted_and_the_name_is_stored_trimmed()
         "Padded name",
         "the answer carries the trimmed name"
     );
+    // A repoUrl of exactly 2048 bytes (the limit) and an ordinary one with a port and a path.
+    for (slug, url) in [
+        ("url-at-limit", repo_url_of_len(2048)),
+        (
+            "url-with-port",
+            "https://git.example.test:8443/o/r.git".to_string(),
+        ),
+    ] {
+        let r = post_json(
+            &w.admin,
+            t.path("project"),
+            &json!({"slug": slug, "name": "Url", "repoUrl": url}),
+        )
+        .await;
+        assert_eq!(status(&r), 201, "{slug}: {}", r.text());
+        assert_eq!(r.json()["repoUrl"], url.as_str(), "{slug}");
+    }
     assert_eq!(
         texts(&w.owner, "SELECT name FROM project WHERE slug = 'trimmed'").await,
         vec!["Padded name"],

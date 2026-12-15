@@ -8,18 +8,20 @@ use axum::extract::State;
 use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, put};
-use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 use wb_domain::ids::{OrganizationId, ProjectId, UserId, WorkspaceId};
-use wb_store::projects::{MembershipRow, ScopeChain, ScopeRef};
 
 use crate::api::dto::{MembershipDto, MembershipPage, PutMemberRequest};
 use crate::api::error::ApiError;
-use crate::api::extract::{ApiBody, IdPath, PageQuery, encode_uuid_cursor, json_response};
-use crate::api::guard::{self, Target};
+use crate::api::extract::{ApiBody, IdPath, PageQuery, encode_uuid_cursor, json_response, rfc3339};
+use crate::api::guard;
 use crate::api::router::Mount;
 use crate::api::routes::{Method, Permission};
 use crate::api::state::{AppState, Caller};
+
+type MembershipRow = wb_store::projects::MembershipRow;
+type ScopeChain = wb_store::projects::ScopeChain;
+type ScopeRef = wb_store::projects::ScopeRef;
 
 /// Builds the `ScopeRef` of the scope named by the first path id.
 type Scope = fn(Uuid) -> ScopeRef;
@@ -97,17 +99,7 @@ async fn guarded(
     scope: ScopeRef,
     deny_action: Option<&'static str>,
 ) -> Result<ScopeChain, ApiError> {
-    guard::check(state, caller, permission, Target::Scope(scope), deny_action)
-        .await?
-        .ok_or_else(|| {
-            // `check` returns a chain for every `Target::Scope`; none is a programming error.
-            tracing::error!(
-                kind = "handler_error",
-                what = "guard returned no chain for a scope",
-                "request failed"
-            );
-            ApiError::internal()
-        })
+    guard::check_scope(state, caller, permission, deny_action, scope).await
 }
 
 /// The stored row as the response body. A time that cannot be formatted is a stored-data fault:
@@ -121,14 +113,7 @@ fn member_dto(m: &MembershipRow) -> Result<MembershipDto, ApiError> {
         organization_id: OrganizationId::from_uuid(m.organization_id),
         workspace_id: m.workspace_id.map(WorkspaceId::from_uuid),
         project_id: m.project_id.map(ProjectId::from_uuid),
-        created_at: m.created_at.format(&Rfc3339).map_err(|_| {
-            tracing::error!(
-                kind = "handler_error",
-                what = "membership created_at not formattable",
-                "request failed"
-            );
-            ApiError::internal()
-        })?,
+        created_at: rfc3339(m.created_at)?,
     })
 }
 

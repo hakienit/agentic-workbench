@@ -147,7 +147,7 @@ async fn at01(hosted: bool) -> Vec<(&'static str, u16)> {
         "hosted={hosted}: one denied record"
     );
     assert_eq!(
-        denied[0].0.as_deref(),
+        denied.last().expect("a denied record").0.as_deref(),
         Some(viewer_id.as_str()),
         "hosted={hosted}: denied actor"
     );
