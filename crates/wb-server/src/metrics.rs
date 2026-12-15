@@ -1,7 +1,7 @@
 //! Prometheus text metrics, hand-written (docs/specs/WB-003-tasks.md 2.16, section 9 item 7).
 //!
-//! Two counter families at M1: `wb_http_requests_total{route,method,status}` and
-//! `wb_auth_logins_total{outcome}`.
+//! Three counter families at M1: `wb_http_requests_total{route,method,status}`,
+//! `wb_auth_logins_total{outcome}` and `wb_authz_denied_total{action}` (D-2).
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -18,6 +18,20 @@ const LOGIN_OUTCOMES: [&str; 5] = [
     "throttled",
 ];
 
+/// The attempted actions of the write routes (the table of 2.11): the only values `deny_action`
+/// takes, and the label set of `wb_authz_denied_total`. A handler that passes another action is a
+/// programming error: its 403 is still recorded, but no series counts it.
+pub(crate) const WRITE_ACTIONS: [&str; 8] = [
+    "membership.removed",
+    "membership.set",
+    "organization.created",
+    "project.created",
+    "user.created",
+    "user.disabled",
+    "user.password_reset",
+    "workspace.created",
+];
+
 /// The methods that get their own label value; every other one is `OTHER`, so a client cannot grow
 /// the label set.
 const KNOWN_METHODS: [&str; 7] = ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"];
@@ -26,6 +40,8 @@ const KNOWN_METHODS: [&str; 7] = ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH
 pub struct Metrics {
     http: Mutex<BTreeMap<(String, &'static str, u16), u64>>,
     logins: [AtomicU64; 5],
+    /// In the order of `WRITE_ACTIONS`.
+    authz_denied: [AtomicU64; WRITE_ACTIONS.len()],
 }
 
 impl Metrics {
@@ -48,6 +64,14 @@ impl Metrics {
     pub fn login(&self, outcome: &'static str) {
         if let Some(i) = LOGIN_OUTCOMES.iter().position(|o| *o == outcome) {
             self.logins[i].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A 403 on a write route (audited or not). An action outside `WRITE_ACTIONS` is ignored: the
+    /// label set stays fixed.
+    pub fn authz_denied(&self, action: &str) {
+        if let Some(i) = WRITE_ACTIONS.iter().position(|a| *a == action) {
+            self.authz_denied[i].fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -77,6 +101,15 @@ impl Metrics {
         sorted.sort_unstable_by_key(|(o, _)| *o);
         for (outcome, n) in sorted {
             let _ = writeln!(out, "wb_auth_logins_total{{outcome=\"{outcome}\"}} {n}");
+        }
+        out.push_str(
+            "# HELP wb_authz_denied_total Refused (403) write requests by attempted action.\n",
+        );
+        out.push_str("# TYPE wb_authz_denied_total counter\n");
+        // `WRITE_ACTIONS` is sorted, so the series are too.
+        for (action, n) in WRITE_ACTIONS.iter().zip(&self.authz_denied) {
+            let n = n.load(Ordering::Relaxed);
+            let _ = writeln!(out, "wb_authz_denied_total{{action=\"{action}\"}} {n}");
         }
         out
     }
@@ -110,6 +143,19 @@ wb_auth_logins_total{outcome=\"throttled\"} 0
 wb_auth_logins_total{outcome=\"unknown_email\"} 0
 ";
 
+    const EMPTY_DENIED: &str = "\
+# HELP wb_authz_denied_total Refused (403) write requests by attempted action.
+# TYPE wb_authz_denied_total counter
+wb_authz_denied_total{action=\"membership.removed\"} 0
+wb_authz_denied_total{action=\"membership.set\"} 0
+wb_authz_denied_total{action=\"organization.created\"} 0
+wb_authz_denied_total{action=\"project.created\"} 0
+wb_authz_denied_total{action=\"user.created\"} 0
+wb_authz_denied_total{action=\"user.disabled\"} 0
+wb_authz_denied_total{action=\"user.password_reset\"} 0
+wb_authz_denied_total{action=\"workspace.created\"} 0
+";
+
     const HTTP_HEAD: &str = "\
 # HELP wb_http_requests_total HTTP requests by route template, method and status.
 # TYPE wb_http_requests_total counter
@@ -119,7 +165,7 @@ wb_auth_logins_total{outcome=\"unknown_email\"} 0
     fn a_fresh_registry_lists_the_families_and_all_five_login_outcomes_at_zero() {
         assert_eq!(
             Metrics::new().render(),
-            format!("{HTTP_HEAD}{EMPTY_LOGINS}")
+            format!("{HTTP_HEAD}{EMPTY_LOGINS}{EMPTY_DENIED}")
         );
     }
 
@@ -160,7 +206,7 @@ wb_auth_logins_total{outcome=\"ok\"} 3
 wb_auth_logins_total{outcome=\"throttled\"} 1
 wb_auth_logins_total{outcome=\"unknown_email\"} 1
 ";
-        assert_eq!(m.render(), expected);
+        assert_eq!(m.render(), format!("{expected}{EMPTY_DENIED}"));
     }
 
     #[test]
@@ -198,8 +244,8 @@ wb_auth_logins_total{outcome=\"unknown_email\"} 1
         let m = Metrics::new();
         m.http_request("a\\b\"c\nd", "GET", 200);
         let expected = format!(
-            "{HTTP_HEAD}wb_http_requests_total{{route=\"a\\\\b\\\"c\\nd\",method=\"GET\",status=\"200\"}} 1\n{}",
-            EMPTY_LOGINS
+            "{HTTP_HEAD}wb_http_requests_total{{route=\"a\\\\b\\\"c\\nd\",method=\"GET\",status=\"200\"}} 1\n{}{}",
+            EMPTY_LOGINS, EMPTY_DENIED
         );
         assert_eq!(m.render(), expected);
         assert_eq!(escape("plain/{id}"), "plain/{id}");
@@ -209,7 +255,34 @@ wb_auth_logins_total{outcome=\"unknown_email\"} 1
     fn an_unknown_login_outcome_is_ignored() {
         let m = Metrics::new();
         m.login("made_up");
-        assert_eq!(m.render(), format!("{HTTP_HEAD}{EMPTY_LOGINS}"));
+        assert_eq!(
+            m.render(),
+            format!("{HTTP_HEAD}{EMPTY_LOGINS}{EMPTY_DENIED}")
+        );
+    }
+
+    #[test]
+    fn authz_denied_counts_per_action_and_ignores_an_unknown_one() {
+        let m = Metrics::new();
+        for a in [
+            "project.created",
+            "project.created",
+            "membership.set",
+            "made.up",
+            "",
+        ] {
+            m.authz_denied(a);
+        }
+        let text = m.render();
+        assert!(text.contains("wb_authz_denied_total{action=\"project.created\"} 2\n"));
+        assert!(text.contains("wb_authz_denied_total{action=\"membership.set\"} 1\n"));
+        assert!(text.contains("wb_authz_denied_total{action=\"user.created\"} 0\n"));
+        let series = text
+            .lines()
+            .filter(|l| l.starts_with("wb_authz_denied_total{"))
+            .count();
+        assert_eq!(series, 8, "the label set is fixed:\n{text}");
+        assert!(!text.contains("made.up"));
     }
 
     #[test]
@@ -221,6 +294,7 @@ wb_auth_logins_total{outcome=\"unknown_email\"} 1
                     for _ in 0..250 {
                         m.http_request("/r", "GET", 200);
                         m.login("ok");
+                        m.authz_denied("user.created");
                     }
                 });
             }
@@ -228,5 +302,6 @@ wb_auth_logins_total{outcome=\"unknown_email\"} 1
         let text = m.render();
         assert!(text.contains("status=\"200\"} 2000\n"), "{text}");
         assert!(text.contains("outcome=\"ok\"} 2000\n"), "{text}");
+        assert!(text.contains("action=\"user.created\"} 2000\n"), "{text}");
     }
 }

@@ -12,6 +12,7 @@ use wb_store::audit::NewAudit;
 use crate::api::auth::password::Hasher;
 use crate::api::auth::throttle::Throttle;
 use crate::api::error::ApiError;
+use crate::api::guard::DenyWindow;
 use crate::config::Config;
 use crate::metrics::Metrics;
 
@@ -23,6 +24,8 @@ pub struct AppState {
     pub hasher: Arc<Hasher>,
     pub throttle: Arc<Throttle>,
     pub metrics: Arc<Metrics>,
+    /// The window of the `denied` audit record per (actor, action) (D-2), see `guard`.
+    pub denied_window: Arc<DenyWindow>,
     /// Port of the bound listener; the Host check accepts `127.0.0.1:<port>` and `localhost:<port>`.
     pub listen_port: u16,
 }
@@ -43,6 +46,7 @@ impl AppState {
             hasher: Arc::new(Hasher::new()),
             throttle: Arc::new(throttle),
             metrics: Arc::new(Metrics::new()),
+            denied_window: Arc::new(DenyWindow::default()),
             listen_port,
         }
     }

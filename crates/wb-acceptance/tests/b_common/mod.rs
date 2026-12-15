@@ -233,6 +233,49 @@ pub async fn audit_of(
         .collect()
 }
 
+/// The text of `GET /metrics` (needs `ServerOpts::metrics_token(METRICS_TOKEN)`).
+pub async fn metrics_text(server: &Server) -> String {
+    let r = server
+        .client()
+        .get("/metrics")
+        .header("authorization", &format!("Bearer {METRICS_TOKEN}"))
+        .send()
+        .await;
+    assert_eq!(status(&r), 200, "GET /metrics: {}", r.text());
+    r.text()
+}
+
+/// Every `wb_authz_denied_total{action="..."}` series of `GET /metrics` (D-2), as `(action, value)`
+/// in the order of the text.
+pub async fn authz_denied_series(server: &Server) -> Vec<(String, u64)> {
+    metrics_text(server)
+        .await
+        .lines()
+        .filter_map(|l| l.strip_prefix("wb_authz_denied_total{action=\""))
+        .map(|rest| {
+            let (action, value) = rest
+                .split_once("\"} ")
+                .unwrap_or_else(|| panic!("not a series line: {rest}"));
+            let n = value
+                .trim()
+                .parse()
+                .unwrap_or_else(|_| panic!("value is not a number: {value}"));
+            (action.to_string(), n)
+        })
+        .collect()
+}
+
+/// `wb_authz_denied_total{action="<action>"}`; panics when the series is absent (every one of the
+/// eight is rendered at 0 when unused).
+pub async fn authz_denied(server: &Server, action: &str) -> u64 {
+    authz_denied_series(server)
+        .await
+        .into_iter()
+        .find(|(a, _)| a == action)
+        .unwrap_or_else(|| panic!("no wb_authz_denied_total series for {action}"))
+        .1
+}
+
 // ---------------------------------------------------------------------------------------------
 // Requests
 // ---------------------------------------------------------------------------------------------

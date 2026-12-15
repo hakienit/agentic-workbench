@@ -22,6 +22,7 @@ use crate::api::router::Mount;
 use crate::api::routes::{Method, Permission};
 use crate::api::state::{AppState, Caller};
 use crate::api::validate;
+use crate::projects;
 
 pub fn mounts() -> Vec<Mount> {
     vec![
@@ -158,23 +159,31 @@ async fn disable_user(
     )
     .await?;
     let mut conn = state.db.client().await?;
-    let tx = wb_store::db::begin(&mut conn).await?;
-    let user = wb_store::auth::set_user_status(&tx, user_id, UserStatus::Disabled)
-        .await?
-        .ok_or_else(ApiError::not_found)?;
-    let revoked = wb_store::auth::revoke_user_sessions(&tx, user_id).await?;
-    wb_store::audit::append(
-        &tx,
-        &user_audit(
-            &caller,
-            "user.disabled",
-            user.id,
-            json!({ "sessionsRevoked": revoked }),
-        ),
-    )
-    .await?;
-    wb_store::db::commit(tx).await?;
-    Ok(json_response(StatusCode::OK, &user_dto(&user)))
+    for _ in 0..projects::DISABLE_ATTEMPTS {
+        let tx = wb_store::db::begin(&mut conn).await?;
+        // D-1: 409 `conflict.last_admin` before anything is written (sessions stay live). `Retry`
+        // drops `tx` (rollback) and starts over; the organization locks come before the user lock.
+        if projects::check_user_disable(&tx, user_id).await? == projects::DisableCheck::Retry {
+            continue;
+        }
+        let user = wb_store::auth::set_user_status(&tx, user_id, UserStatus::Disabled)
+            .await?
+            .ok_or_else(ApiError::not_found)?;
+        let revoked = wb_store::auth::revoke_user_sessions(&tx, user_id).await?;
+        wb_store::audit::append(
+            &tx,
+            &user_audit(
+                &caller,
+                "user.disabled",
+                user.id,
+                json!({ "sessionsRevoked": revoked }),
+            ),
+        )
+        .await?;
+        wb_store::db::commit(tx).await?;
+        return Ok(json_response(StatusCode::OK, &user_dto(&user)));
+    }
+    Err(ApiError::conflict_changed())
 }
 
 async fn reset_user_password(

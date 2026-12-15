@@ -281,6 +281,58 @@ async fn t3a24_users_routes_are_for_installation_admins_only() {
         .await;
     assert_eq!(status(&r), 403, "reset-password: {}", r.text());
 
+    // D-2: each of the three write refusals appended one `denied` record (the first 403 of this
+    // actor and action); the same refusal again inside the window answers 403 and appends none.
+    let denied = |action: &'static str| {
+        let owner = &owner;
+        async move {
+            a_common::count(
+                owner,
+                &format!(
+                    "SELECT count(*) FROM audit_record WHERE action = '{action}' AND outcome = 'denied'"
+                ),
+            )
+            .await
+        }
+    };
+    let actions = ["user.created", "user.disabled", "user.password_reset"];
+    for action in actions {
+        assert_eq!(
+            denied(action).await,
+            1,
+            "{action}: the first 403 appends one"
+        );
+    }
+    let total = a_common::count(&owner, "SELECT count(*) FROM audit_record").await;
+    let repeats = [
+        user.post("/api/v1/users")
+            .json(&serde_json::json!({
+                "email": "by.plain.user@example.test", "displayName": "No", "password": USER_PW
+            }))
+            .send()
+            .await,
+        user.post(&format!("/api/v1/users/{target}/disable"))
+            .send()
+            .await,
+        user.post(&format!("/api/v1/users/{target}/reset-password"))
+            .json(&serde_json::json!({"password": "changed-by-plain-pw-6"}))
+            .send()
+            .await,
+    ];
+    for (action, r) in actions.iter().zip(&repeats) {
+        assert_eq!(status(r), 403, "{action}: repeat: {}", r.text());
+        assert_eq!(
+            denied(action).await,
+            1,
+            "{action}: a repeat appended a record"
+        );
+    }
+    assert_eq!(
+        a_common::count(&owner, "SELECT count(*) FROM audit_record").await,
+        total,
+        "the repeats changed the audit table"
+    );
+
     assert_eq!(
         a_common::count(&owner, "SELECT count(*) FROM app_user").await,
         users_before,

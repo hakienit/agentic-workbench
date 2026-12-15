@@ -385,12 +385,17 @@ async fn t3b04_an_admin_of_organization_a_gets_404_for_the_objects_of_organizati
 /// (action, caller, method, path, body, actor id) of one refused write.
 type RefusedCase<'a> = (&'a str, &'a Client, &'a str, String, Option<Value>, &'a str);
 
-/// 3B-05: Given a write route refused with 403 (3B-03, 3B-11, 3B-13), when the refusal is sent, then
-/// one `AuditRecord` with `outcome = denied`, the actor and the attempted action exists, written
-/// outside the refused transaction; a 401 or 404 on a write route writes none (T-9).
+/// 3B-05, as changed by D-2 (PM, 2026-12-15): Given a write route refused with 403 (3B-03, 3B-11,
+/// 3B-13, and the three installation routes), when the FIRST refusal of an (actor, action) is sent,
+/// then one `AuditRecord` with `outcome = denied`, the actor and the attempted action exists, written
+/// outside the refused transaction, and `wb_authz_denied_total{action}` rises by 1. A repeat of the
+/// same refusal inside the 60 s window answers 403 again, appends nothing and still raises the
+/// metric. A 401 or 404 on a write route writes no record and raises no metric (T-9). Window expiry
+/// is not tested here: it is unit-tested only (`guard.rs`), because the window is a fixed 60 s with
+/// no setting.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t3b05_a_403_on_a_write_route_is_audited_as_denied_and_401_404_are_not() {
-    let w = world().await;
+    let w = world_with(|o| o.metrics_token(METRICS_TOKEN)).await;
     let org = mk_org(&w.admin, "audited-org").await;
     let ws = mk_ws(&w.admin, &org, "audited-ws").await;
     let (target, _) = w.user("target").await;
@@ -443,17 +448,55 @@ async fn t3b05_a_403_on_a_write_route_is_audited_as_denied_and_401_404_are_not()
             None,
             maintainer.as_str(),
         ),
+        // The three installation routes: the plain user is not an installation admin.
+        (
+            "user.created",
+            &plain_client,
+            "POST",
+            format!("{API}/users"),
+            Some(json!({
+                "email": "by.plain@example.test", "displayName": "No", "password": USER_PW
+            })),
+            plain.as_str(),
+        ),
+        (
+            "user.disabled",
+            &plain_client,
+            "POST",
+            format!("{API}/users/{target}/disable"),
+            None,
+            plain.as_str(),
+        ),
+        (
+            "user.password_reset",
+            &plain_client,
+            "POST",
+            format!("{API}/users/{target}/reset-password"),
+            Some(json!({"password": "refused-reset-pw-4821"})),
+            plain.as_str(),
+        ),
     ];
+    seed(&w.server, "refused password", "refused-reset-pw-4821");
+    let series_before = authz_denied_series(&w.server).await;
+    assert_eq!(series_before.len(), 8, "eight series: {series_before:?}");
+    let mut refusals = 0u64;
     for (action, client, method, path, body, actor) in cases {
         let denied_before = audit_of(&w.owner, action, "denied").await.len();
         let total_before = audit_total(&w.owner).await;
-        let r = send(client, method, &path, body).await;
+        let metric_before = authz_denied(&w.server, action).await;
+        let r = send(client, method, &path, body.clone()).await;
+        refusals += 1;
         assert_eq!(status(&r), 403, "{action}: {method} {path}: {}", r.text());
         let denied = audit_of(&w.owner, action, "denied").await;
         assert_eq!(
             denied.len(),
             denied_before + 1,
-            "{action}: one denied record"
+            "{action}: the first 403 of the (actor, action) appends one denied record"
+        );
+        assert_eq!(
+            authz_denied(&w.server, action).await,
+            metric_before + 1,
+            "{action}: the first 403 is counted"
         );
         let last = denied.last().unwrap();
         assert_eq!(last.0.as_deref(), Some(actor), "{action}: actor_id");
@@ -470,7 +513,45 @@ async fn t3b05_a_403_on_a_write_route_is_audited_as_denied_and_401_404_are_not()
                 .all(|s| s.0.as_deref() != Some(actor)),
             "{action}: the refused action left a success record"
         );
+        // D-2: the same refusal again, inside the window: still 403, no record, one more count.
+        for n in 1..=2u64 {
+            let r = send(client, method, &path, body.clone()).await;
+            refusals += 1;
+            assert_eq!(
+                status(&r),
+                403,
+                "{action}: repeat {n} stays 403 (never 429): {}",
+                r.text()
+            );
+            assert_eq!(
+                error_of(&r),
+                ("auth.forbidden".to_string(), None),
+                "{action}: repeat {n}"
+            );
+            assert_eq!(
+                audit_of(&w.owner, action, "denied").await.len(),
+                denied_before + 1,
+                "{action}: repeat {n} inside the window appended a record"
+            );
+            assert_eq!(
+                audit_total(&w.owner).await,
+                total_before + 1,
+                "{action}: repeat {n} changed the audit table"
+            );
+            assert_eq!(
+                authz_denied(&w.server, action).await,
+                metric_before + 1 + n,
+                "{action}: repeat {n} is counted although it is not audited"
+            );
+        }
     }
+    // Every 403 above is in the metric, and in no other series than its own action.
+    let series_after = authz_denied_series(&w.server).await;
+    assert_eq!(
+        series_after.iter().map(|s| s.1).sum::<u64>(),
+        series_before.iter().map(|s| s.1).sum::<u64>() + refusals,
+        "the sum of the eight series: {series_after:?}"
+    );
     // The membership of `target` is unchanged by the refused PUT and DELETE.
     assert_eq!(
         membership_roles(&w.owner, &target, &org, None, None).await,
@@ -483,6 +564,7 @@ async fn t3b05_a_403_on_a_write_route_is_audited_as_denied_and_401_404_are_not()
     let (_, outsider) = w.user("outsider").await;
     let nobody = w.server.client();
     let total = audit_total(&w.owner).await;
+    let series = authz_denied_series(&w.server).await;
     for (what, client, method, path, body) in [
         (
             "401 POST /organizations",
@@ -549,6 +631,11 @@ async fn t3b05_a_403_on_a_write_route_is_audited_as_denied_and_401_404_are_not()
             total,
             "{what} wrote an audit record"
         );
+        assert_eq!(
+            authz_denied_series(&w.server).await,
+            series,
+            "{what} is not a 403 and must not be counted"
+        );
     }
     w.server.finish().await;
 }
@@ -558,11 +645,14 @@ async fn t3b05_a_403_on_a_write_route_is_audited_as_denied_and_401_404_are_not()
 /// (organization, workspace, project) the caller is refused (a user who is not an installation admin,
 /// a viewer, a non-member) and the body is invalid in five ways: a bad slug and name, an unknown
 /// field (`organizationId`), JSON text that does not parse, JSON of the wrong shape, invalid UTF-8.
-/// Expected: 403 `auth.forbidden` with one `denied` record per request, or 404 `not_found` with no
-/// record; never 400, and no row.
+/// Expected: 403 `auth.forbidden` or 404 `not_found`; never 400, and no row. D-2 (PM, 2026-12-15)
+/// changes the audit side: each caller below is a distinct (actor, action), so the FIRST of its five
+/// refused bodies appends exactly one `denied` record and the other four append none, and the
+/// metric `wb_authz_denied_total{action}` rises by 5 for the caller (every 403 is counted). A 404
+/// appends no record and raises no metric.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t3b05_a_refused_caller_gets_403_or_404_even_when_the_body_is_invalid() {
-    let w = world().await;
+    let w = world_with(|o| o.metrics_token(METRICS_TOKEN)).await;
     let org = mk_org(&w.admin, "guard-first-org").await;
     let ws = mk_ws(&w.admin, &org, "guard-first-ws").await;
     let (plain, plain_client) = w.user("plain").await;
@@ -643,7 +733,9 @@ async fn t3b05_a_refused_caller_gets_403_or_404_even_when_the_body_is_invalid() 
     let tables = ["organization", "workspace", "project"];
     let before = table_counts(&w.owner, &tables).await;
     for (who, client, actor, path, action, expected) in cases {
-        for (what, body) in &bodies {
+        let metric_start = authz_denied(&w.server, action).await;
+        let denied_start = audit_of(&w.owner, action, "denied").await.len();
+        for (n, (what, body)) in bodies.iter().enumerate() {
             let denied_before = audit_of(&w.owner, action, "denied").await.len();
             let total_before = audit_total(&w.owner).await;
             let r = client
@@ -667,20 +759,24 @@ async fn t3b05_a_refused_caller_gets_403_or_404_even_when_the_body_is_invalid() 
             assert_eq!(error_of(&r), (code.to_string(), None), "{who}: {what}");
             let denied = audit_of(&w.owner, action, "denied").await;
             if expected == 403 {
+                // D-2: the first body of the caller is audited, the other four are in its window.
+                let appended = usize::from(n == 0);
                 assert_eq!(
                     denied.len(),
-                    denied_before + 1,
-                    "{who}: {what}: one denied record"
+                    denied_before + appended,
+                    "{who}: {what} (body {n}): {appended} denied record expected"
                 );
-                assert_eq!(
-                    denied.last().expect("a denied record").0.as_deref(),
-                    Some(actor),
-                    "{who}: {what}: actor_id"
-                );
+                if n == 0 {
+                    assert_eq!(
+                        denied.last().expect("a denied record").0.as_deref(),
+                        Some(actor),
+                        "{who}: {what}: actor_id"
+                    );
+                }
                 assert_eq!(
                     audit_total(&w.owner).await,
-                    total_before + 1,
-                    "{who}: {what}"
+                    total_before + i64::from(n == 0),
+                    "{who}: {what} (body {n})"
                 );
             } else {
                 assert_eq!(
@@ -691,11 +787,260 @@ async fn t3b05_a_refused_caller_gets_403_or_404_even_when_the_body_is_invalid() 
                 assert_eq!(audit_total(&w.owner).await, total_before, "{who}: {what}");
             }
         }
+        // Per caller: 403 means one record and 5 counts, 404 means no record and no count.
+        let (records, counted) = if expected == 403 { (1, 5) } else { (0, 0) };
+        assert_eq!(
+            audit_of(&w.owner, action, "denied").await.len(),
+            denied_start + records,
+            "{who} on {action}: denied records for five refusals"
+        );
+        assert_eq!(
+            authz_denied(&w.server, action).await,
+            metric_start + counted,
+            "{who} on {action}: wb_authz_denied_total for five requests"
+        );
     }
     assert_eq!(
         table_counts(&w.owner, &tables).await,
         before,
         "a refused request wrote a row"
+    );
+    w.server.finish().await;
+}
+
+/// 3B-05 / D-2, the window key and a flood: Given the 60 s window per (actor id, action), when the
+/// same actor is refused again for the same action (in the same scope or in another), then no record
+/// is appended and the metric rises; a different action by the same actor appends; a different actor
+/// for the same action appends; a 404 appends nothing and counts nothing; and 12 refusals sent at
+/// once by one fresh actor append exactly one record and count 12. Expiry of the window is
+/// unit-tested only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t3b05_d2_the_window_is_per_actor_and_per_action_and_a_flood_appends_once() {
+    let w = world_with(|o| o.metrics_token(METRICS_TOKEN)).await;
+    let org = mk_org(&w.admin, "window-org").await;
+    let org2 = mk_org(&w.admin, "window-org-2").await;
+    let (target, _) = w.user("target").await;
+    w.grant(&target, &org, None, None, "viewer").await;
+    let (x, xc) = w.user("maintainer-x").await;
+    w.grant(&x, &org, None, None, "maintainer").await;
+    w.grant(&x, &org2, None, None, "maintainer").await;
+    let (y, yc) = w.user("maintainer-y").await;
+    w.grant(&y, &org, None, None, "maintainer").await;
+    let (z, zc) = w.user("maintainer-z").await;
+    w.grant(&z, &org, None, None, "maintainer").await;
+    let (_, outsider) = w.user("outsider").await;
+    let workspaces_before = table_counts(&w.owner, &["workspace"]).await;
+
+    let ws_path = format!("{API}/organizations/{org}/workspaces");
+    let ws2_path = format!("{API}/organizations/{org2}/workspaces");
+    // (denied records of the action, metric of the action)
+    let state = |action: &'static str| {
+        let (owner, server) = (&w.owner, &w.server);
+        async move {
+            (
+                audit_of(owner, action, "denied").await,
+                authz_denied(server, action).await,
+            )
+        }
+    };
+
+    // X: three refusals in one scope, then one in another scope (the key is actor and action).
+    let (r0, m0) = state("workspace.created").await;
+    for _ in 0..3 {
+        let r = send(&xc, "POST", &ws_path, body_json()).await;
+        assert_eq!(status(&r), 403, "{}", r.text());
+    }
+    let r = send(&xc, "POST", &ws2_path, body_json()).await;
+    assert_eq!(status(&r), 403, "{}", r.text());
+    let (r1, m1) = state("workspace.created").await;
+    assert_eq!(r1.len(), r0.len() + 1, "four refusals of X, one record");
+    assert_eq!(r1.last().unwrap().0.as_deref(), Some(x.as_str()));
+    assert_eq!(m1, m0 + 4, "all four are counted");
+
+    // X, another action: appends.
+    let (s0, n0) = state("membership.set").await;
+    for _ in 0..2 {
+        let r = send(
+            &xc,
+            "PUT",
+            &format!("{}/{target}", members_path("organizations", &org)),
+            Some(json!({"role": "operator"})),
+        )
+        .await;
+        assert_eq!(status(&r), 403, "{}", r.text());
+    }
+    let (s1, n1) = state("membership.set").await;
+    assert_eq!(s1.len(), s0.len() + 1, "another action of X appends once");
+    assert_eq!(s1.last().unwrap().0.as_deref(), Some(x.as_str()));
+    assert_eq!(n1, n0 + 2);
+    let (r2, _) = state("workspace.created").await;
+    assert_eq!(r2.len(), r1.len(), "the other action left the first alone");
+
+    // Y, the same action: appends; its repeat does not.
+    for _ in 0..2 {
+        let r = send(&yc, "POST", &ws_path, body_json()).await;
+        assert_eq!(status(&r), 403, "{}", r.text());
+    }
+    let (r3, m3) = state("workspace.created").await;
+    assert_eq!(r3.len(), r1.len() + 1, "another actor appends once");
+    assert_eq!(r3.last().unwrap().0.as_deref(), Some(y.as_str()));
+    assert_eq!(m3, m1 + 2);
+
+    // X is still inside the window; a 404 (outsider) writes nothing and counts nothing.
+    let total = audit_total(&w.owner).await;
+    let r = send(&xc, "POST", &ws_path, body_json()).await;
+    assert_eq!(status(&r), 403, "{}", r.text());
+    let r = send(&outsider, "POST", &ws_path, body_json()).await;
+    assert_eq!(status(&r), 404, "{}", r.text());
+    assert_eq!(audit_total(&w.owner).await, total, "no record");
+    assert_eq!(
+        authz_denied(&w.server, "workspace.created").await,
+        m3 + 1,
+        "only the 403 is counted"
+    );
+
+    // A flood by one fresh actor, all at once: one record, twelve counts.
+    let (f0, fm0) = state("workspace.created").await;
+    let zc = std::sync::Arc::new(zc);
+    let tasks: Vec<_> = (0..12)
+        .map(|_| {
+            let (c, path) = (std::sync::Arc::clone(&zc), ws_path.clone());
+            tokio::spawn(async move { send(&c, "POST", &path, body_json()).await })
+        })
+        .collect();
+    for t in tasks {
+        let r = t.await.expect("the request task did not panic");
+        assert_eq!(status(&r), 403, "{}", r.text());
+    }
+    let (f1, fm1) = state("workspace.created").await;
+    assert_eq!(
+        f1.len(),
+        f0.len() + 1,
+        "twelve refusals at once, one record"
+    );
+    assert_eq!(f1.last().unwrap().0.as_deref(), Some(z.as_str()));
+    assert_eq!(fm1, fm0 + 12, "all twelve are counted");
+
+    assert_eq!(
+        table_counts(&w.owner, &["workspace"]).await,
+        workspaces_before,
+        "a refused request wrote a workspace"
+    );
+    verify_chain(&audit_rows(&w.owner).await).expect("audit chain");
+    w.server.finish().await;
+}
+
+fn body_json() -> Option<Value> {
+    Some(json!({"slug": "refused", "name": "Refused"}))
+}
+
+/// 3B-05 / D-2, the metric: Given a fresh server with `WB_METRICS_TOKEN`, then
+/// `wb_authz_denied_total` is declared as a counter and has exactly the eight action labels of the
+/// write routes, all at 0; a 400, a 401, a 404, an Origin refusal, a successful write and a wrong
+/// current password on `POST /me/password` (which keeps its own rule: every one is audited, none
+/// is windowed) leave all eight at 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t3b05_d2_the_denied_metric_has_eight_labels_and_only_counts_guard_refusals() {
+    let w = world_with(|o| o.metrics_token(METRICS_TOKEN)).await;
+    let text = metrics_text(&w.server).await;
+    assert!(
+        text.contains("# TYPE wb_authz_denied_total counter\n"),
+        "no counter declaration:\n{text}"
+    );
+    let expected: Vec<(String, u64)> = [
+        "membership.removed",
+        "membership.set",
+        "organization.created",
+        "project.created",
+        "user.created",
+        "user.disabled",
+        "user.password_reset",
+        "workspace.created",
+    ]
+    .iter()
+    .map(|a| (a.to_string(), 0))
+    .collect();
+    assert_eq!(
+        authz_denied_series(&w.server).await,
+        expected,
+        "the eight series at 0"
+    );
+
+    let org = mk_org(&w.admin, "metric-org").await; // a successful write
+    let (user, user_client) = w.user("changer").await;
+    w.grant(&user, &org, None, None, "viewer").await;
+    let audit_before = audit_total(&w.owner).await;
+    let r = send(
+        &w.admin,
+        "POST",
+        &format!("{API}/organizations"),
+        Some(json!({"slug": "BAD", "name": ""})),
+    )
+    .await;
+    assert_eq!(status(&r), 400, "400: {}", r.text());
+    let r = send(
+        &w.server.client(),
+        "POST",
+        &format!("{API}/organizations"),
+        Some(json!({"slug": "x", "name": "X"})),
+    )
+    .await;
+    assert_eq!(status(&r), 401, "401: {}", r.text());
+    let r = send(
+        &w.admin,
+        "POST",
+        &format!("{API}/organizations/{UNKNOWN_ID}/workspaces"),
+        Some(json!({"slug": "x", "name": "X"})),
+    )
+    .await;
+    assert_eq!(status(&r), 404, "404: {}", r.text());
+    let r = w
+        .admin
+        .request("POST", &format!("{API}/organizations"))
+        .header("origin", "https://evil.example")
+        .json(&json!({"slug": "evil", "name": "Evil"}))
+        .send()
+        .await;
+    assert_eq!(status(&r), 403, "Origin: {}", r.text());
+    assert_eq!(error_of(&r).0, "request.origin_mismatch");
+    assert_eq!(
+        audit_total(&w.owner).await,
+        audit_before,
+        "none of the five refusals above is audited"
+    );
+    assert_eq!(authz_denied_series(&w.server).await, expected);
+
+    // A wrong current password: 403, a `denied` record each time (not windowed), no authz count.
+    let denied_passwords = || async {
+        let sql = format!(
+            "SELECT count(*) FROM audit_record WHERE action = 'user.password_changed'
+               AND outcome = 'denied' AND actor_id = '{user}'::uuid"
+        );
+        w.count(&sql).await
+    };
+    assert_eq!(denied_passwords().await, 0);
+    seed(&w.server, "wrong current password", "not-my-current-pw-77");
+    seed(&w.server, "new password", "brand-new-password-88");
+    for n in 1..=2 {
+        let r = user_client
+            .post(&format!("{API}/me/password"))
+            .json(&json!({
+                "currentPassword": "not-my-current-pw-77",
+                "newPassword": "brand-new-password-88"
+            }))
+            .send()
+            .await;
+        assert_eq!(status(&r), 403, "wrong current password {n}: {}", r.text());
+        assert_eq!(
+            denied_passwords().await,
+            n,
+            "wrong current password {n}: one record each, the D-2 window does not apply"
+        );
+    }
+    assert_eq!(
+        authz_denied_series(&w.server).await,
+        expected,
+        "POST /me/password is not a guard refusal"
     );
     w.server.finish().await;
 }

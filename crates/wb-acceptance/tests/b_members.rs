@@ -136,6 +136,62 @@ fn assert_membership_dto(dto: &Value, scope: &Scope, user: &str, email: &str, ro
     }
 }
 
+/// (denied records of `action`, all audit records, `wb_authz_denied_total{action}`).
+async fn denied_state(w: &World, action: &str) -> (usize, i64, u64) {
+    (
+        audit_of(&w.owner, action, "denied").await.len(),
+        audit_total(&w.owner).await,
+        authz_denied(&w.server, action).await,
+    )
+}
+
+/// D-2: call it right after the first 403 of `actor` for `action`, with the `denied_state` taken
+/// before that request. The first 403 appended one `denied` record of the actor and counted +1; the
+/// repeat sent by `repeat` (inside the 60 s window) answers 403 again, appends nothing and counts +1
+/// again.
+async fn assert_first_then_repeat<F, Fut>(
+    w: &World,
+    action: &str,
+    actor: &str,
+    what: &str,
+    before: (usize, i64, u64),
+    repeat: F,
+) where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = support::Response>,
+{
+    let (records, total, counted) = before;
+    let denied = audit_of(&w.owner, action, "denied").await;
+    assert_eq!(
+        denied.len(),
+        records + 1,
+        "{what}: the first 403 appends one record"
+    );
+    assert_eq!(
+        denied.last().unwrap().0.as_deref(),
+        Some(actor),
+        "{what}: actor_id"
+    );
+    assert_eq!(
+        audit_total(&w.owner).await,
+        total + 1,
+        "{what}: exactly one record"
+    );
+    assert_eq!(
+        authz_denied(&w.server, action).await,
+        counted + 1,
+        "{what}: the first 403 is counted"
+    );
+
+    let r = repeat().await;
+    assert_eq!(status(&r), 403, "{what}: repeat: {}", r.text());
+    assert_eq!(
+        denied_state(w, action).await,
+        (records + 1, total + 1, counted + 2),
+        "{what}: a repeat inside the window appends nothing and is counted"
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // 3B-11
 // ---------------------------------------------------------------------------------------------
@@ -146,7 +202,7 @@ fn assert_membership_dto(dto: &Value, scope: &Scope, user: &str, email: &str, ro
 /// the organization, the workspace and the project.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t3b11_put_member_answers_per_role_of_the_caller_and_per_input() {
-    let w = world().await;
+    let w = world_with(|o| o.metrics_token(METRICS_TOKEN)).await;
     for scope in scopes(&w, "put").await {
         let name = scope.name;
         let (scope_admin, admin) = w.user(&format!("{name}-admin")).await;
@@ -184,9 +240,15 @@ async fn t3b11_put_member_answers_per_role_of_the_caller_and_per_input() {
         }
 
         // maintainer: 403, nothing changes.
+        let before = denied_state(&w, "membership.set").await;
         let r = scope.put(&maintainer_client, &target, "admin").await;
         assert_eq!(status(&r), 403, "{name}: maintainer PUT: {}", r.text());
         assert_eq!(error_of(&r), ("auth.forbidden".to_string(), None), "{name}");
+        // D-2: the first 403 of this maintainer is audited, a repeat inside the window is not.
+        assert_first_then_repeat(&w, "membership.set", &maintainer, name, before, || {
+            scope.put(&maintainer_client, &target, "admin")
+        })
+        .await;
         assert_eq!(
             scope.roles(&w, &target).await,
             vec!["viewer"],
@@ -328,7 +390,7 @@ async fn t3b12_put_twice_keeps_one_row_with_the_last_role() {
 /// membership at the scope is 404 too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t3b13_delete_member_answers_per_role_of_the_caller_and_per_target() {
-    let w = world().await;
+    let w = world_with(|o| o.metrics_token(METRICS_TOKEN)).await;
     for scope in scopes(&w, "del").await {
         let name = scope.name;
         let (scope_admin, admin) = w.user(&format!("{name}-admin")).await;
@@ -341,9 +403,15 @@ async fn t3b13_delete_member_answers_per_role_of_the_caller_and_per_target() {
         let (no_row, _) = w.user(&format!("{name}-no-row")).await;
 
         // maintainer: 403, the row stays.
+        let before = denied_state(&w, "membership.removed").await;
         let r = scope.delete(&maintainer_client, &target).await;
         assert_eq!(status(&r), 403, "{name}: maintainer DELETE: {}", r.text());
         assert_eq!(error_of(&r), ("auth.forbidden".to_string(), None), "{name}");
+        // D-2: the first 403 of this maintainer is audited, a repeat inside the window is not.
+        assert_first_then_repeat(&w, "membership.removed", &maintainer, name, before, || {
+            scope.delete(&maintainer_client, &target)
+        })
+        .await;
         assert_eq!(
             scope.rows(&w, &target).await,
             1,

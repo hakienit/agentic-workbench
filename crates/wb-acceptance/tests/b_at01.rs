@@ -43,7 +43,11 @@ const EXPECTED: &[(&str, u16)] = &[
 /// Runs AT-01 and returns the status of each step. Every assertion about data and audit records is
 /// made here, so a difference between the two runs can only be a status.
 async fn at01(hosted: bool) -> Vec<(&'static str, u16)> {
-    let w = world_with(|o| if hosted { o.hosted() } else { o }).await;
+    let w = world_with(|o| {
+        let o = o.metrics_token(METRICS_TOKEN);
+        if hosted { o.hosted() } else { o }
+    })
+    .await;
     let mut steps: Vec<(&'static str, u16)> = Vec::new();
     let mut step = |name: &'static str, r: &support::Response| {
         steps.push((name, status(r)));
@@ -138,6 +142,7 @@ async fn at01(hosted: bool) -> Vec<(&'static str, u16)> {
 
     // The viewer cannot create a project: 403 and a denied record.
     let denied_before = audit_of(&w.owner, "project.created", "denied").await.len();
+    let counted_before = authz_denied(&w.server, "project.created").await;
     let r = create_project(&viewer, &ws, "by-viewer").await;
     step("viewer POST project", &r);
     let denied = audit_of(&w.owner, "project.created", "denied").await;
@@ -150,6 +155,70 @@ async fn at01(hosted: bool) -> Vec<(&'static str, u16)> {
         denied.last().expect("a denied record").0.as_deref(),
         Some(viewer_id.as_str()),
         "hosted={hosted}: denied actor"
+    );
+    assert_eq!(
+        authz_denied(&w.server, "project.created").await,
+        counted_before + 1,
+        "hosted={hosted}: the first 403 is counted"
+    );
+
+    // D-2: the same refusal again inside the window is still 403, appends nothing and is counted;
+    // another action by the same viewer (a workspace) is audited; another actor (a second
+    // viewer) is audited. Expiry is unit-tested only.
+    let total_before = audit_total(&w.owner).await;
+    let r = create_project(&viewer, &ws, "by-viewer-again").await;
+    assert_eq!(status(&r), 403, "hosted={hosted}: repeat: {}", r.text());
+    assert_eq!(
+        audit_of(&w.owner, "project.created", "denied").await.len(),
+        denied_before + 1,
+        "hosted={hosted}: a repeat inside the window appended a record"
+    );
+    assert_eq!(
+        audit_total(&w.owner).await,
+        total_before,
+        "hosted={hosted}: a repeat changed the audit table"
+    );
+    assert_eq!(
+        authz_denied(&w.server, "project.created").await,
+        counted_before + 2,
+        "hosted={hosted}: the repeat is counted"
+    );
+    let ws_denied_before = audit_of(&w.owner, "workspace.created", "denied")
+        .await
+        .len();
+    let r = create_ws(&viewer, &org, "by-viewer").await;
+    assert_eq!(status(&r), 403, "hosted={hosted}: viewer POST workspace");
+    assert_eq!(
+        audit_of(&w.owner, "workspace.created", "denied")
+            .await
+            .len(),
+        ws_denied_before + 1,
+        "hosted={hosted}: another action of the same actor is audited"
+    );
+    let (other_viewer, other_viewer_client) = {
+        let email = "viewer-two@example.test";
+        let id = create_user(&w.server, &w.admin, email, USER_PW).await;
+        let r = put_member(&w.admin, "organizations", &org, &id, "viewer").await;
+        assert_eq!(status(&r), 200, "hosted={hosted}: {}", r.text());
+        (id, signed_in(&w.server, email, USER_PW).await)
+    };
+    let r = create_project(&other_viewer_client, &ws, "by-viewer-two").await;
+    assert_eq!(
+        status(&r),
+        403,
+        "hosted={hosted}: second viewer: {}",
+        r.text()
+    );
+    let denied = audit_of(&w.owner, "project.created", "denied").await;
+    assert_eq!(
+        denied.len(),
+        denied_before + 2,
+        "hosted={hosted}: another actor is audited"
+    );
+    assert_eq!(
+        denied.last().expect("a denied record").0.as_deref(),
+        Some(other_viewer.as_str()),
+        "hosted={hosted}: second viewer is the actor"
     );
 
     // A state-changing request without a matching Origin: 403, nothing created.

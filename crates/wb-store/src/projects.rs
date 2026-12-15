@@ -371,17 +371,79 @@ pub async fn lock_organization(tx: &Tx<'_>, org: Uuid) -> Result<bool, StoreErro
         .is_some())
 }
 
-/// Organization-level rows (no workspace, no project) with role `admin`. Read it after
-/// `lock_organization`: the lock is what makes the count stable until commit.
+/// Organization-level rows (no workspace, no project) with role `admin` whose user is `active` (D-1:
+/// the row of a disabled user does not count). Read it after `lock_organization`: the lock is what
+/// makes the count stable until commit. No row lock here: Postgres refuses `FOR SHARE` on an aggregate.
 pub async fn count_org_admins(tx: &Tx<'_>, org: Uuid) -> Result<i64, StoreError> {
     Ok(tx
         .query_one(
-            "SELECT count(*) FROM membership
-             WHERE organization_id = $1 AND workspace_id IS NULL AND project_id IS NULL AND role = 'admin'",
+            "SELECT count(*) FROM membership m JOIN app_user u ON u.id = m.user_id
+             WHERE m.organization_id = $1 AND m.workspace_id IS NULL AND m.project_id IS NULL
+               AND m.role = 'admin' AND u.status = 'active'",
             &[&org],
         )
         .await?
         .get(0))
+}
+
+/// Like `count_org_admins`, without the row of `user`: the active admins that stay when `user`
+/// loses the role (or is already disabled). Same locking rule.
+pub async fn count_other_active_org_admins(
+    tx: &Tx<'_>,
+    org: Uuid,
+    user: Uuid,
+) -> Result<i64, StoreError> {
+    Ok(tx
+        .query_one(
+            "SELECT count(*) FROM membership m JOIN app_user u ON u.id = m.user_id
+             WHERE m.organization_id = $1 AND m.workspace_id IS NULL AND m.project_id IS NULL
+               AND m.role = 'admin' AND u.status = 'active' AND m.user_id <> $2",
+            &[&org, &user],
+        )
+        .await?
+        .get(0))
+}
+
+/// The live organizations where `user` is an active user with an organization-level `admin` row, id
+/// ascending (the order in which `lock_organization` must be called). Takes no lock.
+pub async fn list_admin_org_ids(tx: &Tx<'_>, user: Uuid) -> Result<Vec<Uuid>, StoreError> {
+    let rows = tx
+        .query(
+            "SELECT m.organization_id FROM membership m
+               JOIN organization o ON o.id = m.organization_id
+               JOIN app_user u ON u.id = m.user_id
+             WHERE m.user_id = $1 AND m.workspace_id IS NULL AND m.project_id IS NULL
+               AND m.role = 'admin' AND o.archived_at IS NULL AND u.status = 'active'
+             ORDER BY m.organization_id",
+            &[&user],
+        )
+        .await?;
+    rows.iter()
+        .map(|r| r.try_get(0).map_err(StoreError::from))
+        .collect()
+}
+
+/// `SELECT ... FOR UPDATE` on the user row: the disable path, after its organization locks. `false`:
+/// no such user. Lock order (D-1): organization rows in id order, then the user row; never an
+/// organization lock after this one.
+pub async fn lock_user_for_update(tx: &Tx<'_>, user: Uuid) -> Result<bool, StoreError> {
+    Ok(tx
+        .query_opt("SELECT id FROM app_user WHERE id = $1 FOR UPDATE", &[&user])
+        .await?
+        .is_some())
+}
+
+/// `SELECT ... FOR KEY SHARE` on the user row, which waits for a disable that holds
+/// `lock_user_for_update` and then reads the committed status. `Some(true)`: the user is active;
+/// `None`: no such user. For a write that makes `user` an organization admin or creates an organization.
+pub async fn lock_user_key_share(tx: &Tx<'_>, user: Uuid) -> Result<Option<bool>, StoreError> {
+    tx.query_opt(
+        "SELECT status = 'active' FROM app_user WHERE id = $1 FOR KEY SHARE",
+        &[&user],
+    )
+    .await?
+    .map(|r| r.try_get(0).map_err(StoreError::from))
+    .transpose()
 }
 
 // ---- reads ----

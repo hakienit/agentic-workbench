@@ -439,8 +439,8 @@ async fn concurrent_identical_upserts_leave_one_row_at_organization_and_workspac
 }
 
 /// A replay of the sequence of `wb-server`'s `projects::guard_last_admin` + `remove_membership`
-/// (T-16): lock the organization row, read the row the change takes away, count the organization
-/// admins, delete only when that is not the last admin. `true`: this task deleted.
+/// (T-16, D-1): lock the organization row, read the row the change takes away, count the other
+/// active organization admins, delete only when one stays. `true`: this task deleted.
 ///
 /// `wb-server` is a binary: `crate::projects` cannot be called from here, so this is a copy of the
 /// store calls in the server's order, and it proves the store side only (the lock serialises the
@@ -457,7 +457,10 @@ async fn remove_unless_last_admin(db: &Db, org: Uuid, user: Uuid) -> bool {
         .unwrap()
         .expect("the admin row exists");
     let last = current.role == MemberRole::Admin
-        && projects::count_org_admins(&tx, org).await.unwrap() <= 1;
+        && projects::count_other_active_org_admins(&tx, org, user)
+            .await
+            .unwrap()
+            == 0;
     let deleted = if last {
         false
     } else {
@@ -1019,4 +1022,445 @@ async fn list_members_returns_only_the_rows_exactly_at_the_scope_with_email_and_
     let third = rows(org_chain.clone(), second.last().map(|m| m.user_id), 1).await;
     assert_eq!((first.len(), second.len(), third.len()), (1, 1, 0));
     assert_ne!(first[0].user_id, second[0].user_id);
+}
+
+// ---- D-1: do not disable the last active admin of an organization ----
+
+async fn set_disabled(t: &TestDb, user: Uuid) {
+    t.owner()
+        .await
+        .execute(
+            "UPDATE app_user SET status = 'disabled' WHERE id = $1",
+            &[&user],
+        )
+        .await
+        .unwrap();
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Disable {
+    Done,
+    LastAdmin,
+    Retry,
+}
+
+/// A replay of the store calls of `wb-server`'s `projects::check_user_disable` followed by the user
+/// update of `api::auth::users::disable_user`, in the server's order: organization rows in id order,
+/// then the user row, then the second read of the set. As with `remove_unless_last_admin`, it proves
+/// the store side (the locks, the reads, the order); the HTTP proof is a black-box acceptance test.
+async fn disable_path(mut conn: wb_store::db::Conn, user: Uuid) -> Disable {
+    let tx = begin(&mut conn).await.unwrap();
+    let first = projects::list_admin_org_ids(&tx, user).await.unwrap();
+    let mut locked = Vec::new();
+    for org in first {
+        if projects::lock_organization(&tx, org).await.unwrap() {
+            locked.push(org);
+        }
+    }
+    projects::lock_user_for_update(&tx, user).await.unwrap();
+    let again = projects::list_admin_org_ids(&tx, user).await.unwrap();
+    if again.iter().any(|o| !locked.contains(o)) {
+        return Disable::Retry;
+    }
+    for org in again {
+        if projects::count_org_admins(&tx, org).await.unwrap() <= 1 {
+            return Disable::LastAdmin;
+        }
+    }
+    wb_store::auth::set_user_status(&tx, user, wb_domain::entity::UserStatus::Disabled)
+        .await
+        .unwrap()
+        .expect("the user exists");
+    commit(tx).await.unwrap();
+    Disable::Done
+}
+
+async fn status_of(t: &TestDb, user: Uuid) -> String {
+    t.owner()
+        .await
+        .query_one("SELECT status FROM app_user WHERE id = $1", &[&user])
+        .await
+        .unwrap()
+        .get(0)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_counts_ignore_the_rows_of_disabled_users() {
+    let (t, db) = setup().await;
+    let o = org_with_two_admins(&t, &db, "dis-count").await;
+    let mut conn = db.client().await.unwrap();
+    let tx = begin(&mut conn).await.unwrap();
+    assert_eq!(projects::count_org_admins(&tx, o.id).await.unwrap(), 2);
+    for (org, user, want) in [(o.id, o.admin_a, 1), (o.id, o.admin_b, 1)] {
+        assert_eq!(
+            projects::count_other_active_org_admins(&tx, org, user)
+                .await
+                .unwrap(),
+            want
+        );
+    }
+    drop(tx);
+
+    set_disabled(&t, o.admin_b).await;
+    let tx = begin(&mut conn).await.unwrap();
+    assert_eq!(projects::count_org_admins(&tx, o.id).await.unwrap(), 1);
+    // The disabled admin leaves one active admin; the active one leaves none.
+    assert_eq!(
+        projects::count_other_active_org_admins(&tx, o.id, o.admin_b)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        projects::count_other_active_org_admins(&tx, o.id, o.admin_a)
+            .await
+            .unwrap(),
+        0
+    );
+    drop(tx);
+
+    set_disabled(&t, o.admin_a).await;
+    let tx = begin(&mut conn).await.unwrap();
+    assert_eq!(projects::count_org_admins(&tx, o.id).await.unwrap(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_admin_organizations_of_a_user_are_live_org_level_rows_of_an_active_user_in_id_order() {
+    let (t, db) = setup().await;
+    let o1 = org_with_two_admins(&t, &db, "adm-1").await;
+    let o2 = org_with_two_admins(&t, &db, "adm-2").await;
+    let o3 = org_with_two_admins(&t, &db, "adm-3").await;
+    let user = o1.admin_a;
+    let mut conn = db.client().await.unwrap();
+    let tx = begin(&mut conn).await.unwrap();
+    // The same user is an admin of o2 and o3 too; at o1 a second row at workspace level changes nothing.
+    for org in [o3.id, o2.id] {
+        projects::upsert_membership(&tx, user, org, None, None, MemberRole::Admin, user)
+            .await
+            .unwrap();
+    }
+    projects::upsert_membership(&tx, user, o1.id, Some(o1.ws), None, MemberRole::Admin, user)
+        .await
+        .unwrap();
+    commit(tx).await.unwrap();
+
+    let mut want = vec![o1.id, o2.id, o3.id];
+    want.sort();
+    let tx = begin(&mut conn).await.unwrap();
+    assert_eq!(projects::list_admin_org_ids(&tx, user).await.unwrap(), want);
+    drop(tx);
+
+    // An organization-level maintainer row, an archived organization and a disabled user are out.
+    t.owner()
+        .await
+        .batch_execute(&format!(
+            "UPDATE membership SET role = 'maintainer' WHERE user_id = '{user}' AND organization_id = '{}' AND workspace_id IS NULL;
+             UPDATE organization SET archived_at = now() WHERE id = '{}'",
+            o2.id, o3.id
+        ))
+        .await
+        .unwrap();
+    let tx = begin(&mut conn).await.unwrap();
+    assert_eq!(
+        projects::list_admin_org_ids(&tx, user).await.unwrap(),
+        vec![o1.id]
+    );
+    drop(tx);
+    set_disabled(&t, user).await;
+    let tx = begin(&mut conn).await.unwrap();
+    assert!(
+        projects::list_admin_org_ids(&tx, user)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// (b): the disable path waits on the organization lock of a concurrent admin change and, once that
+/// commits, counts the committed state. A demotes `admin_b` while holding the lock; B (disable of
+/// `admin_a`) waits at `lock_organization` and then sees one active admin. Without the lock B would
+/// read two admins and disable the last one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_disable_path_waits_for_the_organization_lock_and_counts_the_committed_state() {
+    let (t, db) = setup().await;
+    let o = org_with_two_admins(&t, &db, "dis-lock").await;
+    let mut conn_a = db.client().await.unwrap();
+    let tx_a = begin(&mut conn_a).await.unwrap();
+    assert!(projects::lock_organization(&tx_a, o.id).await.unwrap());
+
+    let conn_b = db.client().await.unwrap();
+    let pid_b = backend_pid(&conn_b).await;
+    let b = tokio::spawn(disable_path(conn_b, o.admin_a));
+    wait_until_blocked(&t, pid_b).await;
+    assert!(!b.is_finished(), "B returned while A still holds the lock");
+
+    assert!(
+        projects::delete_membership(&tx_a, o.admin_b, o.id, None, None)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    commit(tx_a).await.unwrap();
+    let got = tokio::time::timeout(TEN_SECONDS, b)
+        .await
+        .expect("B is still blocked after A committed")
+        .unwrap();
+    assert_eq!(got, Disable::LastAdmin);
+    assert_eq!(status_of(&t, o.admin_a).await, "active");
+}
+
+/// The disable path's user lock and the share lock of a promotion exclude each other. A holds the
+/// user row `FOR UPDATE` and disables the user; B's `lock_user_key_share` waits and then reads the
+/// committed status `disabled`, so a promotion that raced with the disable is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_user_share_lock_waits_for_a_disable_and_reads_the_committed_status() {
+    let (t, db) = setup().await;
+    let target = seed_user(&*t.owner().await, "target@example.test").await;
+    assert_eq!(
+        {
+            let mut c = db.client().await.unwrap();
+            let tx = begin(&mut c).await.unwrap();
+            projects::lock_user_key_share(&tx, target).await.unwrap()
+        },
+        Some(true)
+    );
+    let mut conn_a = db.client().await.unwrap();
+    let tx_a = begin(&mut conn_a).await.unwrap();
+    assert!(projects::lock_user_for_update(&tx_a, target).await.unwrap());
+
+    let conn_b = db.client().await.unwrap();
+    let pid_b = backend_pid(&conn_b).await;
+    let b = tokio::spawn(async move {
+        let mut conn = conn_b;
+        let tx = begin(&mut conn).await.unwrap();
+        projects::lock_user_key_share(&tx, target).await.unwrap()
+    });
+    wait_until_blocked(&t, pid_b).await;
+    assert!(!b.is_finished());
+
+    wb_store::auth::set_user_status(&tx_a, target, wb_domain::entity::UserStatus::Disabled)
+        .await
+        .unwrap();
+    commit(tx_a).await.unwrap();
+    let got = tokio::time::timeout(TEN_SECONDS, b)
+        .await
+        .expect("B is still blocked after A committed")
+        .unwrap();
+    assert_eq!(got, Some(false));
+    // No such user: nothing to lock.
+    let mut c = db.client().await.unwrap();
+    let tx = begin(&mut c).await.unwrap();
+    assert_eq!(
+        projects::lock_user_key_share(&tx, Uuid::now_v7())
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        !projects::lock_user_for_update(&tx, Uuid::now_v7())
+            .await
+            .unwrap()
+    );
+}
+
+/// The creator check of `create_organization` (server `projects.rs`): the transaction takes
+/// `lock_user_key_share` on the creator first and writes the organization and the admin row only on
+/// `Some(true)`. A holds the creator's user row `FOR UPDATE` and disables the creator; B runs that
+/// sequence, waits (`pg_locks` shows B not granted, no sleep decides), and after A commits reads
+/// `Some(false)`, so B writes no organization and no membership. Without the share lock B would
+/// create an organization for a disabled user, who would then be its only admin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_creator_share_lock_waits_for_a_disable_and_a_disabled_creator_creates_nothing() {
+    let (t, db) = setup().await;
+    let creator = seed_user(&*t.owner().await, "creator@example.test").await;
+    let mut conn_a = db.client().await.unwrap();
+    let tx_a = begin(&mut conn_a).await.unwrap();
+    assert!(
+        projects::lock_user_for_update(&tx_a, creator)
+            .await
+            .unwrap()
+    );
+
+    let conn_b = db.client().await.unwrap();
+    let pid_b = backend_pid(&conn_b).await;
+    let b = tokio::spawn(async move {
+        let mut conn = conn_b;
+        let tx = begin(&mut conn).await.unwrap();
+        let active = projects::lock_user_key_share(&tx, creator).await.unwrap();
+        if active == Some(true) {
+            let org = projects::insert_organization(&tx, "creator-org", "Creator Org")
+                .await
+                .unwrap();
+            projects::upsert_membership(
+                &tx,
+                creator,
+                org.id,
+                None,
+                None,
+                MemberRole::Admin,
+                creator,
+            )
+            .await
+            .unwrap();
+            commit(tx).await.unwrap();
+        }
+        active
+    });
+    wait_until_blocked(&t, pid_b).await;
+    assert!(
+        !b.is_finished(),
+        "B returned while A holds the user row FOR UPDATE"
+    );
+
+    wb_store::auth::set_user_status(&tx_a, creator, wb_domain::entity::UserStatus::Disabled)
+        .await
+        .unwrap();
+    commit(tx_a).await.unwrap();
+    let got = tokio::time::timeout(TEN_SECONDS, b)
+        .await
+        .expect("B is still blocked after A committed")
+        .unwrap();
+    assert_eq!(got, Some(false), "B reads the committed status: disabled");
+    assert_eq!(status_of(&t, creator).await, "disabled");
+    for (table, sql) in [
+        ("organization", "SELECT count(*) FROM organization"),
+        ("membership", "SELECT count(*) FROM membership"),
+    ] {
+        assert_eq!(count(&t, sql, &[]).await, 0, "B wrote a {table} row");
+    }
+}
+
+/// The premise of the retry: a promotion holds the share lock of the user, the disable path's user
+/// lock waits for it, and the second read of the set (a new statement, read committed) then shows
+/// the organization the promotion committed. The first read, before the lock, did not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_promotion_that_commits_during_the_user_lock_shows_in_the_second_read_of_the_set() {
+    let (t, db) = setup().await;
+    let o = org_with_two_admins(&t, &db, "dis-retry").await;
+    let user = seed_user(&*t.owner().await, "promoted@example.test").await;
+
+    // Promotion: organization lock, then the share lock of the user, then the admin row.
+    let mut conn_p = db.client().await.unwrap();
+    let tx_p = begin(&mut conn_p).await.unwrap();
+    assert!(projects::lock_organization(&tx_p, o.id).await.unwrap());
+    assert_eq!(
+        projects::lock_user_key_share(&tx_p, user).await.unwrap(),
+        Some(true)
+    );
+
+    // Disable path: the first read has no organization, so no organization lock; it waits at the user lock.
+    let mut conn_d = db.client().await.unwrap();
+    let pid_d = backend_pid(&conn_d).await;
+    let d = tokio::spawn(async move {
+        let tx = begin(&mut conn_d).await.unwrap();
+        let first = projects::list_admin_org_ids(&tx, user).await.unwrap();
+        projects::lock_user_for_update(&tx, user).await.unwrap();
+        let again = projects::list_admin_org_ids(&tx, user).await.unwrap();
+        (first, again)
+    });
+    wait_until_blocked(&t, pid_d).await;
+
+    projects::upsert_membership(&tx_p, user, o.id, None, None, MemberRole::Admin, o.admin_a)
+        .await
+        .unwrap();
+    commit(tx_p).await.unwrap();
+    let (first, again) = tokio::time::timeout(TEN_SECONDS, d)
+        .await
+        .expect("the disable path is still blocked after the promotion committed")
+        .unwrap();
+    assert!(first.is_empty());
+    assert_eq!(again, vec![o.id]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disable_refuses_the_last_active_admin_and_passes_a_user_with_another_one() {
+    let (t, db) = setup().await;
+    let o = org_with_two_admins(&t, &db, "dis-last").await;
+    let plain = seed_user(&*t.owner().await, "plain@example.test").await;
+
+    // A user who is an admin nowhere (or only below organization level) disables as before.
+    assert_eq!(
+        disable_path(db.client().await.unwrap(), plain).await,
+        Disable::Done
+    );
+    assert_eq!(status_of(&t, plain).await, "disabled");
+
+    // Two active admins: the first disable passes, the second is the last active admin.
+    assert_eq!(
+        disable_path(db.client().await.unwrap(), o.admin_a).await,
+        Disable::Done
+    );
+    assert_eq!(
+        disable_path(db.client().await.unwrap(), o.admin_b).await,
+        Disable::LastAdmin
+    );
+    assert_eq!(status_of(&t, o.admin_b).await, "active");
+    // A disabled user disables again as a no-op: they count nowhere.
+    assert_eq!(
+        disable_path(db.client().await.unwrap(), o.admin_a).await,
+        Disable::Done
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disable_is_refused_when_any_one_organization_would_be_left_without_an_active_admin() {
+    let (t, db) = setup().await;
+    let o1 = org_with_two_admins(&t, &db, "dis-multi-1").await;
+    let o2 = org_with_two_admins(&t, &db, "dis-multi-2").await;
+    // o1.admin_a is also the only admin of o2 once o2's other admins are gone.
+    let mut conn = db.client().await.unwrap();
+    let tx = begin(&mut conn).await.unwrap();
+    projects::upsert_membership(
+        &tx,
+        o1.admin_a,
+        o2.id,
+        None,
+        None,
+        MemberRole::Admin,
+        o1.admin_a,
+    )
+    .await
+    .unwrap();
+    commit(tx).await.unwrap();
+    set_disabled(&t, o2.admin_a).await;
+    set_disabled(&t, o2.admin_b).await;
+
+    assert_eq!(
+        disable_path(db.client().await.unwrap(), o1.admin_a).await,
+        Disable::LastAdmin
+    );
+    assert_eq!(status_of(&t, o1.admin_a).await, "active");
+}
+
+/// The server's `guard_org_change` refuses a demotion or removal when
+/// `count_other_active_org_admins` is 0, in both `set_membership` and `remove_membership`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_demotion_or_removal_is_refused_when_the_only_other_admin_is_disabled() {
+    let (t, db) = setup().await;
+    let o = org_with_two_admins(&t, &db, "dis-demote").await;
+    let mut conn = db.client().await.unwrap();
+
+    // Both active: either may go.
+    let tx = begin(&mut conn).await.unwrap();
+    assert_eq!(
+        projects::count_other_active_org_admins(&tx, o.id, o.admin_a)
+            .await
+            .unwrap(),
+        1
+    );
+    drop(tx);
+
+    // admin_b disabled: admin_a is the last active admin, so taking the role from admin_a is refused
+    // and its row stays; the row of the disabled admin_b is no obstacle and goes.
+    set_disabled(&t, o.admin_b).await;
+    assert!(!remove_unless_last_admin(&db, o.id, o.admin_a).await);
+    assert!(remove_unless_last_admin(&db, o.id, o.admin_b).await);
+    let tx = begin(&mut conn).await.unwrap();
+    assert!(
+        projects::get_membership(&tx, o.admin_a, o.id, None, None)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(projects::count_org_admins(&tx, o.id).await.unwrap(), 1);
 }

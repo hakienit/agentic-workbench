@@ -4,8 +4,8 @@
 //!
 //! Each function validates its input before it takes a connection (no query, no lock, no hashing in
 //! a transaction), opens one transaction, writes, appends the audit record as the last statement
-//! (2.11) and commits. Locks are taken in one order: the `organization` row (T-16) first, the audit
-//! lock last. This is the only module of `wb-server` that names a writer of `wb_store::projects`
+//! (2.11) and commits. Locks are taken in one order: the `organization` rows (T-16, id ascending)
+//! first, then the `app_user` row (D-1), the audit lock last. This is the only module of `wb-server` that names a writer of `wb_store::projects`
 //! (CI-03, always by full path).
 
 use serde_json::json;
@@ -100,9 +100,11 @@ fn is_org_admin(role: Option<MemberRole>) -> bool {
 }
 
 /// For an organization-level change, under the organization row lock:
-/// - the caller must still hold the organization `admin` role, else 403 (same body as the guard's
-///   deny). The guard allowed this request, so it wrote no `denied` record: the caller of this
-///   function appends it with `audit_refused_recheck` after the transaction is dropped;
+/// - the caller must still hold the organization `admin` role and still be active, else 403 (same
+///   body as the guard's deny). The guard allowed this request, so it wrote no `denied` record: the
+///   caller of this function appends it with `audit_refused_recheck` after the transaction is
+///   dropped. Lock order: organization row, then the caller's user row (`FOR KEY SHARE`, which waits
+///   for a disable of the caller in flight and reads the committed status);
 /// - T-16: a change that takes `admin` away from the only admin answers 409.
 ///
 /// A no-op for the other levels and for changes that keep or give the role. Returns `404` when
@@ -128,13 +130,84 @@ async fn guard_org_change(
     if !is_org_admin(caller_role) {
         return Err(ApiError::forbidden());
     }
+    if wb_store::projects::lock_user_key_share(tx, caller).await? != Some(true) {
+        return Err(ApiError::forbidden());
+    }
     let current = wb_store::projects::get_membership(tx, user, org, None, None).await?;
+    // D-1: only an active admin counts, so the change is refused when no other active admin stays.
     if demotes_admin(current.map(|m| m.role), new)
-        && wb_store::projects::count_org_admins(tx, org).await? <= 1
+        && wb_store::projects::count_other_active_org_admins(tx, org, user).await? == 0
     {
         return Err(ApiError::last_admin());
     }
     Ok(())
+}
+
+/// D-1: an organization-level `admin` row is only for an active user. A disabled one answers like an
+/// unknown user.
+fn needs_active_target(level: Level, role: MemberRole) -> bool {
+    level == Level::Organization && role == MemberRole::Admin
+}
+
+/// The disable attempts of `check_user_disable` that lose a race before the answer is 409
+/// `conflict.concurrent_change`.
+pub const DISABLE_ATTEMPTS: usize = 3;
+
+/// The answer of `check_user_disable`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisableCheck {
+    /// The user is not the only active admin of any live organization: go on with the update.
+    Clear,
+    /// An organization appeared in the set after the locks were taken: drop the transaction, start again.
+    Retry,
+}
+
+/// Pure: an organization of the second read that was not locked from the first.
+fn needs_retry(locked: &[Uuid], reread: &[Uuid]) -> bool {
+    reread.iter().any(|o| !locked.contains(o))
+}
+
+/// Pure: whether the user is the only active admin of any organization, from `(organization, active
+/// admins)` pairs. The user is one of the counted admins, so a count of 1 or less blocks.
+fn blocks_disable(counts: &[(Uuid, i64)]) -> bool {
+    counts.iter().any(|(_, active_admins)| *active_admins <= 1)
+}
+
+/// D-1, for `POST /users/{userId}/disable`, in the open transaction `tx` (it must have run nothing
+/// else), before the user update. Lock order: organization rows in id order, then the user row.
+/// The organizations are read first without a lock, locked, then the user row is locked and the set
+/// is read again: a promotion that committed in between shows as a new organization (`Retry`, the
+/// caller drops `tx` and calls again, at most `DISABLE_ATTEMPTS` times). 409 `conflict.last_admin`
+/// when the user is the only active organization admin of any of them; nothing is written here.
+/// An unknown user is not an error here: the update answers 404.
+pub async fn check_user_disable(
+    tx: &wb_store::db::Tx<'_>,
+    user: Uuid,
+) -> Result<DisableCheck, ApiError> {
+    let mut first = wb_store::projects::list_admin_org_ids(tx, user).await?;
+    first.sort();
+    first.dedup();
+    let mut locked = Vec::with_capacity(first.len());
+    for org in first {
+        // `false`: archived since the read, no longer live.
+        if wb_store::projects::lock_organization(tx, org).await? {
+            locked.push(org);
+        }
+    }
+    wb_store::projects::lock_user_for_update(tx, user).await?;
+    let again = wb_store::projects::list_admin_org_ids(tx, user).await?;
+    if needs_retry(&locked, &again) {
+        return Ok(DisableCheck::Retry);
+    }
+    let mut counts = Vec::with_capacity(again.len());
+    for org in again {
+        counts.push((org, wb_store::projects::count_org_admins(tx, org).await?));
+    }
+    if blocks_disable(&counts) {
+        Err(ApiError::last_admin())
+    } else {
+        Ok(DisableCheck::Clear)
+    }
 }
 
 /// `POST /organizations` (`org.create`). The creator gets an explicit `admin` membership in the
@@ -147,6 +220,12 @@ pub async fn create_organization(
     let name = slug_and_name(&req.slug, &req.name)?;
     let mut conn = state.db.client().await?;
     let tx = wb_store::db::begin(&mut conn).await?;
+    // D-1: the creator becomes an organization admin, so it must still be active. The share lock waits
+    // for a disable of the caller that is in flight. The new organization row is not visible to any
+    // other transaction, so no organization lock precedes this user lock.
+    if wb_store::projects::lock_user_key_share(&tx, caller.user_id).await? != Some(true) {
+        return Err(ApiError::unauthenticated());
+    }
     // A duplicate slug (unique across the installation) is a 409 `conflict.duplicate` through `From<StoreError>`.
     let org = wb_store::projects::insert_organization(&tx, &req.slug, &name).await?;
     wb_store::projects::upsert_membership(
@@ -268,8 +347,9 @@ const SET_DENY_ACTION: &str = "membership.set";
 /// The audit action of a refused `remove_membership`.
 const REMOVE_DENY_ACTION: &str = "membership.removed";
 
-/// 3B-05: one `denied` record per 403 on a write route. A 403 from the recheck of `guard_org_change`
-/// is audited here exactly like the guard's: `guard::append_denied`, its own transaction. Call it
+/// 3B-05, D-2: a 403 on a write route is counted, and the first one per (actor, action) and 60-second
+/// window gets a `denied` record. A 403 from the recheck of `guard_org_change` is handled here exactly
+/// like the guard's: `guard::append_denied` (window rule, its own transaction). Call it
 /// only after the write transaction was dropped (rolled back), so the record never shares the
 /// aborted transaction and the organization lock is no longer held. A failed append answers 500,
 /// as in the guard. Any other result passes through untouched.
@@ -314,6 +394,13 @@ async fn set_membership_tx(
     let mut conn = state.db.client().await?;
     let tx = wb_store::db::begin(&mut conn).await?;
     guard_org_change(&tx, chain, caller.user_id, user, Some(role)).await?;
+    // D-1, after the organization lock: the share lock waits for a disable of `user` in flight and
+    // reads the committed status, so a disabled user never gets an organization admin row.
+    if needs_active_target(Level::of(chain), role)
+        && wb_store::projects::lock_user_key_share(&tx, user).await? != Some(true)
+    {
+        return Err(ApiError::not_found_field("userId"));
+    }
     let member = wb_store::projects::upsert_membership(
         &tx,
         user,
@@ -464,6 +551,42 @@ mod tests {
         for role in [Maintainer, Operator, Viewer] {
             assert!(!is_org_admin(Some(role)), "{role:?}");
         }
+    }
+
+    #[test]
+    fn only_an_organization_level_admin_row_needs_an_active_target() {
+        use MemberRole::*;
+        assert!(needs_active_target(Level::Organization, Admin));
+        for role in [Maintainer, Operator, Viewer] {
+            assert!(!needs_active_target(Level::Organization, role), "{role:?}");
+        }
+        for level in [Level::Workspace, Level::Project] {
+            assert!(!needs_active_target(level, Admin), "{level:?}");
+        }
+    }
+
+    #[test]
+    fn disable_retries_only_for_an_organization_that_was_not_locked() {
+        let (a, b, c) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        assert!(!needs_retry(&[], &[]));
+        assert!(!needs_retry(&[a, b], &[a, b]));
+        // An organization that left the set (role removed, archived) is not a reason to retry.
+        assert!(!needs_retry(&[a, b], &[b]));
+        assert!(!needs_retry(&[a], &[]));
+        // One that joined is, whatever the other rows are.
+        assert!(needs_retry(&[], &[a]));
+        assert!(needs_retry(&[a, b], &[a, b, c]));
+        assert!(needs_retry(&[a, c], &[b]));
+    }
+
+    #[test]
+    fn disable_is_blocked_by_the_organizations_where_the_user_is_the_only_active_admin() {
+        let (a, b, c) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        assert!(!blocks_disable(&[]));
+        assert!(!blocks_disable(&[(a, 2), (b, 5)]));
+        assert!(blocks_disable(&[(a, 2), (b, 1), (c, 1)]));
+        // Never seen when the user is counted, but a count of 0 must not pass as "has an admin".
+        assert!(blocks_disable(&[(a, 0)]));
     }
 
     #[test]

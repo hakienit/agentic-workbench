@@ -232,6 +232,18 @@ async fn t3a33_metrics_need_the_bearer_token() {
         body.contains("wb_auth_logins_total"),
         "wb_auth_logins_total is missing"
     );
+    // D-2: the third family, one series per write action, all rendered (at 0 when unused).
+    assert!(
+        body.contains("# TYPE wb_authz_denied_total counter\n"),
+        "wb_authz_denied_total is missing"
+    );
+    assert_eq!(
+        body.lines()
+            .filter(|l| l.starts_with("wb_authz_denied_total{action=\""))
+            .count(),
+        8,
+        "eight wb_authz_denied_total series"
+    );
     assert!(
         body.lines()
             .any(|l| l.starts_with("wb_auth_logins_total{") && l.contains("outcome=\"ok\"")),
