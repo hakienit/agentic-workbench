@@ -576,7 +576,7 @@ Every task: read `docs/specs/WB-001.md`, this file and the `docs/p0` sections na
   - An edit to the CI-01 rule table needs architect review.
   - The procedure explains how to update a hash.
 - Status is `candidate` for all six contracts. The architect sets `frozen` when the PM accepts part A (G1, OQ-2 (b)). Done 2026-12-15: all six are `frozen`, hashes unchanged.
-- Optional: ADR-0020 for the migration runner, `schema_migration`, the `wb_app` name and the Postgres 17 pin, if the EM wants it (section 6).
+- Optional: an ADR (next free number; 0020 was taken by the interim audit chain on 2026-12-15) for the migration runner, `schema_migration`, the `wb_app` name and the Postgres 17 pin, if the EM wants it (section 6).
 - Covers: A-41, A-42 (record).
 
 **Q-05 freeze checker.** Owner `qa-engineer`. Tier `standard`. securityReview `false`. It runs before A-1, which takes the hashes from its output.
@@ -628,7 +628,7 @@ Every task: read `docs/specs/WB-001.md`, this file and the `docs/p0` sections na
 - **Stream kind.** It is an explicit argument of `event_from_proto`. The envelope does not carry it, and C1 is not changed.
 - **"Exactly one permission name" (A-27).** Rows with two rules carry one label plus `x-permission-condition`. Rules that are not permissions get the four labels `public`, `authenticated`, `node.owner` and `metrics.bearer`.
 - **`{scope}` rows.** They expand to three paths each, keeping `{id}`.
-- **Role names in 0001.** `wb_app` is fixed, and the owner is whoever runs `migrate`. Tests use `WB_TEST_OWNER_DATABASE_URL` and `WB_TEST_APP_DATABASE_URL`, not the production names. This decision is not in `docs/p0`; A-1 folds it into 07 §5. It is an ADR candidate (ADR-0020).
+- **Role names in 0001.** `wb_app` is fixed, and the owner is whoever runs `migrate`. Tests use `WB_TEST_OWNER_DATABASE_URL` and `WB_TEST_APP_DATABASE_URL`, not the production names. This decision is not in `docs/p0`; A-1 folds it into 07 §5. It is an ADR candidate (next free number; 0020 is the interim audit chain).
 - **Break-glass trigger branch.** It is deferred to its own migration and is not in 0001.
 - **`EXECUTION_FAILED.error.code`.** It is a format-checked `String` in C3, not the closed `ErrorCode` enum, so stored events survive catalogue growth.
 - **Shared types inside `wb-domain`.** The state enums, including `RunSubState` (values from 05 §2), are written in W1, and `command.rs` goes with `policy.rs`, so that the W2 tasks do not wait on each other.
