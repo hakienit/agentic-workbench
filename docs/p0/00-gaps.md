@@ -6,7 +6,9 @@ Các file khác trong `docs/p0/` dùng mã G-xx, Q-xx, D-xx và ĐX-xx của fil
 
 **Trạng thái duyệt.** Ngày 2026-12-14 PM duyệt toàn bộ câu trả lời mặc định của Q-05 đến Q-24 và các khác biệt D-01 đến D-08. Những gì mới sau lần duyệt đó, gồm khác biệt D-09 đến D-17, ADR-0008 đến ADR-0019 và danh sách ĐX ở cuối file, đã chờ PM hoặc EM theo nhóm ghi ở từng mục, cho tới lần duyệt 2 bên dưới. Sau review (`review-findings.md`, 2026-12-14) thêm D-14 đến D-17, ADR-0015 đến ADR-0019, ĐX-59 đến ĐX-66, và viết lại ĐX-03, ĐX-08, ĐX-11, ĐX-12, ĐX-18, ĐX-19, ĐX-32, ĐX-34, ĐX-41, ĐX-57. Mỗi quyết định của PM có đúng một câu trả lời duyệt, nằm ở nhóm (i) của danh sách ĐX; Q-25 chỉ là mục lục. Review lần 2 (`review-findings.md` §D, §E) không thêm quyết định mới cho PM và không đổi câu trả lời duyệt nào; mô tả của ĐX-03, ĐX-18, ĐX-59 (nhóm i) và ĐX-34, ĐX-35, ĐX-47, ĐX-49, ĐX-65, ĐX-66 (nhóm ii, iii) được cập nhật theo nội dung mới của ADR-0015 đến ADR-0018.
 
-**Duyệt lần 2 (2026-12-14).** PM trả lời "duyet" cho câu "Duyệt mặc định toàn bộ nhóm (i) của ĐX". Đã duyệt theo mặc định: mọi mục nhóm (i) (ĐX-01, 02, 03, 05, 07, 09, 10, 11, 12, 13, 14, 15, 16, 18, 41, 46, 57, 59, 60, 61, 62, 63, 64), khác biệt D-09 đến D-17, và ADR-0008 đến ADR-0017, ADR-0019 theo bảng Q-25. Điều kiện spike mà ADR hay mục ĐX gắn kèm vẫn giữ nguyên (xem mục "Đã duyệt" bên dưới). EM chấp nhận nhóm (ii), gồm ADR-0018 (ĐX-65). Nhóm (iii) vẫn chưa xác minh, chờ spike. **Chưa duyệt**: các điểm còn "proposed" của ADR-0001 đến ADR-0007 không nằm trong mục ĐX nào, nên lần duyệt này không phủ chúng (mục "Chưa có câu trả lời duyệt" ở cuối file).
+**Duyệt lần 2 (2026-12-14).** PM trả lời "duyet" cho câu "Duyệt mặc định toàn bộ nhóm (i) của ĐX". Đã duyệt theo mặc định: mọi mục nhóm (i) (ĐX-01, 02, 03, 05, 07, 09, 10, 11, 12, 13, 14, 15, 16, 18, 41, 46, 57, 59, 60, 61, 62, 63, 64), khác biệt D-09 đến D-17, và ADR-0008 đến ADR-0017, ADR-0019 theo bảng Q-25. Điều kiện spike mà ADR hay mục ĐX gắn kèm vẫn giữ nguyên (xem mục "Đã duyệt" bên dưới). EM chấp nhận nhóm (ii), gồm ADR-0018 (ĐX-65). Nhóm (iii) vẫn chưa xác minh, chờ spike. Các điểm còn "proposed" của ADR-0001 đến ADR-0007 không nằm trong mục ĐX nào, nên lần duyệt này không phủ chúng; PM duyệt chúng riêng ngày 2026-12-15 bằng ĐX-67 (duyệt lần 3, mục "Chưa có câu trả lời duyệt" ở cuối file).
+
+**Duyệt lần 3 (2026-12-15).** PM trả lời: "ĐX-67: duyệt các điểm còn proposed của ADR-0001 đến ADR-0007, approve WB-001". Đã duyệt: mọi điểm liệt kê ở mục "Chưa có câu trả lời duyệt" (cuối file), giữ điều kiện spike đã gắn; và spec `docs/specs/WB-001.md` với mọi mặc định khuyến nghị (OQ-1 được trả lời bởi ĐX-67).
 
 ## Khoảng trống
 
@@ -106,7 +108,7 @@ Q-05 đến Q-24: PM duyệt mặc định ngày 2026-12-14. Q-25: mọi mục �
 - **Q-22** (G-22): P0 dùng tài khoản cục bộ, OIDC để sau? Mặc định: có.
 - **Q-23** (G-23): thêm hai hàng lỗi (vi phạm policy, agent không đạt kết quả) sau bảng 10 loại gốc? Mặc định: thêm, ghi rõ là bổ sung.
 - **Q-24** (D-01 đến D-08): chấp nhận các khác biệt có chủ đích so với văn bản gốc? Mặc định: chấp nhận cả tám.
-- **Q-25** (mục lục, không có câu trả lời riêng): khác biệt mới và ADR mới được duyệt qua đúng một mục ĐX mỗi thứ: D-09 = ĐX-01; D-10, D-11, D-13, D-17 và ADR-0013 = ĐX-57; D-12, ADR-0008 và ADR-0015 = ĐX-18; D-14 = ĐX-60; D-15 = ĐX-61; D-16 = ĐX-64; ADR-0009 = ĐX-02; ADR-0010 = ĐX-41; ADR-0011 = ĐX-12; ADR-0012 = ĐX-05; ADR-0014 và ADR-0017 = ĐX-03; ADR-0016 = ĐX-59; ADR-0019 = ĐX-63. ADR-0018 là kỹ thuật, EM chấp nhận qua ĐX-65 (nhóm ii). Duyệt một mục ĐX thì ADR tương ứng chuyển sang accepted; ngày 2026-12-14 mọi ADR trong danh sách này đã chuyển, giữ điều kiện spike của từng ADR. Bảng này không liệt kê các điểm còn proposed của ADR-0001 đến ADR-0007; chúng chưa được duyệt (mục "Chưa có câu trả lời duyệt").
+- **Q-25** (mục lục, không có câu trả lời riêng): khác biệt mới và ADR mới được duyệt qua đúng một mục ĐX mỗi thứ: D-09 = ĐX-01; D-10, D-11, D-13, D-17 và ADR-0013 = ĐX-57; D-12, ADR-0008 và ADR-0015 = ĐX-18; D-14 = ĐX-60; D-15 = ĐX-61; D-16 = ĐX-64; ADR-0009 = ĐX-02; ADR-0010 = ĐX-41; ADR-0011 = ĐX-12; ADR-0012 = ĐX-05; ADR-0014 và ADR-0017 = ĐX-03; ADR-0016 = ĐX-59; ADR-0019 = ĐX-63. ADR-0018 là kỹ thuật, EM chấp nhận qua ĐX-65 (nhóm ii). Duyệt một mục ĐX thì ADR tương ứng chuyển sang accepted; ngày 2026-12-14 mọi ADR trong danh sách này đã chuyển, giữ điều kiện spike của từng ADR. Bảng này không liệt kê các điểm còn proposed của ADR-0001 đến ADR-0007; chúng được duyệt riêng ngày 2026-12-15 bằng ĐX-67 (mục "Chưa có câu trả lời duyệt").
 
 ## Đề xuất của kiến trúc sư đã gộp (ĐX)
 
@@ -155,7 +157,7 @@ Mọi mục dưới đây được duyệt theo mặc định khuyến nghị; c
 
 ### (ii) Kỹ thuật, EM chấp nhận (2026-12-14)
 
-EM chấp nhận cả nhóm, gồm ADR-0018 (ĐX-65) và thứ tự khoá (ĐX-66). Đây là chấp nhận kỹ thuật của EM, không phải duyệt của PM. Mục nào dựa trên điểm còn proposed của ADR-0001 đến ADR-0007 thì có hiệu lực cùng điểm đó (ví dụ ADR-0018 với ADR-0005 điểm 3 đến 7 và ADR-0002 điểm 5).
+EM chấp nhận cả nhóm, gồm ADR-0018 (ĐX-65) và thứ tự khoá (ĐX-66). Đây là chấp nhận kỹ thuật của EM, không phải duyệt của PM. Mục nào dựa trên điểm còn proposed của ADR-0001 đến ADR-0007 thì có hiệu lực cùng điểm đó (ví dụ ADR-0018 với ADR-0005 điểm 3 đến 7 và ADR-0002 điểm 5); các điểm đó được PM duyệt ngày 2026-12-15 (ĐX-67), nên các mục này có hiệu lực từ ngày đó.
 
 - **ĐX-04** (mục 01 §4.2, §11): listener node chỉ hỗ trợ TLS passthrough; edge L7 kết thúc TLS không được hỗ trợ cho daemon. Thu hẹp ghi chú Cloudflare của ADR-0002.
 - **ĐX-06** (mục 01 §3, §4.3): Windows chạy daemon Linux trong WSL2, chỉ hồ sơ `container`; daemon trong container không được hỗ trợ. Nằm trong mặc định Q-10.
@@ -208,7 +210,9 @@ Các điểm **Chưa xác minh** còn lại trong mục 01 đến 08 không ch�
 
 ## Chưa có câu trả lời duyệt
 
-Phát hiện khi ghi lần duyệt 2026-12-14: các điểm dưới đây vẫn "proposed (chờ PM duyệt)" trên dòng Status của ADR, nhưng không nằm trong mục ĐX nào và không nằm trong Q-05 đến Q-25. Lần duyệt nhóm (i) không phủ chúng. Câu "mỗi quyết định của PM có đúng một câu trả lời duyệt, nằm ở nhóm (i)" ở đầu file vì vậy không đúng với các điểm này.
+**Đã đóng ngày 2026-12-15 bằng ĐX-67.** Câu trả lời nguyên văn của PM: "ĐX-67: duyệt các điểm còn proposed của ADR-0001 đến ADR-0007, approve WB-001". Mọi điểm dưới đây chuyển sang accepted (PM, 2026-12-15, ĐX-67) trên dòng Status của ADR tương ứng và ở `00-overview.md` §3. Duyệt không xoá điều kiện spike đã gắn: ADR-0001 phần 4 chờ SP-02 cho sự kiện về CLI (ĐX-49), phần 5 là spike SP-05 và cổng G2 (ĐX-52); ADR-0002 connector proxy công ty chờ SP-04 (ĐX-51); ADR-0003 điểm 6 là SP-01 (ĐX-47, ĐX-48), `container` trên macOS và Windows chờ S-09 (ĐX-56), phần Linux chờ SP-08 (ĐX-55); ADR-0004 điểm 4 là SP-06 và cổng G3 (ĐX-53). Cùng câu trả lời, PM duyệt `docs/specs/WB-001.md` với mọi mặc định khuyến nghị; OQ-1 của spec đó được trả lời bởi ĐX-67, nên G1 không còn chờ câu hỏi này. Phần B của WB-001 chuyển sang `docs/specs/WB-002.md`, chờ tài nguyên PM cấp. Danh sách dưới đây giữ nguyên để truy vết.
+
+Phát hiện khi ghi lần duyệt 2026-12-14: các điểm dưới đây vẫn "proposed (chờ PM duyệt)" trên dòng Status của ADR, nhưng không nằm trong mục ĐX nào và không nằm trong Q-05 đến Q-25. Lần duyệt nhóm (i) không phủ chúng. Câu "mỗi quyết định của PM có đúng một câu trả lời duyệt, nằm ở nhóm (i)" ở đầu file vì vậy không đúng với các điểm này; câu trả lời duyệt của chúng là ĐX-67.
 
 - ADR-0001 phần 4 và 5 (hợp đồng adapter, adapter `claude-code` và spike `acp`).
 - ADR-0002 điểm 1, 3, 4, 5, 7 (AD-008: gRPC có mTLS, daemon quay ra, một bidi stream; điểm 6 đã bị ADR-0019 thay).
@@ -218,4 +222,4 @@ Phát hiện khi ghi lần duyệt 2026-12-14: các điểm dưới đây vẫn 
 - ADR-0006 điểm 1, 3, 4, 5 (bố cục monorepo).
 - ADR-0007 điểm 3 gạch đầu dòng 2, 3, 5 (mã hoá khi nghỉ, chỉ ghi qua API và audit, key chỉ gửi tới node dùng chung), dù ADR-0011 làm rõ chúng đã được duyệt qua ĐX-12.
 
-Các ADR đã duyệt (ADR-0008, 0011, 0014 đến 0017, 0019) và ADR-0018 (EM) sửa hoặc chi tiết hoá một số điểm này. Đề xuất cho EM: xin PM một câu trả lời duyệt riêng, ví dụ "ĐX-67: duyệt các điểm còn proposed của ADR-0001 đến ADR-0007", trước khi viết mã của các workstream phụ thuộc chúng (WS-02 đến WS-07).
+Các ADR đã duyệt (ADR-0008, 0011, 0014 đến 0017, 0019) và ADR-0018 (EM) sửa hoặc chi tiết hoá một số điểm này. Đề xuất cũ cho EM (đã làm, 2026-12-15): xin PM một câu trả lời duyệt riêng, "ĐX-67: duyệt các điểm còn proposed của ADR-0001 đến ADR-0007", trước khi viết mã của các workstream phụ thuộc chúng (WS-02 đến WS-07).

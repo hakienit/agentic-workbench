@@ -16,8 +16,8 @@ This repository is a **new Rust platform** (started 2026-12-14). Team files defi
 | **solution-architect** | `docs/adr/NNNN-*.md`, `docs/p0/` changes | Design decisions with lasting consequences; task split by owner | —; architects choose when to write ADRs (new decisions only, not bugs) |
 | **backend-engineer** | `crates/` (all subdirs); `proto/` (message definitions) | Rust backend: control plane (wb-server), daemon (wb-daemon), worker (wb-worker), libraries (wb-domain, wb-proto, wb-store, wb-workflow) | CI-01 (crate dependencies), CI-02 (module visibility), CI-03 (single writer), CI-07 (lint of orchestrator), CI-12 (cargo fmt, clippy, Rust tests) |
 | **frontend-engineer** | `apps/web/src/`, `packages/ui/src/` | React UI; uses design system in `packages/ui` (adapted once from earlier product, maintained in-repo) | CI-04 (OpenAPI/TS drift), CI-12 (JS lint, tests) |
-| **devops-engineer** | `Dockerfile` (chưa có), `compose.yaml` (chưa có: M1), `.github/workflows/` (chưa có: M1), `deploy/` (chưa có: sẽ thay thế prior art), `adapters/` (not-Rust agents, chưa có: P1) | Container image, CI, deploy to self-hosted, local compose for development | CI-05 (proto lint via buf; chưa xác minh), CI-06 (migration), CI-11 (failpoints off in release), CI-12 (sh lint) |
-| **qa-engineer** | Test files only: `**/*.test.rs` (Rust), `**/*.test.ts` (TS), `apps/web/e2e/` (Playwright) | Acceptance tests, gates (cargo test, unit, e2e), bug reproduction | CI-13 (AT-01..17 on Linux process and container), CI-14 (macOS if SP-01 passes, live claude), CI-09 (contract tests for adapter) |
+| **devops-engineer** | `Dockerfile` (chưa có), `compose.yaml` (chưa có: M1), `.github/workflows/` (chưa có: M1), `deploy/` (chưa có: sẽ thay thế prior art), `scripts/` (check.sh, pg-test-cluster.sh: WB-001), `rust-toolchain.toml`, `adapters/` (not-Rust agents, chưa có: P1) | Container image, CI, deploy to self-hosted, local compose for development | CI-05 (proto lint via buf; chưa xác minh), CI-06 (migration), CI-11 (failpoints off in release), CI-12 (sh lint) |
+| **qa-engineer** | Test files only: `crates/*/tests/**` and `crates/wb-acceptance/**` (Rust; WB-001 OQ-10), `**/*.test.ts` (TS), `apps/web/e2e/` (Playwright) | Acceptance tests, gates (cargo test, unit, e2e), bug reproduction | CI-13 (AT-01..17 on Linux process and container), CI-14 (macOS if SP-01 passes, live claude), CI-09 (contract tests for adapter) |
 | **security-reviewer** | Read-only review (never edits) | Threat model, authentication, isolation, secrets, input validation, spawn rules; audit checklist per ADR-0010, 0014..0018 | Signing-off on §12 of `docs/p0/08-security-sandbox.md` before each milestone; security checks per WS-07 |
 | **code-reviewer** | Read-only review (never edits) | Correctness, races, simplicity, test coverage, consistency | — (reads diff before merge) |
 | **tech-researcher** | Research only, no code or commands | Outside facts: official docs, standards, library changelogs, published skills | — (EM decides what to adopt) |
@@ -32,14 +32,14 @@ Paths and tools referenced but not yet existing; noted as `chưa có: tạo ở 
 
 | Item | Exists? | Create at | Notes |
 |---|---|---|---|
-| `docs/specs/` folder | No | Before Gate 1 / M1 | Specs written here, not committed (product-analyst only) |
-| Cargo workspace (`Cargo.toml`, crates) | No | M0 | ADR-0006: six Rust binaries + four shared libs in `crates/` |
-| `.proto` files (`proto/workbench/node/v1/`) | No | M0 (G1) | gRPC and IPC messages; `buf lint` CI-05 |
+| `docs/specs/` folder | Yes | WB-001 | Specs are committed in the repo (PM approved 2026-12-15 via WB-001) |
+| Cargo workspace (`Cargo.toml`, crates) | No | M0 | ADR-0006: three product binaries (wb-server, wb-daemon, wb-worker) + `wb-fake-agent` + four shared libs + `wb-acceptance` in `crates/` |
+| `.proto` files (`proto/workbench/node/v1/`) | No | M0 (G1) | gRPC and IPC messages; descriptor tests for CI-05 (WB-001 OQ-8; `buf` re-evaluated at M1) |
 | Postgres migrations (`0001.sql`, ...) | No | M0 (G1) | `wb-server migrate` command; mutable by owner role only (CI-06) |
 | `compose.yaml`, `.env.example` | No | M1 | Local dev: control plane, Postgres, test node; deploy/ replaces prior art |
 | `.github/workflows/` (CI pipeline) | No | M1 | cargo test, clippy, fmt; proto lint; Postgres migrate; e2e (Playwright, agent-giả); on Linux and macOS |
 | `Dockerfile`, `deploy/`, `entrypoint.sh` | No | M1 | Rust binaries (3 instead of 2). No vendor-specific paths. |
-| Migration tool (sqlx, refinery, ...?) | No | M1 | Docs say `wb-server migrate` command. Tool choice: **EM assigns in M0 ticket.** Not sqlx (Rust compile-time check too strict for schema evolution). Consider just SQL files + Postgres advisory lock. |
+| Migration tool (sqlx, refinery, ...?) | No | M1 | Docs say `wb-server migrate` command. Tool choice (WB-001 OQ-6, PM approved 2026-12-15): minimal runner in `wb-store` on `tokio-postgres`; the `wb-server migrate` command is wired at M1. Not sqlx (Rust compile-time check too strict for schema evolution). Consider just SQL files + Postgres advisory lock. |
 | Licence check (`cargo deny` or other) | No | M1? | Docs don't name one. If needed: `cargo deny`, `cargo-license`, or scan in CI. **EM decides if needed.** |
 | buf CLI for proto lint (CI-05) | No | M0 | Research says **Chưa xác minh**; spike may choose tool. Fallback: descriptor diff test (mục 06 §9, CI-05). |
 | Agent giả (`wb-fake-agent` crate) | No | M3 | Test double for adapter contract tests (AC-06, AC-07, AC-08) |
@@ -68,12 +68,12 @@ P0 baseline approved 2026-12-14. See `docs/p0/00-gaps.md` for full list. When sp
 
 From `docs/p0/10-implementation-plan-acceptance-tests.md` §6:
 
-- **CI-01** (crate dependency matrix): M1
+- **CI-01** (crate dependency matrix): M0 (WB-001)
 - **CI-02** (intra-crate modules): M1
 - **CI-03** (single writer of tables): M1
-- **CI-04** (OpenAPI/TS sync): M1
-- **CI-05** (proto lint): M0, tool choice **chưa có**
-- **CI-06** (migration): M1; two Postgres roles (owner for migrate, app for server)
+- **CI-04** (OpenAPI/TS sync): M0 for the OpenAPI half (WB-001); the TS half at M1
+- **CI-05** (proto lint): M0, descriptor-based Rust tests (WB-001 OQ-8)
+- **CI-06** (migration): M0 for (a), (b), (f), (g); (c) to (e) later; two Postgres roles (owner for migrate, app for server)
 - **CI-07** (orchestrator lint): M1
 - **CI-08** (route auth rules): M1
 - **CI-09** (adapter contract test): M3

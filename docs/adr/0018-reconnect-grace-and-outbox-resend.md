@@ -1,6 +1,6 @@
 # 0018: Nối lại, ân hạn khởi động, gửi lại command và hạn của command không phụ thuộc đồng hồ node
 
-Status: accepted (EM, kỹ thuật, 2026-12-14, ĐX-65 nhóm ii của `docs/p0/00-gaps.md`): không đổi phạm vi hay rủi ro PM đã duyệt. Có hiệu lực cùng ADR-0005 điểm 3 đến 7 và ADR-0002 điểm 5; các điểm đó vẫn proposed, chưa có câu trả lời duyệt. Thay ĐX-05-9 và ĐX-05-10 của mục 05. Review lần 2 (2026-12-14), trước khi EM chấp nhận: điểm 1 neo cửa sổ đối soát theo execution và gia hạn khi replay còn tiến (M5); điểm 2 coi mất DB như restart (H3); điểm 3 làm mới `deadline` và lease khi gửi hàng `pending`, giới hạn việc loại node vừa từ chối, và thêm ngoại lệ enroll lại (H1, N-6); điểm 5 kéo dài `evidence_wait` cả khi heartbeat cuối đã cũ (L3). Vẫn là ĐX-65 nhóm (ii)
+Status: accepted (EM, kỹ thuật, 2026-12-14, ĐX-65 nhóm ii của `docs/p0/00-gaps.md`): không đổi phạm vi hay rủi ro PM đã duyệt. Có hiệu lực cùng ADR-0005 điểm 3 đến 7 và ADR-0002 điểm 5; các điểm đó accepted (PM, 2026-12-15, ĐX-67). Thay ĐX-05-9 và ĐX-05-10 của mục 05. Review lần 2 (2026-12-14), trước khi EM chấp nhận: điểm 1 neo cửa sổ đối soát theo execution và gia hạn khi replay còn tiến (M5); điểm 2 coi mất DB như restart (H3); điểm 3 làm mới `deadline` và lease khi gửi hàng `pending`, giới hạn việc loại node vừa từ chối, và thêm ngoại lệ enroll lại (H1, N-6); điểm 5 kéo dài `evidence_wait` cả khi heartbeat cuối đã cũ (L3). Vẫn là ĐX-65 nhóm (ii)
 Ticket: P0 Architecture Deep Dive, review lần 1 (F-01, F-12, F-14, F-15, F-16), review lần 2 (H1, H3, M5, L3)
 
 ## Context

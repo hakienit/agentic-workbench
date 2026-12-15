@@ -1,6 +1,6 @@
 # 0015: Message nêu execution chỉ được nhận khi cặp (execution, fence) đã được giao cho đúng node đó; event bị từ chối vẫn giữ seq liên tục
 
-Status: accepted (PM, 2026-12-14, ĐX-18; duyệt cùng ADR-0008). Sửa ADR-0005 điểm 6 (proposed, chưa có câu trả lời duyệt) và ADR-0008 điểm 2 (accepted, ĐX-18); làm rõ câu "dùng fence của parent" ở ADR-0005 điểm 5. Review lần 2 (2026-12-14), trước khi PM duyệt: thêm điểm 8 (mọi id tham chiếu gắn với node phiên, N-2), điểm 9 (quota theo node là điều khiển luồng, cách ly chỉ cho nội dung, N-3 và H4), điểm 10 (`Rejected` trên stream worker kết thúc execution, M1), điểm 11 (stream của boot cũ, M2); điểm 6 thu hẹp "vượt quota" thành quota của attempt. Vẫn duyệt bằng cùng câu trả lời ĐX-18
+Status: accepted (PM, 2026-12-14, ĐX-18; duyệt cùng ADR-0008). Sửa ADR-0005 điểm 6 (accepted, PM, 2026-12-15, ĐX-67) và ADR-0008 điểm 2 (accepted, ĐX-18); làm rõ câu "dùng fence của parent" ở ADR-0005 điểm 5. Review lần 2 (2026-12-14), trước khi PM duyệt: thêm điểm 8 (mọi id tham chiếu gắn với node phiên, N-2), điểm 9 (quota theo node là điều khiển luồng, cách ly chỉ cho nội dung, N-3 và H4), điểm 10 (`Rejected` trên stream worker kết thúc execution, M1), điểm 11 (stream của boot cũ, M2); điểm 6 thu hẹp "vượt quota" thành quota của attempt. Vẫn duyệt bằng cùng câu trả lời ĐX-18
 Ticket: P0 Architecture Deep Dive, review lần 1 (SR-01, F-02, F-13), review lần 2 (N-2, N-3, H4, M1, M2)
 
 ## Context

@@ -1,6 +1,6 @@
 # 0008: Thêm stream loại `node` do control plane ghi; event mang fence cũ bị xử lý theo loại stream
 
-Status: accepted (PM, 2026-12-14, ĐX-18). Thu hẹp ADR-0005 điểm 1 và điểm 6 (partially supersedes 0005; phần còn lại của ADR-0005 điểm 6 chưa có câu trả lời duyệt, vẫn proposed). Điểm 2 được sửa ở ADR-0015 (event fence cũ trên stream daemon để lại hàng giữ chỗ `fenced`, kiểm node và cặp đã gửi; accepted cùng ĐX-18)
+Status: accepted (PM, 2026-12-14, ĐX-18). Thu hẹp ADR-0005 điểm 1 và điểm 6 (partially supersedes 0005; phần còn lại của ADR-0005 điểm 6 accepted, PM, 2026-12-15, ĐX-67). Điểm 2 được sửa ở ADR-0015 (event fence cũ trên stream daemon để lại hàng giữ chỗ `fenced`, kiểm node và cặp đã gửi; accepted cùng ĐX-18)
 Ticket: P0 Architecture Deep Dive
 
 ## Context

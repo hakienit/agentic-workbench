@@ -10,8 +10,9 @@ Subagents cannot start other subagents, so all coordination goes through the EM.
 New platform, started 2026-12-14. The product goal is `docs/product-goal-v1.1.md` (digest of the PM's Product
 Goal v1.1, Product Architecture v1.1 and P0 Foundation Architecture). The **P0 Architecture Deep Dive**
 (`docs/p0/`, ADRs in `docs/adr/`) is the approved baseline (PM, 2026-12-14); start at `docs/p0/00-overview.md`.
-No product code exists yet. Only the spikes of `docs/p0/10-implementation-plan-acceptance-tests.md` §4 may be
-coded, as throwaway code under `spikes/`, until the PM approves the first milestone.
+Product code starts with ticket WB-001 (M0, part A: Cargo workspace skeleton and frozen contracts; spec and
+task split in `docs/specs/`, approved by the PM on 2026-12-15). Only what an approved spec names may be built.
+The spikes of `docs/p0/10-implementation-plan-acceptance-tests.md` §4 stay throwaway code under `spikes/`.
 
 Decided by the PM:
 - Backend: Rust, the whole backend (control plane, daemon, worker).

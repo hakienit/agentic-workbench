@@ -1,6 +1,6 @@
 # 0004: Workflow backend sau abstraction `WorkflowBackend`; P0 dùng triển khai native trên PostgreSQL
 
-Status: accepted (PM, 2026-12-14, theo câu trả lời mặc định Q-12) cho điểm 5: không có control plane nhúng, Postgres ở mọi nơi chạy control plane; proposed (chờ PM duyệt; chưa có câu trả lời duyệt trong `docs/p0/00-gaps.md`) cho điểm 1 đến 4, AD-010. Rẽ nhánh có điều kiện ở điểm 1 chuyển sang P1 (D-14, ĐX-60, PM duyệt 2026-12-14). Hợp đồng trait `WorkflowBackend` chỉ đóng băng sau spike Temporal (`docs/p0/05-workflow-state-machine-durable-execution.md` §13)
+Status: accepted (PM, 2026-12-14, theo câu trả lời mặc định Q-12) cho điểm 5: không có control plane nhúng, Postgres ở mọi nơi chạy control plane; accepted (PM, 2026-12-15, ĐX-67) cho điểm 1 đến 4, AD-010; điểm 4 vẫn là spike SP-06 (ĐX-53, cổng G3). Rẽ nhánh có điều kiện ở điểm 1 chuyển sang P1 (D-14, ĐX-60, PM duyệt 2026-12-14). Hợp đồng trait `WorkflowBackend` chỉ đóng băng sau spike Temporal (`docs/p0/05-workflow-state-machine-durable-execution.md` §13)
 Ticket: P0 Architecture Deep Dive
 
 ## Context

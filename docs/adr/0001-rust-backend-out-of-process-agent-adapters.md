@@ -1,6 +1,6 @@
 # 0001: Toàn bộ backend viết bằng Rust; agent framework không phải Rust chạy ngoài tiến trình qua adapter giao thức
 
-Status: accepted (phần 1, Rust toàn bộ backend: PM quyết định AD-011, 2026-12-14); accepted (PM, 2026-12-14, theo câu trả lời mặc định Q-24, khác biệt D-04 và D-05) cho phần 2 và 3; proposed (chờ PM duyệt; chưa có câu trả lời duyệt trong `docs/p0/00-gaps.md`) cho phần 4 và 5. Phần 4 bị thu hẹp ở `docs/p0/03-agent-runtime-adapter-spec.md` §11.4 (healthCheck đọc phiên bản, `capabilities` kiểm đầu mỗi execute; ĐX-25 trong `docs/p0/00-gaps.md`)
+Status: accepted (phần 1, Rust toàn bộ backend: PM quyết định AD-011, 2026-12-14); accepted (PM, 2026-12-14, theo câu trả lời mặc định Q-24, khác biệt D-04 và D-05) cho phần 2 và 3; accepted (PM, 2026-12-15, ĐX-67) cho phần 4 và 5, giữ điều kiện spike: các sự kiện về CLI mà phần 4 dựa vào chờ SP-02 (ĐX-49), hợp đồng adapter v1 chỉ đóng băng ở G2 sau spike `acp` SP-05 của phần 5 (ĐX-52). Phần 4 bị thu hẹp ở `docs/p0/03-agent-runtime-adapter-spec.md` §11.4 (healthCheck đọc phiên bản, `capabilities` kiểm đầu mỗi execute; ĐX-25 trong `docs/p0/00-gaps.md`)
 Ticket: P0 Architecture Deep Dive
 
 ## Context
