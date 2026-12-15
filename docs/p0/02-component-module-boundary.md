@@ -146,7 +146,7 @@ Các check CI dạng grep là đề xuất của kiến trúc sư. Chúng rẻ v
   - Spike Temporal sau cargo feature `temporal-spike`: tắt mặc định, không có trong bản phát hành (ADR-0004 điểm 4).
 - **`wb-server`, `wb-daemon`, `wb-worker`**: binary, không có API thư viện. Bề mặt công khai của chúng là:
   - route HTTP (mục 6) và service gRPC (mục 06);
-  - dòng lệnh: `wb-server` có `admin create`, `openapi`, `migrate` (role chủ sở hữu, `WB_MIGRATION_DATABASE_URL`, 01 §9.1); `wb-daemon` có `enroll` và `run`; `wb-worker` có `--capabilities`, các cờ khác do mục 04 chốt;
+  - dòng lệnh: `wb-server` có `serve`, `admin create`, `openapi`, `migrate`, `--version` (lệnh và cách nhập mật khẩu: 01 §9.1, WB-003 T-5) (role chủ sở hữu, `WB_MIGRATION_DATABASE_URL`, 01 §9.1); `wb-daemon` có `enroll` và `run`; `wb-worker` có `--capabilities`, các cờ khác do mục 04 chốt;
   - file cấu hình (`01-system-context-deployment.md` mục 9).
 
 Trong `wb-server`, các module phụ thuộc nhau như sau:

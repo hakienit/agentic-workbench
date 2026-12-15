@@ -238,7 +238,9 @@ Event chỉ của node (`NODE_REGISTERED`, `NODE_UNAVAILABLE`, ...) không thu�
 
 ## 6. Log có cấu trúc
 
-JSON một dòng mỗi bản ghi, `tracing` + `tracing-subscriber` định dạng JSON ở cả ba binary. Log là telemetry, không phải event (source §3).
+JSON một dòng mỗi bản ghi, phát qua `tracing` ở cả ba binary. Log là telemetry, không phải event (source §3).
+
+Ghi chú 2026-12-15 (WB-003, M1): `wb-server` không dùng `tracing-subscriber`, vì định dạng `json` của nó không đổi được tên khoá `timestamp` thành `ts` và `message` thành `msg`. Thay vào đó `wb-server` tự cài một `tracing::Subscriber` nhỏ: chỉ ghi event, bỏ qua span (M1 chưa dùng span, mục 8), thêm panic hook ghi qua cùng đường. Không thêm crate nào. `wb-daemon` và `wb-worker` chọn cách làm khi tới ticket của chúng; nếu cần span (mục 8), cách tự viết được thay bằng `tracing-subscriber` với `FormatEvent` riêng.
 
 | Trường | Bắt buộc | Ghi chú |
 |---|---|---|
@@ -270,7 +272,9 @@ Nơi đến:
 
 ## 7. Metric
 
-Định dạng Prometheus text, tiền tố `wb_`. Không dùng id của run, execution hay correlation làm label (giữ cardinality thấp). Daemon không có cổng vào (ADR-0002), nên metric của node đi trong heartbeat và control plane xuất lại với label `node_id`.
+Định dạng Prometheus text, tiền tố `wb_`. Không dùng id của run, execution hay correlation làm label (giữ cardinality thấp). Label lấy từ dữ liệu của client bị giới hạn về tập đã biết: `route` là mẫu route đã đăng ký (route không khớp ghi `<unmatched>`), `method` là một trong `GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `PATCH`, `OPTIONS`, còn lại ghi `OTHER`.
+
+Ghi chú 2026-12-15 (WB-003, M1): M1 chỉ có `wb_http_requests_total{route,method,status}` và `wb_auth_logins_total{outcome}` (`outcome` là `reason` của `auth.login`, mục 08 §12). Hai bộ đếm này được viết tay ra Prometheus text, không dùng crate `prometheus`. Thêm crate khi có histogram (ví dụ `wb_http_request_duration_seconds`). Daemon không có cổng vào (ADR-0002), nên metric của node đi trong heartbeat và control plane xuất lại với label `node_id`.
 
 Control plane:
 - API: `wb_http_requests_total{route,method,status}`, `wb_http_request_duration_seconds{route}`, `wb_auth_logins_total{outcome}`.
@@ -296,7 +300,8 @@ Tên span: `http.request`, `run.submit`, `workflow.step`, `dispatch.assign`, `ou
 
 Control plane, trên listener UI (mục 01 §5.3 đã đặt `/healthz`, `/readyz` ở đó):
 - `GET /healthz`: 200 khi tiến trình còn phục vụ; không kiểm phụ thuộc.
-- `GET /readyz`: 200 khi mọi kiểm đạt, 503 kèm tên kiểm trượt (không kèm chi tiết lỗi). Kiểm: Postgres trả lời; migration ở đúng phiên bản; khoá chủ và khoá CA đã nạp; listener node đang nghe; vòng outbox và vòng timer đã chạy trong 30 s gần nhất.
+- `GET /readyz`: 200 khi mọi kiểm đạt, 503 kèm tên kiểm trượt (không kèm chi tiết lỗi). Kiểm: Postgres trả lời; migration ở đúng phiên bản; khoá chủ và khoá CA đã nạp; listener node đang nghe; vòng outbox và vòng timer đã chạy trong 30 s gần nhất. Ở M1 (WB-003 T-12, PM duyệt 2026-12-15) chỉ kiểm những gì đã có: Postgres trả lời và migration đúng phiên bản, cả hai báo dưới một tên kiểm `database` (503 `service.not_ready` với message `database`). Khoá chủ, khoá CA, listener node, vòng outbox và vòng timer được thêm vào `/readyz` cùng ticket làm ra chúng (thêm vào, không đổi luật).
+- Cả ba route đi qua kiểm `Host` của mục 08 §11, nên probe và scraper phải gửi một host hợp lệ (WB-004).
 - `GET /metrics`: mục 7. Đề xuất của kiến trúc sư: cùng listener UI (mục 01 không có listener metric riêng), xác thực bằng bearer token tĩnh `WB_METRICS_TOKEN`; biến trống thì route trả 404. Lý do: Prometheus không dùng được session cookie, và không cần thêm listener.
 
 Daemon: không có cổng vào. Sức khoẻ của node hiện ở control plane qua heartbeat. Trên máy node, lệnh cục bộ (mục 04) in trạng thái kết nối, worker đang chạy, độ sâu spool, hạn chứng chỉ.

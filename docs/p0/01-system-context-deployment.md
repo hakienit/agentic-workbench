@@ -335,13 +335,13 @@ Luật (đề xuất của kiến trúc sư):
 
 | Biến | Mặc định | Ý nghĩa |
 |---|---|---|
-| `WB_DATABASE_URL` | không có, bắt buộc | Chuỗi kết nối Postgres của role ứng dụng (chỉ DML, mục 07 §5) |
+| `WB_DATABASE_URL` | không có, bắt buộc | Chuỗi kết nối Postgres của role ứng dụng (chỉ DML, mục 07 §5). Lệnh `serve` và `admin create` đọc. M1 không có TLS tới Postgres (WB-003 T-11, mạng nội bộ của compose): `sslmode=require` bị từ chối lúc khởi động, lỗi nêu tên `sslmode`; `verify-ca`, `verify-full` và giá trị lạ không parse được, cũng bị từ chối; `disable`, `prefer` hoặc không ghi `sslmode` đều nối bằng văn bản rõ, và dòng log khởi động ghi rõ TLS tắt. Lỗi không bao giờ in URL (có mật khẩu); log chỉ ghi host, cổng và tên DB. Server ping DB một lần lúc khởi động, không tới được thì thoát 1 |
 | `WB_MIGRATION_DATABASE_URL` | không có | Chuỗi kết nối của role chủ sở hữu. Chỉ lệnh `wb-server migrate` (và lệnh break-glass của ĐX-64, PM duyệt 2026-12-14) đọc biến này; server đang phục vụ từ chối khởi động nếu thấy nó trong môi trường của mình |
-| `WB_MASTER_KEY_FILE` | không có, bắt buộc | Đường dẫn file khoá chủ cho envelope encryption (ADR-0007). Dùng file (secret của compose) thay vì biến chứa thẳng giá trị, vì biến môi trường lộ qua `docker inspect`. KMS để sau |
-| `WB_AUDIT_KEY_FILE` | không có; bắt buộc khi bật chuỗi audit (sau DoD, ĐX-62) | File khoá HMAC của chuỗi audit (mục 08 §12). Cất riêng khỏi bản dump DB |
+| `WB_MASTER_KEY_FILE` | không có; bắt buộc từ ticket đầu tiên dùng khoá chủ (M1 không đọc, WB-003 T-12) | Đường dẫn file khoá chủ cho envelope encryption (ADR-0007). Dùng file (secret của compose) thay vì biến chứa thẳng giá trị, vì biến môi trường lộ qua `docker inspect`. KMS để sau |
+| `WB_AUDIT_KEY_FILE` | không có; bắt buộc khi bật chuỗi audit (sau DoD, ĐX-62) | File khoá HMAC của chuỗi audit (mục 08 §12). Cất riêng khỏi bản dump DB. M1 không đọc: chuỗi tạm không khoá (ADR-0020) |
 | `WB_RECONNECT_BACKOFF_MAX_MS`, `WB_HEARTBEAT_MS`, `WB_LEASE_HEARTBEATS`, `WB_EVIDENCE_WAIT_LEASES`, `WB_EVIDENCE_WAIT_MAX`, `WB_RECONCILE_TIMEOUT_LEASES`, `WB_RECONCILE_TIMEOUT_MAX`, `WB_KILL_GRACE_MS`, `WB_EVENT_ACK_TIMEOUT_MS` | `60000`, `15000`, `3`, `4`, `24h`, `2`, `30m`, `15000`, `30000` | Tham số thời gian của mục 05 §10. `WB_RECONNECT_BACKOFF_MAX_MS` và `WB_EVENT_ACK_TIMEOUT_MS` được gửi xuống daemon trong `Welcome` (ADR-0018), `WB_KILL_GRACE_MS` trong `CANCEL_EXECUTION` và `DISPATCH_TASK`, nên test rút được thời gian của daemon mà không cần cấu hình node |
 | `WB_NODE_EVENT_RATE`, `WB_MAX_INFLIGHT_EVENTS`, `WB_NODE_BOOT_STREAMS_PER_HOUR`, `WB_NODE_QUARANTINE_PER_HOUR`, `WB_NODE_QUOTA_WINDOW` | `2000`, `5000`, `20`, `1000`, `1h` | Điều khiển luồng và quota theo node (mục 06 §5.1); `WB_MAX_INFLIGHT_EVENTS` gửi xuống daemon trong `Welcome`. Test rút cửa sổ còn 60 s |
-| `WB_PUBLIC_URL` | không có, bắt buộc | URL người dùng mở. Dùng cho cookie và kiểm origin. Luật HTTPS ở mục 5.2 |
+| `WB_PUBLIC_URL` | không có, bắt buộc | URL người dùng mở. Dùng cho cookie và kiểm `Host`, `Origin` (mục 08 §11). Luật HTTPS ở mục 5.2. Từ M1 (WB-003 3A-03): dạng `https://host[:cổng]`, hoặc `http://` chỉ khi host là `127.0.0.1` hay `localhost`; không path ngoài `/`, không query, không user info; sai thì `serve` thoát 1 |
 | `WB_HTTP_ADDR` | `0.0.0.0:8080` | Địa chỉ bind của listener UI trong container |
 | `WB_GRPC_ADDR` | `0.0.0.0:8443` | Địa chỉ bind của listener node |
 | `WB_NODE_GATEWAY_URL` | không có, bắt buộc | Địa chỉ daemon quay tới. Được ghi vào token và vào SAN của chứng chỉ server |
@@ -349,10 +349,19 @@ Luật (đề xuất của kiến trúc sư):
 | `WB_CLI_LOGIN_ENABLED` | `true` | Công tắc `cli-login` cho cả cài đặt (ADR-0007, Q-19) |
 | `WB_API_KEY_TO_PERSONAL_NODES` | `false` | Cho phép gửi API key của cài đặt tới node cá nhân (ADR-0007) |
 | `WB_API_KEY_RELAY_VERIFIED` | `false` | Operator bật khi SP-02 câu 10 đạt trên phiên bản CLI ghim. Tắt: `api-key` chỉ cho người submit có `secret.write`, key trong môi trường worker. Bật: key chỉ qua relay credential (ADR-0016 điểm 6, mục 08 §4) |
-| `WB_LOG_LEVEL`, `WB_LOG_FORMAT` | `info`, `json` | Nội dung log: mục 09 |
+| `WB_LOG_LEVEL`, `WB_LOG_FORMAT` | `info`, `json` | Nội dung log: mục 09. Giá trị: `error`, `warn`, `info`, `debug`, `trace`; `json` hoặc `text` |
 | `WB_METRICS_TOKEN` | trống | Bearer token cho `/metrics` (mục 09 §9). Trống thì `/metrics` trả 404. Token chỉ mở metric (không có id run hay dữ liệu tenant, mục 09 §7), nên biến môi trường chấp nhận được |
+| `WB_SESSION_ABSOLUTE_TTL_SECONDS` | `43200` | Hạn tuyệt đối của session (12 giờ), số nguyên 1 đến 604800 (WB-003 T-3; mục 08 §11) |
+| `WB_SESSION_IDLE_TTL_SECONDS` | `1800` | Hạn nhàn rỗi của session (30 phút), số nguyên 1 đến 86400, không lớn hơn hạn tuyệt đối (WB-003 T-3) |
+| `WB_LOGIN_FAIL_LIMIT` | `5` | Số lần đăng nhập sai liên tiếp của một email trước khi bị chậm dần (WB-003 T-6; mục 08 §11). Số nguyên 1 đến 1000000; bộ test nâng lên, trừ test của 3A-17 |
+| `WB_LOGIN_ADDR_PER_MINUTE` | `20` | Số lần thử đăng nhập tối đa của một địa chỉ trong 60 giây (WB-003 T-6). Số nguyên 1 đến 1000000 |
+| `WB_FAILPOINTS` | trống | Chỉ có trong bản build với feature `failpoints` (mục 10 §7.3, FJ-5); bản phát hành không đọc biến này. Danh sách tên failpoint cách nhau bằng dấu phẩy (WB-003 T-14) |
 
-Tạo admin đầu tiên (đã duyệt Q-22): operator chạy lệnh quản trị `wb-server admin create` trong container, mật khẩu nhập từ TTY. Không in mật khẩu hay token cài đặt ra log, vì luật "không secret trong log" (đề xuất của kiến trúc sư).
+Ở M1 server chỉ đọc các biến của hợp đồng 2.3 trong `docs/specs/WB-003-tasks.md`; các biến khác của bảng này vào cùng ticket dùng chúng, biến `WB_` lạ bị bỏ qua. Lỗi cấu hình nêu tên biến, không bao giờ in giá trị. `serve` và `admin create` thoát 1 nếu thấy `WB_MIGRATION_DATABASE_URL` trong môi trường của mình (WB-003 3A-01).
+
+Lệnh của `wb-server` (WB-003 T-5, PM duyệt 2026-12-15): `serve` (chạy server), `migrate`, `admin create --email <email> --display-name <tên>`, `openapi`, `--version`. Không có tham số hoặc tham số lạ: in cách dùng ra stderr, thoát 2. Mã thoát: 0 thành công, 1 lỗi lúc chạy hoặc cấu hình, 2 sai cách dùng.
+
+Tạo admin đầu tiên (đã duyệt Q-22; căn chỉnh 2026-12-15 theo WB-003 T-5, cùng mục 08 §11 và ADR-0010): operator chạy `wb-server admin create` trong container. Mật khẩu không bao giờ nằm trong tham số dòng lệnh. Khi stdin là terminal, lệnh hỏi mật khẩu hai lần, không hiện ký tự gõ, hai lần khác nhau thì từ chối; khi stdin không phải terminal (script, pipe), lệnh đọc đúng một dòng từ stdin. Lệnh tạo một user `active` có `is_installation_admin`, ghi audit `user.created` với `actor_type` `system`. Admin cài đặt chỉ tạo được bằng lệnh này (WB-003 PM-4 (a)); API chỉ tạo user thường. Không in mật khẩu hay token cài đặt ra log, vì luật "không secret trong log" (đề xuất của kiến trúc sư).
 
 ### 9.2 `wb-daemon` (file `daemon.toml` trong thư mục dữ liệu của daemon)
 
