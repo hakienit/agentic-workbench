@@ -71,7 +71,7 @@ From `docs/p0/10-implementation-plan-acceptance-tests.md` §6:
 - **CI-01** (crate dependency matrix): M0 (WB-001)
 - **CI-02** (intra-crate modules): M1
 - **CI-03** (single writer of tables): M1
-- **CI-04** (OpenAPI/TS sync): M0 for the OpenAPI half (WB-001); the TS half at M1
+- **CI-04** (OpenAPI/TS sync): M0 OpenAPI half (WB-001); TS half moves to WB-005 (`apps/web`)
 - **CI-05** (proto lint): M0, descriptor-based Rust tests (WB-001 OQ-8)
 - **CI-06** (migration): M0 for (a), (b), (f), (g); (c) to (e) later; two Postgres roles (owner for migrate, app for server)
 - **CI-07** (orchestrator lint): M1
@@ -79,7 +79,7 @@ From `docs/p0/10-implementation-plan-acceptance-tests.md` §6:
 - **CI-09** (adapter contract test): M3
 - **CI-10** (no secret seeds): M1
 - **CI-11** (failpoints off in release): M1
-- **CI-12** (cargo fmt, clippy, JS lint): M1
+- **CI-12** (cargo fmt, clippy; JS lint moves to WB-005): M1 (Rust half live in `scripts/check.sh`)
 - **CI-13** (AT-01..17, Linux): M6
 - **CI-14** (macOS, live claude): M6
 - **CI-15** (Mermaid diagrams): M1
