@@ -4,6 +4,7 @@ members = ["crates/*"]
 exclude = ["spikes"]
 
 [workspace.package]
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 publish = false
@@ -37,3 +38,17 @@ tonic-prost-build = "=0.14.10"
 tokio-postgres = { version = "0.7.19", features = ["with-serde_json-1", "with-uuid-1", "with-time-0_3"] }
 tokio = "1.54.2"
 utoipa = "5.5.0"
+# WB-003 (docs/specs/WB-003-tasks.md 2.1); versions already in Cargo.lock through tonic and tokio-postgres are pinned exactly so no second copy enters
+axum = { version = "0.8.9", default-features = false }
+tower = "0.5.3"
+tracing = "0.1.45"
+argon2 = "0.6.0"
+getrandom = "0.4.4"
+base64 = "0.22.1"
+rpassword = "7.5.5"
+deadpool-postgres = "0.14.2"
+hyper = "1.13.1"
+hyper-util = "0.1.22"
+http-body-util = "0.1.5"
+http = "1.6.0"
+bytes = "1.12.2"

@@ -1,6 +1,12 @@
 //! `wb-server`. M0 has one subcommand, `openapi`, which prints the OpenAPI document (C5).
 
 mod api;
+mod config;
+mod logging;
+mod metrics;
+mod node_gateway;
+mod policy;
+mod projects;
 
 use std::ffi::OsString;
 use std::io::Write;
