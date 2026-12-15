@@ -427,6 +427,8 @@ fn payload_from_proto(p: PbPayload) -> Res<EventPayload> {
             child_execution_id: id(&p.child_execution_id, "childExecutionId")?,
             parent_execution_id: id(&p.parent_execution_id, "parentExecutionId")?,
             purpose: p.purpose,
+            subagent_name: p.subagent_name,
+            delegation_ref: p.delegation_ref,
         }),
         PbPayload::AgentCompleted(p) => EventPayload::AgentCompleted(AgentCompletedPayload {
             execution_id: id(&p.execution_id, "executionId")?,
@@ -605,6 +607,8 @@ fn payload_to_proto(p: &EventPayload) -> Option<PbPayload> {
             child_execution_id: p.child_execution_id.to_string(),
             parent_execution_id: p.parent_execution_id.to_string(),
             purpose: p.purpose.clone(),
+            subagent_name: p.subagent_name.clone(),
+            delegation_ref: p.delegation_ref.clone(),
         }),
         EventPayload::AgentCompleted(p) => PbPayload::AgentCompleted(pb::AgentCompletedPayload {
             execution_id: p.execution_id.to_string(),
@@ -1448,6 +1452,8 @@ mod tests {
                 child_execution_id: AgentExecutionId::from_uuid(u(15)),
                 parent_execution_id: AgentExecutionId::from_uuid(u(16)),
                 purpose: "review".into(),
+                subagent_name: None,
+                delegation_ref: None,
             }),
             EventPayload::AgentCompleted(AgentCompletedPayload {
                 execution_id: AgentExecutionId::from_uuid(u(15)),

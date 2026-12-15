@@ -389,6 +389,10 @@ pub struct AgentDelegatedPayload {
     pub child_execution_id: AgentExecutionId,
     pub parent_execution_id: AgentExecutionId,
     pub purpose: String,
+    /// R2: subagent type; absent when unknown. When present: 1 to 256 bytes, no control character.
+    pub subagent_name: Option<String>,
+    /// R2: id of the Agent tool_use; absent when unknown. Same limits as `subagent_name`.
+    pub delegation_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -800,6 +804,9 @@ pub enum EventError {
     InvalidSha256(&'static str),
     /// `EVIDENCE_CREATED.mediaType` is empty, too long or has a control character (D20).
     InvalidMediaType,
+    /// `AGENT_DELEGATED.subagentName` or `delegationRef` is present but empty, above 256 bytes or
+    /// has a control character (R2). The name is the wire field.
+    InvalidDelegationField(&'static str),
 }
 
 impl fmt::Display for EventError {
@@ -871,6 +878,10 @@ impl fmt::Display for EventError {
             }
             Self::InvalidMediaType => f.write_str(
                 "EVIDENCE_CREATED mediaType must be 1 to 255 bytes with no control character",
+            ),
+            Self::InvalidDelegationField(name) => write!(
+                f,
+                "AGENT_DELEGATED {name} must be 1 to 256 bytes with no control character when present"
             ),
         }
     }
@@ -1095,6 +1106,18 @@ impl PlatformEvent {
                 }
                 if kind == StreamKind::Daemon && envelope.worker_id.is_none() {
                     return Err(EventError::MissingField("workerId"));
+                }
+            }
+            EventPayload::AgentDelegated(p) => {
+                for (name, v) in [
+                    ("subagentName", &p.subagent_name),
+                    ("delegationRef", &p.delegation_ref),
+                ] {
+                    if let Some(v) = v
+                        && (!(1..=256).contains(&v.len()) || v.chars().any(char::is_control))
+                    {
+                        return Err(EventError::InvalidDelegationField(name));
+                    }
                 }
             }
             EventPayload::ApprovalRequired(p) => {
@@ -1323,6 +1346,8 @@ mod tests {
                 child_execution_id: AgentExecutionId::from_uuid(id(6)),
                 parent_execution_id: AgentExecutionId::from_uuid(id(2)),
                 purpose: "review".into(),
+                subagent_name: None,
+                delegation_ref: None,
             }),
             T::AgentCompleted => P::AgentCompleted(AgentCompletedPayload {
                 execution_id: AgentExecutionId::from_uuid(id(6)),
@@ -2130,6 +2155,60 @@ mod tests {
         );
         // A nested `_daemon` segment is an ordinary directory name.
         assert!(evidence(Worker, |p| p.logical_path = "out/_daemon/x".into()).is_ok());
+    }
+
+    fn delegated(
+        set: impl FnOnce(&mut AgentDelegatedPayload),
+    ) -> Result<PlatformEvent, EventError> {
+        let t = T::AgentDelegated;
+        let EventPayload::AgentDelegated(mut p) = payload(t, Worker) else {
+            unreachable!()
+        };
+        set(&mut p);
+        PlatformEvent::new(fresh(t, Worker), EventPayload::AgentDelegated(p), Worker)
+    }
+
+    #[test]
+    fn agent_delegated_optional_fields_r2() {
+        // Neither field (the shape before R2) and both fields are valid.
+        assert!(delegated(|_| {}).is_ok());
+        assert!(
+            delegated(|p| {
+                p.subagent_name = Some("general-purpose".into());
+                p.delegation_ref = Some("toolu_01ABC".into());
+            })
+            .is_ok()
+        );
+        // Each field alone, and the 256-byte limit itself.
+        assert!(delegated(|p| p.subagent_name = Some("a".repeat(256))).is_ok());
+        assert!(delegated(|p| p.delegation_ref = Some("a".repeat(256))).is_ok());
+        for (name, set) in [
+            (
+                "subagentName",
+                (|p: &mut AgentDelegatedPayload, v: String| p.subagent_name = Some(v))
+                    as fn(&mut AgentDelegatedPayload, String),
+            ),
+            (
+                "delegationRef",
+                |p: &mut AgentDelegatedPayload, v: String| p.delegation_ref = Some(v),
+            ),
+        ] {
+            for bad in [
+                String::new(),
+                "a".repeat(257),
+                "a\nb".into(),
+                "a\0".into(),
+                "a\u{7f}".into(),
+                "a\u{85}".into(),
+            ] {
+                let r = delegated(|p| set(p, bad.clone()));
+                assert_eq!(
+                    r.unwrap_err(),
+                    EventError::InvalidDelegationField(name),
+                    "{name} {bad:?}"
+                );
+            }
+        }
     }
 
     #[test]

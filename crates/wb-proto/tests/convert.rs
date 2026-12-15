@@ -422,6 +422,8 @@ fn base_samples() -> Vec<(StreamKind, EventPayload)> {
                 child_execution_id: AgentExecutionId::from_uuid(u(61)),
                 parent_execution_id: exec(),
                 purpose: "review the diff".into(),
+                subagent_name: None,
+                delegation_ref: None,
             }),
         ),
         (
@@ -1437,6 +1439,107 @@ fn a20_the_stored_json_is_the_protobuf_json_mapping() {
         assert_eq!(read, payload, "{t}: read");
         assert_eq!(payload_to_json(&read), literal, "{t}: literal is stable");
     }
+}
+
+fn delegated_with(name: Option<&str>, reference: Option<&str>) -> EventPayload {
+    EventPayload::AgentDelegated(AgentDelegatedPayload {
+        child_execution_id: AgentExecutionId::from_uuid(u(61)),
+        parent_execution_id: exec(),
+        purpose: "review the diff".into(),
+        subagent_name: name.map(Into::into),
+        delegation_ref: reference.map(Into::into),
+    })
+}
+
+#[test]
+fn r2_agent_delegated_fields_round_trip_through_json_and_proto() {
+    let t = EventType::AgentDelegated;
+    let with = delegated_with(Some("general-purpose"), Some("toolu_01ABC"));
+    let json = payload_to_json(&with);
+    // pbjson names are camelCase.
+    assert_eq!(json["subagentName"], "general-purpose");
+    assert_eq!(json["delegationRef"], "toolu_01ABC");
+    assert_eq!(payload_from_json(t, json.clone()).unwrap(), with);
+    assert_eq!(
+        payload_to_json(&payload_from_json(t, json).unwrap()),
+        payload_to_json(&with)
+    );
+    // Binary round trip of the whole event keeps them.
+    let e = event(StreamKind::Worker, with, 7);
+    let bytes = event_to_proto(&e).encode_to_vec();
+    let back = event_from_proto(
+        pb::PlatformEvent::decode(bytes.as_slice()).unwrap(),
+        StreamKind::Worker,
+    );
+    assert_eq!(back.as_ref(), Ok(&e));
+    // Only one of the two.
+    for p in [
+        delegated_with(Some("explorer"), None),
+        delegated_with(None, Some("toolu_2")),
+    ] {
+        let j = payload_to_json(&p);
+        assert_eq!(payload_from_json(t, j).unwrap(), p);
+    }
+}
+
+#[test]
+fn r2_old_agent_delegated_payload_is_unchanged() {
+    // A payload without the R2 fields writes no key for them, so stored JSON and its hash bytes
+    // are those of before R2; the literal below is the pre-R2 stored form.
+    let t = EventType::AgentDelegated;
+    let old = json!({"childExecutionId": u(61), "parentExecutionId": u(EXEC), "purpose": "review the diff"});
+    let read = payload_from_json(t, old.clone()).unwrap();
+    assert_eq!(read, delegated_with(None, None));
+    let written = payload_to_json(&read);
+    assert_eq!(written, old);
+    assert_eq!(
+        written.to_string(),
+        old.to_string(),
+        "same bytes, not only same value"
+    );
+    // Binary: no tag 4 or 5 when absent.
+    let m = pb::AgentDelegatedPayload {
+        child_execution_id: u(61).to_string(),
+        parent_execution_id: u(EXEC).to_string(),
+        purpose: "review the diff".into(),
+        subagent_name: None,
+        delegation_ref: None,
+    };
+    let b = m.encode_to_vec();
+    let mut old_bytes = Vec::new();
+    for (tag, v) in [
+        (1u8, &m.child_execution_id),
+        (2, &m.parent_execution_id),
+        (3, &m.purpose),
+    ] {
+        old_bytes.push(tag << 3 | 2);
+        old_bytes.push(u8::try_from(v.len()).unwrap());
+        old_bytes.extend_from_slice(v.as_bytes());
+    }
+    assert_eq!(b, old_bytes);
+}
+
+#[test]
+fn r2_agent_delegated_invalid_fields_are_refused_on_the_wire_and_in_json() {
+    let t = EventType::AgentDelegated;
+    for (field, bad) in [
+        ("subagentName", String::new()),
+        ("subagentName", "a".repeat(257)),
+        ("delegationRef", "a\u{1}b".into()),
+    ] {
+        let mut j = payload_to_json(&delegated_with(None, None));
+        j[field] = json!(bad);
+        let p = payload_from_json(t, j).unwrap();
+        let r = PlatformEvent::new(envelope(StreamKind::Worker, &p, 7), p, StreamKind::Worker);
+        assert_eq!(r.unwrap_err(), EventError::InvalidDelegationField(field));
+    }
+    let r = broken(StreamKind::Worker, delegated_with(Some("x"), None), |w| {
+        setp!(w, AgentDelegated, m => m.delegation_ref = Some(String::new()));
+    });
+    assert_eq!(
+        event_err(r),
+        EventError::InvalidDelegationField("delegationRef")
+    );
 }
 
 #[test]

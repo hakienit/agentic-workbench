@@ -260,6 +260,10 @@ message AgentDelegatedPayload {
   string child_execution_id = 1;
   string parent_execution_id = 2;
   string purpose = 3;
+  // R2 (additive): subagent type (claude system/task_started.subagent_type). Absent when unknown.
+  optional string subagent_name = 4;
+  // R2 (additive): id of the Agent tool_use that delegated. Absent when unknown.
+  optional string delegation_ref = 5;
 }
 
 message AgentCompletedPayload {
