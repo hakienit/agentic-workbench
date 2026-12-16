@@ -7,7 +7,7 @@ description: >
   (PM approves spec). Edits only docs/.
 tools: Read, Grep, Glob, Write, Edit
 model: opus
-effort: high
+effort: medium
 skills:
   - adr
   - task-split
