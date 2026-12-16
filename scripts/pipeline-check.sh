@@ -1,0 +1,1654 @@
+#!/usr/bin/env bash
+# Part A checks of WB-004 (docs/specs/WB-004-tasks.md 2.14; criteria 4A-01 to 4A-33 of docs/specs/WB-004.md).
+#
+#   scripts/pipeline-check.sh static    4A-01..06, 4A-11..17, 4A-19..33; builds nothing
+#   scripts/pipeline-check.sh msrv      4A-07 (check-extra.sh msrv), 4A-08
+#   scripts/pipeline-check.sh release   4A-09, 4A-10 (check-extra.sh release)
+#
+# One line per criterion (per case where the criterion has cases): "PASS 4A-nn" or "FAIL 4A-nn: <reason>",
+# then "pipeline-check: <passed>/<total> passed". Exit 0 if all pass, 1 otherwise, 2 for usage. Every criterion
+# of the group runs even after a failure. It fails and never skips: a missing tool or file is a FAIL line that
+# names it. 4A-18 is a discovery record, not a check.
+#
+# A check that cannot fail proves nothing (risk R-14), so:
+#   - a pure text check first proves itself on fixtures: a good one it must accept, bad ones it must reject;
+#     a check whose self-test fails reports FAIL, whatever the real file says;
+#   - a negative case (4A-02, 4A-05, 4A-08, 4A-12, 4A-27) has a control that must pass first, so the bad case
+#     fails for the stated reason and not because the tool or the config is broken.
+# The working tree is never edited: mutations happen in a scratch copy (git ls-files, so uncommitted files are
+# included; target/, secrets/ and .env are not) that an EXIT trap removes.
+set -euo pipefail
+
+# Disk gates in GiB of free space on $HOME before a cargo build: expected peak plus 3 GiB (tasks 1.1). The lean
+# value applies when CARGO_PROFILE_DEV_DEBUG=0 is set, otherwise the default-debuginfo value applies, so
+# declining lean builds cannot start an oversized build. The upper-case variable overrides (GATE_MSRV_GB,
+# GATE_RELEASE_GB).
+gate_msrv_gb=9
+gate_release_gb=8
+if [ "${CARGO_PROFILE_DEV_DEBUG:-}" != 0 ]; then
+  gate_msrv_gb=15
+fi
+gate_msrv_gb=${GATE_MSRV_GB:-$gate_msrv_gb}
+gate_release_gb=${GATE_RELEASE_GB:-$gate_release_gb}
+
+usage() {
+  echo "usage: pipeline-check.sh static|msrv|release" >&2
+  exit 2
+}
+[ "$#" -eq 1 ] || usage
+group=$1
+case "$group" in
+  static | msrv | release) ;;
+  *) usage ;;
+esac
+
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
+cd "$root"
+export LC_ALL=C
+
+tmp_base=${TMPDIR:-/tmp}
+tmp_base=${tmp_base%/}
+tmp_dirs=""
+secret_names="wb_pg_superuser_password wb_owner_password wb_app_password"
+
+# ---------------------------------------------------------------- output, counters, cleanup
+
+n_pass=0
+n_total=0
+reason=""
+
+oneline() { printf '%s' "$1" | tr '\n\r' '  ' | cut -c1-500; }
+ok() { n_pass=$((n_pass + 1)); n_total=$((n_total + 1)); echo "PASS $1${2:+ $2}"; }
+bad() { n_total=$((n_total + 1)); echo "FAIL $1${3:+ $3}: $(oneline "$2")"; }
+# bad_all <reason> <id|id:case>...
+bad_all() {
+  local r=$1 a
+  shift
+  for a in "$@"; do
+    case "$a" in
+      *:*) bad "${a%%:*}" "$r" "${a#*:}" ;;
+      *) bad "$a" "$r" ;;
+    esac
+  done
+}
+show_tail() { echo "    --- last lines of $(basename "$1"):"; tail -n 15 "$1" | sed 's/^/    | /'; }
+
+new_tmp() {  # sets new_tmp_dir
+  new_tmp_dir=$(mktemp -d "$tmp_base/wb-scratch.XXXXXX") || return 1
+  tmp_dirs="$tmp_dirs$new_tmp_dir"$'\n'
+}
+cleanup() {
+  local d
+  while IFS= read -r d; do
+    [ -n "$d" ] || continue
+    case "$d" in
+      "$tmp_base"/wb-scratch.*)
+        chmod -R u+rwX "$d" 2>/dev/null || true
+        rm -rf "$d"
+        ;;
+    esac
+  done <<EOF
+$tmp_dirs
+EOF
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+have() { command -v "$1" >/dev/null 2>&1; }
+path_mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }  # GNU stat, then BSD stat (as scripts/check.sh)
+
+rc=0
+run_cap() {  # run_cap <outfile> <cmd...>: output to the file, exit status in $rc (never aborts)
+  local out=$1
+  shift
+  rc=0
+  "$@" >"$out" 2>&1 || rc=$?
+}
+
+new_tmp || { echo "pipeline-check: cannot create a scratch directory under $tmp_base" >&2; exit 1; }
+work=$new_tmp_dir
+wfile() { mktemp "$work/out.XXXXXX"; }  # a fresh output file (a counter would be lost in $(...))
+
+# ---------------------------------------------------------------- disk gate
+
+gate() {  # gate <GiB needed> [path: default $HOME; the nearest existing ancestor is measured]
+  local needed=$1 path=${2:-$HOME} free_kb free
+  while [ ! -e "$path" ] && [ "$path" != / ] && [ "$path" != . ]; do
+    path=$(dirname "$path")
+  done
+  echo "==> df -h $path"
+  df -h "$path"
+  free_kb=$(df -Pk "$path" | awk 'NR == 2 { print $4 }')
+  case "$free_kb" in '' | *[!0-9]*) echo "pipeline-check: cannot read the free space of $path" >&2; exit 1 ;; esac
+  free=$((free_kb / 1024 / 1024))
+  if [ "$free" -lt "$needed" ]; then
+    echo "pipeline-check: only $free GiB free on $path, this step needs $needed GiB; free space first (docs/specs/WB-004-tasks.md 1.1)" >&2
+    exit 1
+  fi
+}
+
+# ---------------------------------------------------------------- scratch copy of the tree
+
+scratch_dir=""
+scratch_reason=""
+make_scratch() {  # sets scratch_dir; returns 1 (with scratch_reason) on failure
+  [ -z "$scratch_dir" ] || return 0
+  [ -z "$scratch_reason" ] || return 1
+  if ! git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    scratch_reason="$root is not a git work tree (the scratch copy is made with git ls-files)"
+    return 1
+  fi
+  new_tmp || { scratch_reason="cannot create a scratch directory under $tmp_base"; return 1; }
+  local d=$new_tmp_dir f n=0
+  while IFS= read -r -d '' f; do
+    case "$f" in
+      .env.example) ;;
+      .env | .env.* | secrets | secrets/* | target | target/* | node_modules | */node_modules/*) continue ;;
+    esac
+    [ -f "$root/$f" ] || [ -L "$root/$f" ] || continue
+    mkdir -p "$d/$(dirname "$f")"
+    cp -pP "$root/$f" "$d/$f"
+    n=$((n + 1))
+  done < <(git -C "$root" ls-files -z --cached --others --exclude-standard)
+  if [ "$n" -eq 0 ] || [ ! -f "$d/Cargo.toml" ]; then
+    scratch_reason="the scratch copy is empty or has no Cargo.toml"
+    return 1
+  fi
+  scratch_dir=$d
+}
+in_scratch() { ( cd "$scratch_dir" && "$@" ); }
+
+mini_dir=""
+mini_root() {  # a fixture root holding only scripts/gen-secrets.sh (the generator finds its root from its own path)
+  new_tmp || return 1
+  mini_dir=$new_tmp_dir
+  mkdir "$mini_dir/scripts"
+  cp -p "$scratch_dir/scripts/gen-secrets.sh" "$mini_dir/scripts/gen-secrets.sh"
+}
+
+# ---------------------------------------------------------------- self-test helpers
+
+st_msg=""
+st_reset() { st_msg=""; }
+st_ok() { "$@" >/dev/null 2>&1 || st_msg="${st_msg:+$st_msg; }good fixture rejected: $*"; }
+st_bad() { if "$@" >/dev/null 2>&1; then st_msg="${st_msg:+$st_msg; }bad fixture accepted: $*"; fi; }
+# crit <id> <case> <checker> <args...>: PASS only if the self-test held and the checker accepts the real input
+crit() {
+  local id=$1 cs=$2
+  shift 2
+  reason=""
+  if [ -n "$st_msg" ]; then
+    bad "$id" "checker self-test failed: $st_msg" "$cs"
+  elif "$@"; then
+    ok "$id" "$cs"
+  else
+    bad "$id" "$reason" "$cs"
+  fi
+}
+
+# ---------------------------------------------------------------- pure checkers (each sets $reason, returns 1 on failure)
+
+chk_file() { [ -f "$1" ] || { reason="$1 not found"; return 1; }; }
+
+# 4A-19, Dockerfile half: every FROM that is not an earlier stage carries tag@sha256:<64 hex>
+dockerfile_externals() {
+  awk '
+    toupper($1) == "FROM" {
+      i = 2
+      while ($i ~ /^--/) i++
+      img = $i
+      if (img != "scratch" && !(tolower(img) in stage)) print img
+      if (toupper($(i + 1)) == "AS") stage[tolower($(i + 2))] = 1
+    }' "$1"
+}
+image_pinned() {  # image_pinned <ref>
+  grep -Eq ':[^@]+@sha256:[0-9a-f]{64}$' <<<"$1" && ! grep -Eq ':latest@' <<<"$1"
+}
+chk_images_dockerfile() {
+  chk_file "$1" || return 1
+  local img n=0 list
+  list=$(dockerfile_externals "$1")
+  while IFS= read -r img; do
+    [ -n "$img" ] || continue
+    n=$((n + 1))
+    image_pinned "$img" || { reason="Dockerfile FROM $img has no version tag with a sha256 digest"; return 1; }
+  done <<EOF
+$list
+EOF
+  [ "$n" -ge 1 ] || { reason="no external FROM found in $1"; return 1; }
+}
+chk_images_compose() {  # a rendered compose JSON
+  local img n=0 list
+  list=$(jq -r '([.services[] | select(.build == null) | (.image // "")] - [.services[] | select(.build != null) | (.image // "")])[]' "$1" 2>/dev/null) \
+    || { reason="cannot read services of $1"; return 1; }
+  while IFS= read -r img; do
+    [ -n "$img" ] || continue
+    n=$((n + 1))
+    image_pinned "$img" || { reason="compose image $img has no version tag with a sha256 digest"; return 1; }
+  done <<EOF
+$list
+EOF
+  [ "$n" -ge 1 ] || { reason="no external image found in the rendered compose file"; return 1; }
+}
+
+# 4A-20: the last USER of the last stage is a numeric uid other than 0
+chk_user() {
+  chk_file "$1" || return 1
+  local u uid
+  u=$(awk 'toupper($1) == "FROM" { last = "" } toupper($1) == "USER" { last = $2 } END { print last }' "$1")
+  [ -n "$u" ] || { reason="the final stage of $1 has no USER (it would run as root)"; return 1; }
+  grep -Eq '^[0-9]+(:[0-9]+)?$' <<<"$u" || { reason="last USER is '$u', not a numeric uid"; return 1; }
+  uid=${u%%:*}
+  [ $((10#$uid)) -ne 0 ] || { reason="last USER is root (uid 0)"; return 1; }
+}
+
+# 4A-21: the wb-server health check of a rendered compose JSON
+chk_healthcheck() {
+  local t host
+  t=$(jq -r '.services["wb-server"].healthcheck.test // empty | join(" ")' "$1" 2>/dev/null) || { reason="cannot read $1"; return 1; }
+  [ -n "$t" ] || { reason="service wb-server has no healthcheck"; return 1; }
+  case "$t" in *' /readyz '*) ;; *) reason="health check does not request /readyz"; return 1 ;; esac
+  case "$t" in */dev/tcp/127.0.0.1/8080*) ;; *) reason="health check does not connect to 127.0.0.1:8080"; return 1 ;; esac
+  host=$(printf '%s' "$t" | sed -n 's/.*Host: \([^\\ ]*\).*/\1/p')
+  [ "$host" = "127.0.0.1:8080" ] || { reason="health check Host is '$host', not 127.0.0.1:8080"; return 1; }
+}
+
+# 4A-22: .dockerignore, patterns evaluated in order, last match wins
+di_excluded() {  # di_excluded <file> <path>: 0 if the path (or an ancestor directory) is excluded
+  local line pat neg res=1 p=$2 cand rest
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in '' | '#'*) continue ;; esac
+    neg=0
+    pat=$line
+    case "$pat" in '!'*) neg=1; pat=${pat#!} ;; esac
+    pat=${pat#/}
+    pat=${pat%/}
+    cand=""
+    rest=$p
+    while :; do
+      cand=${cand:+$cand/}${rest%%/*}
+      # shellcheck disable=SC2254  # the pattern is meant to be a glob
+      case "$cand" in
+        $pat) res=$neg; break ;;
+      esac
+      case "$pat" in
+        '**/'*)
+          # shellcheck disable=SC2254
+          case "$cand" in ${pat#'**/'}) res=$neg; break ;; esac
+          ;;
+      esac
+      case "$rest" in */*) rest=${rest#*/} ;; *) break ;; esac
+    done
+  done <"$1"
+  [ "$res" -eq 0 ]
+}
+chk_dockerignore() {
+  chk_file "$1" || return 1
+  local p
+  for p in .git target secrets .env apps/web/.env.local apps/web/.env.production apps/web/secrets/wb_app_password; do
+    di_excluded "$1" "$p" || { reason=".dockerignore does not exclude $p"; return 1; }
+  done
+  ! di_excluded "$1" .env.example || { reason=".dockerignore excludes .env.example"; return 1; }
+}
+
+# 4A-24: published ports of a rendered compose JSON
+chk_ports() {
+  local got
+  jq -e '.services | type == "object" and length > 0' "$1" >/dev/null 2>&1 || { reason="$1 has no services"; return 1; }
+  got=$(jq -c '[.services | to_entries[] | .key as $s | (.value.ports // [])[] | {s: $s, ip: (.host_ip // ""), t: (.target | tostring)}]' "$1") \
+    || { reason="cannot read ports of $1"; return 1; }
+  [ "$got" = '[{"s":"wb-server","ip":"127.0.0.1","t":"8080"}]' ] \
+    || { reason="published ports are $got; expected exactly container 8080 of wb-server on 127.0.0.1"; return 1; }
+  jq -e '[.services[] | select(.network_mode == "host")] | length == 0' "$1" >/dev/null 2>&1 \
+    || { reason="a service uses network_mode: host"; return 1; }
+}
+
+# 4A-25: secret mounts of a rendered compose JSON
+chk_secret_mounts() {
+  jq -e '.services | type == "object" and length > 0' "$1" >/dev/null 2>&1 || { reason="$1 has no services"; return 1; }
+  jq -e '([.secrets | keys[]] | sort) == ["wb_app_password","wb_owner_password","wb_pg_superuser_password"]' "$1" >/dev/null 2>&1 \
+    || { reason="top-level secrets are not exactly the three of contract 2.4"; return 1; }
+  jq -e '[.services | to_entries[] | select((.value.secrets // []) | any(.source == "wb_owner_password")) | .key] | sort == ["postgres","wb-migrate"]' "$1" >/dev/null 2>&1 \
+    || { reason="wb_owner_password is not mounted in exactly postgres and wb-migrate"; return 1; }
+  jq -e '[.services["wb-server"].secrets[]?.source] == ["wb_app_password"]' "$1" >/dev/null 2>&1 \
+    || { reason="wb-server does not mount exactly wb_app_password"; return 1; }
+  jq -e '[.services[] | (.environment // {}) | keys[] | select(test("DATABASE_URL$"))] | length == 0' "$1" >/dev/null 2>&1 \
+    || { reason="a service has an environment key ending in DATABASE_URL"; return 1; }
+  jq -e '[.services[] | (.environment // {}) | to_entries[] | select(.value | tostring | test("postgres(ql)?://"))] | length == 0' "$1" >/dev/null 2>&1 \
+    || { reason="a service has a database URL in its environment"; return 1; }
+}
+
+# 4A-26: depends_on of wb-server
+chk_depends() {
+  jq -e '.services["wb-server"].depends_on as $d | $d["wb-migrate"].condition == "service_completed_successfully" and $d["postgres"].condition == "service_healthy"' "$1" >/dev/null 2>&1 \
+    || { reason="wb-server must depend on wb-migrate (service_completed_successfully) and postgres (service_healthy)"; return 1; }
+}
+
+# 4A-33 (SEC M-1): wb-server and wb-migrate drop every capability, forbid new privileges and have a read-only root
+chk_hardening() {
+  local svc
+  jq -e '.services | type == "object" and length > 0' "$1" >/dev/null 2>&1 || { reason="$1 has no services"; return 1; }
+  for svc in wb-server wb-migrate; do
+    jq -e --arg s "$svc" '.services[$s] as $v | $v != null
+      and ((($v.security_opt // []) | index("no-new-privileges:true")) != null)
+      and ((($v.cap_drop // []) | index("ALL")) != null)
+      and (($v.cap_add // []) | length == 0)
+      and (($v.privileged // false) == false)
+      and ($v.read_only == true)' "$1" >/dev/null 2>&1 \
+      || { reason="service $svc lacks security_opt no-new-privileges:true, cap_drop ALL or read_only: true (or adds capabilities or is privileged)"; return 1; }
+  done
+}
+
+# 4A-13, 4A-32: the run: lines of one job of a workflow (block scalars included, comments dropped)
+job_runs() {
+  awk -v job="$2" '
+    /^jobs:[[:space:]]*$/ { injobs = 1; next }
+    injobs && /^[^[:space:]#]/ { injobs = 0 }
+    !injobs { next }
+    /^  [A-Za-z0-9_-]+:[[:space:]]*(#.*)?$/ { cur = $1; sub(/:$/, "", cur); inrun = 0; next }
+    cur != job { next }
+    {
+      if (inrun) {
+        match($0, /^ */)
+        ind = RLENGTH
+        if ($0 ~ /^[[:space:]]*$/ || ind > runind) {
+          l = $0
+          sub(/^ +/, "", l)
+          if (l !~ /^#/) print l
+          next
+        }
+        inrun = 0
+      }
+      if (match($0, /^ *(- +)?run:[ ]*/)) {
+        pre = substr($0, 1, RLENGTH)
+        rest = substr($0, RLENGTH + 1)
+        k = pre
+        sub(/run:[ ]*$/, "", k)
+        runind = length(k)
+        if (rest ~ /^[|>][-+0-9]*[ ]*(#.*)?$/) inrun = 1
+        else if (rest !~ /^#/) print rest
+      }
+    }' "$1"
+}
+# The call of a script sits at the start of a command: the start of a line, after && || ; or ( , or as the first
+# word of a quoted bash -c '...' string. `echo scripts/check.sh` is not a call.
+cmd_start="(^|(&&|[|][|]|;|[(]) *|-c +['\"] *)"
+chk_job_calls() {  # chk_job_calls <workflow> <job> <regex of the script path> [start]
+  chk_file "$1" || return 1
+  local lines before="(^|[^A-Za-z0-9_./-])"
+  [ "${4:-}" != start ] || before=$cmd_start
+  grep -Eq "^  $2:[[:space:]]*(#.*)?\$" "$1" || { reason="job $2 not found in $1"; return 1; }
+  lines=$(job_runs "$1" "$2")
+  [ -n "$lines" ] || { reason="job $2 has no run: lines"; return 1; }
+  grep -Eq "$before$3([^A-Za-z0-9_.-]|\$)" <<<"$lines" \
+    || { reason="no run: line of job $2 calls $3${4:+ at the start of a command}"; return 1; }
+}
+chk_job_calls_only() {  # as chk_job_calls, and the job copies no step of scripts/check.sh
+  chk_job_calls "$1" "$2" "$3" start || return 1
+  if grep -Eq 'cargo[[:space:]]+(fmt|clippy|test|check)([^A-Za-z-]|$)' <<<"$(job_runs "$1" "$2")"; then
+    reason="job $2 runs a cargo gate itself instead of only calling $3"
+    return 1
+  fi
+}
+
+# 4A-14: every uses: is owner/repo@<40 hex> with an optional comment
+chk_uses() {
+  chk_file "$1" || return 1
+  local v n=0 list
+  list=$(grep -E '^[[:space:]]*(-[[:space:]]+)?uses:' "$1" | sed -E 's/^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]*//; s/^"(.*)"/\1/' || true)
+  while IFS= read -r v; do
+    [ -n "$v" ] || continue
+    n=$((n + 1))
+    grep -Eq '^[^@]+@[0-9a-f]{40}( +#.*)?$' <<<"$v" || { reason="uses: $v is not pinned to a 40-hex commit SHA"; return 1; }
+  done <<EOF
+$list
+EOF
+  [ "$n" -ge 1 ] || { reason="no uses: line in $1"; return 1; }
+}
+
+# 4A-15: top-level permissions are exactly contents: read, no job has permissions
+chk_permissions() {
+  chk_file "$1" || return 1
+  local top jobperm
+  jobperm=$(grep -nE '^[[:space:]]+permissions:' "$1" || true)
+  [ -z "$jobperm" ] || { reason="a job or step sets permissions ($jobperm)"; return 1; }
+  top=$(awk '
+    /^permissions:/ { if ($0 !~ /^permissions:[[:space:]]*(#.*)?$/) { print "INLINE " $0; exit } inb = 1; next }
+    inb && /^[^[:space:]#]/ { inb = 0 }
+    inb && /^[[:space:]]*#/ { next }
+    inb && NF { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]*#.*/, ""); print }' "$1")
+  [ "$top" = "contents: read" ] || { reason="top-level permissions are not exactly 'contents: read' (found: ${top:-none})"; return 1; }
+}
+
+# 4A-16: a pattern must be absent
+chk_absent() {  # chk_absent <file> <fixed string>...: none of the strings may appear (any letter case)
+  chk_file "$1" || return 1
+  local f=$1 t
+  shift
+  for t in "$@"; do
+    ! grep -niF -- "$t" "$f" >/dev/null || { reason="$f contains '$t'"; return 1; }
+  done
+}
+
+# 4A-30: no carriage return
+chk_no_cr() {
+  chk_file "$1" || return 1
+  ! grep -q $'\r' "$1" || { reason="$1 has a carriage return"; return 1; }
+}
+
+# 4A-10: a snapshot of the working tree state that a build must not change. QA9: the snapshot is of the real tree, so an
+# edit under crates/ or of a Cargo.* file (another ticket, WB-005, for instance) made while `release` runs is reported
+# as a change by the build: a false FAIL of 4A-10. Run `release` while nothing else edits the tree.
+snapshot() {  # snapshot <dir>
+  git -C "$1" status --porcelain
+  ( cd "$1" && shasum -a 256 Cargo.lock Cargo.toml 2>/dev/null ) || true
+}
+
+# ---------------------------------------------------------------- fixtures for the self-tests
+
+fx=""
+h64=$(printf '%064d' 0)
+sha40=$(printf '%040d' 0)
+make_fixtures() {
+  fx="$work/fx"
+  mkdir -p "$fx"
+  # Dockerfiles
+  printf 'FROM rust:1.99.0-slim-trixie@sha256:%s AS build\nRUN true\n\nFROM debian:trixie-slim@sha256:%s\nUSER 10001:10001\n' "$h64" "$h64" >"$fx/df-good"
+  printf 'FROM debian:trixie-slim@sha256:%s AS a\nUSER root\nFROM a\nUSER 10001\n' "$h64" >"$fx/df-stage"
+  printf 'FROM rust:1.99.0-slim-trixie AS build\nFROM debian:trixie-slim@sha256:%s\nUSER 10001\n' "$h64" >"$fx/df-nodigest"
+  printf 'FROM rust:1.99.0-slim-trixie@sha256:%s AS build\nFROM debian:trixie-slim\nUSER 10001\n' "$h64" >"$fx/df-nodigest2"
+  printf 'FROM debian:latest@sha256:%s\nUSER 10001\n' "$h64" >"$fx/df-latest"
+  printf 'FROM debian@sha256:%s\nUSER 10001\n' "$h64" >"$fx/df-notag"
+  printf 'FROM debian:trixie-slim@sha256:%s\nUSER 0\n' "$h64" >"$fx/df-user0"
+  printf 'FROM debian:trixie-slim@sha256:%s\nUSER wb\n' "$h64" >"$fx/df-username"
+  printf 'FROM debian:trixie-slim@sha256:%s\nUSER 0:0\n' "$h64" >"$fx/df-user00"
+  printf 'FROM debian:trixie-slim@sha256:%s\nUSER 10001\nUSER root\n' "$h64" >"$fx/df-lastroot"
+  printf 'FROM debian:trixie-slim@sha256:%s AS a\nUSER 10001\nFROM debian:trixie-slim@sha256:%s\nRUN true\n' "$h64" "$h64" >"$fx/df-nofinaluser"
+  : >"$fx/df-empty"
+  # .dockerignore
+  printf '.git\ntarget\n**/secrets\n**/.env\n**/.env.*\n!**/.env.example\n**/node_modules\n' >"$fx/di-good"
+  printf '.git\ntarget\nsecrets\n.env\n.env.*\n!.env.example\n**/node_modules\n' >"$fx/di-rootonly"
+  printf '.git\n**/secrets\n**/.env\n**/.env.*\n!**/.env.example\n' >"$fx/di-notarget"
+  printf '.git\ntarget\n**/.env\n**/.env.*\n!**/.env.example\n' >"$fx/di-nosecrets"
+  printf '.git\ntarget\n**/secrets\n**/.env.*\n!**/.env.example\n' >"$fx/di-noenv"
+  printf '.git\ntarget\n**/secrets\n**/.env\n!**/.env.example\n**/.env.*\n' >"$fx/di-order"
+  printf '.git\ntarget\n**/secrets\n**/.env\n**/.env.*\n' >"$fx/di-noexample"
+  printf '.git\ntarget\n**/secrets\n**/.env\n**/.env.*\n!**/.env.example\n!secrets\n' >"$fx/di-reinclude"
+  # workflows
+  cat >"$fx/wf-good.yml" <<EOF
+name: t
+on: push
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@$sha40 # v7.0.1
+      - name: check
+        run: |
+          # scripts/check.sh is not called by this comment
+          scripts/check.sh
+  macos:
+    runs-on: macos-26
+    steps:
+      - run: scripts/check.sh
+  msrv:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: scripts/check-extra.sh msrv
+  deny:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Dependency policy
+        run: scripts/check-extra.sh deny
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: scripts/check-extra.sh release
+  workflow-lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: scripts/check-extra.sh workflow-lint # a trailing comment
+EOF
+  # the form of the real linux job: the call sits after && inside bash -c '...'
+  cat >"$fx/wf-bashc.yml" <<EOF
+name: t
+on: push
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: runuser -u wb -- env HOME=/home/wb bash -c 'scripts/pg-test-cluster.sh start && scripts/check.sh'
+  macos:
+    runs-on: macos-26
+    steps:
+      - run: bash -c 'scripts/check.sh'
+EOF
+  cat >"$fx/wf-echo.yml" <<EOF
+name: t
+on: push
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo scripts/check.sh
+  macos:
+    runs-on: macos-26
+    steps:
+      - run: echo "scripts/check.sh"
+EOF
+  cat >"$fx/wf-swapped.yml" <<EOF
+name: t
+on: push
+jobs:
+  msrv:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: scripts/check-extra.sh deny
+  deny:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: scripts/check-extra.sh
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo scripts/check-extra.sh release
+  workflow-lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: scripts/check-extra.sh workflow-lint-x
+EOF
+  cat >"$fx/wf-copied.yml" <<EOF
+name: t
+on: push
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: cargo test --workspace
+      - run: scripts/check.sh
+  macos:
+    runs-on: macos-26
+    steps:
+      - run: |
+          # scripts/check.sh
+          echo hi
+  msrv:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: scripts/check.sh
+EOF
+  printf 'on: push\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@v4\n' >"$fx/wf-tag.yml"
+  printf 'on: push\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@%s\n      - uses: actions/setup@abc123\n' "$sha40" >"$fx/wf-short.yml"
+  printf 'on: push\njobs:\n  a:\n    steps:\n      - uses: actions/checkout\n' >"$fx/wf-nover.yml"
+  printf 'on: push\njobs:\n  a:\n    steps:\n      - run: true\n' >"$fx/wf-nouses.yml"
+  printf 'on: push\npermissions:\n  contents: read\njobs:\n  a:\n    permissions:\n      contents: write\n    steps:\n      - run: true\n' >"$fx/wf-jobperm.yml"
+  printf 'on: push\npermissions: write-all\njobs:\n  a:\n    steps:\n      - run: true\n' >"$fx/wf-writeall.yml"
+  printf 'on: push\npermissions:\n  contents: read\n  packages: write\njobs:\n  a:\n    steps:\n      - run: true\n' >"$fx/wf-extraperm.yml"
+  printf 'on: push\njobs:\n  a:\n    steps:\n      - run: true\n' >"$fx/wf-noperm.yml"
+  printf 'on:\n  pull_request_target:\njobs:\n  a:\n    steps:\n      - run: true\n' >"$fx/wf-prt.yml"
+  # shellcheck disable=SC2016  # the expression text is the fixture
+  printf 'on: push\njobs:\n  a:\n    steps:\n      - run: echo ${{ secrets.TOKEN }}\n' >"$fx/wf-secret.yml"
+  # shellcheck disable=SC2016
+  printf 'on: push\njobs:\n  a:\n    steps:\n      - run: echo ${{ secrets['"'"'TOKEN'"'"'] }}\n' >"$fx/wf-secret-index.yml"
+  # shellcheck disable=SC2016
+  printf 'on: push\njobs:\n  a:\n    steps:\n      - run: echo ${{ toJSON(secrets) }}\n' >"$fx/wf-secret-json.yml"
+  printf 'plain\ntext\n' >"$fx/lf.txt"
+  printf 'crlf\r\ntext\r\n' >"$fx/crlf.txt"
+  # deny.toml (4A-01, 4A-03, 4A-04): a minimal good file, and bad ones that differ in one rule
+  mkdir -p "$fx/dp"
+  cat >"$fx/dp/good.toml" <<EOF
+[licenses]
+allow = [
+  "MIT", # a comment
+  "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause",
+  "ISC", "Zlib", "Unicode-3.0", "CC0-1.0",
+]
+exceptions = []
+[advisories]
+yanked = "deny"
+[bans]
+deny = [
+  { crate = "openssl" },
+  { crate = "openssl-sys" },
+  { crate = "native-tls" },
+]
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+EOF
+  sed 's/"CC0-1.0",/"CC0-1.0", "GPL-3.0-only",/' "$fx/dp/good.toml" >"$fx/dp/allow-extra.toml"
+  sed 's/"MIT", #/#/' "$fx/dp/good.toml" >"$fx/dp/allow-missing.toml"
+  sed 's/^exceptions = \[\]/exceptions = [{ crate = "foo", allow = ["MPL-2.0"] }]/' "$fx/dp/good.toml" >"$fx/dp/exc-nocomment.toml"
+  sed 's/^yanked = "deny"/yanked = "warn"/' "$fx/dp/good.toml" >"$fx/dp/yanked-warn.toml"
+  sed 's/^yanked = "deny"/# yanked = "deny"/' "$fx/dp/good.toml" >"$fx/dp/yanked-comment.toml"
+  sed 's/^unknown-registry = "deny"/unknown-registry = "warn"/' "$fx/dp/good.toml" >"$fx/dp/registry-warn.toml"
+  sed 's/^unknown-git = "deny"/unknown-git = "allow"/' "$fx/dp/good.toml" >"$fx/dp/git-warn.toml"
+  # the two source keys sit in [advisories], not in [sources]
+  sed '/^unknown-/d; s/^yanked = "deny"/yanked = "deny"\nunknown-registry = "deny"\nunknown-git = "deny"/' "$fx/dp/good.toml" >"$fx/dp/sources-in-advisories.toml"
+  grep -v 'native-tls' "$fx/dp/good.toml" >"$fx/dp/ban-missing.toml"
+  # the ban text of native-tls survives in another table (QA2) and in a comment
+  sed 's/^  { crate = "native-tls" },//; s/^exceptions = \[\]/exceptions = [{ crate = "native-tls", allow = ["MIT"] }] # WB-004 PM-7 exception: native-tls MIT/' "$fx/dp/good.toml" >"$fx/dp/ban-decoy.toml"
+  sed 's/^  { crate = "native-tls" },/  # { crate = "native-tls" },/' "$fx/dp/good.toml" >"$fx/dp/ban-comment.toml"
+  : >"$fx/dp/empty.toml"
+  # the data-licence notice (4A-06)
+  printf '%s\n' "${notice_strings[@]}" >"$fx/notice-good.md"
+  for i in "${!notice_strings[@]}"; do  # one bad fixture per string: the notice without that line
+    grep -vxF -- "${notice_strings[$i]}" "$fx/notice-good.md" >"$fx/notice-miss-$i.md" || true
+  done
+  : >"$fx/notice-empty.md"
+  if have jq; then make_fixtures_jq; fi
+}
+
+make_fixtures_jq() {
+  # compose JSON, derived from one good rendering
+  cat >"$fx/good.json" <<EOF
+{"services":{
+ "postgres":{"image":"postgres:17.12-trixie@sha256:$h64","secrets":[{"source":"wb_pg_superuser_password"},{"source":"wb_owner_password"},{"source":"wb_app_password"}],"environment":{"POSTGRES_PASSWORD_FILE":"/run/secrets/wb_pg_superuser_password"}},
+ "wb-migrate":{"image":"wb-server:dev","security_opt":["no-new-privileges:true"],"cap_drop":["ALL"],"read_only":true,"secrets":[{"source":"wb_owner_password"}],"depends_on":{"postgres":{"condition":"service_healthy"}}},
+ "wb-server":{"image":"wb-server:dev","build":{"context":"."},"security_opt":["no-new-privileges:true"],"cap_drop":["ALL"],"read_only":true,"ports":[{"mode":"ingress","host_ip":"127.0.0.1","target":8080,"published":"8080","protocol":"tcp"}],
+  "secrets":[{"source":"wb_app_password"}],"environment":{"WB_PUBLIC_URL":"http://127.0.0.1:8080"},
+  "depends_on":{"postgres":{"condition":"service_healthy"},"wb-migrate":{"condition":"service_completed_successfully"}},
+  "healthcheck":{"test":["CMD","bash","-c","exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /readyz HTTP/1.1\\\\r\\\\nHost: 127.0.0.1:8080\\\\r\\\\n' >&3"]}}},
+ "secrets":{"wb_pg_superuser_password":{},"wb_owner_password":{},"wb_app_password":{}}}
+EOF
+  jq -e . "$fx/good.json" >/dev/null || { echo "pipeline-check: internal error: good.json fixture is not JSON" >&2; exit 1; }
+  jq '.services["wb-server"].ports[0].host_ip = "0.0.0.0"' "$fx/good.json" >"$fx/ports-any.json"
+  jq '.services.postgres.ports = [{"host_ip":"127.0.0.1","target":5432,"published":"5432","protocol":"tcp"}]' "$fx/good.json" >"$fx/ports-pg.json"
+  jq '.services["wb-server"].ports += [{"host_ip":"127.0.0.1","target":8443,"published":"8443","protocol":"tcp"}]' "$fx/good.json" >"$fx/ports-two.json"
+  jq '.services["wb-server"].network_mode = "host"' "$fx/good.json" >"$fx/ports-host.json"
+  jq '.services["wb-server"].secrets += [{"source":"wb_owner_password"}]' "$fx/good.json" >"$fx/sec-owner-on-server.json"
+  jq 'del(.services["wb-migrate"].secrets)' "$fx/good.json" >"$fx/sec-owner-missing.json"
+  jq '.services["wb-server"].environment.WB_MIGRATION_DATABASE_URL = "x"' "$fx/good.json" >"$fx/sec-env-url.json"
+  jq '.services["wb-server"].environment.WB_DATABASE_URL = "postgres://u:p@postgres/wb"' "$fx/good.json" >"$fx/sec-env-url2.json"
+  jq '.services.postgres.secrets += [{"source":"wb_owner_password"}] | .services["wb-server"].secrets = [{"source":"wb_owner_password"}]' "$fx/good.json" >"$fx/sec-swapped.json"
+  jq '.services["wb-server"].depends_on["wb-migrate"].condition = "service_started"' "$fx/good.json" >"$fx/dep-started.json"
+  jq 'del(.services["wb-server"].depends_on["wb-migrate"])' "$fx/good.json" >"$fx/dep-missing.json"
+  jq '.services["wb-server"].depends_on.postgres.condition = "service_started"' "$fx/good.json" >"$fx/dep-pg.json"
+  jq 'del(.services["wb-server"].healthcheck)' "$fx/good.json" >"$fx/hc-none.json"
+  jq '.services["wb-server"].healthcheck.test[3] |= sub("/readyz"; "/healthz")' "$fx/good.json" >"$fx/hc-path.json"
+  jq '.services["wb-server"].healthcheck.test[3] |= sub("Host: 127.0.0.1:8080"; "Host: wb.example.test")' "$fx/good.json" >"$fx/hc-host.json"
+  jq '.services["wb-server"].healthcheck.test[3] |= sub("/dev/tcp/127.0.0.1/8080"; "/dev/tcp/127.0.0.1/9090")' "$fx/good.json" >"$fx/hc-port.json"
+  jq '.services.postgres.image = "postgres:17.12-trixie"' "$fx/good.json" >"$fx/img-nodigest.json"
+  jq '.services.postgres.image = "postgres@sha256:'"$h64"'"' "$fx/good.json" >"$fx/img-notag.json"
+  jq '.services.postgres.image = "postgres:latest@sha256:'"$h64"'"' "$fx/good.json" >"$fx/img-latest.json"
+  jq '.services.extra = {"image":"redis:7"}' "$fx/good.json" >"$fx/img-extra.json"
+  echo '{"services":{}}' >"$fx/empty.json"
+  jq 'del(.services["wb-server"].security_opt)' "$fx/good.json" >"$fx/hard-nonewpriv.json"
+  jq '.services["wb-migrate"].security_opt = ["seccomp=unconfined"]' "$fx/good.json" >"$fx/hard-nonewpriv2.json"
+  jq 'del(.services["wb-migrate"].cap_drop)' "$fx/good.json" >"$fx/hard-capdrop.json"
+  jq '.services["wb-server"].cap_drop = ["NET_RAW"]' "$fx/good.json" >"$fx/hard-capdrop2.json"
+  jq '.services["wb-server"].read_only = false' "$fx/good.json" >"$fx/hard-rw.json"
+  jq 'del(.services["wb-migrate"].read_only)' "$fx/good.json" >"$fx/hard-rw2.json"
+  jq '.services["wb-server"].cap_add = ["NET_ADMIN"]' "$fx/good.json" >"$fx/hard-capadd.json"
+  jq '.services["wb-migrate"].privileged = true' "$fx/good.json" >"$fx/hard-priv.json"
+}
+
+# ---------------------------------------------------------------- 4A-01, 4A-03, 4A-04, 4A-06
+
+# toml_section <file> <table name>: the lines of one table, comments cut (QA2: a ban or a key counts only inside its table)
+toml_section() {
+  awk -v t="[$2]" '
+    /^[[:space:]]*\[/ { line = $0; sub(/[[:space:]]*#.*/, "", line); sub(/^[[:space:]]+/, "", line); insec = (line == t); next }
+    insec { line = $0; sub(/#.*/, "", line); print line }' "$1"
+}
+# deny_policy_eval <deny.toml>: sets d_01, d_03, d_04 (empty = the content holds)
+d_01=""
+d_03=""
+d_04=""
+deny_policy_eval() {
+  local f=$1 allow exc c sec_adv sec_src sec_ban
+  d_01=""
+  d_03=""
+  d_04=""
+  allow=$(awk '
+    /^\[/ { sec = $0; inallow = 0 }
+    sec ~ /^\[licenses\]/ && /^[[:space:]]*allow[[:space:]]*=/ { inallow = 1 }
+    inallow { line = $0; sub(/#.*/, "", line)
+      while (match(line, /"[^"]+"/)) { print substr(line, RSTART + 1, RLENGTH - 2); line = substr(line, RSTART + RLENGTH) }
+      if (line ~ /\]/) inallow = 0 }' "$f" | sort | tr '\n' ' ')
+  [ "$allow" = "Apache-2.0 BSD-2-Clause BSD-3-Clause CC0-1.0 ISC MIT Unicode-3.0 Zlib " ] \
+    || d_01="deny.toml licence allow list is not exactly the PM-7 (a) list (found: ${allow:-none})"
+  exc=$(awk '
+    /^\[/ { sec = $0 }
+    sec ~ /^\[licenses\]/ { line = $0; sub(/#.*/, "", line)
+      while (match(line, /crate[[:space:]]*=[[:space:]]*"[^"]+"/)) { s = substr(line, RSTART, RLENGTH); sub(/^[^"]*"/, "", s); sub(/"$/, "", s); print s; line = substr(line, RSTART + RLENGTH) } }' "$f")
+  for c in $exc; do
+    grep -qF "WB-004 PM-7 exception: $c " "$f" || d_01="${d_01:+$d_01; }exception for $c has no 'WB-004 PM-7 exception: $c <licence>' comment"
+  done
+  sec_adv=$(toml_section "$f" advisories)
+  sec_src=$(toml_section "$f" sources)
+  sec_ban=$(toml_section "$f" bans)
+  grep -Eq '^[[:space:]]*yanked[[:space:]]*=[[:space:]]*"deny"' <<<"$sec_adv" || d_03="deny.toml does not set yanked = \"deny\" in [advisories]"
+  grep -Eq '^[[:space:]]*unknown-registry[[:space:]]*=[[:space:]]*"deny"' <<<"$sec_src" || d_04="deny.toml does not set unknown-registry = \"deny\" in [sources]"
+  grep -Eq '^[[:space:]]*unknown-git[[:space:]]*=[[:space:]]*"deny"' <<<"$sec_src" || d_04="${d_04:+$d_04; }deny.toml does not set unknown-git = \"deny\" in [sources]"
+  for c in openssl openssl-sys native-tls; do
+    grep -Eq "crate[[:space:]]*=[[:space:]]*\"$c\"" <<<"$sec_ban" || d_04="${d_04:+$d_04; }deny.toml does not ban $c in [bans]"
+  done
+  return 0
+}
+dp_pass() {  # dp_pass <file> <01|03|04>: the content holds for that criterion
+  deny_policy_eval "$1"
+  case "$2" in
+    01) [ -z "$d_01" ] ;;
+    03) [ -z "$d_03" ] ;;
+    *) [ -z "$d_04" ] ;;
+  esac
+}
+dp_st=""
+deny_policy_checks() {  # content checks of deny.toml that stop the three cargo deny runs passing vacuously
+  local f d
+  if [ ! -f "$root/deny.toml" ]; then
+    bad_all "deny.toml not found (cargo deny would run on its defaults)" 4A-01 4A-03 4A-04
+    return 1
+  fi
+  # the checker proves itself on fixtures first (QA3); the decoys hold the text of a rule in a comment or in another table
+  st_reset
+  f="$fx/dp"
+  for d in 01 03 04; do st_ok dp_pass "$f/good.toml" $d; done
+  st_bad dp_pass "$f/allow-extra.toml" 01
+  st_bad dp_pass "$f/allow-missing.toml" 01
+  st_bad dp_pass "$f/exc-nocomment.toml" 01
+  st_bad dp_pass "$f/yanked-warn.toml" 03
+  st_bad dp_pass "$f/yanked-comment.toml" 03
+  st_bad dp_pass "$f/registry-warn.toml" 04
+  st_bad dp_pass "$f/git-warn.toml" 04
+  st_bad dp_pass "$f/sources-in-advisories.toml" 04
+  st_bad dp_pass "$f/ban-missing.toml" 04
+  st_bad dp_pass "$f/ban-decoy.toml" 04
+  st_bad dp_pass "$f/ban-comment.toml" 04
+  st_bad dp_pass "$f/empty.toml" 01
+  st_bad dp_pass "$f/empty.toml" 03
+  st_bad dp_pass "$f/empty.toml" 04
+  dp_st=$st_msg
+  deny_policy_eval "$root/deny.toml"
+  if [ -n "$dp_st" ]; then
+    d_01="checker self-test failed: $dp_st"
+    d_03=$d_01
+    d_04=$d_01
+  fi
+  return 0
+}
+
+extra_out=""
+extra_rc=0
+run_extra() {  # run_extra <subcommand>
+  extra_out=$(wfile)
+  if [ ! -f "$root/scripts/check-extra.sh" ]; then
+    echo "scripts/check-extra.sh not found" >"$extra_out"
+    extra_rc=127
+  elif [ ! -x "$root/scripts/check-extra.sh" ]; then
+    echo "scripts/check-extra.sh is not executable" >"$extra_out"
+    extra_rc=126
+  else
+    run_cap "$extra_out" "$root/scripts/check-extra.sh" "$1"
+    extra_rc=$rc
+  fi
+}
+# map_steps <label-of-last-step-regex:id>... : after a failed check-extra run, steps before the failing one pass
+map_steps() {
+  local last pair re id idx=0 failidx=-1 i
+  last=$(grep '^==> ' "$extra_out" | tail -n 1 || true)
+  i=0
+  for pair in "$@"; do
+    re=${pair%%:*}
+    if grep -Eq "$re" <<<"$last"; then failidx=$i; fi
+    i=$((i + 1))
+  done
+  for pair in "$@"; do
+    re=${pair%%:*}
+    id=${pair#*:}
+    if [ "$failidx" -lt 0 ]; then
+      bad "$id" "check-extra.sh exited $extra_rc before any step ran (last step line: '${last:-none}'); see output below"
+    elif [ "$idx" -lt "$failidx" ]; then
+      ok "$id"
+    elif [ "$idx" -eq "$failidx" ]; then
+      bad "$id" "check-extra.sh exited $extra_rc at '$last'"
+    else
+      bad "$id" "not reached: check-extra.sh stopped earlier at '$last'"
+    fi
+    idx=$((idx + 1))
+  done
+  show_tail "$extra_out"
+}
+
+s_deny() {
+  if ! have cargo-deny; then bad_all "cargo-deny not found" 4A-01 4A-03 4A-04; return; fi
+  deny_policy_checks || return 0
+  run_extra deny
+  if [ "$extra_rc" -eq 0 ]; then
+    if [ -n "$d_01" ]; then bad 4A-01 "$d_01"; else ok 4A-01; fi
+    if [ -n "$d_03" ]; then bad 4A-03 "$d_03"; else ok 4A-03; fi
+    if [ -n "$d_04" ]; then bad 4A-04 "$d_04"; else ok 4A-04; fi
+  else
+    map_steps 'check licenses:4A-01' 'check advisories:4A-03' 'check bans:4A-04'
+  fi
+}
+
+notice_strings=('crates/wb-server/src/api/auth/common-passwords.txt' 'SecLists' 'c205c36a445bff37f8e58a9ec829105cd4975c58' 'Mark Burnett' 'public domain' 'MIT' 'PM-10')
+chk_notice() {  # chk_notice <file>: the data-licence notice holds every string of the contract
+  local s miss=""
+  chk_file "$1" || return 1
+  for s in "${notice_strings[@]}"; do
+    grep -qF -- "$s" "$1" || miss="${miss:+$miss, }'$s'"
+  done
+  [ -z "$miss" ] || { reason="$1 does not hold: $miss"; return 1; }
+}
+s_data_notice() {  # 4A-06
+  local s
+  st_reset
+  st_ok chk_notice "$fx/notice-good.md"
+  for s in "${!notice_strings[@]}"; do st_bad chk_notice "$fx/notice-miss-$s.md"; done
+  st_bad chk_notice "$fx/notice-empty.md"
+  st_bad chk_notice "$fx/no-such-file"
+  crit 4A-06 "" chk_notice "$root/deploy/data-licences.md"
+}
+
+# ---------------------------------------------------------------- 4A-02, 4A-05 (scratch copy, cargo deny, no build)
+
+probe_restore() {
+  [ -n "$scratch_dir" ] || return 0
+  cp -p "$work/orig/Cargo.lock" "$scratch_dir/Cargo.lock"
+  cp -p "$work/orig/wb-server.Cargo.toml" "$scratch_dir/crates/wb-server/Cargo.toml"
+  rm -rf "$scratch_dir/crates/zz-licence-probe" "$scratch_dir/.cargo"
+}
+probe_save() {
+  mkdir -p "$work/orig"
+  cp -p "$scratch_dir/Cargo.lock" "$work/orig/Cargo.lock"
+  cp -p "$scratch_dir/crates/wb-server/Cargo.toml" "$work/orig/wb-server.Cargo.toml"
+}
+add_dep_line() {  # add_dep_line <line>: a dependency line under [dependencies] of wb-server in the scratch tree
+  local f="$scratch_dir/crates/wb-server/Cargo.toml"
+  awk -v l="$1" '{ print } /^\[dependencies\]/ && !d { print l; d = 1 }' "$f" >"$f.new" && mv "$f.new" "$f"
+  grep -qF -- "$1" "$f"
+}
+licence_probe_crate() {  # licence_probe_crate <licence or ''>: a publishable crate (no publish key) as a path dependency
+  local d="$scratch_dir/crates/zz-licence-probe"
+  mkdir -p "$d/src"
+  : >"$d/src/lib.rs"
+  {
+    printf '[package]\nname = "zz-licence-probe"\nversion = "0.1.0"\nedition = "2024"\n'
+    [ -z "$1" ] || printf 'license = "%s"\n' "$1"
+  } >"$d/Cargo.toml"
+  add_dep_line 'zz-licence-probe = { path = "../zz-licence-probe" }'
+}
+
+# cargo deny runs in the scratch tree with a CARGO_HOME of its own (SEC L-4): the git fixture, the file:// registry
+# fixture and the crates that cargo downloads land under $work, which the EXIT trap removes; nothing under ~/.cargo is
+# written. The home is shared by every probe case of the run, so the dependency tree is fetched once.
+probe_cargo_home=""
+deny_cmd() {  # deny_cmd <check>
+  in_scratch env CARGO_HOME="$probe_cargo_home" cargo deny check "$1"
+}
+# deny_reason <rc> <output file> <check> <crate> <diagnostic code regex>: empty when cargo deny failed with that
+# diagnostic code about that crate, else the reason (CR1: a generic word in the output is not evidence; the
+# diagnostic code of cargo-deny is)
+deny_reason() {
+  if [ "$1" -eq 0 ]; then
+    echo "cargo deny check $3 exited 0 on the bad probe"
+  elif ! grep -qF -- "$4" "$2"; then
+    echo "cargo deny check $3 failed but its output does not name $4"
+  elif ! grep -Eq "error\\[($5)\\]" "$2"; then
+    echo "cargo deny check $3 failed but its output has no error[$5] diagnostic"
+  fi
+}
+deny_st=""
+# a broken fixture must not pass as a finding (QA1): a dependency with a missing path, and a git repository that does
+# not exist, fail for another reason than the policy and must be refused by deny_reason
+deny_selftest() {
+  local out
+  deny_st=""
+  add_dep_line 'zz-licence-probe = { path = "../zz-does-not-exist" }'
+  out=$(wfile)
+  run_cap "$out" deny_cmd licenses
+  [ -n "$(deny_reason "$rc" "$out" licenses zz-licence-probe 'unlicensed|rejected')" ] \
+    || deny_st="a licence probe with a missing path was accepted as a licence finding"
+  probe_restore
+  add_dep_line 'zz-git-probe = { git = "file:///zz-does-not-exist" }'
+  out=$(wfile)
+  run_cap "$out" deny_cmd sources
+  [ -n "$(deny_reason "$rc" "$out" sources zz-git-probe 'source-not-allowed')" ] \
+    || deny_st="${deny_st:+$deny_st; }a git probe with a missing repository was accepted as a source finding"
+  probe_restore
+}
+
+deny_case() {  # deny_case <id> <case> <check> <crate that must be in the output> <diagnostic code regex>
+  local out r
+  out=$(wfile)
+  run_cap "$out" deny_cmd "$3"
+  r=$(deny_reason "$rc" "$out" "$3" "$4" "$5")
+  if [ -n "$deny_st" ]; then
+    bad "$1" "checker self-test failed: $deny_st" "$2"
+  elif [ -n "$r" ]; then
+    bad "$1" "$r" "$2"
+    show_tail "$out"
+  else
+    ok "$1" "$2"
+  fi
+}
+
+s_probes() {
+  local cs lic out all_licence="GPL-3.0-only AGPL-3.0-only missing" ctl_ok=1
+  if ! have cargo-deny || ! have cargo; then
+    bad_all "cargo-deny or cargo not found" 4A-02:GPL-3.0-only 4A-02:AGPL-3.0-only 4A-02:missing 4A-05:git 4A-05:registry
+    return
+  fi
+  if [ ! -f "$root/deny.toml" ]; then
+    bad_all "deny.toml not found" 4A-02:GPL-3.0-only 4A-02:AGPL-3.0-only 4A-02:missing 4A-05:git 4A-05:registry
+    return
+  fi
+  if ! make_scratch; then
+    bad_all "$scratch_reason" 4A-02:GPL-3.0-only 4A-02:AGPL-3.0-only 4A-02:missing 4A-05:git 4A-05:registry
+    return
+  fi
+  probe_save
+  probe_cargo_home="$work/cargo-home"
+  mkdir -m 700 "$probe_cargo_home"
+  deny_selftest
+
+  # 4A-02: control first (an MIT probe passes), then the three bad licences
+  licence_probe_crate "MIT"
+  out=$(wfile)
+  run_cap "$out" deny_cmd licenses
+  if [ "$rc" -ne 0 ]; then
+    ctl_ok=0
+    bad_all "control failed: cargo deny check licenses exits $rc with an MIT probe crate; the bad cases would prove nothing" 4A-02:GPL-3.0-only 4A-02:AGPL-3.0-only 4A-02:missing
+    show_tail "$out"
+  fi
+  probe_restore
+  if [ "$ctl_ok" -eq 1 ]; then
+    for cs in $all_licence; do
+      lic=$cs
+      [ "$cs" != missing ] || lic=""
+      licence_probe_crate "$lic"
+      deny_case 4A-02 "$cs" licenses zz-licence-probe 'unlicensed|rejected'
+      probe_restore
+    done
+  fi
+
+  # 4A-05: control (the unmodified scratch passes check sources), then a git source and a registry source
+  out=$(wfile)
+  run_cap "$out" deny_cmd sources
+  if [ "$rc" -ne 0 ]; then
+    bad_all "control failed: cargo deny check sources exits $rc on the unmodified scratch tree" 4A-05:git 4A-05:registry
+    show_tail "$out"
+    return
+  fi
+  probe_source_cases
+}
+
+probe_source_cases() {
+  local gd reg ck
+  # git source: a local repository with one crate (cargo writes a clone under $probe_cargo_home/git)
+  new_tmp
+  gd=$(cd "$new_tmp_dir" && pwd -P)
+  mkdir -p "$gd/src"
+  : >"$gd/src/lib.rs"
+  printf '[package]\nname = "zz-git-probe"\nversion = "0.1.0"\nedition = "2021"\nlicense = "MIT"\n' >"$gd/Cargo.toml"
+  if have git \
+    && git -C "$gd" init -q \
+    && git -C "$gd" add -A \
+    && git -C "$gd" -c user.name=wb-check -c user.email=wb-check@example.invalid -c commit.gpgsign=false commit -q -m probe; then
+    add_dep_line "zz-git-probe = { git = \"file://$gd\" }"
+    deny_case 4A-05 git sources zz-git-probe source-not-allowed
+  else
+    bad 4A-05 "cannot build the git fixture (git missing or failing)" git
+  fi
+  probe_restore
+
+  # registry source: a local git-index registry (file://), declared in the scratch .cargo/config.toml
+  new_tmp
+  reg=$(cd "$new_tmp_dir" && pwd -P)
+  mkdir -p "$reg/index" "$reg/dl" "$reg/src/zz-reg-probe-0.1.0/src"
+  : >"$reg/src/zz-reg-probe-0.1.0/src/lib.rs"
+  printf '[package]\nname = "zz-reg-probe"\nversion = "0.1.0"\nedition = "2021"\nlicense = "MIT"\n' >"$reg/src/zz-reg-probe-0.1.0/Cargo.toml"
+  if ( cd "$reg/src" && COPYFILE_DISABLE=1 tar -czf "$reg/dl/zz-reg-probe-0.1.0.crate" zz-reg-probe-0.1.0 ) \
+    && ck=$(shasum -a 256 "$reg/dl/zz-reg-probe-0.1.0.crate" | cut -d' ' -f1) \
+    && printf '{"dl":"file://%s/dl/{crate}-{version}.crate","api":"file://%s/api"}\n' "$reg" "$reg" >"$reg/index/config.json" \
+    && mkdir -p "$reg/index/zz/-r" \
+    && printf '{"name":"zz-reg-probe","vers":"0.1.0","deps":[],"cksum":"%s","features":{},"yanked":false}\n' "$ck" >"$reg/index/zz/-r/zz-reg-probe" \
+    && git -C "$reg/index" init -q -b master \
+    && git -C "$reg/index" add -A \
+    && git -C "$reg/index" -c user.name=wb-check -c user.email=wb-check@example.invalid -c commit.gpgsign=false commit -q -m probe; then
+    mkdir -p "$scratch_dir/.cargo"
+    printf '[registries.zzprobe]\nindex = "file://%s/index"\n' "$reg" >"$scratch_dir/.cargo/config.toml"
+    add_dep_line 'zz-reg-probe = { version = "0.1", registry = "zzprobe" }'
+    deny_case 4A-05 registry sources zz-reg-probe source-not-allowed
+  else
+    bad 4A-05 "cannot build the registry fixture (tar, git or shasum failing)" registry
+  fi
+  probe_restore
+}
+
+# ---------------------------------------------------------------- 4A-11, 4A-12, 4A-17
+
+lint_in_wf() { ( cd "$work/wf" && actionlint "$1" ); }  # actionlint prints paths relative to the cwd
+
+s_lint() {
+  local f shell_missing="" out id
+  # 4A-11 and 4A-17 through the second script
+  if ! have actionlint || ! have shellcheck; then
+    bad_all "actionlint or shellcheck not found (scripts/check-extra.sh workflow-lint needs both)" 4A-11 4A-17
+  elif [ ! -f "$root/.github/workflows/ci.yml" ]; then
+    bad_all ".github/workflows/ci.yml not found" 4A-11 4A-17
+  else
+    for f in scripts/gen-secrets.sh scripts/ci-linux-setup.sh scripts/check-extra.sh scripts/pipeline-check.sh scripts/stack-check.sh scripts/check.sh scripts/pg-test-cluster.sh deploy/wb-entrypoint.sh deploy/postgres-init/10-wb-roles.sh; do
+      [ -f "$root/$f" ] || shell_missing="${shell_missing:+$shell_missing, }$f"
+    done
+    run_extra workflow-lint
+    if [ -n "$shell_missing" ]; then
+      # the missing scripts only break 4A-17; actionlint ran first, so its verdict stands on its own evidence
+      if [ "$extra_rc" -eq 0 ] || grep -q '^==> shellcheck' "$extra_out"; then
+        ok 4A-11
+      else
+        bad 4A-11 "check-extra.sh workflow-lint exited $extra_rc at or before actionlint"
+        show_tail "$extra_out"
+      fi
+      bad 4A-17 "shell scripts of the ticket not found: $shell_missing (shellcheck would not see them)"
+    elif [ "$extra_rc" -eq 0 ]; then
+      ok 4A-11
+      ok 4A-17
+    else
+      map_steps 'actionlint:4A-11' 'shellcheck:4A-17'
+    fi
+  fi
+  # 4A-12: control (a valid workflow passes), then two bad ones
+  if ! have actionlint; then
+    bad_all "actionlint not found" 4A-12:unknown-job-key 4A-12:bad-expression
+  else
+    mkdir -p "$work/wf"
+    printf 'name: good\non: push\njobs:\n  j:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo hi\n' >"$work/wf/good.yml"
+    printf 'name: bad\non: push\njobs:\n  j:\n    runs-on: ubuntu-24.04\n    bogus-key: 1\n    steps:\n      - run: echo hi\n' >"$work/wf/bad-key.yml"
+    # shellcheck disable=SC2016  # the expression text is the fixture
+    printf 'name: bad\non: push\njobs:\n  j:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ${{ github.event. }}\n' >"$work/wf/bad-expr.yml"
+    out=$(wfile)
+    run_cap "$out" lint_in_wf good.yml
+    if [ "$rc" -ne 0 ]; then
+      bad_all "control failed: actionlint exits $rc on a valid workflow" 4A-12:unknown-job-key 4A-12:bad-expression
+      show_tail "$out"
+    else
+      for id in unknown-job-key:bad-key bad-expression:bad-expr; do
+        out=$(wfile)
+        run_cap "$out" lint_in_wf "${id#*:}.yml"
+        if [ "$rc" -eq 0 ]; then
+          bad 4A-12 "actionlint exited 0 on the bad workflow" "${id%%:*}"
+        elif ! grep -qF "${id#*:}.yml" "$out"; then
+          bad 4A-12 "actionlint failed but its output does not name the file" "${id%%:*}"
+        else
+          ok 4A-12 "${id%%:*}"
+        fi
+      done
+    fi
+  fi
+}
+
+# ---------------------------------------------------------------- 4A-13 to 4A-16, 4A-32
+
+s_workflow() {
+  local ci=".github/workflows/ci.yml" f wfs="" job
+  make_fixtures_once
+  for f in "$root"/.github/workflows/*.yml "$root"/.github/workflows/*.yaml; do
+    [ -f "$f" ] && wfs="$wfs$f"$'\n'
+  done
+  # 4A-13: linux and macos call scripts/check.sh at the start of a command (not inside echo) and copy no cargo gate
+  for job in linux macos; do
+    st_reset
+    st_ok chk_job_calls_only "$fx/wf-good.yml" "$job" 'scripts/check\.sh'
+    st_ok chk_job_calls_only "$fx/wf-bashc.yml" "$job" 'scripts/check\.sh'
+    st_bad chk_job_calls_only "$fx/wf-copied.yml" "$job" 'scripts/check\.sh'
+    st_bad chk_job_calls_only "$fx/wf-echo.yml" "$job" 'scripts/check\.sh'
+    st_bad chk_job_calls_only "$fx/wf-good.yml" nosuchjob 'scripts/check\.sh'
+    crit 4A-13 "$job" chk_job_calls_only "$root/$ci" "$job" 'scripts/check\.sh'
+  done
+  # 4A-32: each of the four jobs calls the second script with its own subcommand (check-extra.sh <job>)
+  for job in msrv deny release workflow-lint; do
+    st_reset
+    st_ok chk_job_calls "$fx/wf-good.yml" "$job" "scripts/check-extra\\.sh +$job" start
+    st_bad chk_job_calls "$fx/wf-copied.yml" "$job" "scripts/check-extra\\.sh +$job" start
+    st_bad chk_job_calls "$fx/wf-swapped.yml" "$job" "scripts/check-extra\\.sh +$job" start
+    st_bad chk_job_calls "$fx/wf-good.yml" nosuchjob "scripts/check-extra\\.sh +$job" start
+    crit 4A-32 "$job" chk_job_calls "$root/$ci" "$job" "scripts/check-extra\\.sh +$job" start
+  done
+  # 4A-14, 4A-15 over every workflow file (at least one must exist)
+  st_reset
+  st_ok chk_uses "$fx/wf-good.yml"
+  st_bad chk_uses "$fx/wf-tag.yml"
+  st_bad chk_uses "$fx/wf-short.yml"
+  st_bad chk_uses "$fx/wf-nover.yml"
+  st_bad chk_uses "$fx/wf-nouses.yml"
+  crit 4A-14 "" all_workflows chk_uses "$wfs"
+  st_reset
+  st_ok chk_permissions "$fx/wf-good.yml"
+  st_bad chk_permissions "$fx/wf-jobperm.yml"
+  st_bad chk_permissions "$fx/wf-writeall.yml"
+  st_bad chk_permissions "$fx/wf-extraperm.yml"
+  st_bad chk_permissions "$fx/wf-noperm.yml"
+  crit 4A-15 "" all_workflows chk_permissions "$wfs"
+  # 4A-16
+  st_reset
+  st_ok chk_absent "$fx/wf-good.yml" pull_request_target
+  st_bad chk_absent "$fx/wf-prt.yml" pull_request_target
+  crit 4A-16 pull_request_target all_workflows chk_absent "$wfs" pull_request_target
+  st_reset
+  st_ok chk_absent "$fx/wf-good.yml" 'secrets.' 'secrets[' 'toJSON(secrets'
+  st_bad chk_absent "$fx/wf-secret.yml" 'secrets.' 'secrets[' 'toJSON(secrets'
+  st_bad chk_absent "$fx/wf-secret-index.yml" 'secrets.' 'secrets[' 'toJSON(secrets'
+  st_bad chk_absent "$fx/wf-secret-json.yml" 'secrets.' 'secrets[' 'toJSON(secrets'
+  crit 4A-16 'secrets.' all_workflows chk_absent "$wfs" 'secrets.' 'secrets[' 'toJSON(secrets'
+}
+
+fixtures_made=0
+make_fixtures_once() {
+  [ "$fixtures_made" -eq 1 ] || { make_fixtures; fixtures_made=1; }
+}
+
+all_workflows() {  # all_workflows <checker> <newline-separated files> [args...]
+  local fn=$1 files=$2 f n=0
+  shift 2
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    n=$((n + 1))
+    "$fn" "$f" "$@" || return 1
+  done <<EOF
+$files
+EOF
+  [ "$n" -ge 1 ] || { reason="no workflow file found under .github/workflows/"; return 1; }
+}
+
+# ---------------------------------------------------------------- 4A-27, 4A-28 (generator), 4A-31
+
+gen_reason=""
+s_generator() {
+  local f v n vals="" a b c secdir d out out1 out2 leaked=""
+  make_fixtures_once
+  if ! make_scratch; then
+    gen_reason="$scratch_reason"
+  elif [ ! -x "$scratch_dir/scripts/gen-secrets.sh" ]; then
+    gen_reason="scripts/gen-secrets.sh not found or not executable"
+  fi
+  secdir="$scratch_dir/secrets"
+  if [ -z "$gen_reason" ]; then
+    out1=$(wfile)
+    run_cap "$out1" in_scratch scripts/gen-secrets.sh
+    [ "$rc" -eq 0 ] || { gen_reason="scripts/gen-secrets.sh exited $rc in a checkout with no secrets/ directory"; show_tail "$out1"; }
+  fi
+  if [ -n "$gen_reason" ]; then
+    bad 4A-27 "$gen_reason" directory
+    for n in $secret_names; do bad 4A-27 "$gen_reason" "$n"; done
+    bad 4A-27 "$gen_reason" pairwise-different
+    bad 4A-28 "$gen_reason"
+  else
+    # 4A-27 positive: directory 700 owned by the caller, one 644 hex file per secret, pairwise different
+    if [ -d "$secdir" ] && [ ! -L "$secdir" ] && [ -O "$secdir" ] && [ "$(path_mode "$secdir")" = 700 ]; then
+      ok 4A-27 directory
+    else
+      bad 4A-27 "secrets/ is not a directory of mode 700 owned by the caller (mode: $(path_mode "$secdir" 2>/dev/null || echo none))" directory
+    fi
+    for n in $secret_names; do
+      f="$secdir/$n"
+      if [ ! -f "$f" ] || [ -L "$f" ]; then
+        bad 4A-27 "$f is missing or not a regular file" "$n"
+      elif [ "$(path_mode "$f")" != 644 ]; then
+        bad 4A-27 "$f has mode $(path_mode "$f"), not 644" "$n"
+      else
+        v=$(<"$f")
+        if grep -Eq '^[0-9a-f]{32,}$' <<<"$v"; then ok 4A-27 "$n"; else bad 4A-27 "$f does not hold at least 32 hex characters" "$n"; fi
+      fi
+    done
+    a=$(cat "$secdir/wb_pg_superuser_password" 2>/dev/null || true)
+    b=$(cat "$secdir/wb_owner_password" 2>/dev/null || true)
+    c=$(cat "$secdir/wb_app_password" 2>/dev/null || true)
+    if [ -n "$a" ] && [ -n "$b" ] && [ -n "$c" ] && [ "$a" != "$b" ] && [ "$a" != "$c" ] && [ "$b" != "$c" ]; then
+      ok 4A-27 pairwise-different
+    else
+      bad 4A-27 "the three secrets are not three different non-empty values" pairwise-different
+    fi
+    # 4A-28: a second run leaves every file byte-identical and prints no value
+    for n in $secret_names; do vals="$vals$(shasum -a 256 "$secdir/$n" 2>/dev/null | cut -d' ' -f1) "; done
+    out2=$(wfile)
+    run_cap "$out2" in_scratch scripts/gen-secrets.sh
+    d=""
+    for n in $secret_names; do d="$d$(shasum -a 256 "$secdir/$n" 2>/dev/null | cut -d' ' -f1) "; done
+    for n in $secret_names; do
+      grep -qF -f "$secdir/$n" "$out1" "$out2" && leaked="${leaked:+$leaked, }$n"
+    done
+    if [ "$rc" -ne 0 ]; then
+      bad 4A-28 "the second run of scripts/gen-secrets.sh exited $rc"
+    elif [ "$vals" != "$d" ]; then
+      bad 4A-28 "a secret file changed on the second run"
+    elif [ -z "${vals// /}" ]; then
+      bad 4A-28 "no secret file to compare"
+    elif ! grep -q 'kept' "$out2"; then
+      bad 4A-28 "the second run did not report 'kept' for the existing files"
+    elif [ -n "$leaked" ]; then
+      bad 4A-28 "scripts/gen-secrets.sh printed the value of: $leaked"
+    else
+      ok 4A-28
+    fi
+  fi
+  # 4A-27 negative cases, each in its own mini tree (the generator finds its root from its own path)
+  if [ -n "$gen_reason" ] && [ ! -x "${scratch_dir:-/nonexistent}/scripts/gen-secrets.sh" ]; then
+    bad_all "$gen_reason" 4A-27:mode-755-directory 4A-27:git-tracked 4A-27:symlink 4A-27:file-mode-600 4A-27:argument
+  else
+    gen_negatives
+  fi
+}
+
+gen_expect_refusal() {  # gen_expect_refusal <case> <mini dir> <expected exit: nonzero|2> <must-name path>
+  local out
+  out=$(wfile)
+  run_cap "$out" "$2/scripts/gen-secrets.sh" ${5:+"$5"}
+  if [ "$3" = 2 ]; then
+    if [ "$rc" -eq 2 ]; then ok 4A-27 "$1"; else bad 4A-27 "generator exited $rc, expected 2 (usage)" "$1"; fi
+  elif [ "$rc" -eq 0 ]; then
+    bad 4A-27 "generator exited 0 on the bad layout" "$1"
+  elif ! grep -qF -- "$4" "$out"; then
+    bad 4A-27 "generator refused but its output does not name $4" "$1"
+    show_tail "$out"
+  else
+    ok 4A-27 "$1"
+  fi
+}
+
+gen_negatives() {
+  local d real out
+  # control: a fresh tree passes
+  if ! mini_root; then bad_all "cannot build a fixture tree" 4A-27:mode-755-directory 4A-27:git-tracked 4A-27:symlink 4A-27:file-mode-600 4A-27:argument; return; fi
+  d=$mini_dir
+  out=$(wfile)
+  run_cap "$out" "$d/scripts/gen-secrets.sh"
+  if [ "$rc" -ne 0 ]; then
+    bad_all "control failed: the generator exits $rc in a fresh fixture tree, so the refusals prove nothing" 4A-27:mode-755-directory 4A-27:git-tracked 4A-27:symlink 4A-27:file-mode-600 4A-27:argument
+    show_tail "$out"
+    return
+  fi
+  # mode 755 directory: the same tree, after the passing run, with secrets/ widened
+  real=$(cd "$d" && pwd -P)
+  chmod 755 "$d/secrets"
+  gen_expect_refusal mode-755-directory "$d" nonzero "$real/secrets"
+  # tracked secret: a git work tree whose index holds a file under secrets/
+  if have git; then
+    mini_root && d=$mini_dir
+    real=$(cd "$d" && pwd -P)
+    git -C "$d" init -q
+    out=$(wfile)
+    run_cap "$out" "$d/scripts/gen-secrets.sh"
+    if [ "$rc" -ne 0 ]; then
+      bad 4A-27 "control failed: the generator exits $rc in a fresh git work tree" git-tracked
+    else
+      git -C "$d" add -f secrets/wb_app_password
+      gen_expect_refusal git-tracked "$d" nonzero "$real/secrets"
+    fi
+  else
+    bad 4A-27 "git not found" git-tracked
+  fi
+  # symlink: secrets/ is a symlink to a perfectly good 700 directory
+  mini_root && d=$mini_dir
+  real=$(cd "$d" && pwd -P)
+  mkdir -m 700 "$d/elsewhere"
+  ln -s "$d/elsewhere" "$d/secrets"
+  gen_expect_refusal symlink "$d" nonzero "$real/secrets"
+  # an existing file of mode 600
+  mini_root && d=$mini_dir
+  real=$(cd "$d" && pwd -P)
+  run_cap "$(wfile)" "$d/scripts/gen-secrets.sh"
+  if [ "$rc" -ne 0 ]; then
+    bad 4A-27 "control failed: the generator exits $rc in a fresh fixture tree" file-mode-600
+  else
+    chmod 600 "$d/secrets/wb_owner_password"
+    gen_expect_refusal file-mode-600 "$d" nonzero "$real/secrets/wb_owner_password"
+  fi
+  # an argument is a usage error
+  mini_root && d=$mini_dir
+  gen_expect_refusal argument "$d" 2 "" extra-argument
+}
+
+s_ignored() {  # 4A-31
+  local n
+  if ! have git || ! git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    for n in $secret_names; do bad 4A-31 "$root is not a git work tree" "$n"; done
+    return
+  fi
+  if git -C "$root" check-ignore -q -- scripts/check.sh; then
+    for n in $secret_names; do bad 4A-31 "control failed: git check-ignore also matches scripts/check.sh" "$n"; done
+    return
+  fi
+  for n in $secret_names; do
+    if git -C "$root" check-ignore -q -- "secrets/$n"; then ok 4A-31 "$n"; else bad 4A-31 "git does not ignore secrets/$n" "$n"; fi
+  done
+}
+
+# ---------------------------------------------------------------- compose (4A-19 to 4A-26, 4A-29)
+
+compose_kind=""
+if have docker && docker compose version >/dev/null 2>&1; then
+  compose_kind=plugin
+elif have docker-compose; then
+  compose_kind=standalone
+fi
+compose_exec() {  # compose in the scratch tree with a clean environment (no shell value may override .env)
+  if [ "$compose_kind" = plugin ]; then
+    ( cd "$scratch_dir" && env -u WB_PUBLIC_URL -u WB_HOST_PORT -u WB_IMAGE_TAG -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES docker compose "$@" )
+  else
+    ( cd "$scratch_dir" && env -u WB_PUBLIC_URL -u WB_HOST_PORT -u WB_IMAGE_TAG -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES docker-compose "$@" )
+  fi
+}
+
+cfg_reason=""
+cfg_json=""
+cfg_yaml=""
+s_compose() {
+  local out id
+  make_fixtures_once
+  cfg_reason=""
+  if ! have jq; then
+    cfg_reason="jq not found"
+  elif [ -n "$gen_reason" ]; then
+    cfg_reason="secrets were not generated ($gen_reason)"
+  elif [ -z "$compose_kind" ]; then
+    cfg_reason="neither 'docker compose' nor 'docker-compose' found"
+  elif [ ! -f "$scratch_dir/compose.yaml" ]; then
+    cfg_reason="compose.yaml not found"
+  elif [ ! -f "$scratch_dir/.env.example" ]; then
+    cfg_reason=".env.example not found"
+  fi
+  if [ -n "$cfg_reason" ]; then
+    bad_all "$cfg_reason" 4A-23 4A-24 4A-25 4A-26 4A-29:wb_pg_superuser_password 4A-29:wb_owner_password 4A-29:wb_app_password 4A-21 4A-33
+    return
+  fi
+  cp "$scratch_dir/.env.example" "$scratch_dir/.env"
+  # 4A-23
+  out=$(wfile)
+  run_cap "$out" compose_exec config --quiet
+  if [ "$rc" -eq 0 ]; then ok 4A-23; else bad 4A-23 "config --quiet exited $rc"; show_tail "$out"; fi
+  # rendered JSON and YAML (used by every other check of this block)
+  cfg_json="$work/config.json"
+  cfg_yaml="$work/config.yaml"
+  if ! compose_exec config --format json >"$cfg_json" 2>"$work/config-json.err" \
+    || ! jq -e '.services | type == "object" and length > 0' "$cfg_json" >/dev/null 2>&1; then
+    cfg_reason="config --format json failed or has no services"
+    bad_all "$cfg_reason" 4A-24 4A-25 4A-26 4A-21 4A-33
+  else
+    st_reset
+    st_ok chk_ports "$fx/good.json"
+    st_bad chk_ports "$fx/ports-any.json"
+    st_bad chk_ports "$fx/ports-pg.json"
+    st_bad chk_ports "$fx/ports-two.json"
+    st_bad chk_ports "$fx/ports-host.json"
+    st_bad chk_ports "$fx/empty.json"
+    crit 4A-24 "" chk_ports "$cfg_json"
+    st_reset
+    st_ok chk_secret_mounts "$fx/good.json"
+    st_bad chk_secret_mounts "$fx/sec-owner-on-server.json"
+    st_bad chk_secret_mounts "$fx/sec-owner-missing.json"
+    st_bad chk_secret_mounts "$fx/sec-env-url.json"
+    st_bad chk_secret_mounts "$fx/sec-env-url2.json"
+    st_bad chk_secret_mounts "$fx/sec-swapped.json"
+    st_bad chk_secret_mounts "$fx/empty.json"
+    crit 4A-25 "" chk_secret_mounts "$cfg_json"
+    st_reset
+    st_ok chk_depends "$fx/good.json"
+    st_bad chk_depends "$fx/dep-started.json"
+    st_bad chk_depends "$fx/dep-missing.json"
+    st_bad chk_depends "$fx/dep-pg.json"
+    st_bad chk_depends "$fx/empty.json"
+    crit 4A-26 "" chk_depends "$cfg_json"
+    st_reset
+    st_ok chk_healthcheck "$fx/good.json"
+    st_bad chk_healthcheck "$fx/hc-none.json"
+    st_bad chk_healthcheck "$fx/hc-path.json"
+    st_bad chk_healthcheck "$fx/hc-host.json"
+    st_bad chk_healthcheck "$fx/hc-port.json"
+    crit 4A-21 "" chk_healthcheck "$cfg_json"
+    st_reset
+    st_ok chk_hardening "$fx/good.json"
+    st_bad chk_hardening "$fx/hard-nonewpriv.json"
+    st_bad chk_hardening "$fx/hard-nonewpriv2.json"
+    st_bad chk_hardening "$fx/hard-capdrop.json"
+    st_bad chk_hardening "$fx/hard-capdrop2.json"
+    st_bad chk_hardening "$fx/hard-rw.json"
+    st_bad chk_hardening "$fx/hard-rw2.json"
+    st_bad chk_hardening "$fx/hard-capadd.json"
+    st_bad chk_hardening "$fx/hard-priv.json"
+    st_bad chk_hardening "$fx/empty.json"
+    crit 4A-33 "" chk_hardening "$cfg_json"
+  fi
+  # 4A-29: no secret value in the output of config (YAML and JSON), per secret
+  compose_exec config >"$cfg_yaml" 2>/dev/null || : >"$cfg_yaml"
+  for id in $secret_names; do
+    if [ ! -s "$cfg_yaml" ] || [ ! -s "$cfg_json" ]; then
+      bad 4A-29 "config printed nothing, so the search would be vacuous" "$id"
+    elif ! grep -qF "$id" "$cfg_yaml" || ! grep -qF "$id" "$cfg_json"; then
+      bad 4A-29 "the config output does not mention $id, so the search would be vacuous" "$id"
+    elif [ ! -f "$scratch_dir/secrets/$id" ] || [ "$(wc -c <"$scratch_dir/secrets/$id" | tr -d ' ')" -lt 32 ]; then
+      bad 4A-29 "secret file secrets/$id is missing or shorter than 32 characters" "$id"
+    elif grep -qF -f "$scratch_dir/secrets/$id" "$cfg_yaml" "$cfg_json"; then
+      bad 4A-29 "the value of $id appears in the output of config" "$id"
+    else
+      ok 4A-29 "$id"
+    fi
+  done
+}
+
+s_images_user_ignore() {  # 4A-19, 4A-20, 4A-22
+  make_fixtures_once
+  st_reset
+  st_ok chk_images_dockerfile "$fx/df-good"
+  st_ok chk_images_dockerfile "$fx/df-stage"
+  st_bad chk_images_dockerfile "$fx/df-nodigest"
+  st_bad chk_images_dockerfile "$fx/df-nodigest2"
+  st_bad chk_images_dockerfile "$fx/df-latest"
+  st_bad chk_images_dockerfile "$fx/df-notag"
+  st_bad chk_images_dockerfile "$fx/df-empty"
+  if have jq; then  # the compose fixtures exist only with jq (CR2)
+    st_ok chk_images_compose "$fx/good.json"
+    st_bad chk_images_compose "$fx/img-nodigest.json"
+    st_bad chk_images_compose "$fx/img-notag.json"
+    st_bad chk_images_compose "$fx/img-latest.json"
+    st_bad chk_images_compose "$fx/img-extra.json"
+    st_bad chk_images_compose "$fx/empty.json"
+  fi
+  # both halves must hold; the compose half needs the rendered configuration
+  if ! have jq; then
+    bad 4A-19 "jq not found (the compose half reads the rendered configuration with jq)"
+  elif [ -z "$cfg_json" ] || [ -n "$cfg_reason" ]; then
+    if chk_images_dockerfile "$root/Dockerfile" && [ -z "$st_msg" ]; then
+      bad 4A-19 "Dockerfile half passes, compose half not checked: ${cfg_reason:-no rendered configuration}"
+    else
+      bad 4A-19 "${st_msg:+checker self-test failed: $st_msg; }${reason:+$reason; }compose half not checked: ${cfg_reason:-no rendered configuration}"
+    fi
+  else
+    crit 4A-19 "" both_images
+  fi
+  # 4A-20
+  st_reset
+  st_ok chk_user "$fx/df-good"
+  st_ok chk_user "$fx/df-stage"
+  st_bad chk_user "$fx/df-user0"
+  st_bad chk_user "$fx/df-username"
+  st_bad chk_user "$fx/df-user00"
+  st_bad chk_user "$fx/df-lastroot"
+  st_bad chk_user "$fx/df-nofinaluser"
+  crit 4A-20 "" chk_user "$root/Dockerfile"
+  # 4A-22
+  st_reset
+  st_ok chk_dockerignore "$fx/di-good"
+  st_bad chk_dockerignore "$fx/di-rootonly"
+  st_bad chk_dockerignore "$fx/di-notarget"
+  st_bad chk_dockerignore "$fx/di-nosecrets"
+  st_bad chk_dockerignore "$fx/di-noenv"
+  st_bad chk_dockerignore "$fx/di-order"
+  st_bad chk_dockerignore "$fx/di-noexample"
+  st_bad chk_dockerignore "$fx/di-reinclude"
+  local p
+  for p in .git target secrets .env .env.example; do
+    one_ignore_path "$p"
+  done
+}
+both_images() {
+  chk_images_dockerfile "$root/Dockerfile" || return 1
+  chk_images_compose "$cfg_json"
+}
+one_ignore_path() {  # 4A-22 per path: the self-test is shared, the verdict is per path
+  local p=$1 nested=""
+  # a nested file of the same kind must be excluded as well (SEC L-2): apps/web/.env.local, a secrets/ directory
+  case "$p" in
+    .env) nested=apps/web/.env.local ;;
+    secrets) nested=apps/web/secrets/wb_app_password ;;
+  esac
+  if [ -n "$st_msg" ]; then bad 4A-22 "checker self-test failed: $st_msg" "$p"; return; fi
+  if [ ! -f "$root/.dockerignore" ]; then bad 4A-22 ".dockerignore not found" "$p"; return; fi
+  if [ "$p" = .env.example ]; then
+    if di_excluded "$root/.dockerignore" "$p"; then bad 4A-22 ".dockerignore excludes .env.example" "$p"; else ok 4A-22 "$p"; fi
+  elif [ -n "$nested" ] && ! di_excluded "$root/.dockerignore" "$nested"; then
+    bad 4A-22 ".dockerignore does not exclude the nested $nested" "$p"
+  elif di_excluded "$root/.dockerignore" "$p"; then
+    ok 4A-22 "$p"
+  else
+    bad 4A-22 ".dockerignore does not exclude $p" "$p"
+  fi
+}
+
+# ---------------------------------------------------------------- 4A-30
+
+s_lf() {
+  local f miss="" cr="" list required
+  make_fixtures_once
+  st_reset
+  st_ok chk_no_cr "$fx/lf.txt"
+  st_bad chk_no_cr "$fx/crlf.txt"
+  st_bad chk_no_cr "$fx/no-such-file"
+  # the files of the ticket: the tracked and untracked (not ignored) files of these paths, plus a short list of names
+  # that must exist (a file that is not there is not listed by git, so it needs its own name)
+  required="deny.toml deploy/data-licences.md Dockerfile .dockerignore deploy/wb-entrypoint.sh deploy/postgres-init/10-wb-roles.sh compose.yaml .env.example .gitignore scripts/gen-secrets.sh .github/workflows/ci.yml scripts/ci-linux-setup.sh scripts/check-extra.sh scripts/pipeline-check.sh scripts/stack-check.sh deploy/README.md scripts/check.sh scripts/pg-test-cluster.sh docs/specs/WB-004.md docs/specs/WB-004-tasks.md docs/p0/00-gaps.md docs/p0/10-implementation-plan-acceptance-tests.md"
+  if have git && git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    list=$(git -C "$root" ls-files -co --exclude-standard -- deny.toml Dockerfile .dockerignore .gitignore compose.yaml .env.example deploy .github scripts 'docs/specs/WB-004*.md' 'docs/adr/0021-*.md' 'docs/adr/0022-*.md')
+  else
+    list=""
+    miss="git not found or $root is not a git work tree (the file list comes from git ls-files); "
+  fi
+  for f in $required $list; do
+    if [ ! -f "$root/$f" ]; then miss="${miss:+$miss, }$f"; elif grep -q $'\r' "$root/$f"; then cr="${cr:+$cr, }$f"; fi
+  done
+  if [ -n "$st_msg" ]; then bad 4A-30 "checker self-test failed: $st_msg"
+  elif [ -n "$miss$cr" ]; then bad 4A-30 "${miss:+file(s) not found: $miss. }${cr:+carriage return in: $cr}"
+  else ok 4A-30; fi
+}
+
+# ---------------------------------------------------------------- groups
+
+finish() {  # finish <expected number of result lines>
+  echo "pipeline-check: $n_pass/$n_total passed"
+  if [ "$n_total" -ne "$1" ]; then
+    echo "pipeline-check: internal error: $n_total result lines, expected $1 for '$group'" >&2
+    exit 1
+  fi
+  [ "$n_pass" -eq "$n_total" ]
+}
+
+run_static() {
+  make_fixtures_once
+  s_deny
+  s_data_notice
+  s_probes
+  s_lint
+  s_workflow
+  s_generator
+  s_compose
+  s_images_user_ignore
+  s_lf
+  s_ignored
+  finish 54
+}
+
+run_msrv() {
+  local out
+  gate "$gate_msrv_gb" "${CARGO_TARGET_DIR:-target}/msrv"  # the file system that check-extra.sh msrv builds on (CR6)
+  if ! have rustup || ! grep -q '^1\.88\.0-' <<<"$(rustup toolchain list)"; then
+    bad_all "toolchain 1.88.0 not found; install: rustup toolchain install 1.88.0 --profile minimal" 4A-07 4A-08
+    finish 2
+    return
+  fi
+  # 4A-07
+  run_extra msrv
+  if [ "$extra_rc" -eq 0 ]; then ok 4A-07; else bad 4A-07 "check-extra.sh msrv exited $extra_rc"; show_tail "$extra_out"; fi
+  # 4A-08: a workspace rust-version of 1.89 must fail the same command, at the version check
+  if ! make_scratch; then
+    bad 4A-08 "$scratch_reason"
+  else
+    awk '/^rust-version = "1\.88"/ && !d { print "rust-version = \"1.89\""; d = 1; next } { print }' "$scratch_dir/Cargo.toml" >"$scratch_dir/Cargo.toml.new" \
+      && mv "$scratch_dir/Cargo.toml.new" "$scratch_dir/Cargo.toml"
+    if ! grep -q '^rust-version = "1\.89"' "$scratch_dir/Cargo.toml"; then
+      bad 4A-08 "could not raise rust-version to 1.89 in the scratch Cargo.toml (no 'rust-version = \"1.88\"' line)"
+    else
+      out=$(wfile)
+      run_cap "$out" in_scratch cargo +1.88.0 build --workspace --all-targets --locked --target-dir "$scratch_dir/target"
+      if [ "$rc" -eq 0 ]; then
+        bad 4A-08 "the 1.88.0 build exited 0 with rust-version 1.89"
+      elif grep -q '^ *Compiling' "$out"; then
+        bad 4A-08 "the build started compiling before it failed, so it did not fail at the version check"
+        show_tail "$out"
+      elif ! grep -q '1\.89' "$out" || ! grep -q '1\.88' "$out"; then
+        bad 4A-08 "the build failed but its output does not name 1.89 and the active 1.88"
+        show_tail "$out"
+      else
+        ok 4A-08
+      fi
+    fi
+  fi
+  echo "pipeline-check: note: ${CARGO_TARGET_DIR:-target}/msrv is left in place; remove it before the next build (docs/specs/WB-004-tasks.md 1.1)" >&2
+  finish 2
+}
+
+run_release() {
+  local before after build_ok=0 fr
+  gate "$gate_release_gb"
+  # self-test of the snapshot: a fixture work tree whose build-like change must be seen
+  new_tmp
+  fr=$new_tmp_dir
+  if have git && git -C "$fr" init -q \
+    && printf 'a\n' >"$fr/Cargo.lock" && printf 'b\n' >"$fr/Cargo.toml" \
+    && git -C "$fr" add -A && git -C "$fr" -c user.name=wb-check -c user.email=wb-check@example.invalid -c commit.gpgsign=false commit -q -m i; then
+    before=$(snapshot "$fr")
+    [ "$before" = "$(snapshot "$fr")" ] || st_msg="snapshot of an unchanged tree differs"
+    printf 'c\n' >>"$fr/Cargo.lock"
+    [ "$before" != "$(snapshot "$fr")" ] || st_msg="${st_msg:+$st_msg; }snapshot misses a change of Cargo.lock"
+    git -C "$fr" checkout -q -- Cargo.lock
+    printf 'x\n' >"$fr/new-file"
+    [ "$before" != "$(snapshot "$fr")" ] || st_msg="${st_msg:+$st_msg; }snapshot misses a new file"
+  else
+    st_msg="cannot build the snapshot fixture"
+  fi
+  if ! have git || ! git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    bad_all "$root is not a git work tree" 4A-09 4A-10
+    finish 2
+    return
+  fi
+  before=$(snapshot "$root")
+  run_extra release
+  after=$(snapshot "$root")
+  if [ "$extra_rc" -eq 0 ]; then
+    build_ok=1
+  elif [ "$before" != "$after" ] && ! grep -q '^error' "$extra_out"; then
+    build_ok=1  # the build itself passed; check-extra.sh failed on the status difference
+  fi
+  if [ "$build_ok" -eq 1 ]; then ok 4A-09; else bad 4A-09 "check-extra.sh release exited $extra_rc"; show_tail "$extra_out"; fi
+  if [ -n "$st_msg" ]; then
+    bad 4A-10 "checker self-test failed: $st_msg"
+  elif [ "$before" = "$after" ]; then
+    ok 4A-10
+  else
+    bad 4A-10 "git status or Cargo.lock changed during the release build"
+    diff <(printf '%s\n' "$before") <(printf '%s\n' "$after") | sed 's/^/    | /' || true
+  fi
+  finish 2
+}
+
+case "$group" in
+  static) run_static ;;
+  msrv) run_msrv ;;
+  release) run_release ;;
+esac

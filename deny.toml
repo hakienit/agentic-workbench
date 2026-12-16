@@ -1,0 +1,54 @@
+# Dependency policy (docs/specs/WB-004-tasks.md 2.10; ADR-0022; WB-004 PM-7 (a), T4-8).
+# Run through scripts/check-extra.sh deny, always with --locked and with the options before the
+# subcommand: cargo deny --locked check licenses
+# Key names are those of cargo-deny 0.22.3. The removed keys (unlicensed, copyleft, default,
+# vulnerability, notice, severity-threshold) are not used; they are errors now.
+
+[licenses]
+# PM-7 (a), approved 2026-12-16. Everything else is refused: GPL, AGPL, LGPL, SSPL, MPL-2.0 and a
+# missing licence included. A crate that offers an allowed licence as one OR-alternative passes.
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "Unicode-3.0",
+  "CC0-1.0",
+]
+# Per-crate exceptions only, one entry each, with a comment holding the reason, the PM reply
+# "WB-004 PM-7 exception: <crate> <licence>" and its date. The list is empty: the first run on the
+# tree (2026-12-16) needed none. Never add an entry without that reply.
+exceptions = []
+# The workspace members declare publish = false and no licence: they are private crates.
+private = { ignore = true }
+
+[advisories]
+# Every vulnerability fails (always an error in 0.22). yanked crates fail. unsound advisories fail
+# for the whole tree; unmaintained advisories fail for workspace crates only (a maintenance signal
+# of a transitive crate gives no action inside this repository).
+yanked = "deny"
+unsound = "all"
+unmaintained = "workspace"
+# Each entry needs the advisory id and a reason in this form:
+#   { id = "RUSTSEC-0000-0000", reason = "why it does not apply, who accepted it, until when" }
+ignore = []
+
+[bans]
+# The stack is rustls with ring; the image carries no OpenSSL.
+multiple-versions = "warn"
+# Workspace path dependencies have no version, so wildcards stay at the default (warn) and path
+# dependencies are allowed.
+allow-wildcard-paths = true
+deny = [
+  { crate = "openssl" },
+  { crate = "openssl-sys" },
+  { crate = "native-tls" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+# crates.io only (the default allow-registry); no git source.
+allow-git = []

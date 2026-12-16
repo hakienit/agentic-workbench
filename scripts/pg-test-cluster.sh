@@ -152,6 +152,7 @@ EOF
   if [ ! -f "$DIR/ready" ]; then
     # Confirm we talk to our own server before creating roles.
     local dd
+    # shellcheck disable=SC2016  # $$ is the SQL dollar-quote, not a shell expansion
     dd="$(printf 'select current_setting($$data_directory$$);\n' | admin_psql -At)"
     [ "$dd" = "$DATA" ] || die "connected server has data_directory '$dd', expected '$DATA'"
 

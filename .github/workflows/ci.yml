@@ -1,0 +1,154 @@
+# Hosted pipeline (WB-004; docs/specs/WB-004-tasks.md 2.12; ADR-0022).
+# Jobs call the scripts of this repository and copy none of their steps: linux and macos run
+# scripts/check.sh, msrv, deny, release and workflow-lint run scripts/check-extra.sh, compose runs
+# scripts/stack-check.sh. The only action is actions/checkout, pinned by commit SHA. The pipeline
+# needs no credential, so a pull request from a fork has none to leak.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 5 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Lean builds (PM, 2026-12-16): the same settings as the local runs.
+env:
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # The same image digest as the build stage of the Dockerfile.
+    container:
+      image: rust:1.99.0-slim-trixie@sha256:2752b332db73fdbb7dc576f06c82ed1f312005784ef913d7e04a28f5f55dc581
+    # Steps of a job with a container run in sh unless a shell is set.
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Report disk space
+        run: df -h / /mnt 2>/dev/null || df -h /
+      - name: Set up Linux
+        run: scripts/ci-linux-setup.sh
+      - name: Check
+        run: runuser -u wb -- env HOME=/home/wb WB_PG_BIN=/usr/lib/postgresql/17/bin bash -c 'scripts/pg-test-cluster.sh start && eval "$(scripts/pg-test-cluster.sh env)" && scripts/check.sh'
+
+  macos:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Report disk space
+        run: df -h / /mnt 2>/dev/null || df -h /
+      - name: Install the pinned toolchain
+        run: rustup toolchain install 1.99.0 --profile minimal --component rustfmt,clippy
+      - name: Install Postgres
+        run: brew install postgresql@17
+      - name: Check
+        run: |
+          WB_PG_BIN="$(brew --prefix postgresql@17)/bin"
+          export WB_PG_BIN
+          scripts/pg-test-cluster.sh start
+          eval "$(scripts/pg-test-cluster.sh env)"
+          scripts/check.sh
+
+  msrv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Report disk space
+        run: df -h / /mnt 2>/dev/null || df -h /
+      - name: Install Rust 1.88.0
+        run: rustup toolchain install 1.88.0 --profile minimal
+      - name: Build with Rust 1.88
+        run: scripts/check-extra.sh msrv
+
+  deny:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Report disk space
+        run: df -h / /mnt 2>/dev/null || df -h /
+      - name: Install the pinned toolchain
+        run: rustup toolchain install 1.99.0 --profile minimal --component rustfmt,clippy
+      - name: Install cargo-deny
+        run: cargo install --locked cargo-deny@0.22.3
+      - name: Dependency policy
+        run: scripts/check-extra.sh deny
+
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Report disk space
+        run: df -h / /mnt 2>/dev/null || df -h /
+      - name: Install the pinned toolchain
+        run: rustup toolchain install 1.99.0 --profile minimal --component rustfmt,clippy
+      - name: Release build
+        run: scripts/check-extra.sh release
+
+  compose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Report disk space
+        run: df -h / /mnt 2>/dev/null || df -h /
+      - name: Preflight
+        run: scripts/stack-check.sh preflight
+      - name: Build the image
+        run: scripts/stack-check.sh image
+      - name: Run the stack
+        run: scripts/stack-check.sh stack
+
+  workflow-lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Report disk space
+        run: df -h / /mnt 2>/dev/null || df -h /
+      # The same versions as the Mac (scripts/check-extra.sh refuses any other), fetched by SHA-256.
+      # shellcheck publishes no checksum file: its value comes from the asset digest on GitHub.
+      - name: Install actionlint and shellcheck
+        run: |
+          mkdir -p "$RUNNER_TEMP/dl" "$RUNNER_TEMP/bin"
+          cd "$RUNNER_TEMP/dl"
+          curl -fsSL -o actionlint.tar.gz https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          curl -fsSL -o shellcheck.tar.xz https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz" >SHA256SUMS
+          echo "28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754  shellcheck.tar.xz" >>SHA256SUMS
+          sha256sum -c SHA256SUMS
+          tar -xzf actionlint.tar.gz -C "$RUNNER_TEMP/bin" actionlint
+          tar -xJf shellcheck.tar.xz -C "$RUNNER_TEMP/bin" --strip-components=1 shellcheck-v0.12.0/shellcheck
+          echo "$RUNNER_TEMP/bin" >>"$GITHUB_PATH"
+      - name: Lint workflows and scripts
+        run: scripts/check-extra.sh workflow-lint

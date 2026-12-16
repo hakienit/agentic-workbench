@@ -1,0 +1,122 @@
+# Operator note: running the Workbench from the compose stack
+
+This note is for the person who runs the stack on a machine (a laptop for a trial, or a server). It
+covers milestone M1. Some files it names (`compose.yaml`, `Dockerfile`, `scripts/gen-secrets.sh`,
+`.env.example`) are written by other tasks of the same ticket; the commands below follow their
+contract and are proven only when the part B checks have run.
+
+## What you need
+
+- A container engine and Docker Compose. Use `docker compose` (the plugin) if it exists. Some
+  machines have only the standalone `docker-compose` binary and no `docker compose` subcommand; the
+  commands are the same with that binary. Below, `<COMPOSE>` stands for whichever of the two works
+  on your machine (`docker compose version` tells you).
+- Only rootful engines are tested (Colima, Docker on a Linux host). Rootless Docker and Podman are
+  not tested and not claimed. Hosts that enforce SELinux are not tested and not claimed.
+- Free disk space (see "Disk" below).
+
+## Start
+
+1. `scripts/gen-secrets.sh` creates `./secrets/` and three password files. It never prints a value.
+2. `cp .env.example .env`, then edit `WB_PUBLIC_URL` and `WB_HOST_PORT` together. In local mode the
+   port in `WB_PUBLIC_URL` must be the port of `WB_HOST_PORT`: the browser and the login check send
+   that `Host` and `Origin`.
+3. `<COMPOSE> up -d --build`. The stack is `postgres`, `wb-migrate` (runs once, then exits) and
+   `wb-server`. `wb-server` is published on `127.0.0.1:<WB_HOST_PORT>` only. Postgres publishes no
+   port at all.
+
+Hosted mode: set `WB_PUBLIC_URL=https://...` and put an edge proxy in front of `127.0.0.1:<port>`.
+You run that proxy yourself; it is not part of the compose file. Between `wb-server` and Postgres
+the traffic is clear text inside the compose network at M1 (a decision of ticket WB-003);
+`sslmode=require` is refused.
+
+## Create the first administrator
+
+```
+<COMPOSE> exec -T wb-server wb-entrypoint admin create --email <email> --display-name <name> < <password file>
+```
+
+The password file holds the password as one line. On a terminal, leave out `-T` and the redirect:
+the command then asks for the password twice. Name `wb-entrypoint` in this command. A plain
+`docker exec` skips the entrypoint, which is what builds the database URL from the secret file.
+
+## Secrets: what protects them and what does not
+
+The passwords live in `./secrets/`: `wb_pg_superuser_password`, `wb_owner_password`,
+`wb_app_password`. The directory is mode 700 and owned by you; the files are mode 644 so that the
+non-root users inside the containers (uid 10001 for `wb-server`, uid 999 for Postgres) can read the
+mounted files. The directory is git-ignored and excluded from the image build context.
+
+Read this part as it is written:
+
+- On the host, the only protection of the secret files is the mode of the `secrets/` directory
+  (700), not the mode of each file. The files themselves are mode 644. A copy made anywhere outside
+  `secrets/` is readable by every other user of the machine. Never copy the files out of `secrets/`.
+  Never loosen the mode of `secrets/`; `scripts/gen-secrets.sh` refuses to run if it is not 700.
+- Inside a container, every process can read the secrets mounted into that container. Each container
+  mounts only what it needs: `wb-server` the app password, `wb-migrate` the owner password,
+  `postgres` all three (it creates the two roles and runs as the database).
+- The database URL that `wb-entrypoint` builds sits in the environment of the `wb-server` process,
+  so a process with the same uid inside that container can read it through `/proc`. It is not in
+  `docker inspect` and not in any compose file.
+- The script keeps any file that already exists. Never delete a secret file and regenerate it on a
+  volume that was already initialised: the new password would not match the role stored in the
+  volume. How to rotate a password is not defined at M1.
+
+## Postgres access rule
+
+On an empty data volume, `deploy/postgres-init/10-wb-roles.sh` rewrites `pg_hba.conf` to three
+rules: local socket connections inside the Postgres container are trusted (that is how you run
+`<COMPOSE> exec postgres psql -U postgres`), TCP connections of `wb_app` and `wb_owner` to the
+database `wb` need a password (`scram-sha-256`), and every other TCP connection is rejected. The
+image default would also trust `127.0.0.1` inside the container and accept every user and database
+with a password. Init scripts run only on an empty volume: a data volume created before this rule
+keeps its old `pg_hba.conf`. To apply the rule to such a volume, either recreate the volume (this
+deletes the data; take a dump first) or replace the file by hand with the same three lines and run
+`<COMPOSE> exec postgres psql -U postgres -c 'select pg_reload_conf()'`.
+
+## Pin bumps (manual at M1)
+
+Every base image and every action is pinned by digest or SHA, so nothing updates by itself and
+security patches arrive only when you bump. The bump is manual:
+
+1. Image digests. Dockerfile `FROM` lines (the build stage `rust` image and the runtime `debian`
+   image) and the `postgres` `image:` line of `compose.yaml`. Look up the digest of the new tag with
+   `docker buildx imagetools inspect <image>:<tag>` and copy the `Digest:` line (the multi-platform
+   index digest) after `@sha256:`. Write the tag and the digest together.
+2. The `rust` image appears twice with one digest: the Dockerfile build stage and the `container:`
+   image of the `linux` job in `.github/workflows/ci.yml`. Change both in the same commit.
+3. `actions/checkout` in `ci.yml`: `git ls-remote https://github.com/actions/checkout refs/tags/<tag>`
+   prints the commit SHA; for an annotated tag also try `refs/tags/<tag>^{}` and use the commit
+   it names. Keep the version in the trailing comment.
+4. Lint tools and cargo-deny: the versions `actionlint_version`, `shellcheck_version` and
+   `deny_version` at the top of `scripts/check-extra.sh` and the two download URLs and SHA-256 values
+   in the `workflow-lint` job (and the `cargo install --locked cargo-deny@...` line of the `deny`
+   job) change together. Compute the SHA-256 yourself with `curl -fsSL <url> | shasum -a 256`.
+5. Run the checks again (`scripts/check.sh`, `scripts/check-extra.sh`, and the part A and B check
+   scripts) before you rely on the new pins.
+
+## Disk
+
+- Builds are large. Without a limit, a debug build of the workspace needs roughly 20 GB (an estimate; the first measured run replaces it). The check
+  scripts count free space before each build and stop when it is too low; do not remove that gate.
+- Lean build environment (smaller target directories; it changes no test result):
+  `export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0`. The CI workflow sets the same two
+  variables, so local and hosted runs match.
+- With Colima, the VM disk is a file under `~/.colima` that grows and does not shrink when images
+  are deleted. Free space on the host and free space inside the VM are both limits. Delete images
+  and containers by exact name; do not use `docker system prune` or other `prune` commands on an
+  engine that holds anything else of yours.
+- One cargo build at a time on the machine, and one target directory with content at a time.
+
+## Backup
+
+Backup is a set of three things taken at the same moment: a Postgres dump, the artifacts volume and
+the master key (`docs/p0/01-system-context-deployment.md` section 8). At M1 there is no artifacts
+volume and no master key, so only the Postgres dump applies. No backup or restore procedure is
+given or tested at M1.
+
+## Data licence of the password list
+
+The common-password list inside `wb-server` comes from a third-party collection. Its source, licence
+and the decision that accepts it for M1 are in `deploy/data-licences.md`.

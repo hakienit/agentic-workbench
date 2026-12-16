@@ -1,0 +1,13 @@
+.git
+target
+# Secrets and env files at any depth (SEC L-2). The last matching line wins, so the re-include of
+# .env.example stays below the two env patterns.
+**/secrets
+**/.env
+**/.env.*
+!**/.env.example
+!.env.example
+**/node_modules
+**/.DS_Store
+spikes
+private
