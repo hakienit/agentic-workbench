@@ -1,6 +1,6 @@
 # 0006: Một monorepo; design system của Test Bench được sao chép một lần, có ghi nguồn gốc, rồi thuộc repo này
 
-Status: accepted (PM, 2026-12-14, theo câu trả lời mặc định Q-05) cho điểm 2: sao chép `packages/ui` một lần, có ghi nguồn gốc; accepted (PM, 2026-12-15, ĐX-67) cho điểm 1, 3, 4, 5. Partially superseded by 0012: dòng `apps/desktop` của điểm 1 (Tauri tải UI từ control plane, không bọc bản build); ADR-0012 accepted, điều kiện spike SP-07 (PM, 2026-12-14, ĐX-05)
+Status: accepted (PM, 2026-12-14, theo câu trả lời mặc định Q-05) cho điểm 2: sao chép `packages/ui` một lần, có ghi nguồn gốc; accepted (PM, 2026-12-15, ĐX-67) cho điểm 1, 3, 4, 5. Partially superseded by 0012: dòng `apps/desktop` của điểm 1 (Tauri tải UI từ control plane, không bọc bản build); ADR-0012 accepted, điều kiện spike SP-07 (PM, 2026-12-14, ĐX-05). Điểm 5 được trả lời bởi ADR-0023 (npm workspaces, Vite, ESLint; WB-005, PM 2026-12-16). Điểm 2 ở WB-005 theo PM-15 (b): không sao chép từ Test Bench, component dựng mới, file nguồn gốc ghi "not copied" (PM, 2026-12-16).
 Ticket: P0 Architecture Deep Dive
 
 ## Context

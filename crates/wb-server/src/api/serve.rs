@@ -17,6 +17,7 @@ use wb_store::{Db, StoreError};
 
 use crate::api::router::{Mount, build};
 use crate::api::state::AppState;
+use crate::api::web::WebRoot;
 use crate::config::Config;
 
 const CONFIG_ACTION: &str = "install.config_changed";
@@ -190,6 +191,13 @@ fn warn_armed_failpoints() {
 pub async fn run(config: Config, mounts: Vec<Mount>) -> Result<(), ServeError> {
     #[cfg(feature = "failpoints")]
     warn_armed_failpoints();
+    // First, before the database and before the bind: a bad build directory refuses the start (5A-19).
+    let web = config
+        .web_dir
+        .as_deref()
+        .map(WebRoot::load)
+        .transpose()
+        .map_err(ServeError)?;
     let db = open_database(&config).await?;
     let shutdown = shutdown_signal()?;
     let listener = TcpListener::bind(config.http_addr)
@@ -199,7 +207,12 @@ pub async fn run(config: Config, mounts: Vec<Mount>) -> Result<(), ServeError> {
         .local_addr()
         .map_err(|e| ServeError(format!("WB_HTTP_ADDR: {e}")))?;
     let (db_target, public_url) = (db.target().to_owned(), config.public_url.origin());
-    let app = build(AppState::new(db, config, addr.port()), mounts);
+    let state = AppState::new(db, config, addr.port());
+    let state = match web {
+        Some(web) => state.with_web(web),
+        None => state,
+    };
+    let app = build(state, mounts);
     tracing::info!(
         kind = "startup",
         addr = %addr,
@@ -262,6 +275,24 @@ mod tests {
             .await
             .expect_err("no schema");
         assert!(err.to_string().contains("schema is missing"), "{err}");
+    }
+
+    /// 5A-19: a web directory that cannot load refuses the start before the database is opened
+    /// (the base database has no schema: without the early refusal the text would be "schema is
+    /// missing") and before any bind. A missing path and a directory without `index.html`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_refuses_a_bad_web_dir_first_naming_the_variable() {
+        let empty = crate::api::web::testing::TempDir::new();
+        for dir in [empty.path().join("nope"), empty.path().to_path_buf()] {
+            let mut c = config("http://127.0.0.1:3000", None);
+            c.web_dir = Some(dir);
+            let text = run(c, Vec::new())
+                .await
+                .expect_err("bad web dir")
+                .to_string();
+            assert!(text.starts_with("WB_WEB_DIR: "), "{text}");
+            assert!(!text.contains("schema"), "{text}");
+        }
     }
 
     /// An unreachable database exits at start with the variable named and no password (3A-02).
@@ -336,6 +367,71 @@ mod tests {
             reply.ends_with("127.0.0.1"),
             "the handler saw the socket peer: {reply}"
         );
+
+        stop.send(()).unwrap();
+        server.await.unwrap().expect("drained and returned Ok");
+    }
+
+    /// Over a real socket: `GET /` serves the build with its length, `HEAD /` has the same headers and
+    /// no body (hyper drops it, 2.3), and a client route is the index too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_web_build_is_served_over_the_wire_and_head_has_no_body() {
+        use crate::api::web::testing::{INDEX, root};
+
+        let (web, _dir) = root();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = state_with("http://127.0.0.1:3000", None, port)
+            .await
+            .with_web(web);
+        let app = build(
+            state,
+            vec![Mount {
+                method: Method::Get,
+                path: "/healthz",
+                handler: get(ok_handler),
+            }],
+        );
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve(
+            listener,
+            app,
+            async move {
+                let _ = stopped.await;
+            },
+            DRAIN_DEADLINE,
+        ));
+        let ask = move |method: &'static str, path: &'static str| {
+            tokio::task::spawn_blocking(move || {
+                let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                write!(
+                    s,
+                    "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                let mut text = String::new();
+                s.read_to_string(&mut text).unwrap();
+                let (head, body) = text.split_once("\r\n\r\n").expect("a full reply");
+                (head.to_ascii_lowercase(), body.to_owned())
+            })
+        };
+
+        let (head, body) = ask("GET", "/").await.unwrap();
+        assert!(head.starts_with("http/1.1 200"), "{head}");
+        assert_eq!(body.as_bytes(), INDEX);
+        assert!(
+            head.contains(&format!("content-length: {}", INDEX.len())),
+            "{head}"
+        );
+        let (client_head, client_body) = ask("GET", "/organizations/x").await.unwrap();
+        assert!(client_head.starts_with("http/1.1 200"));
+        assert_eq!(client_body, body);
+
+        let (head_head, head_body) = ask("HEAD", "/").await.unwrap();
+        assert!(head_head.starts_with("http/1.1 200"), "{head_head}");
+        assert!(head_head.contains("content-security-policy: default-src 'self'"));
+        assert!(head_head.contains("x-content-type-options: nosniff"));
+        assert_eq!(head_body, "");
 
         stop.send(()).unwrap();
         server.await.unwrap().expect("drained and returned Ok");

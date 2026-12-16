@@ -57,7 +57,16 @@ describe("message catalogue", () => {
       ].sort(),
     );
     expect(keys(messages.login)).toEqual(
-      ["title", "email", "password", "submit", "failed", "sessionEnded"].sort(),
+      [
+        "title",
+        "email",
+        "password",
+        "submit",
+        "failed",
+        "sessionEnded",
+        "signOutFailed",
+        "signOutAgain",
+      ].sort(),
     );
     expect(keys(messages.members)).toEqual(
       [
@@ -66,6 +75,7 @@ describe("message catalogue", () => {
         "empty",
         "emptyAdmin",
         "actions",
+        "busy",
         "role",
         "roleOf",
         "user",

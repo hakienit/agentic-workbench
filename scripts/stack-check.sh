@@ -90,13 +90,13 @@ cookie_value() {  # cookie_value <header file>: prints the wb_session value
   tr -d '\r' <"$1" | awk 'tolower($0) ~ /^set-cookie:[ \t]*wb_session=/ && !done { v = $0; sub(/^[^=]*=/, "", v); sub(/;.*/, "", v); print v; done = 1 }'
 }
 
-# summary_ok <output file of scripts/check.sh>: 3A 33/33, 3B 27/27, 3C 8/8 (no fewer) and every CI group with a
+# summary_ok <output file of scripts/check.sh>: 3A 33/33, 3B 27/27, 3C 8/8, 5A 11/11 (no fewer) and every CI group with a
 # passing test; check.sh pads the group name (%-6s), so the match allows any run of spaces
 summary_ok() {
   local f=$1 g min res
   [ -s "$f" ] || { reason="no output of scripts/check.sh"; return 1; }
   grep -q '^check.sh: all checks passed' "$f" || { reason="scripts/check.sh did not print 'all checks passed'"; return 1; }
-  for g in 3A:33 3B:27 3C:8 CI-01:1 CI-02:1 CI-03:1 CI-05:1 CI-06:1 CI-07:1 CI-08:1 CI-10:1 CI-11:1; do
+  for g in 3A:33 3B:27 3C:8 5A:11 CI-01:1 CI-02:1 CI-03:1 CI-05:1 CI-06:1 CI-07:1 CI-08:1 CI-10:1 CI-11:1; do
     min=${g#*:}
     res=$(awk -v g="${g%%:*}" -v min="$min" '
       $1 == g && $3 == "criteria" && $4 == "with" && $5 == "a" && $6 == "passing" && $7 == "test," {
@@ -811,6 +811,7 @@ mk_summary() {  # mk_summary <file> <3A total> <with CI-11: yes|no> <tests of CI
     printf '    %-6s %d/%d criteria with a passing test, 80 passing tests\n' 3A "$2" 33
     printf '    %-6s 27/27 criteria with a passing test, 60 passing tests\n' 3B
     printf '    %-6s 8/8 criteria with a passing test, 20 passing tests\n' 3C
+    printf '    %-6s 11/11 criteria with a passing test, 30 passing tests\n' 5A
     for g in CI-01 CI-02 CI-03 CI-05 CI-06 CI-08 CI-10; do printf '    %-6s 2/2 criteria with a passing test, 3 passing tests\n' "$g"; done
     printf '    %-6s 2/2 criteria with a passing test, %d passing tests\n' CI-07 "$4"
     if [ "$3" = yes ]; then printf '    %-6s 2/2 criteria with a passing test, 3 passing tests\n' CI-11; fi

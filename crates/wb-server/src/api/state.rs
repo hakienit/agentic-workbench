@@ -13,6 +13,7 @@ use crate::api::auth::password::Hasher;
 use crate::api::auth::throttle::Throttle;
 use crate::api::error::ApiError;
 use crate::api::guard::DenyWindow;
+use crate::api::web::WebRoot;
 use crate::config::Config;
 use crate::metrics::Metrics;
 
@@ -28,6 +29,8 @@ pub struct AppState {
     pub denied_window: Arc<DenyWindow>,
     /// Port of the bound listener; the Host check accepts `127.0.0.1:<port>` and `localhost:<port>`.
     pub listen_port: u16,
+    /// The web build, loaded once at start (ADR-0024); `None` without `WB_WEB_DIR`.
+    pub web: Option<Arc<WebRoot>>,
 }
 
 impl AppState {
@@ -48,6 +51,14 @@ impl AppState {
             metrics: Arc::new(Metrics::new()),
             denied_window: Arc::new(DenyWindow::default()),
             listen_port,
+            web: None,
+        }
+    }
+
+    pub fn with_web(self, web: WebRoot) -> AppState {
+        AppState {
+            web: Some(Arc::new(web)),
+            ..self
         }
     }
 }

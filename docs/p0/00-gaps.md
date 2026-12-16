@@ -69,6 +69,20 @@ Các file khác trong `docs/p0/` dùng mã G-xx, Q-xx, D-xx và ĐX-xx của fil
 - Đĩa: với build gọn, phần A và phần B vừa đủ chỗ trên Mac (13 đến 19 GiB trống), nên không cần giải phóng 10 GB nữa. Rủi ro còn lại là máy ảo Colima (34 GB trống). Mọi điều "PM chưa duyệt" ở trên vẫn giữ nguyên.
 - Tiếp theo: phần B (Q-02, W3) bắt đầu. Phần A chờ PM chấp nhận.
 
+**Duyệt lần 13 (2026-12-16).** Các quyết định của PM trong đợt này, theo báo cáo EM cho kiến trúc sư; kiến trúc sư không nhận được câu trả lời nguyên văn của PM, nên EM bổ sung nguyên văn nếu có (mã giữ nguyên, không cấp số ĐX mới):
+- **Ngưỡng đĩa 8 GiB.**
+- **WB-004 phần A được chấp nhận.**
+- **WB-005 L-2 `khroma`: ngoại lệ được chấp nhận.** Package không khai báo trường `license` trong lockfile, nhưng có file giấy phép MIT; chỉ ở phạm vi dev (qua `mermaid`, cho CI-15), không vào `dist`. Việc còn lại của EM: chuyển mục này từ `pending_pm` sang `exceptions` của `scripts/web/licence-policy.json`, kèm câu trả lời của PM.
+- **WB-005 M-1 và M-2 (phát hiện của review bảo mật) được duyệt.** M-1: mọi response API chưa có `Cache-Control` nhận `Cache-Control: no-store` (một lớp ngoài cùng của router; response tĩnh giữ giá trị riêng; không đổi route, `openapi.json` hay C5); tiêu chí mới 5A-69, ADR-0024 điểm 4a, `docs/p0/08` §11. M-2: đăng xuất với kết quả khác 2xx hay 401 vẫn xoá UI và hiện trang đăng nhập, kèm thông báo "Sign-out did not reach the server. Your session may still be active. Try signing out again." và nút "Sign out again"; 5A-28 đổi chữ, tiêu chí mới 5A-70. WB-005 phần A thành 70 tiêu chí, tổng 74.
+- **Commit**: WB-004 và WB-005 đợt W1 đến W3 đã được commit.
+- Ghi theo review cùng đợt (không cần PM trả lời): cookie trên loopback đi tới mọi cổng của cùng host, và trần FIFO của `WebRoot::load`, ghi ở `docs/p0/08` §16; HSTS là việc của front TLS (`docs/p0/08` §11).
+
+**Tình trạng WB-004 (2026-12-16, theo báo cáo EM; chỉ là sự thật, không phải PM duyệt).**
+- 4A-33 đạt: chạy lại phần kiểm tĩnh, 54/54.
+- 4B-25 đạt, và 4B-20 đạt trên Linux arm64 trong máy ảo Colima, ngày 2026-12-16; `scripts/check.sh` chạy trong container: 1056 test.
+- Giới hạn của bằng chứng: đó không phải x86_64 và không phải một máy Linux thường, nên 4C-07 và điểm 8 của `docs/p0/10` §12 (security-reviewer ký cho M1) vẫn mở.
+- Ghi nhận: 4B-04 không phát hiện được một `.dockerignore` hỏng; chỉ 4A-22 phát hiện được.
+
 ## Khoảng trống
 
 **G-01. "12 component" nhưng digest liệt kê 16.** Đã giải quyết bằng văn bản gốc (source-details.md §1): 12 là bảng trách nhiệm (API Gateway, Project Service, Workflow Orchestrator, Task Dispatcher, Agent Registry, Policy Engine, Workflow Backend, Event Store, Message Transport, Node Daemon, Worker Runtime, Framework Adapter). Artifact Storage và 3 nhóm adapter còn lại (LLM Provider, Tool, Testing) không được đếm. Cách đọc trước đây của kiến trúc sư (4 nhóm Extensibility là extension point) bị thay. P0 vẫn cần Artifact Storage cho AC-13: là module `artifacts` của `wb-server`, không phải component thứ 13.

@@ -101,6 +101,7 @@ Luật scope cho route chỉ có id đối tượng (`/approvals/{id}/*`, `/evid
 
 **Nhãn luật trong mô tả OpenAPI** (C5; `docs/specs/WB-001-tasks.md` §2.16). Mỗi operation của `crates/wb-server/openapi.json` có extension `x-permission` mang đúng một nhãn. Nhãn là tên quyền của bảng vai trò và của mức cài đặt ở trên. Bốn luật của bảng route không phải là quyền, nên có nhãn riêng; bốn nhãn này chỉ đặt tên cho luật đã có, không thêm quyền nào:
 - `public`: "công khai" (`POST /auth/login`, `GET /healthz`, `GET /readyz`).
+  Bản build web tĩnh (WB-005, ADR-0024 điểm 5) cũng công khai nhưng không phải route: nó là fallback của router, không có operation trong `openapi.json`, nên nằm ngoài bảng này và ngoài CI-08. Nó chỉ trả file đã nạp lúc khởi động, không chứa dữ liệu; `/api` và `/api/...` không bao giờ rơi vào nó (404 JSON).
 - `authenticated`: "người dùng".
 - `node.owner`: "chỉ chủ node" (`GET /nodes/{nodeId}/trust-grants`).
 - `metrics.bearer`: bearer token `WB_METRICS_TOKEN` của `GET /metrics`.
@@ -491,6 +492,9 @@ sequenceDiagram
 - Vỏ Tauri dùng cùng cookie session trong webview. Local: cùng cơ chế với một tài khoản admin.
 - SSE của UI đi qua cùng session và cùng kiểm quyền `run.read`.
 - Header của web UI: `Content-Security-Policy: default-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'`. Lý do: output của agent hiển thị trong UI; markdown chứa ảnh trỏ ra ngoài sẽ làm trình duyệt gửi dữ liệu đi (mục 13).
+- Response tĩnh của web UI (WB-005, ADR-0024; fallback của router, không phải route API, nên ngoài CI-08; không cần session, không chứa dữ liệu; luật `Host` 421 vẫn áp): chỉ GET và HEAD; `/api` và `/api/...` luôn trả 404 JSON; `/assets/<tên>` trả file đã nạp lúc khởi động hoặc 404 JSON; đường dẫn khác trả `index.html`. Mọi response tĩnh mang CSP ở dòng trên, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`; `Cache-Control: no-cache` cho `index.html` và file không có hash, `Cache-Control: public, max-age=31536000, immutable` cho file có hash trong tên (luật hash: WB-005-tasks 2.3).
+- Response API (WB-005 M-1, PM duyệt 2026-12-16): response nào chưa có `Cache-Control` thì nhận `Cache-Control: no-store` ở lớp ngoài cùng của router, gồm 200, 401, 404, 421 và mọi method, để không cache nào giữ session, danh sách user hay lỗi. Response tĩnh giữ giá trị riêng ở trên. Không đổi route, `openapi.json` hay C5.
+- HSTS không có ở M1: listener của `wb-server` là HTTP (loopback, hoặc sau edge proxy). Front TLS của cài đặt hosted phải thêm `Strict-Transport-Security` (việc của ticket triển khai hosted).
 - Response nội dung evidence (`/evidence/{id}/content`) có header riêng: `Content-Security-Policy: sandbox; default-src 'none'`, `X-Content-Type-Options: nosniff`, `Content-Disposition: attachment`, và `Content-Type` do server chọn (mục 07 §8). Nhờ vậy một file `text/javascript` do agent tạo không nạp được làm script dù `default-src 'self'`.
 - Vỏ Tauri chỉ cho điều hướng trong origin đã cấu hình; link ngoài mở bằng trình duyệt hệ thống, không mở trong webview.
 - Ngoài P0: OIDC, token truy cập cá nhân cho tự động hoá (CLI ngoài P0, Q-14), MFA.
@@ -666,6 +670,9 @@ Thêm sau SP-01:
   - L-5: lệnh cấm `use` của CI-03 chỉ phủ `src/` ở ngoài `wb-server`, trong khi CI-02 phủ rộng hơn.
   - L-6: `scripts/check.sh` đếm mức tối thiểu của `t3c08` theo tổng mọi crate; không unset `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CLIPPY_ARGS`.
   - Có thể báo nhầm ở M2 (không phải lỗ hổng): hàm của server đặt tên giống writer của store; `new` hay `as_str` inherent trong module store; `disallowed-types` `Instant` và `SystemTime` khi `wb-workflow` có logic; writer `wb_store::workflow` sau này chưa có chỗ gọi được phép. Cách xử lý: sửa bảng luật ở M2.
+- Hạn chế đã biết của web UI ở M1, ghi sau review bảo mật WB-005 (2026-12-16):
+  - Cookie trên loopback đi tới mọi cổng của cùng host: trình duyệt phân phạm vi cookie theo host, không theo cổng, nên mọi web server local khác mở trong cùng trình duyệt dưới cùng hostname mà UI dùng (ví dụ `http://127.0.0.1:<cổng khác>` khi UI chạy ở `127.0.0.1`) nhận cookie `wb_session` của admin. Không thuộc tính cookie nào giới hạn được việc này. Giảm thiểu bằng vận hành: dùng một profile trình duyệt riêng cho Workbench, hoặc một hostname riêng có front TLS.
+  - `WebRoot::load` mở mỗi file một lần, đối chiếu dev, inode và số link với lần liệt kê, và giới hạn số byte đọc; nhưng không có `O_NOFOLLOW` (`libc` không phải dependency của `wb-server`), nên một FIFO tráo vào giữa lần kiểm và lần mở làm lệnh mở chờ mãi lúc khởi động. Người làm được việc đó đã ghi được vào thư mục build. Hướng nâng: `O_NOFOLLOW | O_NONBLOCK` khi có `libc` (ADR-0024).
 
 ## Quyết định mở
 

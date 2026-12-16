@@ -33,16 +33,23 @@ export const keys = {
 /** Ceiling of a walk: 200 pages of PAGE_LIMIT items. A longer list shows the id, not a hang. */
 export const MAX_WALK_PAGES = 200;
 
-type FetchPage<T> = (cursor: string | undefined) => Promise<Page<T>>;
+type FetchPage<T> = (cursor: string | undefined, signal?: AbortSignal) => Promise<Page<T>>;
 
-/** Pure: pages through `fetchPage` (previous `nextCursor` each time) until an item has `id`. */
+/**
+ * Pure: pages through `fetchPage` (previous `nextCursor` each time) until an item has `id`.
+ * An aborted `signal` (query removed on sign-out or sign-in) stops the walk: it throws and sends no
+ * further request.
+ */
 export async function findById<T extends { id: string }>(
   fetchPage: FetchPage<T>,
   id: string,
+  signal?: AbortSignal,
 ): Promise<T | null> {
   let cursor: string | undefined;
   for (let n = 0; n < MAX_WALK_PAGES; n += 1) {
-    const page = await fetchPage(cursor);
+    signal?.throwIfAborted();
+    const page = await fetchPage(cursor, signal);
+    signal?.throwIfAborted();
     const hit = page.items.find((item) => item.id === id);
     if (hit) return hit;
     if (page.nextCursor === undefined) return null;
@@ -64,24 +71,28 @@ export function nameOf(
   return found === null ? id : found.name;
 }
 
-const fetchOrganizations: FetchPage<Organization> = (cursor) =>
-  unwrap(api.GET("/api/v1/organizations", { params: { query: { limit: PAGE_LIMIT, cursor } } }));
+const fetchOrganizations: FetchPage<Organization> = (cursor, signal) =>
+  unwrap(
+    api.GET("/api/v1/organizations", { params: { query: { limit: PAGE_LIMIT, cursor } }, signal }),
+  );
 
 const fetchWorkspaces =
   (orgId: string): FetchPage<Workspace> =>
-  (cursor) =>
+  (cursor, signal) =>
     unwrap(
       api.GET("/api/v1/organizations/{orgId}/workspaces", {
         params: { path: { orgId }, query: { limit: PAGE_LIMIT, cursor } },
+        signal,
       }),
     );
 
 const fetchProjects =
   (wsId: string): FetchPage<Project> =>
-  (cursor) =>
+  (cursor, signal) =>
     unwrap(
       api.GET("/api/v1/workspaces/{wsId}/projects", {
         params: { path: { wsId }, query: { limit: PAGE_LIMIT, cursor } },
+        signal,
       }),
     );
 
@@ -89,7 +100,7 @@ function useList<T>(queryKey: QueryKey, fetchPage: FetchPage<T>) {
   return useInfiniteQuery({
     queryKey,
     initialPageParam: undefined as string | undefined,
-    queryFn: ({ pageParam }) => fetchPage(pageParam),
+    queryFn: ({ pageParam, signal }) => fetchPage(pageParam, signal),
     getNextPageParam: (last) => last.nextCursor,
   });
 }
@@ -122,12 +133,12 @@ function useLookup<T extends { id: string }>(
   const query = useQuery({
     queryKey,
     enabled,
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const cached = queryClient
         .getQueryData<InfiniteData<Page<T>>>(listKey)
         ?.pages.flatMap((p) => p.items)
         .find((item) => item.id === id);
-      return cached ?? (await findById(fetchPage, id));
+      return cached ?? (await findById(fetchPage, id, signal));
     },
   });
   return query.isPending ? undefined : (query.data ?? null);

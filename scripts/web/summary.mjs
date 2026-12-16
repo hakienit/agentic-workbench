@@ -3,19 +3,29 @@
 //
 //   node scripts/web/summary.mjs --vitest <json> --playwright <json>
 //
-// A criterion counts when at least one test whose title starts with its id (5A-NN) passed
-// (Vitest status "passed", Playwright status "expected"). An expected id with no passing test
-// is named on stderr and the exit code is 1.
+// Rule: a criterion counts as passing only when at least one test whose title starts with its
+// id (5A-NN) passed AND no test with that id failed. Passed means Vitest status "passed" or
+// Playwright status "expected" (a test.fail that failed is "expected"). Failed means any other
+// outcome that is not a skip: Vitest "failed"; Playwright "unexpected" (including timeouts) and
+// "flaky" (a failed first attempt counts as a failure here: the gate runs with retries 0).
+// Skipped tests are listed and never count as passes. Any failing test with an id fails the
+// gate, even for an id outside the expected list. Exit 1 names every id that does not count.
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 
 const range = (from, to) =>
   Array.from({ length: to - from + 1 }, (_, i) => `5A-${String(from + i).padStart(2, "0")}`);
 
-// 5A-05 and 5A-06 are the npm ci and build steps; 5A-09 and 5A-11 to 5A-19 are cargo tests;
-// 5A-64 is the scan step. None of them has a test in these two reports.
+// 5A-05 and 5A-06 are the npm ci and build steps; 5A-09, 5A-11 to 5A-19 and 5A-69 are cargo
+// tests (keyed by scripts/check.sh); 5A-64 is the scan step. None of them has a test in these
+// two reports.
 const EXPECTED_VITEST = [...range(1, 4), "5A-07", "5A-08"];
-const EXPECTED_PLAYWRIGHT = [...range(20, 63), ...range(65, 68)];
+// WB_NO_CHROME=1 (set by scripts/check-web.sh on Linux non-x86_64 only: no Google Chrome build)
+// leaves the chrome project out, so 5A-63 is not run: it is listed as not run, never as passed.
+const NO_CHROME = process.env.WB_NO_CHROME === "1";
+const EXPECTED_PLAYWRIGHT = [...range(20, 63), ...range(65, 68), "5A-70"].filter(
+  (id) => !(NO_CHROME && id === "5A-63"),
+);
 const ID = /^(5A-\d\d)(?!\d)/;
 
 function die(message) {
@@ -31,27 +41,40 @@ function readReport(path, what) {
   }
 }
 
-function vitestPassed(report) {
+// Each source returns [{ title, outcome }] with outcome "passed", "failed" or "skipped".
+function vitestTests(report) {
   if (!Array.isArray(report.testResults)) die("vitest report has no testResults");
+  const outcome = (status) =>
+    status === "passed"
+      ? "passed"
+      : ["skipped", "pending", "todo", "disabled"].includes(status)
+        ? "skipped"
+        : "failed";
   return report.testResults
     .flatMap((file) => file.assertionResults ?? [])
-    .filter((test) => test.status === "passed")
-    .map((test) => test.title);
+    .map((test) => ({ title: test.title, outcome: outcome(test.status), detail: test.status }));
 }
 
-function playwrightPassed(report) {
-  const titles = [];
+function playwrightTests(report) {
+  const tests = [];
+  const outcome = (status) =>
+    status === "expected" ? "passed" : status === "skipped" ? "skipped" : "failed";
   const walk = (suite) => {
     for (const spec of suite.specs ?? []) {
       for (const test of spec.tests ?? []) {
-        if (test.status === "expected") titles.push(spec.title);
+        const project = test.projectName ? ` [${test.projectName}]` : "";
+        tests.push({
+          title: spec.title,
+          outcome: outcome(test.status),
+          detail: `${test.status}${project}`,
+        });
       }
     }
     for (const child of suite.suites ?? []) walk(child);
   };
   if (!Array.isArray(report.suites)) die("playwright report has no suites");
   for (const suite of report.suites) walk(suite);
-  return titles;
+  return tests;
 }
 
 let values;
@@ -67,23 +90,46 @@ if (!values.vitest || !values.playwright) {
   die("usage: summary.mjs --vitest <json> --playwright <json>");
 }
 
-const passing = new Map();
+const byId = new Map();
 let passingTests = 0;
-const titles = [
-  ...vitestPassed(readReport(values.vitest, "vitest")),
-  ...playwrightPassed(readReport(values.playwright, "playwright")),
+const tests = [
+  ...vitestTests(readReport(values.vitest, "vitest")),
+  ...playwrightTests(readReport(values.playwright, "playwright")),
 ];
-for (const title of titles) {
-  const id = ID.exec(title ?? "")?.[1];
+for (const test of tests) {
+  const id = ID.exec(test.title ?? "")?.[1];
   if (id === undefined) continue;
-  passing.set(id, (passing.get(id) ?? 0) + 1);
-  passingTests++;
+  const entry = byId.get(id) ?? { passed: 0, failed: [], skipped: [] };
+  if (test.outcome === "passed") {
+    entry.passed++;
+    passingTests++;
+  } else if (test.outcome === "failed") {
+    entry.failed.push(`${test.title} (${test.detail})`);
+  } else {
+    entry.skipped.push(`${test.title} (${test.detail})`);
+  }
+  byId.set(id, entry);
 }
 
 const expected = [...EXPECTED_VITEST, ...EXPECTED_PLAYWRIGHT];
-const missing = expected.filter((id) => !passing.has(id));
-const covered = expected.length - missing.length;
+const counts = (id) => byId.get(id)?.passed > 0 && byId.get(id).failed.length === 0;
+const covered = expected.filter(counts).length;
 console.log(
-  `5A (web) ${covered}/${expected.length} criteria with a passing test, ${passingTests} passing tests`,
+  `5A (web) ${covered}/${expected.length} criteria with a passing test and no failing test, ${passingTests} passing tests`,
 );
-if (missing.length > 0) die(`no passing test for: ${missing.join(", ")}`);
+if (NO_CHROME) {
+  console.log(
+    "5A-63 NOT RUN (chrome project: no Google Chrome build on this architecture); not counted as passed",
+  );
+}
+
+for (const [id, entry] of byId) {
+  for (const title of entry.skipped) console.log(`${id} SKIPPED (not counted as a pass): ${title}`);
+  for (const title of entry.failed) console.error(`${id} FAILED: ${title}`);
+}
+const failing = [...byId].filter(([, entry]) => entry.failed.length > 0).map(([id]) => id);
+const missing = expected.filter((id) => !failing.includes(id) && !counts(id));
+const problems = [];
+if (failing.length > 0) problems.push(`failing test for: ${failing.join(", ")}`);
+if (missing.length > 0) problems.push(`no passing test for: ${missing.join(", ")}`);
+if (problems.length > 0) die(problems.join("; "));

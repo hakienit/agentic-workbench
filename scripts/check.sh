@@ -55,12 +55,16 @@ CARGO_TERM_COLOR=never cargo test --workspace 2>&1 | tee "$test_out"
 
 # 3C-09: show that the acceptance criteria ran, per group. Runs only after a green cargo test.
 # EXPECTED PREFIXES (edit here; one entry per line, "GROUP=key" or "GROUP=key:min"). A key is a
-# test-name prefix (t3aNN, t3bNN, t3cNN) or the prefix of a test binary or test name (ciNN, as in
+# test-name prefix (t3aNN, t3bNN, t3cNN, t5aNN) or the prefix of a test binary or test name (ciNN, as in
 # tests/ci02_modules.rs). Each key needs at least "min" passing tests (default 1). A key may appear
 # in two groups (CI-08 and CI-10 reuse t3b26, t3b27 and t3c06): each entry counts as its own criterion.
 # 3B: 3B-18 and 3B-25 have no black-box test (unit level).
 # CI-05 is keyed by the proto_check test binary (any passing test in it). CI-12 (Rust part: fmt and
 # clippy) has no key: the summary prints an informational line for it.
+# 5A (WB-005, tests of crates/wb-acceptance/tests/w_node_check.rs and w_static.rs): 5A-09, 5A-11 to
+# 5A-19 and 5A-69 (11 criteria) only. 5A-64 has no key: its tests are #[ignore]d, so cargo test never prints "ok" for them;
+# scripts/check-web.sh runs them with --ignored (step "e2e output scan"). 5A-10 (this summary) and
+# 5A-01 to 5A-08, 5A-20 to 5A-68 (Vitest and Playwright) are counted by scripts/web/summary.mjs.
 # t3c08 (version flag) has the same 3 tests in each of wb-server, wb-daemon and wb-worker
 # (crates/*/tests/version.rs). The awk cannot tell the crate, so it requires 3 tests x 3 crates = 9
 # passing tests: a missing crate or a missing test gives fewer than 9.
@@ -75,6 +79,11 @@ i=1; while [ "$i" -le 8 ]; do
   case "$i" in 8) expected+=("3C=t3c08:$version_min") ;; *) expected+=("3C=t3c$(printf %02d "$i")") ;; esac
   i=$((i + 1))
 done
+i=9; while [ "$i" -le 19 ]; do
+  case "$i" in 10) ;; *) expected+=("5A=t5a$(printf %02d "$i")") ;; esac
+  i=$((i + 1))
+done
+expected+=("5A=t5a69")
 expected+=("CI-01=ci01" "CI-02=ci02" "CI-03=ci03" "CI-06=ci06" "CI-07=ci07" "CI-11=ci11" "CI-05=ci05")
 expected+=("CI-08=t3b26" "CI-08=t3b27" "CI-10=t3c06")
 
@@ -85,6 +94,7 @@ awk -v expect="${expected[*]}" '
   $1 == "test" && $NF == "ok" && $(NF - 1) == "..." {
     n = $2; sub(/.*::/, "", n)
     if (n ~ /^t3[abc][0-9][0-9]/)  seen[substr(n, 1, 5)]++
+    else if (n ~ /^t5a[0-9][0-9]/) seen[substr(n, 1, 5)]++
     else if (match(n, /^ci[0-9][0-9]_t3c[0-9][0-9]_/)) seen[substr(n, 6, 5)]++
     if (n ~ /^ci[0-9][0-9]/)       seen[substr(n, 1, 4)]++
     else if (bin ~ /^ci[0-9][0-9]_/) seen[substr(bin, 1, 4)]++
@@ -108,8 +118,13 @@ awk -v expect="${expected[*]}" '
       if (miss[k] != "") { printf "check.sh: %s: no passing test for:%s\n", k, miss[k] > "/dev/stderr"; bad = 1 }
     }
     print "    CI-12 (Rust part): shown by the fmt and clippy ==> lines above"
+    print "    CI-04 (TS), CI-12 (JS), CI-15, licence check: shown by the web ==> lines below"
     exit bad
   }' "$test_out" || { echo "check.sh: 3C-09 failed: some expected acceptance tests did not run" >&2; exit 1; }
 step "wb-server openapi matches crates/wb-server/openapi.json"
 cargo run -q -p wb-server -- openapi | diff -u crates/wb-server/openapi.json -
+# Last step (WB-005 D-02): needs the Node of .nvmrc and Playwright browsers (check-web.sh says how to
+# install them), WB_SERVER_BIN (exported above) and the two database URLs (checked above).
+step "web checks (WB-005)"
+scripts/check-web.sh
 echo "check.sh: all checks passed"

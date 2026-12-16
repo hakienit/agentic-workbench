@@ -5,6 +5,7 @@
 
 use std::fmt;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 use tracing::Level;
 
@@ -103,6 +104,9 @@ pub struct Config {
     pub cli_login_enabled: bool,
     pub api_key_to_personal_nodes: bool,
     pub api_key_relay_verified: bool,
+    /// `WB_WEB_DIR`: the web build `serve` loads into memory at start. `None`: no UI, an unknown
+    /// path answers the JSON 404. Only the shape is checked here (no file access, ADR-0024).
+    pub web_dir: Option<PathBuf>,
 }
 
 impl Config {
@@ -157,7 +161,20 @@ impl Config {
             cli_login_enabled: boolean(lookup, "WB_CLI_LOGIN_ENABLED", true)?,
             api_key_to_personal_nodes: boolean(lookup, "WB_API_KEY_TO_PERSONAL_NODES", false)?,
             api_key_relay_verified: boolean(lookup, "WB_API_KEY_RELAY_VERIFIED", false)?,
+            web_dir: web_dir(lookup)?,
         })
+    }
+}
+
+/// Unset: `None`. Set: an absolute path (empty or relative is refused, with a fixed text).
+fn web_dir(lookup: Lookup<'_>) -> Result<Option<PathBuf>, ConfigError> {
+    match lookup("WB_WEB_DIR") {
+        None => Ok(None),
+        Some(v) if !v.is_empty() && PathBuf::from(&v).is_absolute() => Ok(Some(PathBuf::from(v))),
+        Some(_) => Err(err(
+            "WB_WEB_DIR",
+            "must be an absolute path to the web build (or unset)",
+        )),
     }
 }
 
@@ -350,6 +367,30 @@ mod tests {
         assert!(c.cli_login_enabled);
         assert!(!c.api_key_to_personal_nodes);
         assert!(!c.api_key_relay_verified);
+        assert_eq!(c.web_dir, None);
+    }
+
+    #[test]
+    fn web_dir_is_unset_or_an_absolute_path_and_nothing_else() {
+        assert_eq!(
+            with("WB_WEB_DIR", "/srv/wb/web/dist").unwrap().web_dir,
+            Some(PathBuf::from("/srv/wb/web/dist"))
+        );
+        for bad in ["", "dist", "./dist", "../dist", "~/dist"] {
+            let e = with("WB_WEB_DIR", bad).unwrap_err();
+            assert_eq!(e.var, "WB_WEB_DIR", "{bad:?}");
+            assert_eq!(
+                e.to_string(),
+                "WB_WEB_DIR: must be an absolute path to the web build (or unset)"
+            );
+        }
+        // the error never carries the value
+        assert!(
+            !with("WB_WEB_DIR", "secret-relative")
+                .unwrap_err()
+                .to_string()
+                .contains("secret")
+        );
     }
 
     #[test]

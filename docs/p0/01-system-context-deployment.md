@@ -249,7 +249,7 @@ Clone repo không tin cậy bằng git vẫn là bề mặt tấn công; mục 0
 
 ### 6.1 Trình duyệt
 
-`wb-server` phục vụ bản build tĩnh của `apps/web` trên cùng origin với API (listener UI). Hệ quả: không có CORS, cookie same-site, một đường xác thực duy nhất. Route API và SSE: `02-component-module-boundary.md` mục 6.
+`wb-server` phục vụ bản build tĩnh của `apps/web` trên cùng origin với API (listener UI). Hệ quả: không có CORS, cookie same-site, một đường xác thực duy nhất. Cách phục vụ (từ WB-005): thư mục `WB_WEB_DIR` (mục 9.1) nạp vào bộ nhớ lúc khởi động, qua fallback của router, ngoài bảng route C5 (ADR-0024). Route API và SSE: `02-component-module-boundary.md` mục 6.
 
 ### 6.2 Vỏ desktop Tauri (đề xuất của kiến trúc sư)
 
@@ -343,6 +343,7 @@ Luật (đề xuất của kiến trúc sư):
 | `WB_NODE_EVENT_RATE`, `WB_MAX_INFLIGHT_EVENTS`, `WB_NODE_BOOT_STREAMS_PER_HOUR`, `WB_NODE_QUARANTINE_PER_HOUR`, `WB_NODE_QUOTA_WINDOW` | `2000`, `5000`, `20`, `1000`, `1h` | Điều khiển luồng và quota theo node (mục 06 §5.1); `WB_MAX_INFLIGHT_EVENTS` gửi xuống daemon trong `Welcome`. Test rút cửa sổ còn 60 s |
 | `WB_PUBLIC_URL` | không có, bắt buộc với `serve` (`admin create` và `migrate` không cần: `admin create` tự đặt giá trị giữ chỗ, `migrate` không đọc; ghi rõ 2026-12-15, WB-003 A-2) | URL người dùng mở. Dùng cho cookie và kiểm `Host`, `Origin` (mục 08 §11). Luật HTTPS ở mục 5.2. Từ M1 (WB-003 3A-03): dạng `https://host[:cổng]`, hoặc `http://` chỉ khi host là `127.0.0.1` hay `localhost`; không path ngoài `/`, không query, không user info; sai thì `serve` thoát 1 |
 | `WB_HTTP_ADDR` | `127.0.0.1:8080` (đổi 2026-12-15 sau review phần A của WB-003; trước là `0.0.0.0:8080`) | Địa chỉ bind của listener UI. Chạy native mặc định chỉ nghe loopback; container và compose đặt rõ `0.0.0.0:8080` (WB-004) |
+| `WB_WEB_DIR` | không có (không có UI; đường dẫn lạ trả 404 JSON như trước) | Đường dẫn tuyệt đối tới bản build của `apps/web` (`apps/web/dist`), chỉ `serve` đọc (WB-005, ADR-0024). Lúc khởi động, trước khi mở DB và bind: nạp `index.html` (bắt buộc, tối đa 1 MiB) và mọi file thường trong `assets/` (phẳng, tối đa 2000 file, tổng 64 MiB) vào bộ nhớ; sau đó không đọc đĩa nữa, đổi bản build phải khởi động lại. Từ chối khởi động, thoát 1, lỗi nêu tên biến, khi: rỗng hoặc không tuyệt đối, thiếu `index.html`, có symlink, hard link hoặc thư mục con trong `assets/`, tên file ngoài mẫu, phần mở rộng ngoài bảng kiểu (`.map` cũng bị từ chối). Header của response tĩnh: mục 08 §11 |
 | `WB_GRPC_ADDR` | `0.0.0.0:8443` | Địa chỉ bind của listener node |
 | `WB_NODE_GATEWAY_URL` | không có, bắt buộc | Địa chỉ daemon quay tới. Được ghi vào token và vào SAN của chứng chỉ server |
 | `WB_ARTIFACT_DIR` | `/var/lib/wb/artifacts` | Thư mục artifact |
@@ -357,7 +358,7 @@ Luật (đề xuất của kiến trúc sư):
 | `WB_LOGIN_ADDR_PER_MINUTE` | `20` | Số lần thử đăng nhập tối đa của một địa chỉ trong 60 giây (WB-003 T-6). Số nguyên 1 đến 1000000 |
 | `WB_FAILPOINTS` | trống | Chỉ có trong bản build với feature `failpoints` (mục 10 §7.3, FJ-5); bản phát hành không đọc biến này. Danh sách tên failpoint cách nhau bằng dấu phẩy (WB-003 T-14). Từ 2026-12-15: feature này không biên dịch được ở bản release (`compile_error!` khi tắt `debug_assertions`); `serve` của bản có feature ghi một dòng log `warn` liệt kê failpoint đang bật |
 
-Ở M1 server chỉ đọc các biến của hợp đồng 2.3 trong `docs/specs/WB-003-tasks.md`; các biến khác của bảng này vào cùng ticket dùng chúng, biến `WB_` lạ bị bỏ qua. Lỗi cấu hình nêu tên biến, không bao giờ in giá trị. `serve` và `admin create` thoát 1 nếu thấy `WB_MIGRATION_DATABASE_URL` trong môi trường của mình (WB-003 3A-01).
+Ở M1 server chỉ đọc các biến của hợp đồng 2.3 trong `docs/specs/WB-003-tasks.md`, cộng `WB_WEB_DIR` từ WB-005; các biến khác của bảng này vào cùng ticket dùng chúng, biến `WB_` lạ bị bỏ qua. Lỗi cấu hình nêu tên biến, không bao giờ in giá trị. `serve` và `admin create` thoát 1 nếu thấy `WB_MIGRATION_DATABASE_URL` trong môi trường của mình (WB-003 3A-01).
 
 Lệnh của `wb-server` (WB-003 T-5, PM duyệt 2026-12-15): `serve` (chạy server), `migrate`, `admin create --email <email> --display-name <tên>`, `openapi`, `--version`. Không có tham số hoặc tham số lạ: in cách dùng ra stderr, thoát 2. Mã thoát: 0 thành công, 1 lỗi lúc chạy hoặc cấu hình, 2 sai cách dùng.
 

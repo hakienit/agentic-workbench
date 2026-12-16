@@ -133,22 +133,180 @@ describe("session", () => {
     },
   );
 
-  it("signOut clears the cache and goes to /login whatever the server answers", async () => {
+  it.each([
+    [200, "clean"],
+    [204, "clean"],
+    [299, "clean"],
+    [401, "clean"],
+    [0, "failed"],
+    [199, "failed"],
+    [300, "failed"],
+    [400, "failed"],
+    [403, "failed"],
+    [404, "failed"],
+    [408, "failed"],
+    [429, "failed"],
+    [500, "failed"],
+    [503, "failed"],
+  ] as const)("logoutOutcome(%i) is %s (M-2)", (status, expected) => {
+    expect(session.logoutOutcome(status)).toBe(expected);
+  });
+
+  it("signOut on 204 clears the cache and goes to /login with no notice", async () => {
     session.queryClient.setQueryData(session.ME_KEY, me);
     session.queryClient.setQueryData(["organizations"], { items: [] });
-    fetchMock.mockResolvedValueOnce(unauthenticated());
-
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
     await session.signOut();
-
     expect(session.queryClient.getQueryCache().getAll()).toHaveLength(0);
     expect(navigate).toHaveBeenCalledTimes(1);
     expect(navigate).toHaveBeenCalledWith("/login", { replace: true, state: undefined });
   });
 
-  it("signOut goes to /login also when the request cannot be sent", async () => {
+  it("signOut on a 401 is clean: no session is left on the server", async () => {
+    fetchMock.mockResolvedValueOnce(unauthenticated());
+    await session.signOut();
+    expect(navigate).toHaveBeenCalledTimes(1);
+    expect(navigate).toHaveBeenCalledWith("/login", { replace: true, state: undefined });
+  });
+
+  it.each([
+    ["a 500", () => jsonResponse(500, { error: { code: "internal.error", message: "x" } })],
+    ["a 403", () => jsonResponse(403, { error: { code: "auth.forbidden", message: "x" } })],
+    ["a 429", () => jsonResponse(429, { error: { code: "rate.limited", message: "x" } })],
+    ["a 502 page", () => new Response("<html>", { status: 502 })],
+  ])(
+    "signOut on %s clears the cache and goes to /login with the failure notice",
+    async (_n, answer) => {
+      session.queryClient.setQueryData(session.ME_KEY, me);
+      session.queryClient.setQueryData(["organizations"], { items: [{ name: "Secret" }] });
+      fetchMock.mockResolvedValueOnce(answer());
+      await session.signOut();
+      expect(session.queryClient.getQueryCache().getAll()).toHaveLength(0);
+      expect(navigate).toHaveBeenCalledTimes(1);
+      // Never in router state: history.state survives a reload.
+      expect(navigate).toHaveBeenCalledWith("/login", { replace: true, state: undefined });
+      expect(session.isSignOutFailed()).toBe(true);
+    },
+  );
+
+  it("signOut on a network error or a timeout shows the failure notice", async () => {
     fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
     await session.signOut();
-    expect(navigate).toHaveBeenCalledWith("/login", { replace: true, state: undefined });
+    expect(navigate).toHaveBeenLastCalledWith("/login", { replace: true, state: undefined });
+    expect(session.isSignOutFailed()).toBe(true);
+    fetchMock.mockRejectedValueOnce(new DOMException("timed out", "TimeoutError"));
+    await session.signOut();
+    expect(navigate).toHaveBeenLastCalledWith("/login", { replace: true, state: undefined });
+    expect(session.isSignOutFailed()).toBe(true);
+  });
+
+  it("the failure notice ends on a clean sign-out, a clean retry, a sign-in and a reload", async () => {
+    const fail = () => fetchMock.mockResolvedValueOnce(new Response("x", { status: 500 }));
+    fail();
+    await session.signOut();
+    expect(session.isSignOutFailed()).toBe(true);
+
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    expect(await session.requestLogout()).toBe("clean");
+    session.signOutRetryDone();
+    expect(session.isSignOutFailed()).toBe(false);
+
+    fail();
+    await session.signOut();
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await session.signOut();
+    expect(session.isSignOutFailed()).toBe(false);
+
+    fail();
+    await session.signOut();
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, me));
+    await session.signIn("a@b.c", "pw", "/");
+    expect(session.isSignOutFailed()).toBe(false);
+
+    fail();
+    await session.signOut();
+    expect(session.isSignOutFailed()).toBe(true);
+    vi.resetModules(); // a reload: a new page runs a new module
+    expect((await import("./session")).isSignOutFailed()).toBe(false);
+  });
+
+  it("the notice is cleared once the login page is left, not while it stays", async () => {
+    fetchMock.mockResolvedValueOnce(new Response("x", { status: 500 }));
+    await session.signOut();
+    vi.useFakeTimers();
+    try {
+      location.pathname = "/login";
+      session.clearSignOutFailedWhenLoginLeft();
+      vi.runAllTimers();
+      expect(session.isSignOutFailed()).toBe(true);
+      location.pathname = "/";
+      session.clearSignOutFailedWhenLoginLeft();
+      vi.runAllTimers();
+      expect(session.isSignOutFailed()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a second Sign out while the first is running sends one request", async () => {
+    fetchMock.mockResolvedValue(new Response(null, { status: 204 }));
+    await Promise.all([session.signOut(), session.signOut()]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("requestLogout reports the outcome and never navigates or clears the cache", async () => {
+    session.queryClient.setQueryData(["marker"], 1);
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse(500, { error: { code: "internal.error", message: "x" } }),
+    );
+    expect(await session.requestLogout()).toBe("failed");
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    expect(await session.requestLogout()).toBe("clean");
+    expect(navigate).not.toHaveBeenCalled();
+    expect(session.queryClient.getQueryData(["marker"])).toBe(1);
+  });
+
+  it("a late 401 of a request started before sign-in does not touch the new session (F-2)", async () => {
+    let answerOld: (r: Response) => void = () => {};
+    fetchMock.mockImplementationOnce(() => new Promise<Response>((r) => (answerOld = r)));
+    const old = client.api.GET("/api/v1/organizations").catch((e: unknown) => e);
+
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, me));
+    location.pathname = "/login";
+    await session.signIn("b@b.c", "pw", "/");
+    location.pathname = "/";
+    session.queryClient.setQueryData(["organizations"], { items: [{ name: "OnlyForB" }] });
+    navigate.mockClear();
+
+    answerOld(unauthenticated());
+    expect(await old).toMatchObject({ status: 401 });
+
+    expect(navigate).not.toHaveBeenCalled();
+    expect(session.queryClient.getQueryData(session.ME_KEY)).toEqual(me);
+    expect(session.queryClient.getQueryData(["organizations"])).toBeDefined();
+  });
+
+  it("a late 401 of a request started before sign-out does not clear later data", async () => {
+    let answerOld: (r: Response) => void = () => {};
+    fetchMock.mockImplementationOnce(() => new Promise<Response>((r) => (answerOld = r)));
+    const old = client.api.GET("/api/v1/organizations").catch((e: unknown) => e);
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await session.signOut();
+    session.queryClient.setQueryData(["marker"], 1);
+    navigate.mockClear();
+    answerOld(unauthenticated());
+    await old;
+    expect(navigate).not.toHaveBeenCalled();
+    expect(session.queryClient.getQueryData(["marker"])).toBe(1);
+  });
+
+  it("a 401 of a request started in the current session still ends it", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, me));
+    await session.signIn("a@b.c", "pw", "/");
+    navigate.mockClear();
+    fetchMock.mockResolvedValueOnce(unauthenticated());
+    await expect(client.api.GET("/api/v1/organizations")).rejects.toMatchObject({ status: 401 });
+    expect(navigate).toHaveBeenCalledTimes(1);
   });
 
   it("a network error becomes an ApiFailure with status 0", async () => {

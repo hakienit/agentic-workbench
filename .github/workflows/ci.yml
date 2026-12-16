@@ -59,6 +59,27 @@ jobs:
         run: rustup toolchain install 1.99.0 --profile minimal --component rustfmt,clippy
       - name: Install Postgres
         run: brew install postgresql@17
+      # WB-005 D-02: Node of .nvmrc from the official tarball (SHA-256 of
+      # https://nodejs.org/dist/v26.15.0/SHASUMS256.txt, pinned here; a new .nvmrc needs a new pin),
+      # then the packages and the Playwright browsers. No setup-node: checkout is the only action.
+      # Google Chrome is on the macos-26 image (unverified); the fallback installs it only if absent.
+      - name: Install Node and the Playwright browsers
+        run: |
+          node_version="$(tr -d '[:space:]' < .nvmrc)"
+          [ "$node_version" = "26.15.0" ] || { echo "no pinned SHA-256 for Node $node_version of .nvmrc; update this step" >&2; exit 1; }
+          mkdir -p "$RUNNER_TEMP/dl" "$RUNNER_TEMP/node"
+          cd "$RUNNER_TEMP/dl"
+          curl -fsSL -O "https://nodejs.org/dist/v$node_version/node-v$node_version-darwin-arm64.tar.gz"
+          echo "6de622de10ad1bd66a25d6d5d9cef09aafc9b9985a79e83dfa0d52f0c93be406  node-v$node_version-darwin-arm64.tar.gz" >SHA256SUMS
+          shasum -a 256 -c SHA256SUMS
+          tar -xzf "node-v$node_version-darwin-arm64.tar.gz" --strip-components=1 -C "$RUNNER_TEMP/node"
+          echo "$RUNNER_TEMP/node/bin" >>"$GITHUB_PATH"
+          cd "$GITHUB_WORKSPACE"
+          export PATH="$RUNNER_TEMP/node/bin:$PATH"
+          [ "$(node --version)" = "v$node_version" ]
+          npm ci --ignore-scripts --no-audit --no-fund
+          npx playwright install chromium firefox webkit
+          [ -d "/Applications/Google Chrome.app" ] || npx playwright install chrome
       - name: Check
         run: |
           WB_PG_BIN="$(brew --prefix postgresql@17)/bin"

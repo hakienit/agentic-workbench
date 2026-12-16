@@ -32,12 +32,18 @@ export default defineConfig({
       grep: /@engines/,
       use: { ...devices["Desktop Safari"] },
     },
-    {
-      // The installed Google Chrome (never `playwright install chrome`).
-      name: "chrome",
-      grep: /@chrome/,
-      use: { ...devices["Desktop Chrome"], channel: "chrome" },
-    },
+    // The installed Google Chrome (never `playwright install chrome` on macOS). Google ships no Linux
+    // arm64 build: scripts/check-web.sh sets WB_NO_CHROME=1 there only (and says so loudly), and the
+    // project is left out, so 5A-63 is reported as not run and never as passed.
+    ...(process.env.WB_NO_CHROME === "1"
+      ? []
+      : [
+          {
+            name: "chrome",
+            grep: /@chrome/,
+            use: { ...devices["Desktop Chrome"], channel: "chrome" },
+          },
+        ]),
     {
       // Fallback of 2.7 for 5A-54 only, used if @axe-core/playwright is blocked by the CSP
       // (the probe of a11y.spec.ts decides). No test carries @axe until then, so it runs nothing.

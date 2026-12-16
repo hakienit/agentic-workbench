@@ -179,7 +179,11 @@ function MembersRegion({ scope, scopeId }: { scope: MemberScope; scopeId: string
 
   /** Runs one write at a time and catches everything: ConfirmDialog needs onConfirm that never rejects. */
   async function run(action: () => Promise<void>, setsMember: boolean) {
-    if (busy.current) return;
+    if (busy.current) {
+      // Not a silent drop: say so in the polite live region (focus and controls stay as they are).
+      announce(messages.members.busy);
+      return;
+    }
     busy.current = true;
     setFailure(null);
     try {

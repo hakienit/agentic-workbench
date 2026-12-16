@@ -56,7 +56,18 @@ step "npm run build"
 npm run build
 test -f apps/web/dist/index.html
 
+# Google Chrome has no Linux arm64 build: the chrome project (5A-63) is an explicit, named skip on
+# Linux non-x86_64 only. macOS and x86_64 Linux keep the hard requirement. The variable is set or
+# unset here from the machine, never taken from the caller, so it cannot switch the check off elsewhere.
+unset WB_NO_CHROME
+no_chrome_msg=""
+if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" != x86_64 ]; then
+  no_chrome_msg="check-web: chrome project NOT RUN on $(uname -m): no Google Chrome build for this architecture; proven only on x86_64 Linux or macOS"
+  export WB_NO_CHROME=1
+fi
+
 step "browsers present"
+[ -z "$no_chrome_msg" ] || echo "$no_chrome_msg"
 node - <<'EOF'
 const fs = require("node:fs");
 const { chromium, firefox, webkit } = require("@playwright/test");
@@ -65,12 +76,14 @@ for (const [name, browser] of [["chromium", chromium], ["firefox", firefox], ["w
   const path = browser.executablePath();
   if (!path || !fs.existsSync(path)) missing.push(name);
 }
-const chrome = process.platform !== "darwin" || fs.existsSync("/Applications/Google Chrome.app");
+// Google Chrome for the `chrome` project: its system path per platform (never installed here).
+const chromePath = { darwin: "/Applications/Google Chrome.app", linux: "/opt/google/chrome/chrome" }[process.platform];
+const chrome = process.env.WB_NO_CHROME === "1" || (chromePath !== undefined && fs.existsSync(chromePath));
 if (missing.length > 0 || !chrome) {
   if (missing.length > 0) {
     console.error(`check-web.sh: Playwright browsers missing (${missing.join(", ")}); run: npx playwright install chromium firefox webkit`);
   }
-  if (!chrome) console.error("check-web.sh: install Google Chrome (/Applications/Google Chrome.app) for the chrome project");
+  if (!chrome) console.error(`check-web.sh: install Google Chrome (${chromePath ?? "no supported path on " + process.platform}) for the chrome project`);
   process.exit(1);
 }
 EOF
@@ -93,3 +106,4 @@ WB_E2E_DIR="$PWD/target/e2e" cargo test -q -p wb-acceptance --test w_e2e_scan --
 
 step "web summary (5A-10)"
 node scripts/web/summary.mjs --vitest target/web/vitest.json --playwright target/e2e/report.json
+[ -z "$no_chrome_msg" ] || echo "$no_chrome_msg"

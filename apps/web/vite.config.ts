@@ -20,8 +20,17 @@ export default defineConfig({
     proxy: {
       "/api": {
         target: "http://127.0.0.1:8080",
+        // Rewrites Host to the target so wb-server's Host rule passes.
         changeOrigin: true,
-        headers: { Origin: "http://127.0.0.1:8080" },
+        configure: (proxy) => {
+          proxy.on("proxyReq", (proxyReq, req) => {
+            // Origin is rewritten only when it is the dev server's own (a browser POST from this
+            // page); an Origin from anywhere else reaches wb-server as sent and is refused there.
+            if (req.headers.origin === `http://${req.headers.host}`) {
+              proxyReq.setHeader("Origin", "http://127.0.0.1:8080");
+            }
+          });
+        },
       },
     },
   },

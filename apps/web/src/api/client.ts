@@ -64,16 +64,32 @@ export function failureFromParts(status: number, headers: Headers, body: unknown
 
 let onUnauthorized: (() => void) | null = null;
 
+// Session generation (review F-2). A request remembers the generation it started under; a 401
+// that comes back after sign-in, sign-out or a sign-in in another tab belongs to the old session
+// and must not clear the new user's cache or send them to the login page.
+let generation = 0;
+const startedUnder = new WeakMap<Request, number>();
+
+/** session.ts calls this whenever the signed-in identity changes (sign-in, sign-out, other tab). */
+export function startNewSessionGeneration(): void {
+  generation += 1;
+}
+
 /** session.ts registers what happens on a 401 (clear the cache, go to the login page). */
 export function setUnauthorizedHandler(handler: (() => void) | null): void {
   onUnauthorized = handler;
 }
 
 const failures: Middleware = {
+  onRequest({ request }) {
+    startedUnder.set(request, generation);
+    return undefined;
+  },
   async onResponse({ request, response, schemaPath }) {
     if (response.ok) return undefined;
     // The login's own 401 is a form error, not an ended session (5A-21, 5A-24).
-    if (response.status === 401 && !(request.method === "POST" && schemaPath === LOGIN_PATH)) {
+    const isLogin = request.method === "POST" && schemaPath === LOGIN_PATH;
+    if (response.status === 401 && !isLogin && startedUnder.get(request) === generation) {
       onUnauthorized?.();
     }
     let body: unknown = null;

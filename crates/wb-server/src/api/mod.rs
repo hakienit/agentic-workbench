@@ -17,3 +17,4 @@ pub mod serve;
 pub mod state;
 pub mod tenancy;
 pub mod validate;
+pub mod web;

@@ -19,6 +19,9 @@ export const messages = {
     submit: "Sign in",
     failed: "The email or password is not correct.",
     sessionEnded: "Your session has ended. Sign in again.",
+    signOutFailed:
+      "Sign-out did not reach the server. Your session may still be active. Try signing out again.",
+    signOutAgain: "Sign out again",
   },
   header: {
     signOut: "Sign out",
@@ -68,6 +71,7 @@ export const messages = {
     empty: "No members yet. Ask an installation administrator to add members.",
     emptyAdmin: "No members yet. Use Add member to add the first one.",
     actions: "Actions",
+    busy: "Another change is still being saved. Wait a moment and try again.",
     role: "Role",
     roleOf: (name: string) => `Role of ${name}`,
     user: "User",

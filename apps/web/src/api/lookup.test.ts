@@ -35,6 +35,40 @@ describe("findById", () => {
     expect(calls).toBe(MAX_WALK_PAGES);
   });
 
+  it("stops the walk at an aborted signal and sends no further request", async () => {
+    const controller = new AbortController();
+    const calls: (string | undefined)[] = [];
+    const walk = findById(
+      async (cursor, signal) => {
+        calls.push(cursor);
+        expect(signal).toBe(controller.signal);
+        controller.abort();
+        return { items: [item("a")], nextCursor: "c1" };
+      },
+      "zzz",
+      controller.signal,
+    );
+    await expect(walk).rejects.toThrow();
+    expect(calls).toEqual([undefined]);
+  });
+
+  it("does not start when the signal is already aborted", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    let calls = 0;
+    await expect(
+      findById(
+        async () => {
+          calls += 1;
+          return { items: [] };
+        },
+        "x",
+        controller.signal,
+      ),
+    ).rejects.toThrow();
+    expect(calls).toBe(0);
+  });
+
   it("lets a failed request through", async () => {
     await expect(
       findById(async () => {

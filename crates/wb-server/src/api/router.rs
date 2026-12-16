@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use axum::Router;
-use axum::middleware::from_fn_with_state;
+use axum::extract::Request;
+use axum::http::{HeaderValue, header};
+use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::MethodRouter;
 
@@ -18,6 +20,7 @@ use crate::api::middleware::{
 };
 use crate::api::routes::{Method, ROUTES};
 use crate::api::state::AppState;
+use crate::api::web;
 
 /// One mounted route. `method` and `path` name the `ROUTES` row the handler implements; the
 /// handler is a `MethodRouter` for exactly that method (`get(h)`, `post(h)`, ...). A mismatch is not
@@ -29,10 +32,23 @@ pub struct Mount {
     pub handler: MethodRouter<AppState>,
 }
 
-/// Every 404 of the server: an unmatched path and a mounted path with a method that is not
-/// mounted (no 405 is ever sent, 2.9).
+/// The 404 of a mounted path with a method that is not mounted (no 405 is ever sent, 2.9). An
+/// unmatched path goes to `web::fallback`, which answers the same 404 unless a web build is set.
 async fn not_found() -> Response {
     ApiError::not_found().into_response()
+}
+
+/// Outermost layer (security finding M-1): an answer that carries no `Cache-Control` gets
+/// `no-store`, so no cache keeps an API answer (a session, a user list, an error). The static
+/// fallback sets its own value (`immutable` or `no-cache`) and is left alone. Every answer passes
+/// here, the ones a layer produces (421, 403, 413, 415, 408) included.
+async fn no_store_by_default(req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    if !res.headers().contains_key(header::CACHE_CONTROL) {
+        res.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    res
 }
 
 /// Assembles the router in the order of 2.10: one `route` per distinct path (registering a path
@@ -65,7 +81,7 @@ pub fn build(state: AppState, mounts: Vec<Mount>) -> Router {
     let edge = Arc::new(EdgeRules::new(&state.config, state.listen_port));
     router
         .method_not_allowed_fallback(not_found)
-        .fallback(not_found)
+        .fallback(web::fallback)
         .route_layer(from_fn_with_state(session, session_layer))
         .layer(axum::middleware::from_fn(body_limit)) // 5
         .layer(from_fn_with_state(edge.clone(), origin_and_content_type)) // 4
@@ -73,6 +89,7 @@ pub fn build(state: AppState, mounts: Vec<Mount>) -> Router {
         .layer(axum::middleware::from_fn(request_timeout)) // 2b, inside the access log
         .layer(from_fn_with_state(state.metrics.clone(), access_log)) // 2
         .layer(axum::middleware::from_fn(request_id)) // 1
+        .layer(axum::middleware::from_fn(no_store_by_default)) // 0, outermost (M-1)
         .with_state(state)
 }
 
@@ -497,6 +514,302 @@ mod tests {
                 .status(),
             200
         );
+    }
+
+    // ---- web build on the router fallback (ADR-0024, 2.3) ----
+
+    const CSP: &str = "default-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'";
+
+    async fn web_app(mounts: Vec<Mount>) -> Router {
+        // The build lives in memory after the load: the directory may go.
+        let (web, _dir) = crate::api::web::testing::root();
+        build(state().await.with_web(web), mounts)
+    }
+
+    async fn text(res: Response) -> String {
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    fn header<'a>(res: &'a Response, name: &str) -> &'a str {
+        res.headers()[name].to_str().unwrap()
+    }
+
+    /// 5A-11 to 5A-13: the index for `/` and a client route, no session, the static headers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_web_build_answers_index_with_the_static_headers_and_needs_no_session() {
+        let app = web_app(vec![scratch(Method::Get, "/api/v1/users")]).await;
+        for p in [
+            "/",
+            "/organizations/0190a5b2-4f6e-7c3a-8d11-2b9f0e6a5c77",
+            "/login?next=%2F",
+        ] {
+            let res = send(&app, empty(request("GET", p))).await;
+            assert_eq!(res.status(), 200, "{p}");
+            assert_eq!(header(&res, "content-type"), "text/html; charset=utf-8");
+            assert_eq!(header(&res, "content-security-policy"), CSP);
+            assert_eq!(header(&res, "x-content-type-options"), "nosniff");
+            assert_eq!(header(&res, "referrer-policy"), "no-referrer");
+            assert_eq!(header(&res, "cache-control"), "no-cache");
+            assert!(res.headers().contains_key("x-request-id"));
+            assert!(text(res).await.contains("wb-index-marker"), "{p}");
+        }
+        // the session layer still guards a mounted route next to the fallback
+        let res = send(&app, empty(request("GET", "/api/v1/users"))).await;
+        assert_eq!(res.status(), 401);
+        assert!(!res.headers().contains_key("content-security-policy"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn assets_come_from_memory_with_the_cache_rule_of_their_name() {
+        let app = web_app(vec![scratch(Method::Get, "/healthz")]).await;
+        let res = send(&app, empty(request("GET", "/assets/app-AbCd1234.js"))).await;
+        assert_eq!(res.status(), 200);
+        assert_eq!(
+            header(&res, "content-type"),
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(
+            header(&res, "cache-control"),
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(header(&res, "content-security-policy"), CSP);
+        assert_eq!(header(&res, "x-content-type-options"), "nosniff");
+        assert_eq!(text(res).await, "console.log(1)");
+        let res = send(&app, empty(request("GET", "/assets/readme.txt"))).await;
+        assert_eq!(header(&res, "content-type"), "text/plain; charset=utf-8");
+        assert_eq!(header(&res, "cache-control"), "no-cache");
+    }
+
+    /// 5A-15, 5A-17, 3B-27: the API prefix, a missing asset and every traversal form are the JSON 404
+    /// (not `index.html`), with none of the static headers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn api_paths_missing_assets_and_traversal_answer_the_json_404() {
+        let app = web_app(vec![scratch(Method::Get, "/healthz")]).await;
+        for p in [
+            "/api",
+            "/api/",
+            "/api/v1/nodes", // a planned route (not mounted)
+            "/api/v1/does-not-exist",
+            "/assets/missing.js",
+            "/assets/",
+            "/assets/../../Cargo.toml",
+            "/assets/%2e%2e/%2e%2e/Cargo.toml",
+            "/assets/..%2f..%2fCargo.toml",
+            "/assets/sub/app.js",
+        ] {
+            for m in ["GET", "HEAD"] {
+                let res = send(&app, empty(request(m, p))).await;
+                assert_eq!(res.status(), 404, "{m} {p}");
+                assert_eq!(header(&res, "content-type"), "application/json", "{m} {p}");
+                for h in [
+                    "content-security-policy",
+                    "x-content-type-options",
+                    "referrer-policy",
+                ] {
+                    assert!(!res.headers().contains_key(h), "{m} {p}: {h}");
+                }
+                assert_eq!(header(&res, "cache-control"), "no-store", "{m} {p}");
+                if m == "GET" {
+                    assert_eq!(error_code(res).await, "not_found", "{p}");
+                }
+            }
+        }
+    }
+
+    /// Only GET and HEAD are static; any other method is the JSON 404 (2.3 step 2).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn other_methods_on_a_static_path_answer_the_json_404() {
+        let app = web_app(vec![scratch(Method::Get, "/healthz")]).await;
+        for m in ["POST", "PUT", "DELETE", "PATCH"] {
+            for p in ["/", "/assets/app-AbCd1234.js", "/some/client/route"] {
+                let res = send(&app, empty(request(m, p))).await;
+                assert_eq!(res.status(), 404, "{m} {p}");
+                assert_eq!(error_code(res).await, "not_found", "{m} {p}");
+            }
+        }
+    }
+
+    /// Without `WB_WEB_DIR` the answer is today's: 404 with the JSON body (5A-18).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn without_a_web_build_an_unknown_path_is_the_json_404_as_before() {
+        let app = app(vec![scratch(Method::Get, "/healthz")]).await;
+        for p in ["/", "/login", "/assets/app-AbCd1234.js"] {
+            let res = send(&app, empty(request("GET", p))).await;
+            assert_eq!(res.status(), 404, "{p}");
+            assert!(!res.headers().contains_key("content-security-policy"));
+            assert_eq!(error_code(res).await, "not_found", "{p}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn head_has_the_headers_of_get_and_the_status_200() {
+        let app = web_app(vec![scratch(Method::Get, "/healthz")]).await;
+        // `oneshot` skips hyper, which drops the HEAD body on the wire; see serve.rs for that proof
+        let res = send(&app, empty(request("HEAD", "/"))).await;
+        assert_eq!(res.status(), 200);
+        assert_eq!(header(&res, "content-security-policy"), CSP);
+        assert_eq!(header(&res, "content-type"), "text/html; charset=utf-8");
+    }
+
+    /// 5A-14, 3A-07: layer 3 wraps the fallback, so a bad `Host` is 421 on static paths too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bad_host_answers_421_on_static_paths() {
+        let app = web_app(vec![scratch(Method::Get, "/healthz")]).await;
+        for p in [
+            "/",
+            "/organizations/x",
+            "/assets/app-AbCd1234.js",
+            "/assets/x.js",
+            "/api/v1/nodes",
+        ] {
+            let req = Request::builder()
+                .uri(p)
+                .header("host", "evil.example.com")
+                .body(Body::empty())
+                .unwrap();
+            let res = send(&app, req).await;
+            assert_eq!(res.status(), 421, "{p}");
+            assert!(
+                !res.headers().contains_key("content-security-policy"),
+                "{p}"
+            );
+            assert_eq!(error_code(res).await, "request.misdirected", "{p}");
+        }
+    }
+
+    /// ADR-0024 point 5: a static request has no `MatchedPath`; it is logged and counted as
+    /// `<unmatched>`, and the raw path is never logged.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_static_request_is_logged_as_unmatched_without_its_path() {
+        let (web, _dir) = crate::api::web::testing::root();
+        let state = state().await.with_web(web);
+        let metrics = state.metrics.clone();
+        let app = build(state, vec![scratch(Method::Get, "/healthz")]);
+        let capture = Capture::default();
+        let _guard = set_default(capture.clone());
+        let res = send(
+            &app,
+            empty(request("GET", "/organizations/secret-name?q=secret-value")),
+        )
+        .await;
+        assert_eq!(res.status(), 200);
+        let lines = capture.of_kind("access");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(field(&lines[0], "route"), "<unmatched>");
+        assert_eq!(field(&lines[0], "status"), "200");
+        assert!(!format!("{lines:?}").contains("secret"));
+        assert!(metrics.render().contains(
+            "wb_http_requests_total{route=\"<unmatched>\",method=\"GET\",status=\"200\"} 1"
+        ));
+    }
+
+    // ---- Cache-Control default (M-1) ----
+
+    /// The one `Cache-Control` value of an answer (a second value would be a bug too).
+    fn cache_control(res: &Response) -> Vec<&str> {
+        res.headers()
+            .get_all("cache-control")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_api_answer_is_no_store() {
+        let app = web_app(vec![
+            scratch(Method::Get, "/healthz"),
+            scratch(Method::Get, "/api/v1/users"),
+            scratch(Method::Post, "/api/v1/auth/login"),
+        ])
+        .await;
+        let bad_host = Request::builder()
+            .uri("/healthz")
+            .header("host", "evil.example.com")
+            .body(Body::empty())
+            .unwrap();
+        let bad_origin = Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/login")
+            .header("host", "127.0.0.1:3000")
+            .header("origin", "http://evil")
+            .body(Body::empty())
+            .unwrap();
+        let cases = [
+            ("200 JSON route", empty(request("GET", "/healthz")), 200),
+            (
+                "200 POST",
+                empty(request("POST", "/api/v1/auth/login")),
+                200,
+            ),
+            ("401", empty(request("GET", "/api/v1/users")), 401),
+            ("404 planned", empty(request("GET", "/api/v1/nodes")), 404),
+            (
+                "404 unmounted method",
+                empty(request("DELETE", "/healthz")),
+                404,
+            ),
+            (
+                "404 missing asset",
+                empty(request("GET", "/assets/missing.js")),
+                404,
+            ),
+            (
+                "404 POST to a static path",
+                empty(request("POST", "/")),
+                404,
+            ),
+            ("421 Host", bad_host, 421),
+            ("403 Origin", bad_origin, 403),
+        ];
+        for (what, req, status) in cases {
+            let res = send(&app, req).await;
+            assert_eq!(res.status(), status, "{what}");
+            assert_eq!(cache_control(&res), ["no-store"], "{what}");
+        }
+        // without a web build too
+        let plain = self::app(vec![scratch(Method::Get, "/healthz")]).await;
+        for p in ["/healthz", "/nope"] {
+            let res = send(&plain, empty(request("GET", p))).await;
+            assert_eq!(cache_control(&res), ["no-store"], "{p}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_value_a_handler_sets_is_kept() {
+        async fn own() -> impl IntoResponse {
+            ([("cache-control", "max-age=5")], "x")
+        }
+        let app = app(vec![Mount {
+            method: Method::Get,
+            path: "/healthz",
+            handler: get(own),
+        }])
+        .await;
+        let res = send(&app, empty(request("GET", "/healthz"))).await;
+        assert_eq!(cache_control(&res), ["max-age=5"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn static_answers_keep_their_own_cache_control() {
+        let app = web_app(vec![scratch(Method::Get, "/healthz")]).await;
+        for (path, want) in [
+            ("/", "no-cache"),
+            ("/some/client/route", "no-cache"),
+            ("/assets/readme.txt", "no-cache"),
+            (
+                "/assets/app-AbCd1234.js",
+                "public, max-age=31536000, immutable",
+            ),
+        ] {
+            for m in ["GET", "HEAD"] {
+                let res = send(&app, empty(request(m, path))).await;
+                assert_eq!(res.status(), 200, "{m} {path}");
+                assert_eq!(cache_control(&res), [want], "{m} {path}");
+            }
+        }
     }
 
     // ---- access log and MatchedPath (3C-07, 3B-29) ----

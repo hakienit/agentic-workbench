@@ -13,7 +13,7 @@ import { OrganizationsPage } from "./pages/organizations";
 import { ProjectPage } from "./pages/project";
 import { UsersPage } from "./pages/users";
 import { WorkspacePage } from "./pages/workspace";
-import { MeContext, registerNavigate, useMe } from "./session";
+import { listenForSessionChanges, MeContext, registerNavigate, useMe } from "./session";
 
 /** Gives the 401 path and sign-out the router's navigate, and the design-system links client routing. */
 function RouterBridge({ children }: { children: ReactNode }) {
@@ -22,6 +22,7 @@ function RouterBridge({ children }: { children: ReactNode }) {
     registerNavigate((to, options) => void navigate(to, options));
     return () => registerNavigate(null);
   }, [navigate]);
+  useEffect(() => listenForSessionChanges(), []);
   return (
     <AriaRouterProvider navigate={(to, options) => void navigate(to, options)} useHref={useHref}>
       {children}

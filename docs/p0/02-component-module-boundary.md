@@ -243,7 +243,7 @@ Mục nào thêm route thì báo EM để cập nhật bảng này. Bảng này 
 | A. Mô tả OpenAPI sinh từ mã Rust (`utoipa` trên handler và DTO), rồi sinh kiểu TS (`openapi-typescript`) | Đúng ADR-0006 điểm 4 ("sinh từ mô tả API"); mô tả gồm cả route, tham số và mã lỗi; công cụ ngoài đọc được | Phải chú thích handler; mô tả có thể lệch handler nếu chú thích sai |
 | B. Sinh kiểu TS thẳng từ struct Rust (`ts-rs`) | Ít chú thích, chỉ derive | Chỉ có kiểu, không có route hay lỗi; client fetch viết tay; không có mô tả API cho bên khác |
 
-Chọn A.
+Chọn A. Công cụ đã chốt ở WB-005 (ADR-0023, PM 2026-12-16): `openapi-typescript` sinh `apps/web/src/api/schema.d.ts` từ `crates/wb-server/openapi.json` đã commit, client là `openapi-fetch`; check `scripts/web/check-api-types.mjs` báo lỗi khi file sinh lệch file đã commit.
 - `wb-server openapi` in mô tả ra stdout.
 - Kiểu TS sinh ra được commit vào `apps/web`.
 - CI sinh lại và fail nếu có diff.

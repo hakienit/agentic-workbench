@@ -1,8 +1,9 @@
 // Session and query cache (WB-005-tasks 2.4). The session cookie is HttpOnly: this code never sees it.
 // The password lives in the login form's local state until submit and is never stored or logged.
 import { QueryClient, useQuery } from "@tanstack/react-query";
-import { createContext, useContext } from "react";
-import { api, setUnauthorizedHandler, unwrap } from "./api/client";
+import { createContext, useContext, useSyncExternalStore } from "react";
+import { toFailure } from "./api/errors";
+import { api, setUnauthorizedHandler, startNewSessionGeneration, unwrap } from "./api/client";
 import type { components } from "./api/schema";
 import { safeNext } from "./routing/next";
 
@@ -18,9 +19,53 @@ export const queryClient = new QueryClient({
   },
 });
 
-/** Router state of the login page after a 401 on a signed-in session (5A-27). */
+/**
+ * Router state of the login page after a 401 on a signed-in session (5A-27). It is kept in
+ * `history.state` by the router, so it survives a reload. The sign-out failure notice is not here:
+ * see `useSignOutFailed`.
+ */
 export interface LoginState {
-  ended: true;
+  ended?: true;
+}
+
+// The sign-out failure notice (review M-2) lives in this variable only: not in router state (which
+// survives a reload), not in storage, not in the URL. A reload resets it, as it should.
+let signOutFailedFlag = false;
+const signOutFailedListeners = new Set<() => void>();
+
+function setSignOutFailed(value: boolean): void {
+  if (signOutFailedFlag === value) return;
+  signOutFailedFlag = value;
+  signOutFailedListeners.forEach((l) => l());
+}
+
+/** Snapshot of the notice flag (also what the unit tests read). */
+export function isSignOutFailed(): boolean {
+  return signOutFailedFlag;
+}
+
+/** The logout request did not reach the server and the user has not signed out cleanly since. */
+export function useSignOutFailed(): boolean {
+  return useSyncExternalStore(
+    (listener) => {
+      signOutFailedListeners.add(listener);
+      return () => void signOutFailedListeners.delete(listener);
+    },
+    isSignOutFailed,
+    () => false,
+  );
+}
+
+/** For the login page: the notice ends when the user leaves the page (not on a StrictMode remount). */
+export function clearSignOutFailedWhenLoginLeft(): void {
+  setTimeout(() => {
+    if (window.location.pathname !== LOGIN) setSignOutFailed(false);
+  }, 0);
+}
+
+/** The retry of the login page ended cleanly: no session is left on the server. */
+export function signOutRetryDone(): void {
+  setSignOutFailed(false);
 }
 
 type Navigate = (to: string, options: { replace: true; state?: LoginState }) => void;
@@ -66,25 +111,91 @@ export function useCurrentUser(): Me {
   return me;
 }
 
+// Other tabs of the same browser (review L-4). The message is only a type: no user, no data.
+type SessionMessage = "signed-in" | "signed-out";
+const CHANNEL = "wb-session";
+let channel: BroadcastChannel | null = null;
+
+function getChannel(): BroadcastChannel | null {
+  if (typeof BroadcastChannel === "undefined") return null;
+  channel ??= new BroadcastChannel(CHANNEL);
+  return channel;
+}
+
+function tell(type: SessionMessage): void {
+  getChannel()?.postMessage({ type });
+}
+
+/**
+ * Another tab signed in or out: what this tab shows belongs to the old session. Drop it and go to
+ * the login page (the guard of the next page asks /me again). Returns the cleanup.
+ */
+export function listenForSessionChanges(): () => void {
+  const ch = getChannel();
+  if (ch === null) return () => {};
+  ch.onmessage = (event: MessageEvent<unknown>) => {
+    const data = event.data as { type?: unknown } | null;
+    if (data?.type !== "signed-in" && data?.type !== "signed-out") return;
+    startNewSessionGeneration();
+    queryClient.clear();
+    const { pathname, search } = window.location;
+    if (pathname !== LOGIN) go(`${LOGIN}?next=${encodeURIComponent(pathname + search)}`);
+  };
+  return () => {
+    ch.close();
+    if (channel === ch) channel = null;
+  };
+}
+
 export async function signIn(email: string, password: string, next: string | null): Promise<void> {
   const me = await unwrap(api.POST("/api/v1/auth/login", { body: { email, password } }));
-  // Nothing of an earlier user may stay in the cache (5A-30).
+  // Nothing of an earlier user may stay in the cache (5A-30), and a late answer of an older
+  // request must not touch the new session.
+  startNewSessionGeneration();
   queryClient.clear();
   queryClient.setQueryData(ME_KEY, me);
+  setSignOutFailed(false);
+  tell("signed-in");
   go(safeNext(next));
+}
+
+export type LogoutOutcome = "clean" | "failed";
+
+/**
+ * Pure: what the logout answer means (M-2, PM 2026-12-16). Only a 2xx or a 401 (no session left on
+ * the server) is clean. A network error or timeout (status 0), a 5xx, a 403, a 429 or any other 4xx
+ * means the server may still hold the session.
+ */
+export function logoutOutcome(status: number): LogoutOutcome {
+  return (status >= 200 && status < 300) || status === 401 ? "clean" : "failed";
+}
+
+const LOGOUT_TIMEOUT_MS = 10_000;
+
+/** POST /auth/logout and classify the outcome. Never throws. */
+export async function requestLogout(): Promise<LogoutOutcome> {
+  // A 401 of this request must not run the "session ended" path of the client middleware.
+  const wasSigningOut = signingOut;
+  signingOut = true;
+  try {
+    await api.POST("/api/v1/auth/logout", { signal: AbortSignal.timeout(LOGOUT_TIMEOUT_MS) });
+    return "clean";
+  } catch (e) {
+    return logoutOutcome(toFailure(e).status);
+  } finally {
+    signingOut = wasSigningOut;
+  }
 }
 
 export async function signOut(): Promise<void> {
   if (signingOut) return;
-  signingOut = true;
-  try {
-    await api.POST("/api/v1/auth/logout");
-  } catch {
-    // Any outcome ends the session on this side (5A-28).
-  }
+  const outcome = await requestLogout();
+  // Whatever the outcome, this tab never shows the old user's data again (5A-28, 5A-30).
+  startNewSessionGeneration();
   queryClient.clear();
+  tell("signed-out");
+  setSignOutFailed(outcome === "failed");
   go(LOGIN);
-  signingOut = false;
 }
 
 /** A page restored from the back/forward cache is stale; reload it so the guard asks /me (5A-29). */

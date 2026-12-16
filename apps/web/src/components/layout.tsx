@@ -1,6 +1,6 @@
 // The frame of every signed-in page: header with the user and Sign out, main landmark, live region.
 import { Button, Link, Spinner } from "@workbench/ui";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Outlet, useLocation } from "react-router";
 import { messages } from "../messages";
 import { signOut, useCurrentUser } from "../session";
@@ -10,6 +10,21 @@ export function Layout() {
   const me = useCurrentUser();
   const { pathname } = useLocation();
   const [signingOut, setSigningOut] = useState(false);
+  const mainRef = useRef<HTMLElement>(null);
+  const shownPath = useRef(pathname);
+
+  // After a client-side route change, move focus to the new page's h1 so keyboard and screen reader
+  // users start at the top of the page (WCAG 2.4.3). Not on first load, and not when the focus is in
+  // an open dialog.
+  useEffect(() => {
+    if (shownPath.current === pathname) return;
+    shownPath.current = pathname;
+    if (document.activeElement?.closest('[role="dialog"], [role="alertdialog"]')) return;
+    const h1 = mainRef.current?.querySelector("h1");
+    if (!h1) return;
+    h1.tabIndex = -1;
+    h1.focus({ preventScroll: true });
+  }, [pathname]);
 
   return (
     <div className="flex min-h-dvh flex-col bg-canvas text-fg">
@@ -53,7 +68,10 @@ export function Layout() {
           </div>
         </div>
       </header>
-      <main className="mx-auto flex w-full min-w-0 max-w-5xl flex-1 flex-col gap-6 px-4 py-6">
+      <main
+        ref={mainRef}
+        className="mx-auto flex w-full min-w-0 max-w-5xl flex-1 flex-col gap-6 px-4 py-6 [&_h1]:outline-0"
+      >
         <LiveRegion>
           <Outlet />
         </LiveRegion>
