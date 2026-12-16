@@ -2,7 +2,9 @@
 
 Spec: `docs/specs/WB-005.md`, approved by the PM on 2026-12-16 with every recommended default (reply "approve WB-004 và approve WB-005"; PM-5 (a), PM-8 this Mac, PM-9 (a), PM-10 (a) to PM-14 (a), PM-15 (b), PM-16 (a), T-W1 to T-W17). Written by solution-architect, 2026-12-16. Where this file differs from the spec, this file wins; the differences are listed in section 6. ADRs: `docs/adr/0023-js-toolchain-npm-vite-generated-api-types.md`, `docs/adr/0024-wb-server-serves-web-build-from-memory-fallback.md`.
 
-Subagents cannot start other subagents, so the EM runs the waves in order. Within a wave every task touches files no other task touches. A task that finds it needs a file owned by another task, a new npm package or a new crate stops and reports to the EM; it does not edit the file. Package names and versions in this file are **Chưa xác minh** until R-01 (W0) pins them; no engineer pins a version from memory.
+Updated 2026-12-16 by the solution-architect with the R-01 result (tech-researcher report of 2026-12-16; section 2.9 holds the answers, 2.1 the pin table) and the EM's decision on the React Aria style injection (option (a), CSP unchanged). Contracts changed by R-01: 2.1 (pins, Node, Vite 8, TypeScript 5.9.3, Tailwind `@source`, font family, the pressable-style guard, Vitest JSON in config), 2.2 (licence parser, policy, mermaid bundle, step 7), 2.3 (hashed-name rule), 2.6 (font family, `@source`, pressable rule), 2.7 (`baseURL` by fixture, Playwright 1.64.0, axe probe), section 6, section 9, section 10. Updated again 2026-12-16 after F-01 (EM report): Vite 8.4.2 and `rolldown` 1.4.0 recorded (2.1); hashed-name rule corrected (2.3, ADR-0024 point 4); licence scope of `allow` entries and the F-01 lockfile findings (2.2, coverage 5A-07); L-1 and L-2 recorded, N-1 wording corrected, L-2 khroma opened (section 10); Node and browsers in CI moved to D-02 per WB-004-tasks section 7 (2.2, section 3, section 8, section 10); `passWithNoTests` not set (2.2 step 7).
+
+Subagents cannot start other subagents, so the EM runs the waves in order. Within a wave every task touches files no other task touches. A task that finds it needs a file owned by another task, a new npm package or a new crate stops and reports to the EM; it does not edit the file. Versions come only from the pin table of 2.1; no engineer pins a version from memory.
 
 One cargo build at a time on this Mac: every cargo command uses the default `target/` or the existing `target/wb-acceptance/` (failpoints build of `scripts/check.sh`), never a new `--target-dir` or `CARGO_TARGET_DIR`. Two cargo commands in parallel wait on the target lock; they never use a second directory (disk, section 9).
 
@@ -10,8 +12,8 @@ One cargo build at a time on this Mac: every cargo command uses the default `tar
 
 | Wave | Part | Tasks | Starts when |
 |---|---|---|---|
-| W0 | - | R-01 tech-researcher (questions of section 2.9); E-1 EM confirms ownership (section 10) | now |
-| W1 | A | F-01 JS toolchain skeleton (every `package.json`, the lockfile, `.nvmrc`, configs); D-01 web check scripts (new files under `scripts/`, not `scripts/check.sh`) | R-01 done |
+| W0 | - | R-01 tech-researcher (questions of section 2.9; done 2026-12-16); E-1 EM confirms ownership (section 10) | now |
+| W1 | A | F-01 JS toolchain skeleton (every `package.json`, the lockfile, `.nvmrc`, configs); D-01 web check scripts (new files under `scripts/`, not `scripts/check.sh`) | R-01 done (met); the PM's Node answer (section 10, N-1) |
 | W2 | A | F-02 design system `packages/ui`; F-03 app shell, API layer, login, session; Q-01 check self-tests and 5A-04; Q-02 e2e launcher | W1 merged; `npm ci --ignore-scripts` and `npm run build` green |
 | W2b | A | B-01 static serving in `wb-server`; Q-03 Rust tests 5A-09, 5A-11 to 5A-19, 5A-64 scan | W1 merged and WB-004 part A merged (see "Ordering with WB-004"); may run in parallel with W2 or W3 once both hold |
 | W3 | A | F-04 tree pages; F-05 members tab and Users page; Q-04 e2e specs | W2 merged |
@@ -22,7 +24,7 @@ One cargo build at a time on this Mac: every cargo command uses the default `tar
 
 Gates per wave: W1 ends with `npm ci --ignore-scripts && npm run build && npm run lint && npm run format:check && npm run typecheck` green on the placeholder app. Licence round (between W1 and W2, EM and PM): the EM runs `npm run check:licences` on F-01's lockfile and takes each needed exception to the PM (PM-14 (a)); W2 starts without waiting for the answers, and 5A-07 stays the one expected red until they come. W2 and W3 end with the W1 gate plus `npm test` (5A-07's real-tree case may be red only for unanswered exceptions). W2b ends with `cargo check --workspace --all-targets`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test -p wb-server` and the new `wb-acceptance` tests, run one at a time. The full `scripts/check.sh` gates part A (W5), after D-02.
 
-Ordering with WB-004 (proposal; the WB-004 architect decides who touches `scripts/check.sh` first). WB-004 T4-13 (a) keeps `scripts/check.sh` untouched by WB-004 except Linux fixes (WB-004 risk table, 4B-20). WB-005 changes `scripts/check.sh` (D-02) and `crates/wb-server` (B-01) only after WB-004 part A is merged, so the two tickets never edit one file in the same window and the WB-004 Linux proof 4B-20 is taken on the tree it specified. New files of WB-005 under `scripts/` (`scripts/check-web.sh`, `scripts/web/`) can land earlier: nothing calls them until D-02. Name reservation: WB-005 owns `scripts/check-web.sh` and `scripts/web/`; the WB-004 second check script (T4-13) takes another name. Cost of the wait: no Playwright criterion can run before B-01 is merged, so W3b waits on WB-004 part A. WB-004's defaults edit nothing under `crates/` (only T4-2 (b) or T4-12 (c) would), so if the WB-004 architect confirms that, B-01 may start right after W1 and only D-02 waits.
+Ordering with WB-004: settled by `docs/specs/WB-004-tasks.md` section 7 (rules 1 to 6), which wins over this paragraph where they differ: `scripts/check.sh` after WB-004's 4B-20 run is green; the proof freeze of rule 2a (no half-built WB-005 change under `crates/`, `Cargo.*` or `scripts/` while a WB-004 proof runs); Node and browsers in CI after WB-004 part B is accepted (D-02); one cargo build at a time across both tickets. Earlier proposal, kept for the record: WB-004 T4-13 (a) keeps `scripts/check.sh` untouched by WB-004 except Linux fixes (WB-004 risk table, 4B-20). WB-005 changes `scripts/check.sh` (D-02) and `crates/wb-server` (B-01) only after WB-004 part A is merged, so the two tickets never edit one file in the same window and the WB-004 Linux proof 4B-20 is taken on the tree it specified. New files of WB-005 under `scripts/` (`scripts/check-web.sh`, `scripts/web/`) can land earlier: nothing calls them until D-02. Name reservation: WB-005 owns `scripts/check-web.sh` and `scripts/web/`; the WB-004 second check script (T4-13) takes another name. Cost of the wait: no Playwright criterion can run before B-01 is merged, so W3b waits on WB-004 part A. WB-004's defaults edit nothing under `crates/` (only T4-2 (b) or T4-12 (c) would), so if the WB-004 architect confirms that, B-01 may start right after W1 and only D-02 waits.
 
 ## 2. Contracts
 
@@ -33,18 +35,19 @@ Every task depends on these. A change goes through the EM to the architect.
 Layout (all created by F-01; later tasks fill the `src/` files and never edit `package.json`, the lockfile or the config files):
 
 ```
-/.nvmrc                       exact Node version "X.Y.Z" (no "v", no alias); R-01 picks it
+/.nvmrc                       exact Node version, "26.15.0" (no "v", no alias); "26.8.1" only under N-1 fallback (section 10)
 /package.json                 private; "workspaces": ["apps/web", "packages/ui"]; scripts below; root devDependencies
 /package-lock.json            lockfileVersion 3, committed
 /tsconfig.base.json           strict, noUncheckedIndexedAccess, noEmit, moduleResolution "bundler", jsx "react-jsx", no skipLibCheck unless commented
 /eslint.config.js             flat config, rules of 5A-02
 /.prettierrc.json             { "endOfLine": "lf" } plus house choices
 /.prettierignore              apps/web/src/api/schema.d.ts, apps/web/dist, node_modules, target, crates, docs, *.md
-/vitest.config.ts             projects: web, ui, checks (all environment "node")
+/vitest.config.ts             test.projects: web, ui, checks (all environment "node"); reporters ["default", "json"], outputFile { json: "target/web/vitest.json" }
 /apps/web/package.json        name "@workbench/web", private, "type": "module"; script "build": "vite build", "dev": "vite"
 /apps/web/tsconfig.json       extends ../../tsconfig.base.json; include src, e2e, vite.config.ts
 /apps/web/vite.config.ts      see below
-/apps/web/index.html          one <div id="root">, one module script /src/main.tsx; no inline script or style
+/apps/web/index.html          one <div id="root">, one module script /src/main.tsx; no inline script or style;
+                              in <head>: <template id="react-aria-pressable-style"></template> (pressable guard, below)
 /apps/web/README.md           setup, dev server caveat (spec R-5), browser install command, check command
 /apps/web/public/assets/      only the Inter licence text (F-02 adds it); nothing at the root of public/
 /apps/web/src/main.tsx        placeholder (h1 "Workbench"); F-03 replaces it
@@ -55,9 +58,52 @@ Layout (all created by F-01; later tasks fill the `src/` files and never edit `p
 
 `vite.config.ts`: `@vitejs/plugin-react` and `@tailwindcss/vite`; `base: "/"`; `build.outDir: "dist"`, `build.assetsDir: "assets"`, `build.sourcemap: false`, `build.assetsInlineLimit: 0` (a `data:` font or script would break the CSP: `font-src` and `script-src` fall back to `'self'`), `build.modulePreload: { polyfill: false }`; `publicDir: "public"`; default file names `[name]-[hash].[ext]` under `assets/` (one level, no subdirectory: ADR-0024 point 2). Dev server: `server.proxy["/api"]` to `http://127.0.0.1:8080` with `changeOrigin: true` and an `Origin: http://127.0.0.1:8080` header, so the dev loop passes the Host and Origin rules; it is a convenience, not a gate (README says so).
 
-Dependency placement (ADR-0023 point 1): `apps/web` and `packages/ui` `dependencies` hold only what is bundled into `dist` (expected: `react`, `react-dom`, `react-aria-components`, `react-router`, `@tanstack/react-query`, `openapi-fetch`, `lucide-react`, `@fontsource-variable/inter`); everything else is a `devDependency` of the root (expected: `typescript`, `vite`, `@vitejs/plugin-react`, `tailwindcss`, `@tailwindcss/vite`, `@types/react`, `@types/react-dom`, `@types/node`, `eslint`, `@eslint/js`, `typescript-eslint`, `eslint-plugin-react-hooks`, `prettier`, `vitest`, `@playwright/test`, `@axe-core/playwright`, `openapi-typescript`, `mermaid`). F-01 declares all of them at once, including QA's and devops' tools, as B-01 did for Cargo in WB-003. Nothing outside this list without the EM. Not declared: `eslint-plugin-react` (the `dangerouslySetInnerHTML` ban is `no-restricted-syntax`), a form library (T-W8), an i18n library (PM-9 (a)), `jsdom` or `happy-dom` (unit tests are pure functions), `pg` (the launcher uses `psql`), `@mermaid-js/mermaid-cli`, a licence-checker package, `@fontsource/inter` (non-variable).
+Vite 8 build check (F-01 acceptance, R-01 finding 4: the four build options were not verified under Vite 8, which builds with Rolldown and has no esbuild or rollup in the tree). After `npm run build`, F-01 proves and reports, by commands on `apps/web/dist`: (a) no `*.map` file and no `sourceMappingURL` in any `.js` or `.css`; (b) `index.html` holds no `<script>` without `src` and no `<style>`, and no `style=` attribute; (c) `grep -l "url(data:" dist/assets/*.css` is empty (no inlined font or image); (d) no inline modulepreload polyfill (no `<script>` body in `index.html`; `grep -c "modulepreload" dist/assets/*.js` reported); (e) every file is directly under `dist/` (only `index.html`) or `dist/assets/` with no subdirectory; (f) `ls dist/assets` listed, so B-01's hashed-name rule (2.3) is checked against the real names (the seven Inter woff2 files among them). A failing item is fixed in the Vite config, never by a CSP change.
 
-`engines.node` in the root `package.json`: `">=X.Y.Z <X+1"` with X.Y.Z from `.nvmrc`.
+React Aria pressable style (R-01 finding 2; EM decision 2026-12-16, option (a), CSP unchanged). `usePress` of `react-aria` runs, on mount, `if (process.env.NODE_ENV === 'test' || document.getElementById('react-aria-pressable-style')) return;` and otherwise prepends `<style id="react-aria-pressable-style">@layer{[data-react-aria-pressable]{touch-action:pan-x pan-y pinch-zoom}}</style>` to `<head>`; under the CSP of `docs/p0/08` §11 (no `style-src`, so `'self'` only) that element is refused, one `securitypolicyviolation` per page load (5A-61 red). Compliant variant:
+- `apps/web/index.html` carries `<template id="react-aria-pressable-style"></template>` in `<head>`. A `<template>` is not a style element and holds no CSS, so the CSP has nothing to judge; it is valid in `<head>` and inert. The guard finds the id and returns before creating the `<style>`. A `<style>` element in `index.html` would be inline too and blocked; a `<link rel="stylesheet" id=...>` would also work but needs one more asset; the `<template>` needs none.
+- The same rule ships in the stylesheet: `packages/ui/src/styles.css` holds `@layer { [data-react-aria-pressable] { touch-action: pan-x pan-y pinch-zoom; } }` (served as a hashed asset under `'self'`), so the touch behaviour is kept.
+- Tripwire, unit test `packages/ui/src/pressable-style.test.ts` (F-02): reads every `.mjs` and `.js` file under `node_modules/react-aria/dist` and fails unless the string `react-aria-pressable-style` occurs; also reads `apps/web/index.html` and fails unless it holds `id="react-aria-pressable-style"`, and reads `packages/ui/src/styles.css` and fails unless it holds `[data-react-aria-pressable]`. A React Aria upgrade that renames the id fails this test before 5A-61 fails in the browser.
+- Proof that the guard works in browsers: 5A-61 per screen in Chromium, plus one 5A-61 case (login page, then the organization list after login) tagged `@engines`, so Firefox and WebKit prove it too. Not loosened: no `'unsafe-inline'`, no hash, no nonce. If 5A-61 stays red with the guard in place, there is no compliant variant left that keeps the CSP string; the EM takes it to the PM (section 10).
+- Known second injection: `usePreventScroll` creates a `<style>` only when `isIOS() && isWebKit()` (iPhone, iPad). No Playwright project emulates iOS, so 5A-61 does not see it; on a real iPad it costs one violation report and the scroll-lock style. Recorded as a known limit (section 5), not fixed at M1.
+
+Dependency placement (ADR-0023 point 1): `apps/web` and `packages/ui` `dependencies` hold only what is bundled into `dist`; everything else is a `devDependency` of the root. F-01 declares all of them at once, including QA's and devops' tools, as B-01 did for Cargo in WB-003. Nothing outside the pin table without the EM. Exact versions in `package.json` (no `^` or `~`).
+
+Pin table (R-01, read 2026-12-16 from `https://registry.npmjs.org/<pkg>/<version>`; confidence H = registry or source read, M = secondary or inferred, L = unverified):
+
+| Package | Where | Version | Licence | Confidence | Note |
+|---|---|---|---|---|---|
+| `react` | `apps/web` dep | 19.3.1 | MIT | H | |
+| `react-dom` | `apps/web` dep | 19.3.1 | MIT | H | `scheduler` licence: lockfile run |
+| `react-aria-components` | `packages/ui` dep | 1.23.0 | Apache-2.0 | H | pulls `react-aria` 3.54.0 (pressable guard above) |
+| `react-router` | `apps/web` dep | 8.5.4 | MIT | H | engines Node `>=22.22.0`; `react-router-dom` no longer exists; `BrowserRouter` still in v8 |
+| `@tanstack/react-query` | `apps/web` dep | 5.108.7 | MIT | H | |
+| `openapi-fetch` | `apps/web` dep | 0.17.0 | MIT | H | no `Content-Type` on a bodiless request; no `credentials` default (set it) |
+| `lucide-react` | `packages/ui` dep | 1.92.0 | ISC | H | |
+| `@fontsource-variable/inter` | `packages/ui` dep | 5.3.2 | OFL-1.1 | H | ships in `dist`; PM exception (section 10); family name `"Inter Variable"` |
+| `typescript` | root dev | 5.9.3 | Apache-2.0 | H | not `latest` 7.x: peers of `typescript-eslint` (`<6.1.0`) and `openapi-typescript` (`^5.x`) |
+| `vite` | root dev | 8.4.2 (as built by F-01, 2026-12-16) | MIT | H | rule: the newest `8.x` at least 7 days old on the day of W1 (8.4.4 of 2026-12-15 was too new). Resolves `rolldown` 1.4.0 (not the 1.5.0 of 8.4.4) and `lightningcss` (MPL-2.0) |
+| `@vitejs/plugin-react` | root dev | 6.3.1 | MIT | H | peer `vite ^8` |
+| `tailwindcss` | root dev | 4.3.5 | MIT | H | |
+| `@tailwindcss/vite` | root dev | 4.3.5 | MIT | H | `@tailwindcss/oxide` platform packages, no install script |
+| `@types/react` | root dev | 19.3.4 | MIT | H | |
+| `@types/react-dom` | root dev | 19.3.0 | MIT | H | |
+| `@types/node` | root dev | 26.6.12 | MIT | H | matches Node 26 |
+| `eslint` | root dev | 10.17.0 | MIT | H | pulls `minimatch` 11 (BlueOak-1.0.0) |
+| `@eslint/js` | root dev | 10.0.1 | MIT | H | |
+| `typescript-eslint` | root dev | 8.76.0 | MIT | H | |
+| `eslint-plugin-react-hooks` | root dev | 7.1.1 | MIT | H | pulls `caniuse-lite` (CC-BY-4.0) through `@babel/core` (M) |
+| `prettier` | root dev | 3.10.3 | MIT | H | |
+| `vitest` | root dev | 5.1.2 | MIT | H | config key `test.projects`; inline projects inherit root options |
+| `@playwright/test` | root dev | 1.64.0 | Apache-2.0 | H | browsers chromium 1248, headless shell 1248, webkit 2370 (already cached), firefox 1555 (to download); not 1.66.0 (full download) |
+| `@axe-core/playwright` | root dev | 4.14.1 | MPL-2.0 | H | PM exception, dev |
+| `axe-core` | transitive | 4.14.1 | MPL-2.0 | H | PM exception, dev |
+| `openapi-typescript` | root dev | 7.13.0 | MIT | H | Node API `openapiTS()` plus `astToString()`; pulls `argparse` 2 (Python-2.0, L) |
+| `mermaid` | root dev | 12.4.1 | MIT | H | pulls `elkjs` (`EPL-2.0 OR GPL-3.0-or-later`), `robust-predicates` (Unlicense), `dompurify` (`(MPL-2.0 OR Apache-2.0)`, passes) |
+
+Licences not read by R-01 (the first lockfile run settles them): `react-aria`, `react-stately`, `@internationalized/*`, `client-only`, `use-sync-external-store`, `scheduler`, `cookie-es`, `@remix-run/route-pattern`, `openapi-typescript-helpers`, `undici-types`, `@tailwindcss/node`, most `mermaid` and `eslint` transitives. Not declared: `eslint-plugin-react` (the `dangerouslySetInnerHTML` ban is `no-restricted-syntax`), a form library (T-W8), an i18n library (PM-9 (a)), `jsdom` or `happy-dom` (unit tests are pure functions), `pg` (the launcher uses `psql`), `@mermaid-js/mermaid-cli`, a licence-checker package, `@fontsource/inter` (non-variable).
+
+Node (R-01 finding 3): `.nvmrc` `26.15.0` (Node 26 is LTS since 2026-10-28, supported to 2029-04-30; 26.15.0 of 2026-12-07 is the newest security release, npm 11.21.3). `engines.node` in the root `package.json`: `">=26.15.0 <27"`. Installed lines that fail the engines of the pins: 20.20.2 (end of life, and vitest, mermaid, `@axe-core/playwright`, react-router), 22.12.0 (eslint 10, react-router 8). 26.15.0 is not installed: `nvm install 26.15.0` is a network install into `~/.nvm` that needs the PM's ok (section 10, N-1). Fallback, **needs PM ok**: `.nvmrc` `26.8.1` and `engines.node` `">=26.8.1 <27"` (installed, passes every engine, misses the security releases 26.12.1, 26.13.1 and 26.15.0). Homebrew's 24.3.0 is not used (`check-web.sh` looks on `PATH`, then nvm only).
 
 Root scripts (names are the contract; D-01, D-02 and QA call them):
 
@@ -77,17 +123,24 @@ Root scripts (names are the contract; D-01, D-02 and QA call them):
 
 ESLint rules (5A-02), errors, zero warnings: `@typescript-eslint/no-unused-vars`, `@typescript-eslint/no-explicit-any`, `no-eval`, `no-implied-eval`, `no-new-func`, `no-restricted-syntax` on `JSXAttribute[name.name='dangerouslySetInnerHTML']`, the `react-hooks` recommended rules. CRLF is caught by `prettier --check` (`endOfLine: "lf"`). ESLint ignores `apps/web/src/api/schema.d.ts`, `dist`, `node_modules`, `target`. Both tools get named paths, never `.`: the repository holds files they must not judge (`.claude/workflows/*.js` use top-level `return` and `await`; WB-004's YAML; `docs/`).
 
-Vitest projects (`vitest.config.ts`): `web` = `apps/web/src/**/*.test.ts`; `ui` = `packages/ui/src/**/*.test.ts`; `checks` = `scripts/web/tests/**/*.test.ts`. Environment `node` for all; no DOM. `apps/web/e2e/` is excluded. Every test title starts with its criterion id when it proves one (`5A-04 ...`).
+Vitest projects (`vitest.config.ts`, key `test.projects`): `web` = `apps/web/src/**/*.test.ts`; `ui` = `packages/ui/src/**/*.test.ts`; `checks` = `scripts/web/tests/**/*.test.ts`. Environment `node` for all; no DOM. The JSON report is set in the config (`reporters: ["default", "json"]`, `outputFile: { json: "target/web/vitest.json" }`), not by a command-line flag (`--outputFile.json` is not documented). `apps/web/e2e/` is excluded. Every test title starts with its criterion id when it proves one (`5A-04 ...`).
 
-Browsers: `npx playwright install chromium firefox webkit` once (network); Google Chrome from `/Applications` for the `chrome` project. No `--with-deps` on macOS.
+Browsers: `npx playwright install chromium firefox webkit` once (network). With `@playwright/test` 1.64.0 the cache already holds `chromium-1248`, `chromium_headless_shell-1248` and `webkit-2370`, so only `firefox-1555` downloads (to confirm with `npx playwright install --list` after F-01). Google Chrome from `/Applications` for the `chrome` project (`channel: "chrome"`; never `npx playwright install chrome`, which would replace the system Chrome). No `--with-deps` on macOS.
 
 ### 2.2 Web check scripts (D-01, D-02)
 
 All take paths as options with repository defaults, read only, write nothing into the tree (`--write` of the first is the one exception), exit 0 or 1, and name the file or package at fault. Node standard library only, plus the named dev tool where stated. QA runs them on mutated copies in a temp directory.
 
-`scripts/web/check-api-types.mjs [--openapi <file>] [--types <file>] [--write]` (5A-01, CI-04 TS half). Generates with the `openapi-typescript` programmatic API from `--openapi` (default `crates/wb-server/openapi.json`), in memory, with fixed options. Default mode: compare byte for byte with `--types` (default `apps/web/src/api/schema.d.ts`); a difference prints `<types path> is stale; run: npm run gen:api` and exits 1. `--write` writes the file. One generator path for both, so the committed file is exactly what the check expects.
+`scripts/web/check-api-types.mjs [--openapi <file>] [--types <file>] [--write]` (5A-01, CI-04 TS half). Generates with the `openapi-typescript` Node API (`openapiTS(json)`, then `astToString(ast)`) from `--openapi` (default `crates/wb-server/openapi.json`), in memory, with fixed options. Default mode: compare byte for byte with `--types` (default `apps/web/src/api/schema.d.ts`); a difference prints `<types path> is stale; run: npm run gen:api` and exits 1. `--write` writes the file. One generator path for both, so the committed file is exactly what the check expects. Two facts R-01 could not confirm, which D-01 proves and reports: the output is deterministic (generate twice, compare), and `type: ["string", "null"]` (OpenAPI 3.1, used by `CreateProjectRequest`) becomes `string | null`. If either fails, D-01 stops and reports; the fallback is the `openapi-typescript` CLI with the same check, not a hand-written type.
 
-`scripts/web/check-licences.mjs [--lock <file>] [--policy <file>]` (5A-07). Reads `package-lock.json` v3 (`packages`), skips the root entry and workspace links. For each entry: the `license` string as an SPDX expression; `OR` is allowed when one side is allowed, `AND` when both are, `WITH` and anything it cannot parse is unknown; a missing or non-string field is unknown. A package not allowed and not in the exception list fails with `name@version: <licence>`. An exception with `"scope": "dev"` also fails when the lock entry is not `"dev": true` (`<name> is in the production tree`). Policy file `scripts/web/licence-policy.json`:
+`scripts/web/check-licences.mjs [--lock <file>] [--policy <file>]` (5A-07). Reads `package-lock.json` v3 (`packages`), skips the root entry (`""`) and entries with `link: true` (workspaces). The package name is the part of the key after the last `node_modules/`. For each entry:
+- The `license` string is parsed as an SPDX expression: identifiers, `OR`, `AND`, parentheses (`(MPL-2.0 OR Apache-2.0)`), `AND` binding tighter than `OR`. `OR` is allowed when one side is allowed, `AND` when both are. `WITH`, `+`, `LicenseRef-*`, `SEE LICENSE IN ...` and anything that does not parse are unknown. A missing field, an object (legacy form) or an array is unknown.
+- An unknown or not-allowed expression passes only through an exception whose `licence` equals the lock string exactly. So `EPL-2.0 OR GPL-3.0-or-later` (`elkjs`) needs an exception: neither side is allowed.
+- Failure line: `name@version: <licence string or "no licence">`.
+- Scope applies to exceptions only: a licence in `allow` passes in any entry, dev or production. So `tslib` 2.9.1 (`0BSD`, production: `react-aria-components` pulls `aria-hidden`, which pulls `tslib`, and it ships in `dist`) passes through `allow` under L-1 (a), with no exception and no scope check. Entries F-01's lockfile shows outside the original PM-7 list that pass this way: `tslib` (0BSD, prod), `graceful-fs` 4.2.12 (BlueOak-1.0.0, dev), the other BlueOak, Unlicense, CC-BY-4.0 and Python-2.0 entries of R-01; and through `OR`: `type-fest` (`(MIT OR CC0-1.0)`), `dompurify` (`(MPL-2.0 OR Apache-2.0)`).
+- Scope of an exception: `"dist"` passes anywhere. `"dev"` passes only when the entry has `"dev": true` or `"devOptional": true`; otherwise it fails with `<name> is in the production tree`. `devOptional` counts as dev because npm sets it on a dev dependency that is also an optional dependency of a non-dev package, never on a package the production code imports (npm docs); the script prints such entries on one informational line so the reviewer sees them. There is no `peer` flag in lockfile v3 `packages` entries; `optional` alone does not make an entry dev.
+
+Policy file `scripts/web/licence-policy.json`:
 
 ```json
 {
@@ -99,11 +152,11 @@ All take paths as options with repository defaults, read only, write nothing int
 }
 ```
 
-`allow` is the WB-004 PM-7 (a) list. `package` is an exact name, or a prefix ending in `-*` for one family of per-platform packages (for example `lightningcss-*` with `lightningcss` itself as its own entry); one PM answer covers one entry. `exceptions` starts empty; the first run lists the packages that need one; the EM takes each to the PM (PM-14 (a)) and D-01 or the EM adds the approved entries (the file is devops-owned; the EM may edit it after a PM reply). Until then 5A-07 is red, as 4A-01 is for Rust.
+`allow` is the WB-004 PM-7 (a) list. If the PM approves the extension of section 10 (L-1), `allow` also holds `BlueOak-1.0.0`, `Unlicense`, `0BSD`, `CC-BY-4.0`, `Python-2.0` for the JS tree (this file only; `deny.toml` of WB-004 is not changed by WB-005). `package` is an exact name, or a prefix ending in `-*` for one family of per-platform packages (for example `lightningcss-*` with `lightningcss` itself as its own entry); one PM answer covers one entry. A third key `pending_pm` (as built by D-01) holds proposals without a PM answer; the script prints it on one informational line and never applies it. `exceptions` starts empty; the first run lists the packages that need one; the EM takes each to the PM (PM-14 (a)) and D-01 or the EM adds the approved entries (the file is devops-owned; the EM may edit it after a PM reply). Until then 5A-07 is red, as 4A-01 is for Rust.
 
-`scripts/web/check-mermaid.mjs [--root <dir>]` (5A-08, CI-15). Finds every fenced block opened by a line that is exactly three backticks and `mermaid` in `**/*.md` under `--root` (default `docs`), launches Playwright's Chromium (headless), loads the `mermaid` browser bundle from `node_modules` into a blank page with `page.addScriptTag({ path })`, and calls `mermaid.parse(text)` per block. An error prints `<file>:<line of the fence>: <message>` and the run exits 1. Success prints `<n> blocks in <m> files`. No network.
+`scripts/web/check-mermaid.mjs [--root <dir>]` (5A-08, CI-15). Finds every fenced block opened by a line that is exactly three backticks and `mermaid` in `**/*.md` under `--root` (default `docs`), launches Playwright's Chromium (headless), loads the `mermaid` browser bundle from `node_modules` into a blank page (no CSP there), and awaits `mermaid.parse(text)` per block (it throws on a syntax error; `suppressErrors` is never set). Bundle: `node_modules/mermaid/dist/mermaid.min.js` with `page.addScriptTag({ path })` if it defines `globalThis.mermaid` (R-01 could not confirm); otherwise `dist/mermaid.esm.min.mjs` with `page.addScriptTag({ type: "module", content })` that assigns the default export to `globalThis.mermaid`. D-01 checks which one works and reports it. Real tree today: 33 blocks in `docs/p0/*.md` (10 flowchart, 19 sequence, 3 state, 1 er). An error prints `<file>:<line of the fence>: <message>` and the run exits 1. Success prints `<n> blocks in <m> files`. No network.
 
-`scripts/web/summary.mjs --vitest <json> --playwright <json>` (5A-10). Reads the Vitest JSON report and the Playwright JSON report, takes the id at the start of each test title (`^5A-\d\d`), counts tests whose outcome is passed (Vitest) or `expected` (Playwright, which includes a `test.fail` that failed). Expected ids are a list at the top of the script: 5A-01 to 5A-04, 5A-07, 5A-08 (Vitest) and 5A-20 to 5A-63, 5A-65 to 5A-68 (Playwright). Prints `5A (web) n/m criteria with a passing test, k passing tests`; a missing id exits 1 naming it. 5A-05 and 5A-06 are the `npm ci` and build steps themselves (their `==>` lines); 5A-09, 5A-11 to 5A-19 are keyed in the cargo summary of `scripts/check.sh`; 5A-64 is the scan step.
+`scripts/web/summary.mjs --vitest <json> --playwright <json>` (5A-10). Reads the Vitest JSON report and the Playwright JSON report, takes the id at the start of each test title (`^5A-\d\d`), counts tests whose outcome is passed (Vitest: `testResults[].assertionResults[]` with `status` `"passed"`) or `expected` (Playwright: `suites[].specs[].tests[]` with `status` = `test.outcome()`; a `test.fail` that failed is `expected` per Playwright semantics, confirmed by the W3b run). Playwright suites nest; the script walks them. Expected ids are a list at the top of the script: 5A-01 to 5A-04, 5A-07, 5A-08 (Vitest) and 5A-20 to 5A-63, 5A-65 to 5A-68 (Playwright). Prints `5A (web) n/m criteria with a passing test, k passing tests`; a missing id exits 1 naming it. 5A-05 and 5A-06 are the `npm ci` and build steps themselves (their `==>` lines); 5A-09, 5A-11 to 5A-19 are keyed in the cargo summary of `scripts/check.sh`; 5A-64 is the scan step.
 
 `scripts/check-web.sh` (no options; sources nothing; `set -euo pipefail`; every step prints `==> <step>`). Run from anywhere (`cd` to the repo root first). Steps in order:
 
@@ -123,7 +176,7 @@ All take paths as options with repository defaults, read only, write nothing int
 4. `npm run typecheck` (5A-03).
 5. `npm run check:api` (5A-01).
 6. `npm run check:licences` (5A-07).
-7. `npx vitest run --reporter=default --reporter=json --outputFile.json=target/web/vitest.json` (5A-01 to 5A-04, 5A-07, 5A-08 self-tests). The exact reporter flags follow the pinned Vitest (R-01).
+7. `npm test` (5A-01 to 5A-04, 5A-07, 5A-08 self-tests, and the pressable tripwire of 2.1); the JSON report goes to `target/web/vitest.json` through `vitest.config.ts`. With no test file Vitest exits 1 ("No test files found"). Decision (2026-12-16): `vitest.config.ts` does **not** set `passWithNoTests`; a run with zero tests is a failure, which is what a gate should say. The step order is not changed to tolerate it: the W1 gate does not include `npm test`, and `check-web.sh` is first run at W3b, when F-02's tripwire and Q-01's tests exist. A run of `check-web.sh` before W2 is merged fails at step 7, and that failure is expected and documented here, not skipped.
 8. `npm run build`, then `test -f apps/web/dist/index.html` (5A-05).
 8b. Browsers present: a short `node -e` that checks `chromium.executablePath()`, `firefox.executablePath()` and `webkit.executablePath()` of `@playwright/test` exist, and that `/Applications/Google Chrome.app` exists on macOS; missing: exit 1 with `npx playwright install chromium firefox webkit` (or "install Google Chrome") in the message. Never downloads by itself.
 9. `npm run check:mermaid` (5A-08).
@@ -133,7 +186,15 @@ All take paths as options with repository defaults, read only, write nothing int
 
 An `EXIT` trap removes `target/e2e/seeds.txt` and `target/e2e/db.sql` whatever the outcome. Output dirs `target/web/` and `target/e2e/` are inside the git-ignored `target/`.
 
-D-02 changes in `scripts/check.sh` (after WB-004 part A): (a) before the final `echo`, `step "web checks (WB-005)"` then `scripts/check-web.sh`; (b) in the 3C-09 summary, the awk test-name pattern also takes `t5a[0-9][0-9]` (prefix `t5a`, five characters as today), and the expected list gains `5A=t5a09`, `5A=t5a11` to `5A=t5a19` (group `5A`, printed as its own line); (c) an informational line "CI-04 (TS), CI-12 (JS), CI-15, licence check: shown by the web ==> lines". Nothing else in `scripts/check.sh` changes. Optional, devops' call: run step 1 of `check-web.sh` early (a `--node-only` mode would be an option, so the script would no longer take "no options"; if chosen, the 5A-09 test runs that mode too) so a missing Node fails before the cargo steps.
+D-02 changes in `scripts/check.sh` (after WB-004 part A): (a) before the final `echo`, `step "web checks (WB-005)"` then `scripts/check-web.sh`; (b) in the 3C-09 summary, the awk test-name pattern also takes `t5a[0-9][0-9]` (prefix `t5a`, five characters as today), and the expected list gains `5A=t5a09`, `5A=t5a11` to `5A=t5a19` (group `5A`, printed as its own line); (c) an informational line "CI-04 (TS), CI-12 (JS), CI-15, licence check: shown by the web ==> lines". Nothing else in `scripts/check.sh` changes. When: after WB-004's 4B-20 run is green (`docs/specs/WB-004-tasks.md` section 7 rule 1), on top of WB-004's version of the file.
+
+D-02 CI setup (`docs/specs/WB-004-tasks.md` section 7 rule 3 and section 6 item 6; after WB-004 part B is accepted; the pins `<PIN:...>` are read by D-02 from `https://nodejs.org/dist/v26.15.0/SHASUMS256.txt` and written into the files, never left as placeholders):
+- `scripts/ci-linux-setup.sh` (WB-004 2.13): a new step between step 2 (Postgres packages) and step 3 (user `wb`), as root: download `node-v26.15.0-linux-x64.tar.xz` from `https://nodejs.org/dist/v26.15.0/` with `curl -fsSL`, check it with `sha256sum -c` against `<PIN:node-linux-x64>`, unpack into `/usr/local` (`tar -xJf ... --strip-components=1 -C /usr/local`), check `node --version` prints `v26.15.0`. A new step after step 4 (components as `wb`): `runuser -u wb -- npm ci --ignore-scripts --no-audit --no-fund`; then as root `npx playwright install-deps chromium firefox webkit` and `npx playwright install --with-deps chrome` (Google Chrome for the `@chrome` project; root, because it uses apt); then `runuser -u wb -- env HOME=/home/wb npx playwright install chromium firefox webkit` (the browser cache belongs to `wb`). Step 5 (`ci-linux-setup: done`) stays last. The `xz-utils` package joins the `apt-get install` line of step 2 if the image lacks it.
+- `.github/workflows/ci.yml`, job `macos` (WB-004 2.12 table): in its one `run:` block, before `scripts/check.sh`: download `node-v26.15.0-darwin-arm64.tar.gz`, `shasum -a 256 -c` against `<PIN:node-darwin-arm64>`, unpack under `$RUNNER_TEMP/node`, `export PATH="$RUNNER_TEMP/node/bin:$PATH"`, then `npm ci --ignore-scripts --no-audit --no-fund` and `npx playwright install chromium firefox webkit`. Google Chrome on the `macos-26` image is assumed present (unverified; if absent, `npx playwright install chrome`). No new action, no `setup-node` (WB-004 4A-14: checkout is the only action).
+- `scripts/check-web.sh` step 8b (D-01's file, D-02 may edit it in this task): on Linux the Chrome check is `/opt/google/chrome/chrome`, on macOS `/Applications/Google Chrome.app`.
+- Then D-02 (or the EM) reruns `scripts/stack-check.sh linux` (4B-20) on the tree with the web steps; the result is recorded in WB-004's 4B-20 row and in section 3.1 here.
+
+Optional, devops' call: run step 1 of `check-web.sh` early (a `--node-only` mode would be an option, so the script would no longer take "no options"; if chosen, the 5A-09 test runs that mode too) so a missing Node fails before the cargo steps.
 
 ### 2.3 Static serving in `wb-server` (B-01; ADR-0024)
 
@@ -158,7 +219,25 @@ pub async fn fallback(State(state): State<AppState>, req: Request) -> Response;
 
 Content types (by extension, lower case): `js` `text/javascript; charset=utf-8`; `css` `text/css; charset=utf-8`; `woff2` `font/woff2`; `woff` `font/woff`; `svg` `image/svg+xml`; `png` `image/png`; `ico` `image/x-icon`; `txt` `text/plain; charset=utf-8`. `index.html` is `text/html; charset=utf-8`. Anything else, including `map`, refuses the start.
 
-Hashed name (for caching): matches `-[A-Za-z0-9_-]{8}\.[a-z0-9]+$`. Both name patterns are hand-written character checks (no `regex` crate; `bytes` is not a `wb-server` dependency, so `Bytes` is the `axum::body` re-export).
+Hashed name (for caching; corrected 2026-12-16 from F-01's real Vite 8.4.2 output). Vite 8 (Rolldown) writes `<name>-<hash>.<ext>` where `<hash>` is exactly 8 characters of `[A-Za-z0-9_-]`, so the hash itself may contain `-` or `_`; "the part after the last `-`" is therefore wrong. The rule, on the file name inside `assets/`:
+1. Split at the **first** `.`: `stem` before it, `ext` after it. `ext` must be non-empty and only `[A-Za-z0-9.]`.
+2. `stem` is hashed iff its length is at least 10, its **last 8 characters** are all in `[A-Za-z0-9_-]`, and the character just before those 8 is `-`.
+In regex terms: `^.+-[A-Za-z0-9_-]{8}\.[A-Za-z0-9.]+$` with the `.` before the extension being the first `.` of the name (hand-written, no `regex` crate).
+
+Unit-test rows (B-01, in `web.rs`):
+
+| File name | Hashed | Why |
+|---|---|---|
+| `index-AbCd1234.js` | yes | last 8 of `index-AbCd1234` are `AbCd1234`, preceded by `-` |
+| `index-Ab_d-234.css` | yes | `-` and `_` inside the hash |
+| `inter-latin-wght-normal-B-_oQOMI.woff2` | yes | last 8 of the stem are `B-_oQOMI`, preceded by `-`; the old rule would have read `_oQOMI` (6 characters) and said no |
+| `inter-latin-ext-wght-normal-x9Y-_a0B.woff2` | yes | one of the seven Inter subsets |
+| `inter-ofl.txt` | no | stem `inter-ofl` has 9 characters |
+| `app.js` | no | no `-` before 8 characters |
+| `index-AbCd123.js` | no | 7 characters |
+| `index-AbCd1234` | no | no extension |
+
+Real names from F-01's build: `assets/index-<8>.js`, `assets/index-<8>.css`, `assets/inter-{cyrillic-ext,cyrillic,greek-ext,greek,latin-ext,latin,vietnamese}-wght-normal-<8>.woff2`, and `assets/inter-ofl.txt` (from `public/`, unhashed). An unmatched name gets `no-cache`: the safe failure. Known ceiling: an unhashed name whose stem ends in `-` plus 8 such characters (for example `my-long-filename.js`) would get the year-long `immutable` header; no file of the build has that shape today, and `public/` holds only `inter-ofl.txt`. Both name patterns are hand-written character checks (no `regex` crate; `bytes` is not a `wb-server` dependency, so `Bytes` is the `axum::body` re-export).
 
 `fallback` decision, in order:
 1. `state.web` is `None`: `ApiError::not_found()` (today's answer; 5A-18).
@@ -265,7 +344,16 @@ Page rules: exactly one `h1` per page and `document.title` containing the page n
 
 ### 2.6 Design system exports (F-02; PM-15 (b))
 
-`packages/ui/src/index.ts` exports, each built on React Aria Components, styled with Tailwind v4 semantic tokens from `packages/ui/src/styles.css`, no raw hex outside that file: `Button` (`variant?: "primary" | "secondary" | "danger"`, RAC `ButtonProps`), `TextField` (`label`, `type?`, `autoComplete?`, `description?`, `errorMessage?`, `isInvalid?`, RAC `TextFieldProps`), `Select` (`label`, `items: { id: string; label: string }[]`, `selectedKey`, `onSelectionChange`), `Modal` and `Dialog` (title required), `ConfirmDialog` (`title`, `children`, `confirmLabel`, `onConfirm`, `variant`), `Table`, `Column`, `Row`, `Cell`, `TableHeader`, `TableBody` (RAC re-exports with styling), `Alert` (`role="alert"`), `Status` (`role="status"`), `PageHeader` (renders the one `h1`), `Breadcrumbs`, `Breadcrumb`, `TabLinks` (navigation links styled as tabs, `aria-current`), `Spinner` (decorative, `aria-hidden`). `styles.css` holds `@import "tailwindcss"`, the tokens of the `ui-screen` list as CSS variables with light and dark values, `color-scheme: light dark`, and `@import "@fontsource-variable/inter"` (self-hosted, `font-display: swap`). `packages/ui/PROVENANCE.md`: "Not copied from Test Bench (WB-005 PM-15 (b), 2026-12-16)"; carried over: the stack and the token approach. `apps/web/public/assets/inter-ofl.txt`: the OFL text of the shipped font (licence obligation; PM-14 exception scope `dist`).
+`packages/ui/src/index.ts` exports, each built on React Aria Components, styled with Tailwind v4 semantic tokens from `packages/ui/src/styles.css`, no raw hex outside that file: `Button` (`variant?: "primary" | "secondary" | "danger"`, RAC `ButtonProps`), `TextField` (`label`, `type?`, `autoComplete?`, `description?`, `errorMessage?`, `isInvalid?`, RAC `TextFieldProps`), `Select` (`label`, `items: { id: string; label: string }[]`, `selectedKey`, `onSelectionChange`), `Modal` and `Dialog` (title required), `ConfirmDialog` (`title`, `children`, `confirmLabel`, `onConfirm`, `variant`), `Table`, `Column`, `Row`, `Cell`, `TableHeader`, `TableBody` (RAC re-exports with styling), `Alert` (`role="alert"`), `Status` (`role="status"`), `PageHeader` (renders the one `h1`), `Breadcrumbs`, `Breadcrumb`, `TabLinks` (navigation links styled as tabs, `aria-current`), `Spinner` (decorative, `aria-hidden`). `styles.css` starts with these lines, in this order (R-01: Tailwind's default scan starts at the build's working directory and skips `node_modules`, where the workspace link of `packages/ui` resolves, so the sources are named explicitly; `@source` paths are relative to the stylesheet):
+
+```css
+@import "tailwindcss" source(none);
+@source "./";
+@source "../../../apps/web/src";
+@import "@fontsource-variable/inter";
+```
+
+then the tokens of the `ui-screen` list as CSS variables with light and dark values, `color-scheme: light dark`, the font token `--font-sans: "Inter Variable", ui-sans-serif, system-ui, sans-serif` (the fontsource family is `"Inter Variable"`, not `"Inter"`; seven woff2 subsets, `font-display: swap`, weights 100 to 900), and the pressable rule of 2.1 (`@layer { [data-react-aria-pressable] { touch-action: pan-x pan-y pinch-zoom; } }`). F-02 also writes `packages/ui/src/pressable-style.test.ts` (2.1). Whether the order of `@import` and `@source` lines must differ for Tailwind 4.3.5 is F-02's to prove by the build check of 2.1 (classes used only in `packages/ui/src` and only in `apps/web/src` both appear in the built CSS). `packages/ui/PROVENANCE.md`: "Not copied from Test Bench (WB-005 PM-15 (b), 2026-12-16)"; carried over: the stack and the token approach. `apps/web/public/assets/inter-ofl.txt`: the OFL text of the shipped font, copied from `node_modules/@fontsource-variable/inter/LICENSE` (licence obligation; PM-14 exception scope `dist`).
 
 ### 2.7 E2E launcher (Q-02; T-W12 (a))
 
@@ -280,13 +368,15 @@ Inputs (environment; any missing fails `globalSetup` with the variable named and
    - `main`: `WB_LOGIN_FAIL_LIMIT=1000000`, `WB_LOGIN_ADDR_PER_MINUTE=1000000`.
    - `throttle`: `WB_LOGIN_FAIL_LIMIT=2`, `WB_LOGIN_ADDR_PER_MINUTE=1000000` (5A-22 only).
    Wait for `GET /healthz` (with `Host: 127.0.0.1:<port>`) on each. No `WB_FAILPOINTS` (5A-44 is stubbed). One server serves both host forms: the Host and Origin rules accept `127.0.0.1:<port>` and `localhost:<port>` (5A-62, 5A-63 need no third server).
-4. Export to the workers through `process.env`: `WB_E2E_URL`, `WB_E2E_THROTTLE_URL`, `WB_E2E_ADMIN_EMAIL`, `WB_E2E_ADMIN_PASSWORD`, `WB_E2E_SEEDS` (path `target/e2e/seeds.txt`, created mode 600, first line the admin password). Nothing else is written to disk.
+4. Export to the workers through `process.env`: `WB_E2E_URL`, `WB_E2E_THROTTLE_URL`, `WB_E2E_ADMIN_EMAIL`, `WB_E2E_ADMIN_PASSWORD`, `WB_E2E_SEEDS` (path `target/e2e/seeds.txt`, created mode 600, first line the admin password). Nothing else is written to disk. These values exist only inside tests and fixtures (worker side): `playwright.config.ts` is evaluated before `globalSetup` runs, so the config never reads them (R-01 finding 5).
 
 `globalTeardown`: SIGTERM both servers and wait; `$WB_PG_BIN/pg_dump --data-only` of the e2e database into `target/e2e/db.sql` (mode 600); drop the database.
 
-`support/api.ts`: an API helper on Playwright's `request.newContext({ baseURL, extraHTTPHeaders: { Origin: baseURL } })`; creates users (`POST /users` as the admin), organizations, workspaces, projects and memberships; every password it generates and every `wb_session` value it sees is appended to the seeds file. `support/fixtures.ts`: a `seed(value)` fixture (append to the seeds file) and a `signedIn(page, user)` helper that logs in through the page and records the cookie value from `context.cookies()`. Every name, slug and email carries a per-test random suffix (organization slugs are unique per installation); a test that counts rows uses a user created for that test.
+`support/api.ts`: an API helper on Playwright's `request.newContext({ baseURL, extraHTTPHeaders: { Origin: baseURL } })`; creates users (`POST /users` as the admin), organizations, workspaces, projects and memberships; every password it generates and every `wb_session` value it sees is appended to the seeds file. `support/fixtures.ts` exports `test` and `expect`, and every spec imports them from there, never from `@playwright/test`. `test` = `base.extend` with: the built-in option `baseURL` overridden as a fixture that reads `process.env.WB_E2E_URL` at test time and fails naming the variable when it is empty; `throttleURL` (from `WB_E2E_THROTTLE_URL`, used only by 5A-22); `hostURL(form: "127.0.0.1" | "localhost")`, the same server with the other host form (5A-62, 5A-63); `admin` (email and password); a `seed(value)` fixture (append to the seeds file) and a `signedIn(page, user)` helper that logs in through the page and records the cookie value from `context.cookies()`. Q-02's smoke run proves that `page.goto("/")` reaches the server through this fixture in all four projects; if the fixture override does not take, the fallback is a `setup` project that starts the servers and every other project `dependencies: ["setup"]`, with the URLs read the same way. Every name, slug and email carries a per-test random suffix (organization slugs are unique per installation); a test that counts rows uses a user created for that test.
 
-`playwright.config.ts`: `testDir: "."`; `outputDir: "../../../target/e2e/results"`; reporters `list` and `json` to `target/e2e/report.json`; `use: { trace: "off", video: "off", screenshot: "off", baseURL: process.env.WB_E2E_URL, bypassCSP: false }`; `retries: 0`; projects: `chromium` (every test except `@chrome`), `firefox` and `webkit` (`grep: /@engines/`), `chrome` (`channel: "chrome"`, `grep: /@chrome/`). Tags: `@engines` on 5A-28, 5A-34, 5A-62; `@chrome` on 5A-63. Test titles start with the criterion id (`5A-28 sign-out shows the login page @engines`). No hard-coded sleeps.
+`playwright.config.ts`: `testDir: "."`; `outputDir: "../../../target/e2e/results"`; reporters `list` and `json` to `target/e2e/report.json`; `use: { trace: "off", video: "off", screenshot: "off", bypassCSP: false }` (no `baseURL` here: it comes from the fixture); `retries: 0`; projects: `chromium` (every test except `@chrome` and `@axe`), `firefox` and `webkit` (`grep: /@engines/`), `chrome` (`channel: "chrome"`, `grep: /@chrome/`). Tags: `@engines` on 5A-28, 5A-34, 5A-62 and one 5A-61 case (2.1); `@chrome` on 5A-63.
+
+Accessibility checker under the CSP (R-01 Q15: `@axe-core/playwright` injects axe with `page.evaluate`, never `addScriptTag`; whether the CSP blocks it is unverified). Tags for 5A-54: `wcag2a`, `wcag2aa`, `wcag21a`, `wcag21aa`, `wcag22aa` (there is no `wcag22a`). Probe: the first test of `a11y.spec.ts` is `5A-54 probe: axe runs under the CSP`, in the `chromium` project with `bypassCSP: false`; it runs `new AxeBuilder({ page }).analyze()` on the login page and asserts that it returns results and that no `securitypolicyviolation` was recorded. If the probe fails at W3b, Q-04 applies the fallback and records it in section 3.1: the 5A-54 tests get the tag `@axe`, a fifth project `axe` (`grep: /@axe/`, `use: { bypassCSP: true }`) runs only them, and the probe is removed. 5A-61 never runs in that project, so the CSP proof is unaffected. Test titles start with the criterion id (`5A-28 sign-out shows the login page @engines`). No hard-coded sleeps.
 
 Discovery cases (5A-62, 5A-63): a case that fails is a finding, not a flake. QA records it in section 7 and the EM reports it (PM-13 (a)); the case is then annotated `test.fail(<condition>, "ĐX-58 finding <date>")`, so the run stays green and turns red if the browser changes behaviour.
 
@@ -300,7 +390,27 @@ Discovery cases (5A-62, 5A-63): a case that fails is a finding, not a flake. QA 
 
 ### 2.9 W0 questions for the tech-researcher (R-01)
 
-Each answer: exact version, publish date, licence string as the registry gives it, `engines`, whether it has an install script, source URL.
+Answered 2026-12-16 (tech-researcher report, WebFetch of registry, GitHub and docs pages; the researcher ran no command). Answers per question, as folded into the contracts above:
+
+| Q | Answer | Folded into | Confidence |
+|---|---|---|---|
+| 1 | Node 26 LTS since 2026-10-28 (to 2029-04-30); newest 26.15.0 (2026-12-07, security). 20.20.2 end of life and fails engines; 22.12.0 fails eslint 10 and react-router 8; 26.8.1 passes but lacks three security releases | 2.1 Node; N-1 | H |
+| 2 | Pin table of 2.1. Outside PM-7 (a): `lightningcss` and its platform packages MPL-2.0 (through Vite 8 itself), `axe-core` and `@axe-core/playwright` MPL-2.0, `elkjs` `EPL-2.0 OR GPL-3.0-or-later` (through `mermaid`), `@fontsource-variable/inter` OFL-1.1, `minimatch` 11 and `@isaacs/nonrecursive-glob-match` BlueOak-1.0.0, `robust-predicates` Unlicense, `caniuse-lite` CC-BY-4.0, `argparse` 2 Python-2.0 (L), `tslib` 0BSD probably absent (L); `dompurify` `(MPL-2.0 OR Apache-2.0)` passes | 2.1, 2.2, L-1, L-2 | H (licences), M (paths and dev scope) |
+| 3 | `license` is copied from each package's `package.json`; missing when the package has none; legacy object form not documented. Flags: `dev`, `optional`, `devOptional`, `hasInstallScript`, `link`, `inBundle`; no `peer` | 2.2 parser | M, H for flags |
+| 4 | Vite 8 builds with Rolldown: no `esbuild` or `rollup` in the tree. Native code comes from optional platform packages (`@rolldown/binding-*`, `@tailwindcss/oxide-*`, `lightningcss-*`); no top-level install script; the platform packages' own scripts were not read | 2.1 Vite note; F-01 proves `npm ci --ignore-scripts && npm run build` | M |
+| 5 | React Aria `usePress` injects `<style id="react-aria-pressable-style">` on mount (blocked by the CSP); `usePreventScroll` injects one on iOS WebKit only; React Aria sets styles through CSSOM (allowed). Vite options not verified under Vite 8 | 2.1 pressable guard and build check | H for the source, L for the guard in a browser |
+| 6 | `dist/mermaid.min.js` and `dist/mermaid.esm.min.mjs` exist; global not confirmed; `parse` is async and throws on error. 33 blocks under `docs/p0` (10 flowchart, 19 sequence, 3 state, 1 er) | 2.2 `check-mermaid.mjs` | H, L for the global |
+| 7 | 1.64.0 wants chromium 1248, headless shell 1248, firefox 1555, webkit 2370 (cached except Firefox); 1.66.0 wants 1259, 1586, 2405 (nothing cached). `channel: "chrome"` uses the installed Chrome. Env from `globalSetup` reaches tests only, not the config. JSON report shape `suites[].specs[].tests[]` with `status` = outcome. Old revisions: `npx playwright uninstall --all`, automatic garbage collection | 2.1, 2.7, section 9 | H, M for `test.fail` |
+| 8 | Node API `openapiTS()` plus `astToString()`; determinism and 3.1 nullable not verified. `openapi-fetch`: no `Content-Type` without a body (`wb-server` accepts that), no `credentials` default, `onResponse` middleware sees the status, `response.headers` readable, `onError` not called for 4xx/5xx | 2.2, 2.4 | H, L for determinism |
+| 9 | `test.projects`; `--outputFile.json` not documented, set `outputFile` in the config; shape `testResults[].assertionResults[]` | 2.1, 2.2 | H |
+| 10 | Both MPL-2.0; tags `wcag2a`, `wcag2aa`, `wcag21a`, `wcag21aa`, `wcag22aa` | 2.7 | H |
+| 11 | MDN: `Secure` cookies from `http://localhost` are accepted; nothing primary for `127.0.0.1` or per browser; secondary claims (Chrome excludes `127.0.0.1`, Safari historically refused, Safari 27 accepts) unverified. The tests decide | none (5A-62, 5A-63, 5B) | H for MDN, L for the rest |
+| 12 | `@fontsource-variable/inter` 5.3.2: licence field OFL-1.1 only; family `"Inter Variable"`; seven woff2 subsets; `font-display: swap`; `./LICENSE` exported | 2.6 | H |
+| 13 | `react-router` 8.5.4 (MIT, Node `>=22.22.0`, React `>=19.2.7`, `BrowserRouter` kept); `@tanstack/react-query` 5.108.7 (MIT) | 2.1 | H |
+| 14 | Default scan skips `node_modules` and starts at the working directory; explicit `@source` lines needed | 2.6 | H for the rules, L for the plugin's module graph |
+| 15 | axe injected by `page.evaluate`; CSP effect unverified | 2.7 probe and fallback | L |
+
+The original questions follow. Each answer: exact version, publish date, licence string as the registry gives it, `engines`, whether it has an install script, source URL.
 1. Node: support status today (2026-12-16) of the 22, 24 and 26 lines (nodejs.org release schedule); which installed version (22.12.0 or 26.8.1) to pin in `.nvmrc`, given the minimums of the pinned Vite, Playwright, TypeScript, ESLint and Vitest. Recommend one.
 2. Pins and licences of every package of 2.1, and the transitive licences that fall outside the PM-7 (a) list (expected from memory, unverified: `lightningcss` MPL-2.0, `axe-core` MPL-2.0, Inter OFL-1.1, `caniuse-lite` CC-BY-4.0, `argparse` Python-2.0, 0BSD, BlueOak-1.0.0, `dompurify` `(MPL-2.0 OR Apache-2.0)`).
 3. Does `package-lock.json` v3 carry a `license` string for every package entry? When is it missing or an object? Meaning of `dev`, `devOptional`, `optional`, `peer` flags.
@@ -324,11 +434,12 @@ Each answer: exact version, publish date, licence string as the registry gives i
 - Files: none (report to the EM).
 - Do: answer 2.9 with sources; flag any answer that changes a contract of section 2. The architect folds the answers into 2.1 and section 6 before W1.
 - Covers: inputs for F-01, D-01, Q-02; PM-14 exception list (preliminary).
+- Status: done 2026-12-16; folded into 2.1, 2.2, 2.3, 2.6, 2.7, 2.9, sections 5, 6, 9 and 10 by the solution-architect.
 
 **F-01 JS toolchain skeleton**
 - Owner: frontend-engineer. Tier: standard. securityReview: true (new dependencies, supply chain).
 - Files: `.nvmrc`, `package.json`, `package-lock.json`, `tsconfig.base.json`, `eslint.config.js`, `.prettierrc.json`, `.prettierignore`, `vitest.config.ts`, `apps/web/package.json`, `apps/web/tsconfig.json`, `apps/web/vite.config.ts`, `apps/web/index.html`, `apps/web/README.md`, `apps/web/src/main.tsx` (placeholder), `packages/ui/package.json`, `packages/ui/tsconfig.json`, `packages/ui/src/index.ts` (placeholder).
-- Do: 2.1 exactly, with R-01's pins (exact versions, no ranges in `package.json`). `npm install` once with the network to write the lockfile, then prove `npm ci --ignore-scripts`, `npm run build`, `npm run lint`, `npm run format:check`, `npm run typecheck` on the placeholder. Report: the lockfile's package count, every entry with `hasInstallScript`, the licences outside PM-7 (a) (from the lockfile), and `du -sh node_modules`. `.nvmrc` is listed as devops-owned in `.claude/README.md` (R-10); it is here so the lockfile is made with the pinned Node; EM confirms (section 10).
+- Do: 2.1 exactly, with the pin table (exact versions, no ranges in `package.json`; the Vite rule of the table). `npm install --ignore-scripts` once with the network to write the lockfile, under the Node of `.nvmrc`, then prove `npm ci --ignore-scripts`, `npm run build`, `npm run lint`, `npm run format:check`, `npm run typecheck` on the placeholder, and the Vite 8 build check (a) to (f) of 2.1. `apps/web/index.html` already carries the `<template id="react-aria-pressable-style">` element. Report: the lockfile's package count, every entry with `hasInstallScript`, every entry whose `license` is not a string, the licences outside PM-7 (a) with their `dev`, `optional`, `devOptional` flags and the path that pulls them (`npm ls <name>`), `npm ls esbuild rollup` (expected empty), the Vite version chosen and why, and `du -sh node_modules`. Any package outside the pin table that a peer requires: stop and report. `.nvmrc` is listed as devops-owned in `.claude/README.md` (R-10); it is here so the lockfile is made with the pinned Node; EM confirms (section 10).
 - Covers: 5A-03 (config), 5A-05, 5A-06 (base).
 
 **D-01 Web check scripts**
@@ -339,8 +450,8 @@ Each answer: exact version, publish date, licence string as the registry gives i
 
 **F-02 Design system**
 - Owner: frontend-engineer. Tier: standard. securityReview: false.
-- Files: `packages/ui/src/index.ts`, `packages/ui/src/styles.css`, `packages/ui/src/*.tsx` (one file per component of 2.6), `packages/ui/PROVENANCE.md`, `apps/web/public/assets/inter-ofl.txt`.
-- Do: 2.6; the `ui-screen` checklist items (labels, focus ring, contrast, 24 px targets); no inline `style` attribute in markup, no injected `<style>`.
+- Files: `packages/ui/src/index.ts`, `packages/ui/src/styles.css`, `packages/ui/src/*.tsx` (one file per component of 2.6), `packages/ui/src/pressable-style.test.ts`, `packages/ui/PROVENANCE.md`, `apps/web/public/assets/inter-ofl.txt`.
+- Do: 2.6 and the pressable rule and tripwire test of 2.1; the `ui-screen` checklist items (labels, focus ring, contrast, 24 px targets); no inline `style` attribute in markup, no injected `<style>`; styles set from code go through React's `style` prop (CSSOM), never `setAttribute("style")` or `cssText`.
 - Covers: base for 5A-54 to 5A-56, 5A-60, 5A-61.
 
 **F-03 App shell, API layer, login, session**
@@ -358,7 +469,7 @@ Each answer: exact version, publish date, licence string as the registry gives i
 **Q-02 E2E launcher**
 - Owner: qa-engineer. Tier: critical. securityReview: true (process spawning, database creation, secrets in the seeds file).
 - Files: `apps/web/e2e/playwright.config.ts`, `apps/web/e2e/global-setup.ts`, `apps/web/e2e/global-teardown.ts`, `apps/web/e2e/support/api.ts`, `apps/web/e2e/support/fixtures.ts`.
-- Do: 2.7. Prove it with one smoke spec kept in Q-04's `login.spec.ts` later (here: a temporary local run, not committed).
+- Do: 2.7. Prove it with one smoke spec kept in Q-04's `login.spec.ts` later (here: a temporary local run, not committed): `baseURL` through the fixture in the `chromium`, `firefox`, `webkit` and `chrome` projects, and a `test.fail` that fails shows `status: "expected"` in `report.json` (both R-01 items left unverified). Report which way works; apply the `setup`-project fallback of 2.7 if the fixture does not.
 - Covers: base for 5A-20 to 5A-68.
 
 **B-01 Static serving**
@@ -388,14 +499,14 @@ Each answer: exact version, publish date, licence string as the registry gives i
 **Q-04 E2E specs**
 - Owner: qa-engineer. Tier: critical. securityReview: true (client anti-patterns, cookie discovery).
 - Files: `apps/web/e2e/login.spec.ts` (5A-20 to 5A-32), `apps/web/e2e/tree.spec.ts` (5A-33 to 5A-44), `apps/web/e2e/members.spec.ts` (5A-45 to 5A-50), `apps/web/e2e/users.spec.ts` (5A-65 to 5A-67), `apps/web/e2e/states.spec.ts` (5A-51 to 5A-53, 5A-68), `apps/web/e2e/a11y.spec.ts` (5A-54 to 5A-61), `apps/web/e2e/cookie.spec.ts` (5A-62, 5A-63).
-- Do: one test per criterion, parameterised per case, titles of 2.7; queries by role and label with texts from `messages.ts`; `page.route` only for the stubbed cases (5A-44, 5A-51, 5A-53, 5A-68); 5A-30 records page text with a `MutationObserver` from an init script; 5A-31 reads `localStorage`, `sessionStorage`, history and console; 5A-61 listens to `securitypolicyviolation` from an init script; 5A-62 asserts the signed-in header after `page.reload()`, never `Set-Cookie` or `page.request`; 5A-41 users case asserts all 120 seeded users appear once (the user list is installation-wide and other tests add users).
+- Do: one test per criterion, parameterised per case, titles of 2.7; queries by role and label with texts from `messages.ts`; `page.route` only for the stubbed cases (5A-44, 5A-51, 5A-53, 5A-68); 5A-30 records page text with a `MutationObserver` from an init script; 5A-31 reads `localStorage`, `sessionStorage`, history and console; 5A-61 listens to `securitypolicyviolation` from an init script, with one case tagged `@engines` (2.1); 5A-54 starts with the axe probe of 2.7 and applies its fallback if needed; specs import `test` from `support/fixtures.ts`; 5A-62 asserts the signed-in header after `page.reload()`, never `Set-Cookie` or `page.request`; 5A-41 users case asserts all 120 seeded users appear once (the user list is installation-wide and other tests add users).
 - Covers: 5A-20 to 5A-63, 5A-65 to 5A-68.
 
-**D-02 `scripts/check.sh` integration**
-- Owner: devops-engineer. Tier: standard. securityReview: true (CI).
-- Files: `scripts/check.sh`.
-- Do: the D-02 paragraph of 2.2. Starts after WB-004 part A is merged and after B-01, Q-03 and W3 are merged. Every existing step and the 3C-09 keys stay.
-- Covers: 5A-10.
+**D-02 `scripts/check.sh` integration and CI setup**
+- Owner: devops-engineer. Tier: standard. securityReview: true (CI, downloads with pinned hashes).
+- Files: `scripts/check.sh`, `scripts/ci-linux-setup.sh`, `.github/workflows/ci.yml` (job `macos` only), `scripts/check-web.sh` (step 8b only).
+- Do: the D-02 paragraphs of 2.2 ("D-02 changes in `scripts/check.sh`" and "D-02 CI setup"). `scripts/check.sh` after WB-004's 4B-20 run is green (WB-004-tasks section 7 rule 1) and after B-01, Q-03 and W3 are merged; the CI setup after WB-004 part B is accepted (rule 3), then the 4B-20 rerun. Every existing step and the 3C-09 keys stay. `ci-linux-setup.sh` and `ci.yml` are WB-004's files until then; D-02 edits only the lines named in 2.2.
+- Covers: 5A-10; the hosted runs of the web steps (WB-004 4B-20, part C).
 
 **A-1 Fold into `docs/p0`**
 - Owner: solution-architect. Tier: standard. securityReview: true (security sections).
@@ -412,7 +523,7 @@ Each answer: exact version, publish date, licence string as the registry gives i
 | 5A-03 | F-01 | Q-01 `t5a03-typecheck.test.ts` |
 | 5A-04 | F-03 `errors.ts` | Q-01 `apps/web/src/api/errors.test.ts` |
 | 5A-05, 5A-06 | F-01, D-01 | `check-web.sh` steps 2 and 8 (`==>` lines) |
-| 5A-07 | D-01 | Q-01 `t5a07-licences.test.ts`; step 6 on the real tree |
+| 5A-07 | D-01; the EM writes the approved policy | Q-01 `t5a07-licences.test.ts`; step 6 on the real tree. Real-tree case green only when: after D-01 returns, the EM moves the L-1 ids into `allow` and the approved L-2 entries (`lightningcss`, `lightningcss-*`, `axe-core`, `@axe-core/playwright`, `elkjs`, `@fontsource-variable/inter`) from `pending_pm` into `exceptions`, each with the PM reply in `approval`; `khroma` stays in `pending_pm` until the PM answers L-2 khroma (section 10). Until then this case is the one expected red |
 | 5A-08 | D-01 | Q-01 `t5a08-mermaid.test.ts`; step 9 on the real tree |
 | 5A-09 | D-01 | Q-03 `w_node_check.rs` |
 | 5A-10 | D-02 | the `scripts/check.sh` run itself (EM, W5) |
@@ -421,7 +532,7 @@ Each answer: exact version, publish date, licence string as the registry gives i
 | 5A-33 to 5A-44 | F-04 (5A-44 also F-03) | Q-04 `tree.spec.ts` |
 | 5A-45 to 5A-50 | F-05 | Q-04 `members.spec.ts` |
 | 5A-51 to 5A-53, 5A-68 | F-03 `ListRegion`, F-04, F-05 | Q-04 `states.spec.ts` |
-| 5A-54 to 5A-61 | F-02, F-03, F-04, F-05; B-01 (CSP) | Q-04 `a11y.spec.ts` |
+| 5A-54 to 5A-61 | F-02, F-03, F-04, F-05; B-01 (CSP); F-01 (pressable guard in `index.html`) | Q-04 `a11y.spec.ts`; tripwire for 5A-61: F-02 `pressable-style.test.ts` |
 | 5A-62, 5A-63 | F-03 (login page), B-01 (serving) | Q-04 `cookie.spec.ts` |
 | 5A-64 | Q-02 (seeds file, dump) | Q-03 `w_e2e_scan.rs` |
 | 5A-65 to 5A-67 | F-05 | Q-04 `users.spec.ts` |
@@ -447,6 +558,10 @@ Each answer: exact version, publish date, licence string as the registry gives i
 | `scripts/check.sh` gets several minutes longer; hosted jobs of WB-004 need Node and browsers | D-02 | EM; WB-004 owns the runner setup (section 10) |
 | A browser drops the `Secure` cookie on loopback | 5A-62, 5A-63, 5B | recorded finding, PM-13 (a); security-reviewer reads 5B-04 |
 | Viewers see buttons that refuse (PM-10 (a)); each refusal audits once per 60 s | F-04, F-05 | accepted (spec R-6) |
+| React Aria injects an inline `<style>` (pressable) that the CSP refuses; the guard relies on a React Aria internal id | F-01 `index.html`, F-02 tripwire | security-reviewer (the `<template>` holds no CSS, the CSP string is unchanged); F-02 `pressable-style.test.ts` fails on an upgrade that renames the id; Q-04 5A-61 in three engines. Known limit: `usePreventScroll` injects a `<style>` on iOS WebKit only (no M1 test target; one violation report and a lost scroll-lock style on iPad) |
+| Vite 8.4.4 is one day old at R-01 | F-01 | closed: F-01 pinned 8.4.2 (newest 8.x at least 7 days old), `rolldown` 1.4.0 |
+| The axe checker may be blocked by the CSP | Q-04 | probe of 2.7; the fallback project uses `bypassCSP` for 5A-54 only, never for 5A-61 (security-reviewer reads the config) |
+| `devOptional` entries pass a `dev` exception | D-01 | informational line in the licence check; security-reviewer reads it with the exception list |
 
 Security review points before part A is accepted: the CSP and header list (2.3), the cookie handling (unchanged server code; client never reads it, 5A-32), static serving path handling and the `/api` rule, the licence check and its exception file, the e2e launcher and seeds file, client anti-patterns (5A-26, 5A-30 to 5A-32, 5A-43), `docs/p0/10` §12 item 7 for M1.
 
@@ -461,7 +576,11 @@ Security review points before part A is accepted: the CSP and header list (2.3),
 7. Ownership (spec R-10): every `package.json`, the lockfile, `.nvmrc` and the JS configs belong to F-01 (frontend-engineer) in W1, as B-01 owned every `Cargo.toml` in WB-003; later tasks do not edit them. `scripts/` stays devops'. Frontend engineers write unit tests of their own pure helpers (`next.test.ts`); QA writes the criterion tests. The EM confirms both against `.claude/README.md` (section 10).
 8. `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer` are sent on static answers only; API answers are unchanged (no accepted test moves).
 9. 5A-09 is proved on `scripts/check-web.sh`, which `scripts/check.sh` calls under `set -e`; the test does not run the whole `scripts/check.sh` (it would need cargo and Postgres to reach the web step).
-10. T-W14 and T-W15 differ from the approved defaults (items 2 and 3). The EM reports them to the PM; either reverts if the PM asks or R-01 contradicts it.
+10. T-W14 and T-W15 differ from the approved defaults (items 2 and 3). The EM reports them to the PM; either reverts if the PM asks or R-01 contradicts it. R-01 contradicts neither: the lockfile carries `license` per package (M), and `mermaid.parse` throws on syntax errors (H).
+11. From R-01 (2026-12-16): TypeScript 5.9.3, not the `latest` 7.x (peer ranges); Vite 8 (Rolldown, no esbuild or rollup; `lightningcss` arrives with Vite itself); Playwright 1.64.0 (cached browsers); Node 26.15.0 with the fallback 26.8.1 (N-1).
+12. React Aria pressable style (EM decision 2026-12-16, option (a)): a `<template id="react-aria-pressable-style">` in `index.html` stops the injection; the rule ships in `styles.css`; a tripwire unit test guards the id. The CSP string of `docs/p0/08` §11 is unchanged. Rejected: a `<style>` in `index.html` (inline, blocked), a CSP hash (changes the frozen string and every React Aria bump), a nonce (conflicts with the constant CSP and in-memory serving, ADR-0024).
+13. Playwright `baseURL` comes from a fixture, not from the config (the config is evaluated before `globalSetup`).
+14. `elkjs` (`EPL-2.0 OR GPL-3.0-or-later`) cannot be avoided while CI-15 uses `mermaid`: `elkjs` is a regular dependency of `mermaid`, installed whatever entry point the check loads. It is dev-only (CI-15) and never in `dist`. It needs a named PM exception (L-2), or the PM drops the automated CI-15 check (not recommended).
 
 ## 7. Part B: manual checklist and results (5B)
 
@@ -496,7 +615,7 @@ Results (the EM fills one row per case; a "dropped" row triggers PM-13 (a)):
 
 ## 8. Gates not runnable on the dev machine
 
-- Hosted CI (Linux and macOS jobs of WB-004) running `scripts/check.sh` with the web steps: needs Node per `.nvmrc`, Playwright browsers (Linux also its system packages) and Google Chrome on the runner. WB-004 owns the job setup; not provable before a remote exists.
+- Hosted CI (Linux and macOS jobs of WB-004) running `scripts/check.sh` with the web steps: needs Node per `.nvmrc`, Playwright browsers (Linux also its system packages) and Google Chrome on the runner. WB-005's D-02 adds that setup (2.2, "D-02 CI setup"); the Linux part is proved locally by the 4B-20 rerun, the hosted runs are not provable before a remote exists.
 - WB-004 4B-20 (`scripts/check.sh` in a Linux container): after D-02 the container also needs Node and browsers.
 - Hosted `https` UI run (TLS front): WB-004 and the hosted deployment (spec "Users and roles").
 - Real Safari and release Firefox: part B, the PM's hands.
@@ -510,13 +629,14 @@ The architect has no shell; these are estimates. The EM measures before W1 with 
 |---|---|
 | `node_modules` (root hoisted, with `mermaid`, Playwright, TypeScript, Vite, Tailwind) | 0.5 to 0.8 GB |
 | npm cache `~/.npm/_cacache` | 0.3 to 0.5 GB |
-| Playwright browsers for the pinned version (chromium, headless shell, firefox, webkit), if the cached revisions do not match | 1.0 to 1.5 GB |
+| Playwright browsers for 1.64.0: chromium 1248, headless shell 1248 and webkit 2370 already cached; only firefox 1555 downloads | about 0.2 to 0.3 GB (1.0 to 1.5 GB if 1.66.0 were pinned) |
+| Node 26.15.0 under `~/.nvm` (only under N-1 (a)) | about 0.2 GB |
 | `apps/web/dist`, `target/e2e`, `target/web` | under 0.1 GB |
 | Cargo: B-01 and Q-03 rebuild incrementally in the existing `target/` and `target/wb-acceptance/` | about 0.5 to 1 GB growth, no new directory |
-| Total new | about 2.5 to 4 GB |
+| Total new | about 1.8 to 2.9 GB |
 
 Cleanup steps (in this order, only what is needed):
-1. Old Playwright revisions once the pin is known: `npx playwright uninstall` removes the browsers of the current install only; delete stale revision folders under `~/Library/Caches/ms-playwright/` (for example `chromium-1243`, `chromium_headless_shell-1243`) by hand after checking which ones the pinned version uses.
+1. Old Playwright revisions: 1.64.0 uses `chromium-1248`, `chromium_headless_shell-1248`, `webkit-2370`, `firefox-1555`. `chromium-1243` and `chromium_headless_shell-1243` belong to another install; Playwright garbage-collects revisions no install uses (unless `PLAYWRIGHT_SKIP_BROWSER_GC=1`), else delete those two folders under `~/Library/Caches/ms-playwright/` by hand after `npx playwright install --list` shows they are unused.
 2. `rm -rf target/e2e target/web apps/web/dist` (regenerated by the next run).
 3. `npm cache clean --force` (the next `npm ci` needs the network again).
 4. `cargo clean -p wb-server` or `rm -rf target/wb-acceptance` (rebuilt by `scripts/check.sh`); never create another target directory.
@@ -530,9 +650,30 @@ EM actions (files the architect does not own):
 - `.claude/workflows/feature.js`: the verify prompt says "Playwright e2e (chưa có: M1)" and runs only cargo gates; after D-02 it should run `scripts/check.sh` (which includes the web steps).
 - Route to the WB-004 architect: the CI-15 tool line of `docs/p0/10` §6 (mermaid parser in Playwright Chromium, not `mmdc`), and the hosted job needs of section 8.
 
+PM decisions from R-01 (questions as asked; the answers are recorded in the last bullets of this list):
+- **N-1 Node.** (a) The EM runs `nvm install 26.15.0` (network download into `~/.nvm`, about 0.2 GB; nothing else changes on the Mac) and `.nvmrc` is `26.15.0`. (b) Use the installed 26.8.1 (no download; misses three security releases of Node 26; a later bump is one line in `.nvmrc` and `engines`). Recommended: (a). Reply: "WB-005 N-1: (a)" or "WB-005 N-1: (b)". W1 waits for this answer.
+- **L-1 Allow list for the JS tree.** Add `BlueOak-1.0.0`, `Unlicense`, `0BSD`, `CC-BY-4.0`, `Python-2.0` (all permissive, attribution at most) to the `allow` list of `scripts/web/licence-policy.json` only, instead of one exception per package. `deny.toml` of WB-004 and its PM-7 list are not changed. Options: (a) extend; (b) keep PM-7 (a) strictly and approve each package by name. Recommended: (a). Reply: "WB-005 L-1: (a)" or "WB-005 L-1: (b)".
+- **L-2 Named exceptions (preliminary; confirmed against F-01's lockfile before they are written into the policy file).** Each is a separate PM answer (PM-14 (a)):
+  - `lightningcss` and `lightningcss-*`: MPL-2.0, scope dev (CSS tool inside Vite and Tailwind; not in `dist`). Reply: "WB-005 L-2 lightningcss: ok".
+  - `axe-core` and `@axe-core/playwright`: MPL-2.0, scope dev (accessibility tests). Reply: "WB-005 L-2 axe: ok".
+  - `elkjs`: `EPL-2.0 OR GPL-3.0-or-later`, scope dev (layout engine inside `mermaid`, used only by the CI-15 diagram check; section 6 item 14). Reply: "WB-005 L-2 elkjs: ok"; refusing it means "WB-005 L-2 elkjs: no", and CI-15 then has no automated check (5A-08 becomes unprovable).
+  - `@fontsource-variable/inter`: OFL-1.1, scope dist (the font files ship in the UI, with the licence text beside them). Reply: "WB-005 L-2 inter: ok"; refusing it means the UI uses the system font stack and 5A-60 drops.
+  - Under L-1 (b) also, each by name: `minimatch`, `@isaacs/nonrecursive-glob-match` (BlueOak-1.0.0), `robust-predicates` (Unlicense), `caniuse-lite` (CC-BY-4.0), `argparse` (Python-2.0), plus whatever else F-01's lockfile shows.
+- **Answers recorded 2026-12-16** (by the WB-004 architect at the EM's request; `docs/p0/00-gaps.md`, duyệt lần 12). PM reply, verbatim: "ok theo đề xuất của em và advisor đi", mapped by the EM to the proposals "WB-005 L-1: (a), L-2 lightningcss: ok, L-2 axe: ok, L-2 elkjs: ok, L-2 inter: ok". So L-1 is (a), and the four L-2 exceptions `lightningcss` (and `lightningcss-*`), `axe` (`axe-core`, `@axe-core/playwright`), `elkjs` and `inter` (`@fontsource-variable/inter`) are approved with the scopes above, no other package. Each L-2 exception is still checked against F-01's lockfile before it is written into the policy file.
+- **N-1 recorded 2026-12-16 (corrected wording).** N-1 (a) was not an answer to the EM's report: it is the PM's own message, verbatim "cho phép cài Node 26.15.0". The EM then installed Node 26.15.0 in `~/.nvm`, default alias unchanged (EM report); `.nvmrc` is `26.15.0`. The fallback 26.8.1 is void.
+- **L-2 khroma (open; the EM asks the PM).** F-01's lockfile (399 entries, 2026-12-16) holds `khroma` 2.1.0 (dev, through `mermaid`) with no `license` field: its `package.json` declares none. The installed package ships a `license` file that is the MIT text ("The MIT License (MIT)", Copyright 2019-present Fabio Spampinato, Andrew Maney; the architect read `node_modules/khroma/license`). The script cannot read a licence file, so this needs a named exception: package `khroma`, licence string `no licence` (the script's text for a missing field), scope `dev`, reason "MIT by the shipped license file; package.json declares none; used only by mermaid for CI-15". Proposed reply: "WB-005 L-2 khroma: ok". Refusal ("WB-005 L-2 khroma: no") leaves 5A-07 red while `mermaid` is installed, so CI-15 would need another parser (5A-08 unprovable as built). Until the answer, `khroma` stays in `pending_pm` of the policy file.
+- **C-1 (only if 5A-61 stays red with the guard).** No CSP-compliant variant remains; the options are a CSP hash for the one rule (changes `docs/p0/08` §11 and 5A-12) or accepting one violation per page with 5A-61 reworded. The EM brings it to the PM with the W3b evidence; nothing is loosened before that.
+
+What makes a criterion unprovable (or red) until resolved:
+- 5A-07: L-1 and the four L-2 answers are given; red until the EM writes them into the policy file (after D-01 returns) and until the PM answers L-2 khroma.
+- 5A-08: provable (`elkjs` approved), as long as L-2 khroma is approved.
+- 5A-61: red if the pressable guard does not stop the injection in a real engine (C-1).
+- 5A-54: provable either way (probe or `bypassCSP` fallback).
+- N-1 is settled; W1 is done (F-01).
+
 Open items:
 - Ordering with WB-004 (section 1): the WB-004 architect decides who touches `scripts/check.sh` first; this plan proposes that D-02 and B-01 wait for WB-004 part A.
-- The spec says WB-004 adds the hosted JS job; WB-004's spec says WB-005 adds the Node jobs. Under WB-004 T4-13 (a) the hosted `linux` and `macos` jobs run exactly `scripts/check.sh`, so they pick up the web steps after D-02; the runner setup (Node, browsers, Chrome) is a WB-004 task. The EM confirms with both architects.
-- PM-14: each licence exception found by R-01 and F-01 goes to the PM one by one; 5A-07 stays red until each is answered.
-- R-01 may change: the Node pin, the T-W14 or T-W15 choice (if the lockfile lacks licences, or `mermaid.parse` misses errors), a CSP conflict (PM decision; the CSP is not loosened by an engineer).
+- Hosted JS setup: settled by `docs/specs/WB-004-tasks.md` section 7 rule 3 and section 6 item 6 (2026-12-16): there is no JS job; the `linux` and `macos` jobs run exactly `scripts/check.sh`, and WB-005 (D-02, section 3; edits listed in 2.2 "D-02 CI setup") adds Node and the browsers to `scripts/ci-linux-setup.sh` and to the `macos` step of `.github/workflows/ci.yml`, after WB-004 part B is accepted, then reruns `scripts/stack-check.sh linux` (4B-20). Replaces this plan's earlier reading that it was a WB-004 task.
+- PM-14: each licence exception found by R-01 and F-01 goes to the PM one by one; open now: L-2 khroma.
+- R-01 is folded (2026-12-16). Items still unverified and proved by the build tasks: Vite 8 build options (F-01), Tailwind `@source` order (F-02), `openapi-typescript` determinism and 3.1 nullable (D-01), the `mermaid` global (D-01), `baseURL` by fixture and `test.fail` status (Q-02), axe under the CSP (Q-04 probe), the pressable guard in three engines (Q-04, 5A-61).
 - Disk: the EM's measurement of section 9.

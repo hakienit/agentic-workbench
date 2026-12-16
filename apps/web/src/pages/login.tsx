@@ -1,0 +1,88 @@
+// The login page (5A-20 to 5A-26, 5A-31). The password lives in this component's state until
+// submit and is cleared at once; it is never put in a URL, storage, the query cache or a log.
+import { Alert, Button, PageHeader, Spinner, Status, TextField } from "@workbench/ui";
+import { useRef, useState, type FormEvent } from "react";
+import { useLocation, useSearchParams } from "react-router";
+import type { ApiFailure } from "../api/client";
+import { errorText, toFailure } from "../api/errors";
+import { usePageTitle } from "../components/page-title";
+import { messages } from "../messages";
+import { signIn, type LoginState } from "../session";
+
+export function LoginPage() {
+  usePageTitle(messages.login.title);
+  const location = useLocation();
+  const [params] = useSearchParams();
+  const next = params.get("next");
+  const ended = (location.state as Partial<LoginState> | null)?.ended === true;
+
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [failure, setFailure] = useState<ApiFailure | null>(null);
+  const [pending, setPending] = useState(false);
+  const inFlight = useRef(false);
+  const passwordRef = useRef<HTMLInputElement>(null);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    // A ref, not the pending state: two activations in one tick must send one request (5A-23).
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setPending(true);
+    setFailure(null);
+    const secret = password;
+    setPassword("");
+    try {
+      await signIn(email, secret, next);
+    } catch (e) {
+      setFailure(toFailure(e));
+      passwordRef.current?.focus();
+    } finally {
+      inFlight.current = false;
+      setPending(false);
+    }
+  }
+
+  return (
+    <main className="mx-auto flex min-h-dvh w-full max-w-sm flex-col justify-center gap-6 p-6">
+      <PageHeader title={messages.login.title} />
+      {ended && <Status>{messages.login.sessionEnded}</Status>}
+      <form
+        method="post"
+        noValidate
+        onSubmit={(e) => void submit(e)}
+        className="flex flex-col gap-4"
+      >
+        <TextField
+          name="email"
+          label={messages.login.email}
+          type="email"
+          autoComplete="username"
+          value={email}
+          onChange={setEmail}
+          validationBehavior="aria"
+        />
+        <TextField
+          name="password"
+          label={messages.login.password}
+          type="password"
+          autoComplete="current-password"
+          value={password}
+          onChange={setPassword}
+          validationBehavior="aria"
+          inputRef={passwordRef}
+        />
+        <div className="min-h-6">
+          {failure && (
+            <Alert>{failure.status === 401 ? messages.login.failed : errorText(failure)}</Alert>
+          )}
+        </div>
+        {/* isDisabled, not isPending: RAC's pending announcer leaves unlabelled role="img" nodes (axe role-img-alt). */}
+        <Button type="submit" isDisabled={pending}>
+          {pending && <Spinner />}
+          {messages.login.submit}
+        </Button>
+      </form>
+    </main>
+  );
+}

@@ -1,0 +1,69 @@
+{
+  "comment": "Licence policy of the JS tree (WB-005 tasks 2.2, ADR-0023 point 6). Only 'allow' and 'exceptions' grant anything. 'pending_pm' is proposals without a PM answer: scripts/web/check-licences.mjs reads it for one informational line and never applies it. The EM moves an entry to 'exceptions' (and ids to 'allow') after the PM reply, copying the reply into 'approval'.",
+  "allow": [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CC0-1.0",
+    "BlueOak-1.0.0",
+    "Unlicense",
+    "0BSD",
+    "CC-BY-4.0",
+    "Python-2.0"
+  ],
+  "exceptions": [
+    {
+      "package": "lightningcss",
+      "licence": "MPL-2.0",
+      "scope": "dev",
+      "reason": "CSS tool inside Vite 8 and Tailwind; not in dist.",
+      "approval": "PM reply 2026-12-16: 'ok theo đề xuất của em và advisor đi' (mapped to 'WB-005 L-1: (a), L-2 lightningcss: ok, L-2 axe: ok, L-2 elkjs: ok, L-2 inter: ok')"
+    },
+    {
+      "package": "lightningcss-*",
+      "licence": "MPL-2.0",
+      "scope": "dev",
+      "reason": "Per-platform binaries of lightningcss; not in dist.",
+      "approval": "PM reply 2026-12-16: 'ok theo đề xuất của em và advisor đi' (mapped to 'WB-005 L-1: (a), L-2 lightningcss: ok, L-2 axe: ok, L-2 elkjs: ok, L-2 inter: ok')"
+    },
+    {
+      "package": "axe-core",
+      "licence": "MPL-2.0",
+      "scope": "dev",
+      "reason": "Accessibility tests only.",
+      "approval": "PM reply 2026-12-16: 'ok theo đề xuất của em và advisor đi' (mapped to 'WB-005 L-1: (a), L-2 lightningcss: ok, L-2 axe: ok, L-2 elkjs: ok, L-2 inter: ok')"
+    },
+    {
+      "package": "@axe-core/playwright",
+      "licence": "MPL-2.0",
+      "scope": "dev",
+      "reason": "Accessibility tests only.",
+      "approval": "PM reply 2026-12-16: 'ok theo đề xuất của em và advisor đi' (mapped to 'WB-005 L-1: (a), L-2 lightningcss: ok, L-2 axe: ok, L-2 elkjs: ok, L-2 inter: ok')"
+    },
+    {
+      "package": "elkjs",
+      "licence": "EPL-2.0 OR GPL-3.0-or-later",
+      "scope": "dev",
+      "reason": "Layout engine inside mermaid, used only by the CI-15 diagram check; never in dist (tasks section 6 item 14). Neither side of the OR is allowed. Refusal (WB-005 L-2 elkjs: no) leaves CI-15 without an automated check.",
+      "approval": "PM reply 2026-12-16: 'ok theo đề xuất của em và advisor đi' (mapped to 'WB-005 L-1: (a), L-2 lightningcss: ok, L-2 axe: ok, L-2 elkjs: ok, L-2 inter: ok')"
+    },
+    {
+      "package": "@fontsource-variable/inter",
+      "licence": "OFL-1.1",
+      "scope": "dist",
+      "reason": "Self-hosted UI font; the font files ship in dist with the licence text beside them.",
+      "approval": "PM reply 2026-12-16: 'ok theo đề xuất của em và advisor đi' (mapped to 'WB-005 L-1: (a), L-2 lightningcss: ok, L-2 axe: ok, L-2 elkjs: ok, L-2 inter: ok')"
+    },
+    {
+      "package": "khroma",
+      "licence": "no licence",
+      "scope": "dev",
+      "reason": "NOT in the R-01 list; found by a D-01 scratch install of mermaid 12.4.1 (EM: confirm against F-01's lockfile before asking the PM). package.json has no license field, so the lockfile has none; the package ships an MIT license file. The exception text 'no licence' is the string the script uses for a missing license field.",
+      "approval": "PM reply 2026-12-16 (AskUserQuestion): 'Ngoại lệ khroma: ok' (WB-005 L-2 khroma: ok)"
+    }
+  ]
+}

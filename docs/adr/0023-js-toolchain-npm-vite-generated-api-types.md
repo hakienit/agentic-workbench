@@ -17,10 +17,17 @@ Ticket: WB-005
 5. Test: Vitest (môi trường node, chỉ hàm thuần) và Playwright (Chromium, Firefox, WebKit, Chrome đã cài) chạy trên `wb-server` thật phục vụ bản build. Lint: ESLint và Prettier, không cảnh báo nào được phép.
 6. Kiểm giấy phép bằng một script Node không phụ thuộc thêm, đọc trường `license` của mọi mục trong `package-lock.json` và file chính sách `scripts/web/licence-policy.json` (danh sách PM-7 (a) và các ngoại lệ có tên, mỗi ngoại lệ có phạm vi `dev` hoặc `dist`). CI-15 (Mermaid) dùng trình phân tích của gói `mermaid` chạy trong Chromium mà Playwright đã tải, không dùng `mmdc` và Puppeteer.
 7. Mọi bước JS nằm trong `scripts/check-web.sh`; `scripts/check.sh` chỉ gọi nó ở cuối. Tên gói và phiên bản do tech-researcher ghim (WB-005-tasks, R-01); ADR này không ghi số phiên bản.
+8. Ghi chú sau R-01 (2026-12-16; bảng ghim ở WB-005-tasks 2.1, không đổi các điểm trên):
+   - Node dòng 26 (LTS). Phiên bản chính xác trong `.nvmrc` chờ PM (WB-005-tasks mục 10, N-1).
+   - TypeScript giữ dòng 5: `typescript-eslint` và `openapi-typescript` chưa nhận dòng 6 và 7. Lên dòng mới khi `openapi-typescript` hỗ trợ.
+   - Vite dòng 8 build bằng Rolldown; cây không có esbuild hay rollup. `lightningcss` (MPL-2.0) đi kèm chính Vite, nên ngoại lệ giấy phép của nó cần dù không có Tailwind.
+   - React Aria Components chèn một thẻ `<style>` inline lúc mount (`usePress`, id `react-aria-pressable-style`), CSP của `docs/p0/08` §11 chặn thẻ đó. Quyết định của EM (2026-12-16): CSP giữ nguyên; `apps/web/index.html` có sẵn một phần tử `<template>` mang id đó để React Aria bỏ qua việc chèn; quy tắc CSS tương ứng nằm trong stylesheet của `packages/ui`; một unit test báo đỏ nếu bản React Aria đã cài đổi id. `usePreventScroll` còn chèn `<style>` trên iOS WebKit; đây là giới hạn đã biết, không có môi trường test ở M1.
+   - Script giấy phép đọc biểu thức SPDX có ngoặc, `OR` và `AND`. Cờ `devOptional` của lockfile được tính là dev. Lockfile v3 không có cờ `peer`.
+   - Danh sách cho phép của cây JS có thể được mở rộng thêm các giấy phép dễ dãi (BlueOak-1.0.0, Unlicense, 0BSD, CC-BY-4.0, Python-2.0) nếu PM duyệt (L-1). Các ngoại lệ còn lại cần PM duyệt từng cái (L-2): `lightningcss`, axe, `elkjs` qua `mermaid`, font Inter.
 
 ## Consequences
 - Dễ hơn: kiểu TS không lệch được khỏi `openapi.json` (CI-04); một lockfile; Node chọn được trong shell không tương tác; không thêm công cụ kiểm giấy phép hay trình duyệt thứ hai cho Mermaid.
-- Khó hơn: `scripts/check.sh` cần Node, trình duyệt Playwright (tải một lần, khoảng 1 đến 1,5 GB, ước lượng) và mạng cho lần `npm ci` đầu; chạy lâu hơn vài phút. Script giấy phép phải tự đọc biểu thức SPDX (`OR`, `AND`); biểu thức lạ bị coi là không rõ và thất bại.
+- Khó hơn: CSP chặt buộc chặn đường chèn `<style>` của React Aria bằng một id nội bộ của thư viện (điểm 8); nâng React Aria phải qua unit test bẫy id và 5A-61. `scripts/check.sh` cần Node, trình duyệt Playwright (với bản Playwright đã ghim chỉ Firefox phải tải, khoảng 0,2 đến 0,3 GB, ước lượng) và mạng cho lần `npm ci` đầu; chạy lâu hơn vài phút. Script giấy phép phải tự đọc biểu thức SPDX (`OR`, `AND`); biểu thức lạ bị coi là không rõ và thất bại.
 - Postgres: không có migration; e2e tạo một database riêng trên cụm thử (cổng 54329) và xoá khi xong. Không đổi role.
 - Bảo mật: `--ignore-scripts` chặn script cài đặt của chuỗi cung ứng npm; lockfile là nguồn duy nhất của cây phụ thuộc; file ngoại lệ giấy phép đi qua PM. Không có CDN lúc build hay lúc chạy.
 - Local (native, compose) và hosted: như nhau; bản build là file tĩnh do `wb-server` phục vụ (ADR-0024). Job hosted của WB-004 gọi `scripts/check.sh` nên cần Node và trình duyệt Playwright trên runner (việc của WB-004).
@@ -32,3 +39,4 @@ Ticket: WB-005
 - Bộ sinh client đầy đủ (`orval`, `hey-api`): sinh nhiều mã hơn cần, thêm phụ thuộc chạy; `openapi-fetch` mỏng và kiểu đi thẳng từ `schema.d.ts`.
 - `mmdc` cho CI-15: kéo Puppeteer và một Chrome tải riêng qua script cài đặt (trái `--ignore-scripts`); cùng một trình phân tích chạy được trong Chromium của Playwright.
 - Công cụ kiểm giấy phép npm có sẵn: thêm phụ thuộc cho việc lockfile v3 đã ghi sẵn; chọn lại nếu tech-researcher thấy lockfile thiếu trường `license` ở nhiều gói.
+- Nới CSP cho thẻ `<style>` của React Aria (hash `sha256` trong `style-src-elem`, hoặc nonce): hash đổi chuỗi CSP đã chốt ở `docs/p0/08` §11 và đổi theo mỗi bản React Aria; nonce trái với CSP hằng và việc phục vụ từ bộ nhớ (ADR-0024). Phần tử `<template>` không chứa CSS nên không cần nới gì.

@@ -1,0 +1,199 @@
+// API helper of the e2e specs (WB-005 tasks 2.7): creates users, organizations, workspaces,
+// projects and memberships through the real API, so a test starts from its own data.
+//
+// Secrets: every password this file generates and every wb_session value it sees goes into the
+// seeds file (WB_E2E_SEEDS), which the CI-10 scan (5A-64) reads. An error text never holds a
+// request body, a cookie or a password: only the method, the path, the status and the code.
+import { request, type APIRequestContext } from "@playwright/test";
+import { randomBytes } from "node:crypto";
+import { appendFileSync } from "node:fs";
+
+export const ROLES = ["admin", "maintainer", "operator", "viewer"] as const;
+export type Role = (typeof ROLES)[number];
+export type Scope = "organizations" | "workspaces" | "projects";
+
+export interface Credentials {
+  email: string;
+  password: string;
+}
+export interface ApiUser extends Credentials {
+  id: string;
+  displayName: string;
+}
+export interface Named {
+  id: string;
+  slug: string;
+  name: string;
+}
+
+/** A per-call random suffix: slugs are unique per installation, and tests share one database. */
+export function unique(): string {
+  return randomBytes(5).toString("hex");
+}
+
+/** A fresh password (24 random bytes, base64url). Recorded as a seed by the caller. */
+export function newPassword(): string {
+  return randomBytes(24).toString("base64url");
+}
+
+export function requireEnv(name: string): string {
+  const value = process.env[name];
+  if (value === undefined || value === "") {
+    throw new Error(
+      `${name} is not set (the e2e globalSetup exports it; run through playwright test)`,
+    );
+  }
+  return value;
+}
+
+/** Appends one secret to the seeds file; the scan of 5A-64 looks for it everywhere else. */
+export function recordSeed(value: string): void {
+  appendFileSync(requireEnv("WB_E2E_SEEDS"), `${value}\n`);
+}
+
+export function sessionCookieValue(setCookie: string[]): string | null {
+  for (const line of setCookie) {
+    const match = /^wb_session=([^;]*)/.exec(line);
+    if (match?.[1]) return match[1];
+  }
+  return null;
+}
+
+export class Api {
+  private constructor(
+    private readonly http: APIRequestContext,
+    private readonly cookie: string | null,
+    readonly baseURL: string,
+  ) {}
+
+  /** A client with no session (login checks, 401 cases). */
+  static async anonymous(baseURL: string = requireEnv("WB_E2E_URL")): Promise<Api> {
+    return new Api(await Api.context(baseURL), null, baseURL);
+  }
+
+  /** Signs in through POST /api/v1/auth/login and keeps the session cookie (recorded as a seed). */
+  static async signIn(
+    credentials: Credentials,
+    baseURL: string = requireEnv("WB_E2E_URL"),
+  ): Promise<Api> {
+    const http = await Api.context(baseURL);
+    const response = await http.post("/api/v1/auth/login", { data: credentials });
+    if (response.status() !== 200) {
+      const status = response.status();
+      await http.dispose();
+      throw new Error(`POST /api/v1/auth/login: HTTP ${String(status)}`);
+    }
+    const value = sessionCookieValue(
+      response
+        .headersArray()
+        .filter((h) => h.name.toLowerCase() === "set-cookie")
+        .map((h) => h.value),
+    );
+    if (value === null) {
+      await http.dispose();
+      throw new Error("POST /api/v1/auth/login: no wb_session cookie in the answer");
+    }
+    recordSeed(value);
+    return new Api(http, `wb_session=${value}`, baseURL);
+  }
+
+  /** The installation admin that globalSetup created. */
+  static async admin(baseURL: string = requireEnv("WB_E2E_URL")): Promise<Api> {
+    return Api.signIn(
+      { email: requireEnv("WB_E2E_ADMIN_EMAIL"), password: requireEnv("WB_E2E_ADMIN_PASSWORD") },
+      baseURL,
+    );
+  }
+
+  private static async context(baseURL: string): Promise<APIRequestContext> {
+    // The state-changing rules want an Origin equal to the public URL.
+    return request.newContext({ baseURL, extraHTTPHeaders: { Origin: baseURL } });
+  }
+
+  dispose(): Promise<void> {
+    return this.http.dispose();
+  }
+
+  /** One JSON call; a status outside `ok` throws a message with the status and code only. */
+  async call<T>(
+    method: "GET" | "POST" | "PUT" | "DELETE",
+    path: string,
+    data?: unknown,
+    ok: number[] = [200, 201, 204],
+  ): Promise<T> {
+    const response = await this.http.fetch(path, {
+      method,
+      ...(data === undefined ? {} : { data }),
+      ...(this.cookie === null ? {} : { headers: { Cookie: this.cookie } }),
+    });
+    const status = response.status();
+    if (!ok.includes(status)) {
+      let code = "?";
+      try {
+        const body = (await response.json()) as { error?: { code?: unknown } };
+        if (typeof body.error?.code === "string") code = body.error.code;
+      } catch {
+        // not JSON: the status is all there is
+      }
+      throw new Error(`${method} ${path}: HTTP ${String(status)} ${code}`);
+    }
+    return (status === 204 ? undefined : await response.json()) as T;
+  }
+
+  /** POST /users as the admin. Password and display name are generated unless given. */
+  async createUser(
+    fields: { email?: string; displayName?: string; password?: string } = {},
+  ): Promise<ApiUser> {
+    const suffix = unique();
+    const user: Credentials & { displayName: string } = {
+      email: fields.email ?? `user-${suffix}@e2e.test`,
+      displayName: fields.displayName ?? `E2E User ${suffix}`,
+      password: fields.password ?? newPassword(),
+    };
+    recordSeed(user.password);
+    const created = await this.call<{ id: string }>("POST", "/api/v1/users", user);
+    return { ...user, id: created.id };
+  }
+
+  async createOrganization(fields: { slug?: string; name?: string } = {}): Promise<Named> {
+    const suffix = unique();
+    const body = { slug: fields.slug ?? `org-${suffix}`, name: fields.name ?? `Org ${suffix}` };
+    return { ...body, ...(await this.call<{ id: string }>("POST", "/api/v1/organizations", body)) };
+  }
+
+  async createWorkspace(
+    organizationId: string,
+    fields: { slug?: string; name?: string } = {},
+  ): Promise<Named> {
+    const suffix = unique();
+    const body = {
+      slug: fields.slug ?? `ws-${suffix}`,
+      name: fields.name ?? `Workspace ${suffix}`,
+    };
+    const path = `/api/v1/organizations/${organizationId}/workspaces`;
+    return { ...body, ...(await this.call<{ id: string }>("POST", path, body)) };
+  }
+
+  async createProject(
+    workspaceId: string,
+    fields: { slug?: string; name?: string; description?: string; repoUrl?: string } = {},
+  ): Promise<Named> {
+    const suffix = unique();
+    const body = {
+      ...fields,
+      slug: fields.slug ?? `proj-${suffix}`,
+      name: fields.name ?? `Project ${suffix}`,
+    };
+    const path = `/api/v1/workspaces/${workspaceId}/projects`;
+    return { ...body, ...(await this.call<{ id: string }>("POST", path, body)) };
+  }
+
+  /** PUT /{scope}/{id}/members/{userId}: adds the user or changes the role. */
+  async setMember(scope: Scope, scopeId: string, userId: string, role: Role): Promise<void> {
+    await this.call("PUT", `/api/v1/${scope}/${scopeId}/members/${userId}`, { role });
+  }
+
+  async removeMember(scope: Scope, scopeId: string, userId: string): Promise<void> {
+    await this.call("DELETE", `/api/v1/${scope}/${scopeId}/members/${userId}`);
+  }
+}

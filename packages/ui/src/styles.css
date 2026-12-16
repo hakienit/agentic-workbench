@@ -1,0 +1,122 @@
+@import "tailwindcss" source(none);
+@source "./";
+@source "../../../apps/web/src";
+@import "@fontsource-variable/inter";
+
+/*
+ * Design tokens (WB-005 2.6). The only file in packages/ui that holds raw colour values.
+ * Light values in :root, dark values under prefers-color-scheme. Components use the
+ * Tailwind names derived below (bg-surface, text-fg, border-border-strong, ...).
+ * Contrast of every text pair is checked by tokens.test.ts (WCAG 2.2 AA, 1.4.3 and 1.4.11).
+ */
+:root {
+  color-scheme: light dark;
+
+  --canvas: #f8fafc;
+  --surface: #ffffff;
+  --surface-muted: #f1f5f9;
+  --border: #e2e8f0;
+  --border-strong: #64748b;
+  --fg: #0f172a;
+  --fg-muted: #475569;
+  --fg-subtle: #556377;
+  --heading: #020617;
+  --accent: #1d4ed8;
+  --accent-hover: #1e40af;
+  --accent-subtle: #eff6ff;
+  --on-accent: #ffffff;
+  --focus: #1d4ed8;
+  --success: #15803d;
+  --success-bg: #f0fdf4;
+  --warning: #92400e;
+  --warning-bg: #fffbeb;
+  --danger: #b91c1c;
+  --danger-hover: #991b1b;
+  --danger-fg: #991b1b;
+  --danger-subtle: #fef2f2;
+  --info-subtle: #e0f2fe;
+  --ai: #6d28d9;
+  --ai-subtle: #f5f3ff;
+  --scrim: rgb(15 23 42 / 0.5);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --canvas: #0b1120;
+    --surface: #111827;
+    --surface-muted: #1f2937;
+    --border: #334155;
+    --border-strong: #7b8aa0;
+    --fg: #f1f5f9;
+    --fg-muted: #cbd5e1;
+    --fg-subtle: #9aa8bb;
+    --heading: #f8fafc;
+    --accent: #60a5fa;
+    --accent-hover: #93c5fd;
+    --accent-subtle: #1e3a5f;
+    --on-accent: #0b1120;
+    --focus: #93c5fd;
+    --success: #4ade80;
+    --success-bg: #052e16;
+    --warning: #fbbf24;
+    --warning-bg: #422006;
+    --danger: #f87171;
+    --danger-hover: #fca5a5;
+    --danger-fg: #fecaca;
+    --danger-subtle: #450a0a;
+    --info-subtle: #0c4a6e;
+    --ai: #a78bfa;
+    --ai-subtle: #2e1065;
+    --scrim: rgb(0 0 0 / 0.65);
+  }
+}
+
+@theme inline {
+  --font-sans: "Inter Variable", ui-sans-serif, system-ui, sans-serif;
+
+  --color-canvas: var(--canvas);
+  --color-surface: var(--surface);
+  --color-surface-muted: var(--surface-muted);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-fg: var(--fg);
+  --color-fg-muted: var(--fg-muted);
+  --color-fg-subtle: var(--fg-subtle);
+  --color-heading: var(--heading);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-subtle: var(--accent-subtle);
+  --color-on-accent: var(--on-accent);
+  --color-focus: var(--focus);
+  --color-success: var(--success);
+  --color-success-bg: var(--success-bg);
+  --color-warning: var(--warning);
+  --color-warning-bg: var(--warning-bg);
+  --color-danger: var(--danger);
+  --color-danger-hover: var(--danger-hover);
+  --color-danger-fg: var(--danger-fg);
+  --color-danger-subtle: var(--danger-subtle);
+  --color-info-subtle: var(--info-subtle);
+  --color-ai: var(--ai);
+  --color-ai-subtle: var(--ai-subtle);
+  --color-scrim: var(--scrim);
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    background-color: var(--canvas);
+    color: var(--fg);
+  }
+}
+
+/*
+ * React Aria usePress would inject this rule as an inline <style> at mount, which the CSP
+ * refuses. apps/web/index.html holds <template id="react-aria-pressable-style"> so the
+ * injection is skipped; the rule ships here instead (WB-005 2.1, pressable-style.test.ts).
+ */
+@layer {
+  [data-react-aria-pressable] {
+    touch-action: pan-x pan-y pinch-zoom;
+  }
+}

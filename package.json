@@ -1,0 +1,45 @@
+{
+  "name": "agentic-workbench",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=26.15.0 <27"
+  },
+  "workspaces": [
+    "apps/web",
+    "packages/ui"
+  ],
+  "scripts": {
+    "lint": "eslint apps/web packages/ui scripts/web eslint.config.js vitest.config.ts --max-warnings 0",
+    "format:check": "prettier --check apps/web packages/ui scripts/web package.json tsconfig.base.json eslint.config.js vitest.config.ts .prettierrc.json",
+    "typecheck": "tsc -p apps/web && tsc -p packages/ui",
+    "test": "vitest run",
+    "build": "npm run build -w apps/web",
+    "gen:api": "node scripts/web/check-api-types.mjs --write",
+    "check:api": "node scripts/web/check-api-types.mjs",
+    "check:licences": "node scripts/web/check-licences.mjs",
+    "check:mermaid": "node scripts/web/check-mermaid.mjs",
+    "test:e2e": "playwright test -c apps/web/e2e/playwright.config.ts",
+    "dev": "npm run dev -w apps/web"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
+    "@eslint/js": "10.0.1",
+    "@playwright/test": "1.64.0",
+    "@tailwindcss/vite": "4.3.5",
+    "@types/node": "26.6.12",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.1",
+    "eslint": "10.17.0",
+    "eslint-plugin-react-hooks": "7.1.1",
+    "mermaid": "12.4.1",
+    "openapi-typescript": "7.13.0",
+    "prettier": "3.10.3",
+    "tailwindcss": "4.3.5",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.76.0",
+    "vite": "8.4.2",
+    "vitest": "5.1.2"
+  }
+}
