@@ -69,6 +69,7 @@ function playwrightTests(report) {
         const project = test.projectName ? ` [${test.projectName}]` : "";
         tests.push({
           title: spec.title,
+          project: test.projectName,
           outcome: outcome(test.status),
           detail: `${test.status}${project}`,
         });
@@ -95,12 +96,16 @@ if (!values.vitest || !values.playwright) {
 }
 
 const byId = new Map();
+const projectPassed = new Map();
 let passingTests = 0;
 const tests = [
   ...vitestTests(readReport(values.vitest, "vitest")),
   ...playwrightTests(readReport(values.playwright, "playwright")),
 ];
 for (const test of tests) {
+  if (test.project !== undefined && test.outcome === "passed") {
+    projectPassed.set(test.project, (projectPassed.get(test.project) ?? 0) + 1);
+  }
   const id = ID.exec(test.title ?? "")?.[1];
   if (id === undefined) continue;
   const entry = byId.get(id) ?? { passed: 0, failed: [], skipped: [] };
@@ -139,7 +144,19 @@ for (const [id, entry] of byId) {
 }
 const failing = [...byId].filter(([, entry]) => entry.failed.length > 0).map(([id]) => id);
 const missing = expected.filter((id) => !failing.includes(id) && !counts(id));
+// Every required browser project must have run at least one passing test (a project that never
+// ran, or ran only failing tests, is not covered by the other engines).
+const requiredProjects = [
+  "chromium",
+  "firefox",
+  ...(NO_WEBKIT ? [] : ["webkit"]),
+  ...(NO_CHROME ? [] : ["chrome"]),
+];
+const idleProjects = requiredProjects.filter((name) => !(projectPassed.get(name) > 0));
 const problems = [];
+if (idleProjects.length > 0) {
+  problems.push(`no passing test in required browser project: ${idleProjects.join(", ")}`);
+}
 if (failing.length > 0) problems.push(`failing test for: ${failing.join(", ")}`);
 if (missing.length > 0) problems.push(`no passing test for: ${missing.join(", ")}`);
 if (problems.length > 0) die(problems.join("; "));

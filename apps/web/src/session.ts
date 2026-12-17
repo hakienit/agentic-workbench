@@ -127,19 +127,31 @@ function tell(type: SessionMessage): void {
 }
 
 /**
- * Another tab signed in or out: what this tab shows belongs to the old session. Drop it and go to
- * the login page (the guard of the next page asks /me again). Returns the cleanup.
+ * Another tab of this browser signed in or out (the cookie is shared, so the session changed under
+ * this tab too). Everything this tab holds belongs to the old session: drop it.
+ * - `signed-out`: go to the login page, keeping the current page as `next`.
+ * - `signed-in`: the cookie is valid now, so do not show a login form. Navigate to the page the tab
+ *   is on (replace) so the session guard asks /me again; a tab already on /login follows its `next`.
+ * The channel never delivers a tab's own posts. Returns the cleanup.
  */
 export function listenForSessionChanges(): () => void {
   const ch = getChannel();
   if (ch === null) return () => {};
   ch.onmessage = (event: MessageEvent<unknown>) => {
-    const data = event.data as { type?: unknown } | null;
-    if (data?.type !== "signed-in" && data?.type !== "signed-out") return;
+    const type = (event.data as { type?: unknown } | null)?.type;
+    if (type !== "signed-in" && type !== "signed-out") return;
     startNewSessionGeneration();
     queryClient.clear();
     const { pathname, search } = window.location;
-    if (pathname !== LOGIN) go(`${LOGIN}?next=${encodeURIComponent(pathname + search)}`);
+    if (type === "signed-in") {
+      // A "Sign out again" on this tab would end the new session of the other tab.
+      setSignOutFailed(false);
+      go(
+        pathname === LOGIN ? safeNext(new URLSearchParams(search).get("next")) : pathname + search,
+      );
+    } else if (pathname !== LOGIN) {
+      go(`${LOGIN}?next=${encodeURIComponent(pathname + search)}`);
+    }
   };
   return () => {
     ch.close();
@@ -198,7 +210,7 @@ export async function signOut(): Promise<void> {
   go(LOGIN);
 }
 
-/** A page restored from the back/forward cache is stale; reload it so the guard asks /me (5A-29). */
+/** A page restored from the back/forward cache shows the state of before sign-out; reload it so the guard asks /me again (5A-29). */
 export function reloadOnBfcacheRestore(): void {
   window.addEventListener("pageshow", (event) => {
     if (event.persisted) window.location.reload();

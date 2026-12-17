@@ -34,6 +34,8 @@ export function LoginPage() {
   const passwordRef = useRef<HTMLInputElement>(null);
   const emailRef = useRef<HTMLInputElement>(null);
   const [retrying, setRetrying] = useState(false);
+  // Counts failed retries: a new key re-inserts the alert text so it is announced again (M-5).
+  const [retryFailures, setRetryFailures] = useState(0);
   const retryInFlight = useRef(false);
 
   async function signOutAgain() {
@@ -44,6 +46,8 @@ export function LoginPage() {
       if ((await requestLogout()) === "clean") {
         signOutRetryDone();
         emailRef.current?.focus();
+      } else {
+        setRetryFailures((n) => n + 1);
       }
     } finally {
       retryInFlight.current = false;
@@ -78,7 +82,7 @@ export function LoginPage() {
       {/* One alert at a time: a failed sign-in attempt below takes this place until the next submit. */}
       {signOutFailed && failure === null && (
         <Alert>
-          <p>{messages.login.signOutFailed}</p>
+          <p key={retryFailures}>{messages.login.signOutFailed}</p>
           {/* aria-disabled, not isDisabled: a disabled button drops the keyboard focus. */}
           <Button
             variant="secondary"

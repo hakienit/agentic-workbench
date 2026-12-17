@@ -23,17 +23,48 @@ const jsonResponse = (status: number, body: unknown, headers: Record<string, str
 const unauthenticated = () =>
   jsonResponse(401, { error: { code: "auth.unauthenticated", message: "x" } });
 
+/** Like the real one: a post reaches the other channels of the same name, never the poster. */
+class FakeChannel {
+  static all: FakeChannel[] = [];
+  onmessage: ((event: { data: unknown }) => void) | null = null;
+  closed = false;
+  constructor(readonly name: string) {
+    FakeChannel.all.push(this);
+  }
+  postMessage(data: unknown) {
+    for (const ch of FakeChannel.all) {
+      if (ch !== this && !ch.closed && ch.name === this.name) ch.onmessage?.({ data });
+    }
+  }
+  close() {
+    this.closed = true;
+  }
+}
+
 describe("session", () => {
   let session: SessionModule;
   let client: ClientModule;
-  let location: { pathname: string; search: string; origin: string };
+  let location: { pathname: string; search: string; origin: string; reload: Mock<() => void> };
+  let windowListeners: Map<string, (event: unknown) => void>;
   let navigate: Mock<Navigate>;
   let fetchMock: ReturnType<typeof vi.fn>;
 
   beforeEach(async () => {
     vi.resetModules();
-    location = { pathname: "/organizations/o1", search: "?a=1", origin: "http://localhost" };
-    vi.stubGlobal("window", { location });
+    location = {
+      pathname: "/organizations/o1",
+      search: "?a=1",
+      origin: "http://localhost",
+      reload: vi.fn<() => void>(),
+    };
+    windowListeners = new Map();
+    vi.stubGlobal("window", {
+      location,
+      addEventListener: (type: string, listener: (event: unknown) => void) =>
+        windowListeners.set(type, listener),
+    });
+    FakeChannel.all = [];
+    vi.stubGlobal("BroadcastChannel", FakeChannel);
     vi.stubGlobal("location", location);
     // openapi-fetch builds a Request from "/api/..."; Node needs an absolute URL, a browser does not.
     const NativeRequest = Request;
@@ -330,6 +361,132 @@ describe("session", () => {
       code: "rate.limited",
       retryAfter: 9,
       requestId: "req-1",
+    });
+  });
+
+  describe("other tabs (M-1, L-4)", () => {
+    /** The "other tab": a second channel of the same name, which only posts. */
+    const otherTab = () => new FakeChannel("wb-session");
+    const tabMessage = (type: string) => otherTab().postMessage({ type });
+
+    it("signed-in elsewhere: clears the cache and reloads the CURRENT page for the guard (no login form)", () => {
+      const stop = session.listenForSessionChanges();
+      session.queryClient.setQueryData(session.ME_KEY, me);
+      session.queryClient.setQueryData(["organizations"], { items: [{ name: "OldUser" }] });
+      tabMessage("signed-in");
+      expect(session.queryClient.getQueryCache().getAll()).toHaveLength(0);
+      expect(navigate).toHaveBeenCalledTimes(1);
+      expect(navigate).toHaveBeenCalledWith("/organizations/o1?a=1", {
+        replace: true,
+        state: undefined,
+      });
+      stop();
+    });
+
+    it("signed-in elsewhere while on the login page: follows a safe next, else /", () => {
+      const stop = session.listenForSessionChanges();
+      location.pathname = "/login";
+      location.search = "?next=%2Fprojects%2Fp1";
+      tabMessage("signed-in");
+      expect(navigate).toHaveBeenLastCalledWith("/projects/p1", {
+        replace: true,
+        state: undefined,
+      });
+      location.pathname = "/login"; // the mock navigate moved it
+      location.search = "?next=%2F%2Fevil.example";
+      tabMessage("signed-in");
+      expect(navigate).toHaveBeenLastCalledWith("/", { replace: true, state: undefined });
+      location.pathname = "/login";
+      location.search = "";
+      tabMessage("signed-in");
+      expect(navigate).toHaveBeenLastCalledWith("/", { replace: true, state: undefined });
+      stop();
+    });
+
+    it("signed-in elsewhere forgets a stale sign-out failure (it would end the new session)", async () => {
+      const stop = session.listenForSessionChanges();
+      fetchMock.mockResolvedValueOnce(new Response("x", { status: 500 }));
+      await session.signOut();
+      expect(session.isSignOutFailed()).toBe(true);
+      tabMessage("signed-in");
+      expect(session.isSignOutFailed()).toBe(false);
+      stop();
+    });
+
+    it("signed-out elsewhere: clears the cache and goes to /login with the page as next", () => {
+      const stop = session.listenForSessionChanges();
+      session.queryClient.setQueryData(["organizations"], { items: [] });
+      tabMessage("signed-out");
+      expect(session.queryClient.getQueryCache().getAll()).toHaveLength(0);
+      expect(navigate).toHaveBeenCalledTimes(1);
+      expect(navigate).toHaveBeenCalledWith("/login?next=%2Forganizations%2Fo1%3Fa%3D1", {
+        replace: true,
+        state: undefined,
+      });
+      stop();
+    });
+
+    it("signed-out elsewhere while on /login: stays, no nested next", () => {
+      const stop = session.listenForSessionChanges();
+      location.pathname = "/login";
+      tabMessage("signed-out");
+      expect(navigate).not.toHaveBeenCalled();
+      stop();
+    });
+
+    it("ignores other messages", () => {
+      const stop = session.listenForSessionChanges();
+      session.queryClient.setQueryData(["marker"], 1);
+      otherTab().postMessage({ type: "hello" });
+      otherTab().postMessage(null);
+      otherTab().postMessage("signed-in");
+      expect(navigate).not.toHaveBeenCalled();
+      expect(session.queryClient.getQueryData(["marker"])).toBe(1);
+      stop();
+    });
+
+    it("a tab does not react to its own posts, and only a type is posted", async () => {
+      const stop = session.listenForSessionChanges();
+      const seen: unknown[] = [];
+      const watcher = otherTab();
+      watcher.onmessage = (e) => seen.push(e.data);
+      fetchMock.mockResolvedValueOnce(jsonResponse(200, me));
+      location.pathname = "/login";
+      await session.signIn("a@b.c", "pw", "/");
+      fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+      await session.signOut();
+      expect(navigate).toHaveBeenCalledTimes(2); // one per own action, none from the channel
+      expect(seen).toEqual([{ type: "signed-in" }, { type: "signed-out" }]);
+      stop();
+    });
+
+    it("the cleanup closes the channel; a closed channel no longer reacts", () => {
+      const stop = session.listenForSessionChanges();
+      const mine = FakeChannel.all[0];
+      stop();
+      expect(mine?.closed).toBe(true);
+      tabMessage("signed-in");
+      expect(navigate).not.toHaveBeenCalled();
+    });
+
+    it("does nothing where BroadcastChannel does not exist", async () => {
+      vi.stubGlobal("BroadcastChannel", undefined);
+      const stop = session.listenForSessionChanges();
+      expect(() => stop()).not.toThrow();
+      fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+      await expect(session.signOut()).resolves.toBeUndefined();
+    });
+  });
+
+  describe("reloadOnBfcacheRestore (5A-29)", () => {
+    it("reloads a page restored from the back/forward cache, not a normal pageshow", () => {
+      session.reloadOnBfcacheRestore();
+      const onPageShow = windowListeners.get("pageshow");
+      expect(onPageShow).toBeDefined();
+      onPageShow?.({ persisted: false });
+      expect(location.reload).not.toHaveBeenCalled();
+      onPageShow?.({ persisted: true });
+      expect(location.reload).toHaveBeenCalledTimes(1);
     });
   });
 });

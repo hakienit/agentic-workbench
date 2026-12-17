@@ -388,7 +388,9 @@ test("5A-28 sign-out shows the login page @engines", async ({ page, api, seed })
   await expect(signOutButton(page)).toHaveCount(0);
 });
 
-test("5A-29 the Back button after sign-out shows the login page and no organization data", async ({
+// @engines: Chromium under Playwright has no bfcache, so only Firefox and WebKit can fail this
+// case without reloadOnBfcacheRestore.
+test("5A-29 the Back button after sign-out shows the login page and no organization data @engines", async ({
   page,
   api,
   seed,
@@ -426,6 +428,9 @@ test("5A-29 the Back button after a client-side navigation and sign-out shows th
   await expect(loginHeading(page)).toBeVisible();
 
   await page.goBack();
+  // Back landed on "/" and the guard sent it to the login page: wait for that redirect first, so
+  // the checks below cannot pass on the page that was shown before Back rendered.
+  await expect(page).toHaveURL(/\/login\?next=%2F$/);
   await expect(loginHeading(page)).toBeVisible();
   await expect(signOutButton(page)).toHaveCount(0);
   await expect(page.locator("body")).not.toContainText(org.name);
@@ -584,6 +589,44 @@ test("5A-70 Sign out again with the stub changed to 204 removes the alert and fo
   await expectCleanLoginPage(page, old);
 });
 
+test("5A-70 Sign out again with the stub still at 500 leaves one alert, announced again, focus on the retry button", async ({
+  page,
+  api,
+  seed,
+}) => {
+  await signedInWithOrg(page, api, seed);
+  let logouts = 0;
+  await page.route(logoutPath, (route) => {
+    logouts += 1;
+    return route.fulfill({
+      status: 500,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ error: { code: "internal.error", message: "stubbed" } }),
+    });
+  });
+  await signOutButton(page).click();
+  await expect(failedAlert(page)).toHaveCount(1);
+  expect(logouts).toBe(1);
+  // The alert node stays (it is a live region); the text inside it is re-inserted on each failed
+  // retry, and that is what a screen reader announces again. Mark the paragraph that holds the
+  // message now: after the second failure it must be a new element.
+  const message = failedAlert(page).locator("p", { hasText: messages.login.signOutFailed });
+  await expect(message).toHaveCount(1);
+  await message.evaluate((el) => {
+    el.setAttribute("data-first-text", "1");
+  });
+  const retry = page.getByRole("button", { name: messages.login.signOutAgain });
+  await retry.click();
+  await expect.poll(() => logouts).toBe(2);
+  await expect(failedAlert(page).locator("[data-first-text]")).toHaveCount(0, {
+    timeout: 10_000,
+  });
+  await expect(failedAlert(page)).toHaveCount(1);
+  await expect(message).toHaveCount(1);
+  await expect(message).toHaveText(messages.login.signOutFailed);
+  await expect(retry).toBeFocused();
+});
+
 test("5A-70 a reload after a failed sign-out shows the login page without the alert", async ({
   page,
   api,
@@ -604,6 +647,52 @@ test("5A-70 a reload after a failed sign-out shows the login page without the al
   await expect(failedAlert(page)).toHaveCount(0);
   await expect(page.getByText(messages.login.signOutFailed)).toHaveCount(0);
   await expectCleanLoginPage(page, old);
+});
+
+test("5A-30 a sign-out in one page of a browser context sends the other page to the login page", async ({
+  page,
+  context,
+  api,
+  seed,
+}) => {
+  const user = await api.createUser();
+  const org = await api.createOrganization({ name: `Tabs Org ${unique()}` });
+  await api.setMember("organizations", org.id, user.id, "viewer");
+  await loginByForm(page, user, seed);
+  // Page B shares the cookies of page A (one context) and shows the signed-in app.
+  const other = await context.newPage();
+  await other.goto("/");
+  await expect(signOutButton(other)).toBeVisible();
+  await expect(other.getByRole("link", { name: org.name, exact: true })).toBeVisible();
+
+  await signOutButton(page).click();
+  await expect(loginHeading(page)).toBeVisible();
+  // The channel message reaches B: it drops its data and leaves for the login page.
+  await expect(loginHeading(other)).toBeVisible();
+  await expect(signOutButton(other)).toHaveCount(0);
+  expect(new URL(other.url()).pathname).toBe("/login");
+  await expect(other.locator("body")).not.toContainText(org.name);
+});
+
+test("5A-30 a sign-in in one page of a browser context takes the other page from the login page to the app", async ({
+  page,
+  context,
+  api,
+  seed,
+}) => {
+  const user = await api.createUser();
+  // Page B waits on the login page (no session yet); page A signs in.
+  const other = await context.newPage();
+  await other.goto("/login");
+  await expect(loginHeading(other)).toBeVisible();
+  await loginByForm(page, user, seed);
+
+  await expect(signOutButton(other)).toBeVisible();
+  expect(new URL(other.url()).pathname).not.toBe("/login");
+  await expect(loginHeading(other)).toHaveCount(0);
+  // B did not send A back to the login page.
+  await expect(signOutButton(page)).toBeVisible();
+  expect(new URL(page.url()).pathname).not.toBe("/login");
 });
 
 test("5A-30 after a user switch no name of the first user appears in the page", async ({

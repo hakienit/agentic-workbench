@@ -126,6 +126,7 @@ impl WebRoot {
         let index = read_checked(&index_path, &meta, INDEX_MAX_BYTES).map_err(|f| match f {
             ReadFailure::Over => refuse("index.html is over 1 MiB"),
             ReadFailure::Changed => refuse("index.html changed while it was read"),
+            ReadFailure::HardLinked => refuse("index.html has more than one hard link"),
             ReadFailure::Unreadable => refuse("index.html cannot be read"),
         })?;
 
@@ -135,6 +136,9 @@ impl WebRoot {
             let body = read_checked(&path, &meta, budget).map_err(|f| match f {
                 ReadFailure::Over => refuse("assets together are over 64 MiB"),
                 ReadFailure::Changed => refuse(&format!("asset {name} changed while it was read")),
+                ReadFailure::HardLinked => {
+                    refuse(&format!("asset {name} has more than one hard link"))
+                }
                 ReadFailure::Unreadable => refuse(&format!("asset {name} cannot be read")),
             })?;
             budget -= body.len() as u64;
@@ -165,20 +169,20 @@ impl WebRoot {
 enum ReadFailure {
     /// More bytes than the budget allows.
     Over,
-    /// The open file is not the one `symlink_metadata` saw, or it has a second hard link.
+    /// The open file is not the regular file `symlink_metadata` saw.
     Changed,
+    /// The open file has a second hard link: that name could lead outside the build.
+    HardLinked,
     Unreadable,
 }
 
 /// The file behind an open handle is the regular file that `symlink_metadata` listed: same device
-/// and inode (so a path swapped for a symlink or another file after the check does not pass), and
-/// one hard link only (a second name could point outside the build).
+/// and inode (so a path swapped for a symlink or another file after the check does not pass).
 fn same_regular_file(listed: &Metadata, opened: &Metadata) -> bool {
     listed.is_file()
         && opened.is_file()
         && listed.dev() == opened.dev()
         && listed.ino() == opened.ino()
-        && opened.nlink() <= 1
 }
 
 /// Opens `path` once, checks the open handle against `listed` and reads at most `budget` bytes
@@ -191,6 +195,9 @@ fn read_checked(path: &Path, listed: &Metadata, budget: u64) -> Result<Vec<u8>, 
     let opened = file.metadata().map_err(|_| ReadFailure::Unreadable)?;
     if !same_regular_file(listed, &opened) {
         return Err(ReadFailure::Changed);
+    }
+    if opened.nlink() > 1 {
+        return Err(ReadFailure::HardLinked);
     }
     let mut body = Vec::new();
     file.take(budget.saturating_add(1))
@@ -743,7 +750,10 @@ mod tests {
             t.path().join("assets/linked.txt"),
         )
         .unwrap();
-        assert!(refusal(&t).contains("linked.txt"));
+        assert_eq!(
+            refusal(&t),
+            "WB_WEB_DIR: asset linked.txt has more than one hard link"
+        );
         let t = TempDir::new();
         outside.write("real.html", INDEX);
         std::fs::hard_link(
@@ -751,7 +761,10 @@ mod tests {
             t.path().join("index.html"),
         )
         .unwrap();
-        assert!(refusal(&t).contains("index.html"));
+        assert_eq!(
+            refusal(&t),
+            "WB_WEB_DIR: index.html has more than one hard link"
+        );
     }
 
     /// The race itself is not practical to run; the check that closes it is: the open handle must be
@@ -769,21 +782,21 @@ mod tests {
         // a directory is not a regular file, even when it is the same inode
         let dir = std::fs::metadata(t.path()).unwrap();
         assert!(!same_regular_file(&dir, &dir));
-        // a second hard link
-        std::fs::hard_link(t.path().join("a"), t.path().join("a2")).unwrap();
-        assert!(!same_regular_file(&meta("a"), &open("a")));
         // read_checked takes the same refusals
         assert_eq!(
             read_checked(&t.path().join("b"), &meta("a"), 10),
             Err(ReadFailure::Changed)
         );
         assert_eq!(
-            read_checked(&t.path().join("a"), &meta("a"), 10),
-            Err(ReadFailure::Changed)
-        );
-        assert_eq!(
             read_checked(&t.path().join("b"), &meta("b"), 10),
             Ok(b"x".to_vec())
+        );
+        // a second hard link is its own refusal, not "changed"
+        std::fs::hard_link(t.path().join("a"), t.path().join("a2")).unwrap();
+        assert!(same_regular_file(&meta("a"), &open("a")));
+        assert_eq!(
+            read_checked(&t.path().join("a"), &meta("a"), 10),
+            Err(ReadFailure::HardLinked)
         );
     }
 

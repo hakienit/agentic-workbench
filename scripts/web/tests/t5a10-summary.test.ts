@@ -15,7 +15,7 @@ const ids = (from: number, to: number) =>
 const VITEST_IDS = [...ids(1, 4), "5A-07", "5A-08"];
 const PLAYWRIGHT_IDS = [...ids(20, 63), ...ids(65, 68), "5A-70"];
 
-type Outcome = { title: string; status: string };
+type Outcome = { title: string; status: string; project?: string };
 const vitestReport = (tests: Outcome[]) => ({
   testResults: [{ assertionResults: tests }],
 });
@@ -29,7 +29,7 @@ const playwrightReport = (tests: Outcome[]) => ({
           title: "group",
           specs: tests.map((t) => ({
             title: t.title,
-            tests: [{ projectName: "chromium", status: t.status }],
+            tests: [{ projectName: t.project ?? "chromium", status: t.status }],
           })),
         },
       ],
@@ -37,8 +37,14 @@ const playwrightReport = (tests: Outcome[]) => ({
   ],
 });
 const allVitest = (status = "passed") => VITEST_IDS.map((id) => ({ title: `${id} case`, status }));
-const allPlaywright = (status = "expected") =>
-  PLAYWRIGHT_IDS.map((id) => ({ title: `${id} case`, status }));
+// One test per id in chromium, plus one test in each other required project (firefox, webkit, chrome).
+const allPlaywright = (status = "expected"): Outcome[] => [
+  ...PLAYWRIGHT_IDS.map((id) => ({ title: `${id} case`, status })),
+  { title: "5A-28 firefox case", status, project: "firefox" },
+  { title: "5A-34 webkit case", status, project: "webkit" },
+  { title: "5A-63 chrome case", status, project: "chrome" },
+];
+const without = (tests: Outcome[], project: string) => tests.filter((t) => t.project !== project);
 
 let work: string;
 beforeAll(() => {
@@ -168,6 +174,53 @@ describe("5A-10 web summary", () => {
     expect(withEnv.code).toBe(0);
     expect(withEnv.out).toContain("54/54 criteria");
     expect(withEnv.out).toContain("5A-63 NOT RUN");
+  });
+
+  it("5A-10 every required browser project with a passing test: exit 0", () => {
+    const r = run(allVitest(), allPlaywright());
+    expect(r.code).toBe(0);
+    expect(r.err).toBe("");
+  });
+
+  it("5A-10 a firefox project with no passing test fails the gate, naming the project", () => {
+    const r = run(allVitest(), without(allPlaywright(), "firefox"));
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("no passing test in required browser project: firefox");
+  });
+
+  it("5A-10 a firefox project whose tests all failed is as missing as one that did not run", () => {
+    const pw = allPlaywright().map((t) =>
+      t.project === "firefox" ? { ...t, status: "unexpected" } : t,
+    );
+    const r = run(allVitest(), pw);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("no passing test in required browser project: firefox");
+  });
+
+  it("5A-10 a chrome project that did not run fails unless WB_NO_CHROME=1", () => {
+    const pw = without(allPlaywright(), "chrome");
+    const missing = run(allVitest(), pw);
+    expect(missing.code).toBe(1);
+    expect(missing.err).toContain("no passing test in required browser project: chrome");
+    // 5A-63 still has its chromium test here, so only the project rule is under test.
+    const skipped = run(allVitest(), pw, { WB_NO_CHROME: "1" });
+    expect(skipped.code).toBe(0);
+  });
+
+  it("5A-10 a webkit project that did not run fails unless WB_NO_WEBKIT=1", () => {
+    const pw = without(allPlaywright(), "webkit");
+    const missing = run(allVitest(), pw);
+    expect(missing.code).toBe(1);
+    expect(missing.err).toContain("no passing test in required browser project: webkit");
+    const skipped = run(allVitest(), pw, { WB_NO_WEBKIT: "1" });
+    expect(skipped.code).toBe(0);
+  });
+
+  it("5A-10 several idle required projects are all named", () => {
+    const pw = without(without(allPlaywright(), "webkit"), "chrome");
+    const r = run(allVitest(), pw);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("no passing test in required browser project: webkit, chrome");
   });
 
   it("5A-10 WB_NO_WEBKIT=1 prints the webkit NOT RUN line and drops no criterion", () => {

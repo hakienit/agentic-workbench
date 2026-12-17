@@ -64,7 +64,7 @@ CARGO_TERM_COLOR=never cargo test --workspace 2>&1 | tee "$test_out"
 # 5A (WB-005, tests of crates/wb-acceptance/tests/w_node_check.rs and w_static.rs): 5A-09, 5A-11 to
 # 5A-19 and 5A-69 (11 criteria) only. 5A-64 has no key: its tests are #[ignore]d, so cargo test never prints "ok" for them;
 # scripts/check-web.sh runs them with --ignored (step "e2e output scan"). 5A-10 (this summary) and
-# 5A-01 to 5A-08, 5A-20 to 5A-68 (Vitest and Playwright) are counted by scripts/web/summary.mjs.
+# 5A-01 to 5A-08, 5A-20 to 5A-63, 5A-65 to 5A-68 and 5A-70 (Vitest and Playwright) are counted by scripts/web/summary.mjs.
 # t3c08 (version flag) has the same 3 tests in each of wb-server, wb-daemon and wb-worker
 # (crates/*/tests/version.rs). The awk cannot tell the crate, so it requires 3 tests x 3 crates = 9
 # passing tests: a missing crate or a missing test gives fewer than 9.

@@ -62,7 +62,9 @@ jobs:
       # WB-005 D-02: Node of .nvmrc from the official tarball (SHA-256 of
       # https://nodejs.org/dist/v26.15.0/SHASUMS256.txt, pinned here; a new .nvmrc needs a new pin),
       # then the packages and the Playwright browsers. No setup-node: checkout is the only action.
-      # Google Chrome is on the macos-26 image (unverified); the fallback installs it only if absent.
+      # Google Chrome is expected on the macos-26 image (unverified) and is never installed here:
+      # Playwright's macOS Chrome installer replaces /Applications/Google Chrome.app from an unchecked
+      # download. If it is absent the step fails and says so; the PM decides what to do.
       - name: Install Node and the Playwright browsers
         run: |
           node_version="$(tr -d '[:space:]' < .nvmrc)"
@@ -79,7 +81,7 @@ jobs:
           [ "$(node --version)" = "v$node_version" ]
           npm ci --ignore-scripts --no-audit --no-fund
           npx playwright install chromium firefox webkit
-          [ -d "/Applications/Google Chrome.app" ] || npx playwright install chrome
+          [ -d "/Applications/Google Chrome.app" ] || { echo "Google Chrome is missing from the macos-26 image (/Applications/Google Chrome.app); the chrome project (5A-63) cannot run. Not installed by CI on purpose: report to the PM." >&2; exit 1; }
       - name: Check
         run: |
           WB_PG_BIN="$(brew --prefix postgresql@17)/bin"

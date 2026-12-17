@@ -30,7 +30,9 @@ You run that proxy yourself; it is not part of the compose file. Between `wb-ser
 the traffic is clear text inside the compose network at M1 (a decision of ticket WB-003);
 `sslmode=require` is refused.
 
-Browser and plain HTTP: the session cookie is always `Secure`. Most browsers keep a `Secure` cookie
+Browser and plain HTTP (not available in this version: the image carries no web build and `compose.yaml`
+sets no `WB_WEB_DIR` yet, so there is no page to sign in to; this applies once the image serves the web
+build): the session cookie is always `Secure`. Most browsers keep a `Secure` cookie
 on `http://127.0.0.1` and `http://localhost`, but WebKitGTK does not (seen with Playwright's Linux
 WebKit on 2026-12-16). So a WebKitGTK-based browser, such as GNOME Web (Epiphany), cannot keep you
 signed in over plain HTTP. Use another browser, or serve the Workbench over HTTPS.
