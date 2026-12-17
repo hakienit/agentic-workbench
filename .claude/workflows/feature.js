@@ -104,9 +104,11 @@ const verify = (round) =>
       agent(
         (round === 1
           ? `Ticket ${ID}, verification round 1. Cover every AC of docs/specs/${ID}.md with tests (the tests you wrote during build count), ` +
-            `then run: cargo fmt --check, cargo clippy -D warnings, cargo test --workspace`
-          : `Ticket ${ID}, verification round ${round}, after fixes. Do not write tests: run cargo fmt --check, cargo clippy -D warnings, cargo test --workspace`) +
-          ` and, if apps/web changed, Playwright e2e (chưa có: M1). ` +
+            `then run scripts/check.sh (Rust gates, CI checks and, through scripts/check-web.sh, the web gates and Playwright e2e)`
+          : `Ticket ${ID}, verification round ${round}, after fixes. Do not write tests: run scripts/check.sh`) +
+          `; for a web-only change scripts/check-web.sh alone is enough. Needs the throwaway test Postgres (scripts/pg-test-cluster.sh), never port 5432. ` +
+          `If the ticket touched Dockerfile, compose.yaml, ci.yml or scripts/, also run scripts/check-extra.sh workflow-lint and scripts/pipeline-check.sh static. ` +
+          `A NOT RUN line (an engine or project that could not run) is reported as not run, never as passed. ` +
           `Report each failing test or gate as a finding (severity high) owned by the engineer whose code must change.`,
         { agentType: 'qa-engineer', ...(round > 1 && TIER_MODEL.mechanical), schema: FINDINGS, phase: 'Verify', label: `qa r${round}` },
       ),

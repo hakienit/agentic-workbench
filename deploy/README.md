@@ -82,6 +82,10 @@ keeps its old `pg_hba.conf`. To apply the rule to such a volume, either recreate
 deletes the data; take a dump first) or replace the file by hand with the same three lines and run
 `<COMPOSE> exec postgres psql -U postgres -c 'select pg_reload_conf()'`.
 
+A volume created before this fix keeps the old `pg_hba.conf`: recreate it (`docker-compose down -v` for
+the `wb` project only; this is an operator action and destroys the data) or rewrite `pg_hba.conf` by
+hand as above.
+
 ## Pin bumps (manual at M1)
 
 Every base image and every action is pinned by digest or SHA, so nothing updates by itself and

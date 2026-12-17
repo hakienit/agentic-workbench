@@ -99,6 +99,31 @@ Sự thật đi kèm, theo báo cáo EM (không phải PM duyệt):
 - Giới hạn: kiểm image (4/4) và stack (23/23) chạy trước khi B-01 và M-1 của WB-005 đổi `wb-server`; chạy lại khi Mac còn 10 GiB trống (không hạ ngưỡng). 4B-20 chỉ chứng minh arm64 trong máy ảo; 4C-07 và điểm 8 của `docs/p0/10` §12 vẫn mở.
 - WB-005 phần A: `scripts/check.sh` chưa từng thoát 0 trên Mac, vì 5 test e2e Firefox không khởi động được trong sandbox của agent. Firefox chỉ được chứng minh trong container Linux; Chrome và WebKit chỉ trên Mac. Nợ còn lại ghi ở "Approval record" của `docs/specs/WB-005.md`.
 
+**Duyệt lần 15 (2026-12-17).** PM trả lời nguyên văn: "hỏi advisor quyết đi". Nghĩa là PM giao quyền quyết cho advisor (mã giữ nguyên, không cấp số ĐX mới). Advisor quyết ba việc:
+- Có: thử Firefox ngoài sandbox của agent trên Mac.
+- Có: chạy lại `image`, `stack` và `linux` của WB-004 trên Colima.
+- Không mở ticket mới. Các bước tiếp theo của M1 chỉ là đề xuất, chờ PM.
+
+Kết quả review cuối (theo báo cáo EM): review bảo mật và review code cuối không có phát hiện critical hay high. Các phát hiện medium đã sửa ở commit `9784d77`. Vì vậy điều kiện của lần 14 đã đạt, và hai lần chấp nhận (WB-004 phần B, WB-005 phần A) có hiệu lực.
+
+Kết quả chạy lại trên Colima, 2026-12-17 (theo báo cáo EM; chỉ là sự thật):
+- WB-004: `preflight` đạt; `image` 4/4; `stack` 24/24, gồm 4B-26 mới (superuser `postgres` qua TCP bị `pg_hba.conf` từ chối). 4B-20 đạt lại trong 932 s: 3A 33/33, 3B 27/27, 3C 8/8, 5A 11/11, mọi nhóm CI, vitest 372, `5A (web) 54/54`, e2e 199 đạt (chromium 193, firefox 6), quét 5A-64 đạt. Dòng NOT RUN: 5A-63 (chrome trên aarch64) và `webkit` trên Linux.
+- Lần chạy này dùng `wb-server` đã có B-01 và M-1 của WB-005. Giới hạn "image và stack chạy trước B-01 và M-1" vì vậy đã đóng.
+- Mục tay 1 và 2 chạy lại đạt. Mục tay 3 (không có FATAL lặp sau ít nhất 1 phút) và 4 (không có `EROFS`) không chạy lại lần này.
+- Tiến trình PostgreSQL 14 của PM không bị đụng (mtime của file pid 1797471100, không đổi). File thưa `~/.colima` trên Mac lớn từ 10 lên 18 GB.
+- Firefox trên Mac hỏng cả ngoài sandbox: Firefox 157 trên macOS 27.2.1 báo "Could not find profile folder". Firefox chỉ được chứng minh trên Linux, và `scripts/check.sh` chưa từng thoát 0 trên Mac vì lý do đó. Khoảng trống "trên Mac" của Definition of Done (WB-005) được chấp nhận theo ánh xạ của advisor; 5B (PM kiểm tay Firefox thật, `docs/specs/WB-005-5B-checklist.md`) sẽ đóng nó.
+- Giới hạn còn lại: chỉ arm64 trong máy ảo; 4C-07 và điểm 8 của `docs/p0/10` §12 vẫn mở.
+
+Nợ mang theo (ghi để không mất; chưa có ticket):
+- Khoá ký apt của Google Chrome, hoặc ghim file `.deb`, trước lần push đầu tiên.
+- CDN tải trình duyệt của Playwright: rủi ro đã chấp nhận.
+- Mục tay 3 và 4 của WB-004 Q-02 chưa chạy lại trên `wb-server` hiện tại.
+- WB-005 F-6 (chặn bấm hai lần viết ba lần) và F-9 (`/favicon.ico` trả `index.html`, không 404).
+- WB-005 L-2: proxy dev của Vite chỉ được typecheck, chưa chạy.
+- Test `t5a69` và `t5a10` chưa từng được cho thấy đỏ khi bỏ thay đổi chúng bảo vệ.
+
+Câu trả lời này KHÔNG duyệt: push, tạo remote, đổi ngưỡng hay gate, xoá cache, phần C của WB-004, ticket mới, WB-006.
+
 ## Khoảng trống
 
 **G-01. "12 component" nhưng digest liệt kê 16.** Đã giải quyết bằng văn bản gốc (source-details.md §1): 12 là bảng trách nhiệm (API Gateway, Project Service, Workflow Orchestrator, Task Dispatcher, Agent Registry, Policy Engine, Workflow Backend, Event Store, Message Transport, Node Daemon, Worker Runtime, Framework Adapter). Artifact Storage và 3 nhóm adapter còn lại (LLM Provider, Tool, Testing) không được đếm. Cách đọc trước đây của kiến trúc sư (4 nhóm Extensibility là extension point) bị thay. P0 vẫn cần Artifact Storage cho AC-13: là module `artifacts` của `wb-server`, không phải component thứ 13.

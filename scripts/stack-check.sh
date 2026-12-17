@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Part B checks of WB-004 (docs/specs/WB-004-tasks.md 2.15 and 2.17; criteria 4B-01 to 4B-25 of
+# Part B checks of WB-004 (docs/specs/WB-004-tasks.md 2.15 and 2.17; criteria 4B-01 to 4B-26 of
 # docs/specs/WB-004.md). They need a container engine; on the PM's Mac that is the Colima VM.
 #
 #   scripts/stack-check.sh preflight   engine and disk report and gate (no criterion)
 #   scripts/stack-check.sh image       4B-01, 4B-03 (per binary), 4B-04
-#   scripts/stack-check.sh stack       4B-02, 4B-05 to 4B-19, 4B-21 to 4B-25
+#   scripts/stack-check.sh stack       4B-02, 4B-05 to 4B-19, 4B-21 to 4B-26
 #   scripts/stack-check.sh linux       4B-20
 #
 # One line per criterion (per case where it has cases): "PASS 4B-nn" or "FAIL 4B-nn: <reason>", then
@@ -464,7 +464,7 @@ cmd_image() {
   finish 4
 }
 
-# ---------------------------------------------------------------- stack: 4B-02, 4B-05 to 4B-19, 4B-21 to 4B-25
+# ---------------------------------------------------------------- stack: 4B-02, 4B-05 to 4B-19, 4B-21 to 4B-26
 
 wait_healthy() {  # wait_healthy <service> <seconds>: 0 when the container reports healthy
   local cid st t=0
@@ -503,6 +503,24 @@ psql_pg() {  # psql_pg <user> <db> <args...>: psql inside the postgres container
   local u=$1 db=$2
   shift 2
   compose_p exec -T postgres psql -X -v ON_ERROR_STOP=1 -U "$u" -d "$db" "$@"
+}
+# psql_tcp <user> <db> <secret name> <args...>: psql inside the postgres container over TCP (127.0.0.1), so pg_hba.conf
+# decides. The password is read from /run/secrets/<secret name> by the shell inside the container and written to a
+# mode-600 PGPASSFILE that is removed on exit: the value is in no argument list, no environment variable and no output
+# (only user, db and the secret NAME are arguments). -w: never prompt. SSL off, so the message is the plain one.
+psql_tcp() {
+  local u=$1 db=$2 sec=$3
+  shift 3
+  # shellcheck disable=SC2016  # single quotes are intended: the text runs inside the container
+  compose_p exec -T postgres bash -c '
+    set -eu
+    u=$1; db=$2; sec=$3; shift 3
+    f=$(mktemp)
+    trap '\''rm -f "$f"'\'' EXIT
+    printf "127.0.0.1:5432:%s:%s:%s\n" "$db" "$u" "$(cat "/run/secrets/$sec")" >"$f"
+    chmod 600 "$f"
+    PGPASSFILE=$f PGSSLMODE=disable psql -X -w -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U "$u" -d "$db" "$@"
+  ' _ "$u" "$db" "$sec" "$@"
 }
 capture_state() {  # capture_state <label>: logs and inspect output of the project, before containers are removed
   local ids
@@ -559,9 +577,9 @@ cmd_stack() {
     show_tail "$cap/failed-up.logs"
   fi
   if [ "$up_ok" -ne 1 ]; then
-    bad_all "the stack is not up (4B-05)" 4B-02 4B-06 4B-07 4B-08 4B-09 4B-10 4B-11:wb_owner 4B-11:wb_app 4B-12 4B-13 4B-14 4B-15 4B-16:healthz 4B-16:readyz 4B-17 4B-18 4B-21 4B-22 4B-23 4B-24 4B-25
+    bad_all "the stack is not up (4B-05)" 4B-02 4B-06 4B-07 4B-08 4B-09 4B-10 4B-11:wb_owner 4B-11:wb_app 4B-12 4B-13 4B-14 4B-15 4B-16:healthz 4B-16:readyz 4B-17 4B-18 4B-21 4B-22 4B-23 4B-24 4B-25 4B-26
     stack_teardown_19 4B-19 0
-    finish 23
+    finish 24
     return
   fi
 
@@ -625,6 +643,19 @@ cmd_stack() {
     if [ "$rc" -eq 0 ]; then bad 4B-13 "the update as wb_app succeeded"
     elif grep -q '42501' "$out"; then ok 4B-13
     else bad 4B-13 "the update failed but not with SQLSTATE 42501"; show_tail "$out"; fi
+  fi
+  # 4B-26: pg_hba.conf (SEC M-2). Over TCP the superuser is refused (the rule `host all all all reject`), and the
+  # control, wb_app to wb over TCP with its own password, succeeds, so the refusal is not a broken connection path.
+  out=$(wfile)
+  run_cap "$out" psql_tcp wb_app wb wb_app_password -tA -c "select 1"
+  if [ "$rc" -ne 0 ] || [ "$(tr -d '\r ' <"$out" | tail -n 1)" != 1 ]; then
+    bad 4B-26 "control failed: wb_app to wb over TCP did not return 1 (exit $rc): $(oneline "$(cat "$out")")"
+  else
+    out=$(wfile)
+    run_cap "$out" psql_tcp postgres postgres wb_pg_superuser_password -tA -c "select 1"
+    if [ "$rc" -eq 0 ]; then bad 4B-26 "the superuser postgres connected over TCP to the database postgres"
+    elif grep -Eq 'no pg_hba\.conf entry|pg_hba\.conf rejects connection' "$out"; then ok 4B-26
+    else bad 4B-26 "the TCP connection of postgres failed, but not with a pg_hba.conf message: $(oneline "$(cat "$out")")"; fi
   fi
   # 4B-21: schema_migration is at version 1
   out=$(wfile)
@@ -778,7 +809,7 @@ cmd_stack() {
     esac
   fi
   stack_teardown_19 4B-19 1
-  finish 23
+  finish 24
 }
 
 # 4B-19: down -v leaves no container, network or volume of the project. Strict mode (the stack came up): the three

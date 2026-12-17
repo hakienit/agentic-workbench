@@ -320,6 +320,7 @@ Dạng bảng; file compose thật là việc của ticket triển khai.
 
 - Migration chạy bằng một service một lần `wb-migrate` (cùng image, lệnh `wb-server migrate`, chỉ nó nhận `WB_MIGRATION_DATABASE_URL` của role chủ sở hữu), xong rồi thoát. Role ứng dụng `wb_app` (chỉ `LOGIN`) phải có trước khi `wb-migrate` chạy; role chủ sở hữu sở hữu database và không phải superuser (07 §5). `wb-server` phụ thuộc service đó hoàn tất (`service_completed_successfully`), chỉ có `WB_DATABASE_URL` của role ứng dụng, kiểm phiên bản schema rồi mới mở listener (mục 07 §5, §7).
 - Edge proxy không nằm trong compose của P0; operator tự đặt.
+- Trạng thái ở M1 (`compose.yaml` của WB-004, ADR-0021): project `wb`; `postgres` ghim `postgres:17.12-trixie` theo digest; `wb-server` chỉ publish `127.0.0.1:${WB_HOST_PORT:-8080}`, chưa có cổng `8443`, volume `wb-artifacts` hay khoá chủ; mật khẩu ở `./secrets/` (thư mục 700, file 644). Image chưa chứa bản build web và compose chưa đặt `WB_WEB_DIR`, nên stack compose chưa có UI; UI chạy khi `serve` được trỏ tới `apps/web/dist` (ticket sau đưa bản build vào image).
 - Sao lưu là một bộ ba, phải lấy cùng thời điểm: dump Postgres, volume `wb-artifacts`, và khoá chủ. Khoá chủ cất riêng, không để chung với bản dump. Mất khoá chủ thì không đọc lại được API key đã mã hoá.
 
 Cách lưu artifact: mặc định là thư mục trên máy control plane, địa chỉ theo hash nội dung (mục 07 §8; ĐX-34).

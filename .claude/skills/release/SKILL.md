@@ -1,45 +1,60 @@
 ---
 name: release
 description: >
-  Packages and deploys a Workbench release (compose stack with wb-server, Postgres, test node): pre-flight checks, 
-  local compose for development, remote deploy to self-hosted VM (chưa có: M1), smoke checks and rollback.
+  Packages and runs a Workbench release (compose stack with Postgres, wb-migrate and wb-server): pre-flight checks,
+  local compose, smoke checks and rollback. Remote deploy, staging and production do not exist yet (chưa có).
   Use when releasing, rolling back or hot-fixing. Anything touching production needs the PM's go-ahead first.
 ---
 
-Used by devops-engineer and EM. Release checklist (mục 01 §10).
+Used by devops-engineer and EM. Release checklist: `docs/p0/01` §10. What exists: `docs/specs/WB-004.md`,
+`docs/specs/WB-004-tasks.md`, ADR-0021, ADR-0022, `deploy/README.md` (operator note; it wins for operator steps).
 
-**Status (chưa có: M1):** Local `compose.yaml` defined in `docs/p0/01 §8`. Remote deploy (Dockerfile, .github/workflows/, deploy/) not yet implemented; last reference: Test Bench commit `03060ff`. This skill describes the eventual workflow once infrastructure is built.
+**Status (2026-12-17):** M1 has the image (`Dockerfile`, `wb-server` only), `compose.yaml`, `.env.example`,
+`deploy/` and the CI workflow `.github/workflows/ci.yml` (written and proven locally; part C, the hosted run,
+waits for a remote the PM has not created). Chưa có: a registry, image push, release tags, staging, production,
+a deploy job, backup and restore procedure, test node in compose (`wb-daemon`/`wb-worker`, later milestone),
+the web build inside the image (`compose.yaml` sets no `WB_WEB_DIR` yet). Never invent those steps; say chưa có.
 
-1. **Pre-flight.** Work is accepted by PM, merged to main, and CI jobs pass: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace`, `cargo deny check`, proto lint (CI-05 tool chưa xác minh). Build artifact: Dockerfile builds image with Rust binaries (wb-server, wb-daemon, wb-worker) and Postgres init scripts. Image tagged `:commit-sha` once; semver tags reuse the same image.
-2. **Local development.** Run `compose.yaml` locally: `docker compose up` starts wb-server (port 3000), Postgres (port 5432), test node (wb-daemon + wb-worker on host). Config in `.env.example`. Set `WB_INSTANCE_ID`, Postgres credentials, test node workspace. No secrets in env; use secret files or vault (mục 01 §9.1, ADR-0007).
-3. **Staging (chưa có: M1).** Tag `vX.Y.Z-rc.N` on commit; CI builds and pushes image. Deploy to staging VM: pull image, `docker compose up -d`, wait for health (wb-server, Postgres, test node). PM accepts on staging, then approves production.
-4. **Production (PM go-ahead, chưa có: M1).** Tag `vX.Y.Z` on same commit (no rebuild, reuse image from rc). Run `deploy-production` CI job. Same deploy flow as staging: image pull, compose up, health checks, record digest. Rollback data: keep previous `image.env` and Postgres backup (mục 01 §10).
-5. **What compose does.** `docker compose up -d` starts services defined in `compose.yaml`: 
-   - `wb-server` service: Rust binary, listens 0.0.0.0:3000, connects to Postgres at `postgres:5432`, reads env for secrets (mục 01 §9.1).
-   - `postgres` service: image `postgres:17`, init DB from `compose/init.sql`, advisory lock for migrations (mục 02).
-   - `test-node` service (chưa có: M1): `wb-daemon` and `wb-worker` on host, enroll to control plane via gRPC.
-   Health check: curl `http://wb-server:3000/healthz` (expect 200 OK). Logs: `docker compose logs -f wb-server`.
-6. **Smoke checks.** After deploy, run smoke tests (chưa có: M1): `GET /healthz` (200 OK, no auth), `POST /auth/login` (rate limit, then 401 or 200), UI loads, test with enrolled node. Check `GET /api/v1/openapi.json` (schema versioning). Manual checks: sign in (local account or OIDC when available), create org/workspace/project, see enrolled node online, run simple workflow with test agent. Record digest and node firmware versions.
-7. **Rollback.** Keep previous `image.env` with old digest in `release.previous/`. To rollback: update `compose.yaml` or `.env` to old digest, `docker compose up -d`. If Postgres schema migration ran: restore backup before rollback (mục 01 §10, CI-06). Postgres backup strategy (chưa có: M1): `pg_dump` before migration, store in `backups/workbench_<commit>_<date>.sql.gz`.
-8. **Hotfix.** `bugfix` workflow (failing test, fix, verify), merge to main, then tag `vX.Y.Z-rc.N+1` or `vX.Y.Z+1` and redeploy steps 2–6. No manual VM edits.
+1. **Pre-flight.** Work accepted by the PM and committed. Local gates green and reported with their summary
+   lines: `scripts/check.sh` (Rust and web), `scripts/check-extra.sh deny|msrv|release|workflow-lint`,
+   `scripts/pipeline-check.sh static`, and with an engine `scripts/stack-check.sh preflight`, `image`,
+   `stack`, then `linux` alone and last. A NOT RUN line is not a pass; say which engine or project did not run.
+2. **Local stack** (`deploy/README.md` "Start"): `scripts/gen-secrets.sh` (creates `./secrets/`, mode 700,
+   files 644, prints nothing); `cp .env.example .env`, set `WB_PUBLIC_URL` and `WB_HOST_PORT` to the same
+   port (default 8080); `<COMPOSE> up -d --build`, where `<COMPOSE>` is `docker compose` or the standalone
+   `docker-compose` (the PM's Mac has the standalone one). Project name `wb`. Services: `postgres`
+   (`postgres:17.12-trixie` pinned by digest, no published port), `wb-migrate` (`migrate` once as owner
+   role, then exits), `wb-server` (`serve` as app role, published on `127.0.0.1:<WB_HOST_PORT>` only).
+3. **First administrator:** `<COMPOSE> exec -T wb-server wb-entrypoint admin create --email <email>
+   --display-name <name> < <password file>`. Plain `docker exec` skips the entrypoint and has no database URL.
+4. **Health and smoke** (automated part is `scripts/stack-check.sh stack`): the compose health check reads
+   `GET /readyz` with an accepted `Host`; `GET /healthz` is 200 without a session; `POST /api/v1/auth/login`
+   answers 401 or 200; `GET /api/v1/openapi.json` answers. Logs: `<COMPOSE> logs -f wb-server` (JSON; no
+   secret may appear). UI smoke only once the image serves the web build (chưa có).
+5. **Hosted mode:** `WB_PUBLIC_URL=https://...` and an edge proxy you run in front of
+   `127.0.0.1:<port>`; the proxy terminates TLS and adds HSTS (`docs/p0/08` §11). Not part of compose.
+6. **Rollback:** keep the previous image tag and its digest. Migrations are forward-only (CI-06): a rollback
+   across a migration needs a Postgres dump taken before it. No tested backup or restore procedure exists at
+   M1; say so to the PM before any rollback that crosses a migration.
+7. **Hotfix:** `bugfix` workflow (failing test, fix, verify), PM acceptance, then steps 1–4 again. No manual
+   edits on a running machine.
 
 ## Checklist
 
-- [ ] PM approved production release; commit log and ticket say who, when, and why
-- [ ] CI jobs green: cargo fmt, clippy, test, deny, proto lint (CI-05)
-- [ ] Image built and tagged `:commit-sha`; same image used for staging and production
-- [ ] Health check passes: `curl http://localhost:3000/healthz` returns 200
-- [ ] Smoke checks pass: login, create org, enroll node, run workflow (manual or automated)
-- [ ] Rollback digest (previous version) documented before deploy
-- [ ] Postgres migration (if any) backed up before apply; restore tested (CI-06)
-- [ ] Release notes or ticket updated with new features, fixes, known issues
+- [ ] PM accepted the work; commit names the ticket
+- [ ] Local gates green with summary lines; NOT RUN lines listed as not run
+- [ ] Images pinned by tag and digest; nothing `latest`
+- [ ] `secrets/` is 700, files 644, nothing secret in `.env`, compose files or logs
+- [ ] Health check passes; `GET /healthz` 200 on `127.0.0.1:<WB_HOST_PORT>`
+- [ ] Previous image tag and digest written down; Postgres dump taken before a migration
 
 ## Pitfalls
 
-- **Automated checks only:** smoke (curl /healthz, login, UI loads). Manual review (signed-in workflows, node capability) done by hand, not automated in CI. Say so; never invent steps.
-- **Image tagging:** tag pattern `^v\d+\.\d+\.\d+(-rc\.\d+)?$`; production only matches without `-rc`. Hotfix: increment patch, e.g., v1.0.1 → v1.0.2.
-- **Data loss:** Postgres migrations are forward-only (CI-06). Rollback with restore; reversible migrations require manual work. Never rotate `vault-passphrase` between environments.
-- **Network config:** compose stack binds wb-server to `0.0.0.0:3000` (all interfaces); firewalls restrict who connects (host/VM config).
-- **Secret management:** never commit secrets in `.env`; use secret files or vault. Test with fake secrets (Hashed prefix + random suffix, CLI-10).
-- **Node connection:** test node must enroll before workflows run. Check daemon logs: `docker compose logs -f test-node` (or host process output if on bare metal).
-- **Version mismatch:** daemon and worker must be from same commit (mục 01 §10, C-28, AP-10). CI pins both in compose image.
+- **Never push, create a remote, publish an image or deploy anywhere without the PM's explicit approval.**
+- **Colima on the Mac:** never prune, never `colima delete`; the VM disk grows and does not shrink; keep the
+  disk gates.
+- **Secret regenerated** on an initialised volume: the role password no longer matches.
+- **`down -v`** destroys the `wb-pg-data` volume: operator action only, after a dump, for project `wb` only.
+- **Browsers on plain HTTP:** the session cookie is always `Secure`; WebKitGTK browsers (GNOME Web) do not
+  keep it on `http://` loopback. Use HTTPS or another browser (`deploy/README.md`).
+- **Only rootful engines are tested** (Colima, Docker on Linux); rootless Docker, Podman, SELinux hosts are not.

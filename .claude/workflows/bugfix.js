@@ -64,8 +64,8 @@ const fix = await agent(
 phase('Verify')
 const [gates, review] = await parallel([
   () => agent(
-    `Bug ticket ${ID}: run ${repro.test}, then: cargo fmt --check, cargo clippy -D warnings, cargo test --workspace. ` +
-      `If apps/web changed: Playwright e2e (chưa có: M1). Report failures as findings.`,
+    `Bug ticket ${ID}: run ${repro.test}, then scripts/check.sh (it includes scripts/check-web.sh and the Playwright e2e; never port 5432). ` +
+      `A NOT RUN line is reported as not run, never as passed. Report failures as findings.`,
     { agentType: 'qa-engineer', model: 'haiku', effort: 'max', schema: FINDINGS, phase: 'Verify', label: 'gates' },
   ),
   () => agent(

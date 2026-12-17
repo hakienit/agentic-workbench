@@ -662,7 +662,7 @@ Cleanup steps (in this order, only what is needed):
 
 EM actions (files the architect does not own):
 - `.claude/README.md`: confirm the ownership of section 6 item 7 (R-10); mark CI-04 TS, CI-12 JS and CI-15 live once D-02 lands; the Playwright e2e row ("chưa có") becomes yes with npm and `@playwright/test`; the licence-check row names `scripts/web/check-licences.mjs` for the JS tree.
-- `.claude/skills/ui-screen/SKILL.md`: rewrite (spec R-9); the list of changes is in the architect's report to the EM.
+- `.claude/skills/ui-screen/SKILL.md`: rewrite (spec R-9). Done 2026-12-17 by the architect at the EM's request, with `.claude/skills/deploy-change`, `.claude/skills/release`, `.claude/README.md` and the verify prompts of `.claude/workflows/feature.js` and `bugfix.js`.
 - `.claude/workflows/feature.js`: the verify prompt says "Playwright e2e (chưa có: M1)" and runs only cargo gates; after D-02 it should run `scripts/check.sh` (which includes the web steps).
 - Route to the WB-004 architect: the CI-15 tool line of `docs/p0/10` §6 (mermaid parser in Playwright Chromium, not `mmdc`), and the hosted job needs of section 8.
 

@@ -24,7 +24,7 @@ Parts A and B are accepted separately and in that order. Part C is a deferred ac
   - Colima is running, or was started under PM-8 (a).
   - The new `postgres` digest of 2.1 is in `compose.yaml` (it is, at the fix wave). Its pull is of a non-`wb-*` image, under the EM confirmation of section 9 item 3.
   - The working tree holds no unchecked WB-005 change under `crates/`, `Cargo.*` or `scripts/` (section 7 rule 2a).
-- Q-02 runs, in this order: `image` (4B-01, 4B-03, 4B-04), `stack` (4B-02, 4B-05 to 4B-19, 4B-21 to 4B-25), the manual items of section 3 Q-02 on their own stack, then `linux` alone and last (4B-20).
+- Q-02 runs, in this order: `image` (4B-01, 4B-03, 4B-04), `stack` (4B-02, 4B-05 to 4B-19, 4B-21 to 4B-26), the manual items of section 3 Q-02 on their own stack, then `linux` alone and last (4B-20).
 
 | Wave | Part | Tasks | Runs cargo? | Starts when |
 |---|---|---|---|---|
@@ -34,7 +34,7 @@ Parts A and B are accepted separately and in that order. Part C is a deferred ac
 | W3 | B | Q-02 qa-engineer runs `stack-check.sh preflight`, then `stack-check.sh image`, then `stack`, then, alone and last, `linux` (4B-20); fix tasks to the W1 owners; reviews; PM accepts part B | inside the Colima VM only; host `target/` is empty | part A accepted, host `cargo clean` done, preflight disk gate passed |
 | W4 | C | Q-03 qa-engineer and the EM run the jobs on the remote (4C-01 to 4C-09) | on runners | the PM creates a remote and approves it (deferred) |
 
-Part A is done when 4A-01 to 4A-32 pass (4A-01 after every licence exception is answered), the reviews are done, and A-1 has written the 4A-18 record. Part B is done when 4B-01 to 4B-24 pass and the reviews are done. Under T4-4 (a) 4B-25 does not exist. Updated 2026-12-16 (fix wave): part A is 4A-01 to 4A-33; part B is 4B-01 to 4B-25, with 4B-25 reused for the setuid check (section 6 item 10), plus the manual items of Q-02.
+Part A is done when 4A-01 to 4A-32 pass (4A-01 after every licence exception is answered), the reviews are done, and A-1 has written the 4A-18 record. Part B is done when 4B-01 to 4B-24 pass and the reviews are done. Under T4-4 (a) 4B-25 does not exist. Updated 2026-12-16 (fix wave): part A is 4A-01 to 4A-33; part B is 4B-01 to 4B-25, with 4B-25 reused for the setuid check (section 6 item 10), plus the manual items of Q-02. Updated 2026-12-17: 4B-26 (superuser refused over TCP) was added after the part B acceptance; it passed in the Colima rerun of 2026-12-17 (section 6 item 12).
 
 ### 1.1 Disk plan (measured by D-00 on 2026-12-16; build sizes still unverified estimates)
 
@@ -256,12 +256,12 @@ Mounted read-only at `/docker-entrypoint-initdb.d/`, executable in git; the `pos
 - Sends SQL on stdin to `psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname postgres -X -q`, never a password on the command line. First two statements, as `scripts/pg-test-cluster.sh` does: `set log_statement = 'none';` and `set log_min_error_statement = panic;` so a failing `CREATE ROLE ... PASSWORD` is not written to the Postgres log (4B-18).
 - Statements: `create role wb_app login password '<hex>';` (no other attribute: migration 0001 refuses `SUPERUSER`, `CREATEROLE`, `CREATEDB`, `BYPASSRLS`), `create role wb_owner login password '<hex>';` (no `CREATEDB`; it does not need one), `create database wb owner wb_owner;`. `wb_app` exists before `wb-migrate` runs (`docs/p0/01` §8).
 - Prints `10-wb-roles: roles wb_owner and wb_app and database wb created`, nothing else.
-- **Fix-wave addition (2026-12-16):** after the roles exist, the script rewrites `$PGDATA/pg_hba.conf` to exactly three lines:
+- **Fix-wave addition (2026-12-16; order changed 2026-12-17, security review L-1):** the script rewrites `$PGDATA/pg_hba.conf` first, before it creates the roles. So a failure later in the script never leaves a volume with the image's loose default file. Role creation still works, because the temporary init server is socket-only and the first line keeps `local` trusted. The file has exactly three lines:
   - `local all all trust` (the image's init and the in-container `psql` over the socket);
   - `host wb wb_app,wb_owner all scram-sha-256`;
   - `host all all all reject`.
 
-  This replaces the image default. That default trusts `127.0.0.1` and accepts any role over TCP with a password. The superuser keeps socket access inside the container, but cannot log in over the network. The image writes its own `pg_hba.conf` before it runs the init scripts. It stops the temporary server after them and starts the real server, which reads the rewritten file. So the new file is in force from the first real start. Q-02 checks the effective file (manual items, section 3 Q-02).
+  This replaces the image default. That default trusts `127.0.0.1` and accepts any role over TCP with a password. The superuser keeps socket access inside the container, but cannot log in over the network. The image writes its own `pg_hba.conf` before it runs the init scripts. It stops the temporary server after them and starts the real server, which reads the rewritten file. So the new file is in force from the first real start. Q-02 checks the effective file (manual items, section 3 Q-02), and 4B-26 checks the TCP refusal of the superuser. The R-01 confirm command C5 is unchanged: it still expects this three-line file.
 
 ### 2.8 Stack (`compose.yaml`; T4-1, T4-2, T4-11, T4-12; 4A-19, 4A-21, 4A-23 to 4A-26)
 
@@ -429,7 +429,7 @@ scripts/pipeline-check.sh release   4A-09, 4A-10 (check-extra release)
 ```
 scripts/stack-check.sh preflight   engine and disk (no criterion; prints and gates)
 scripts/stack-check.sh image       4B-01, 4B-03, 4B-04
-scripts/stack-check.sh stack       4B-02, 4B-05..19, 4B-21..25   (4B-02 needs the running stack; 23 result lines, with 4B-11 and 4B-16 printing two each)
+scripts/stack-check.sh stack       4B-02, 4B-05..19, 4B-21..26   (4B-02 needs the running stack; 24 result lines, with 4B-11 and 4B-16 printing two each; 23 before 4B-26, 2026-12-17)
 scripts/stack-check.sh linux       4B-20
 ```
 
@@ -443,6 +443,7 @@ scripts/stack-check.sh linux       4B-20
 - `linux`: streams the scratch copy (`tar -C <scratch> -cf - .`) into `docker run -i --name wb-check-linux-<pid> -e CARGO_PROFILE_DEV_DEBUG -e CARGO_PROFILE_TEST_DEBUG -e CARGO_BUILD_JOBS rust:1.99.0-slim-trixie@sha256:2752b332db73fdbb7dc576f06c82ed1f312005784ef913d7e04a28f5f55dc581 bash -c 'mkdir -p /work && tar -x -C /work && cd /work && scripts/ci-linux-setup.sh && <Linux check command of 2.13>'`, captures the output, and passes 4B-20 when the exit code is 0, the summary shows `3A 33/33`, `3B 27/27`, `3C 8/8` (no fewer) and every CI group line has a passing test. No bind mount: the host `target/` never reaches the container. `CARGO_BUILD_JOBS` may be set to limit memory in the 6 GiB VM (R-7).
 - **Fix-wave changes (2026-12-16):**
   - 4B-25 runs in `stack`. A container `wb-check-<pid>-setuid` of the built image runs as `0:0` with `--entrypoint bash` and `find / -xdev -type f -perm /6000`, and expects no output. The control is that the same `find` reaches `/usr/local/bin/wb-server`.
+  - 4B-26 runs in `stack` (added 2026-12-17, security review M-2). The control comes first: `wb_app` connects over TCP to `wb` with its password, and `select 1` must return 1. Then `postgres` connects over TCP to `postgres` with the superuser password. It must fail with `no pg_hba.conf entry` or `pg_hba.conf rejects connection`. Any other failure, or a success, is `FAIL`.
   - 4B-04 uses nested canaries, at the root and in a subdirectory.
   - 4B-05 and 4B-17 share one 120 s deadline per `up`. They no longer get 120 s each.
   - `COMPOSE` on the Mac is `docker-compose`: the VM engine has no `docker compose` plugin (D-09).
@@ -523,7 +524,7 @@ scripts/stack-check.sh linux       4B-20
 - Owner: devops-engineer. Tier: critical. securityReview: true (engine actions on the PM's machine, secret seeds).
 - Files: `scripts/stack-check.sh`.
 - Do: 2.15 and 2.17. Written and shellchecked in W1; first run in W3. Only names `wb-*`; cleanup by exact name or project label.
-- Covers: 4B-01 to 4B-25 (the script).
+- Covers: 4B-01 to 4B-26 (the script).
 
 **D-07 Operator note**
 - Owner: devops-engineer. Tier: mechanical. securityReview: false.
@@ -585,7 +586,12 @@ scripts/stack-check.sh linux       4B-20
   3. After at least one minute of uptime, `logs --no-color postgres` shows no FATAL line that repeats once per health check interval (2.8).
   4. `read_only`, `cap_drop: ALL` and `no-new-privileges` break neither `wb-server` nor `wb-migrate`. `stack` already proves this through 4B-05 (both healthy, `wb-migrate` completed). The manual part is only that no log line names `EROFS` or "Read-only file system". On an `EROFS` failure, D-03 adds `tmpfs: ["/tmp"]` to that service and Q-02 reruns `stack`.
   5. The setuid strip does not break the image. 4B-01 (`--version`), 4B-05 (health) and 4B-25 already prove this; no extra step.
-- Covers: 4B-01 to 4B-25 (proof runs) and the manual items above.
+- Covers: 4B-01 to 4B-25 (proof runs) and the manual items above. 4B-26 was added 2026-12-17; its `stack` result also proves manual item 2.
+- Status: part B accepted by the PM on 2026-12-17. Rerun the same day after the `pg_hba.conf` order fix, with the post-B-01/M-1 `wb-server`:
+  - `preflight` PASS, `image` 4/4, `stack` 24/24 (4B-26 PASS), `linux` 4B-20 PASS (932 s).
+  - Manual items 1 and 2 passed again. Items 3 and 4 were not re-run.
+  - `~/.colima` grew from 10 GB to 18 GB.
+  - Record in `docs/specs/WB-004.md` under 4B-20.
 
 **Q-03 Part C run (deferred)**
 - Owner: qa-engineer (the EM triggers the runs on the remote). Tier: standard. securityReview: false.
@@ -611,12 +617,19 @@ scripts/stack-check.sh linux       4B-20
 | 4A-30 | every W1 task | `pipeline-check.sh static`; Q-01 |
 | 4B-01, 4B-03, 4B-04 | D-02 | `stack-check.sh image`; Q-02 |
 | 4B-25 | D-02 | `stack-check.sh stack`; Q-02 |
+| 4B-26 | D-02 (init script), D-06 (check) | `stack-check.sh stack`; Q-02 rerun 2026-12-17, PASS |
 | 4B-02 | D-02 | `stack-check.sh stack`; Q-02 |
 | 4B-05 to 4B-19, 4B-21 to 4B-24 | D-02, D-03, D-07 | `stack-check.sh stack`; Q-02 |
 | 4B-20 | D-04 (setup, command), D-08 | `stack-check.sh linux`; Q-02 |
 | 4C-01 to 4C-09 | D-04 | Q-03 on the remote (deferred) |
 
-Counts (updated 2026-12-16, fix wave): 33 + 25 + 9 = 67 firm criteria. 4A-33 is new, and 4B-25 is reused for the setuid check (section 6 item 10). Every firm criterion has a builder and a check. 4A-18 is proven by its record, not by a script. Deferred acceptance: 4C-01 to 4C-09 (part C), and with them M1's line "the hosted pipeline is green on Linux and macOS".
+Counts (updated 2026-12-16, fix wave): 33 + 25 + 9 = 67 firm criteria. 4A-33 is new, and 4B-25 is reused for the setuid check (section 6 item 10). Updated 2026-12-17: 33 + 26 + 9 = 68, with 4B-26 added (section 6 item 12). Proof status on 2026-12-17:
+- Part A: all 33 pass.
+- Part B: 4B-01 to 4B-26 pass in the Q-02 rerun, with the `wb-server` that includes WB-005 B-01 and M-1.
+- Manual items 3 and 4 were not re-run.
+- Part C is deferred.
+
+Every firm criterion has a builder and a check. 4A-18 is proven by its record, not by a script. Deferred acceptance: 4C-01 to 4C-09 (part C), and with them M1's line "the hosted pipeline is green on Linux and macOS".
 
 ## 5. Risks and who verifies them
 
@@ -662,6 +675,7 @@ Review status (2026-12-16, EM report):
 9. **Bootstrap superuser secret.** Generated (third file) unless R-01 shows the image needs none; 4A-27 says "per secret that `compose.yaml` declares", so the count follows the file.
 10. **4A-33 and the reuse of 4B-25 (fix wave, 2026-12-16).** The security review (M-1) asked for container hardening. Two criteria were added to the approved spec: 4A-33 (static hardening keys) and 4B-25 (no setuid or setgid file in the image). The old 4B-25 never existed under T4-4 (a), so its id is reused rather than creating 4B-26. Both criteria are stricter and relax nothing, but they change an approved spec. The EM names them in the PM's acceptance of part A and part B.
 11. **Postgres health-check user.** 2.8 first said `-U postgres`. The fix wave uses `-U wb_app -d wb`, because the `pg_hba` rewrite of 2.7 rejects `postgres` over TCP. `pg_isready` does not authenticate, so the probe still only proves that the server accepts connections.
+12. **4B-26 and the init order (2026-12-17, security review M-2 and L-1).** The PM accepted part B on 2026-12-17 and approved bundling these fixes into the next Colima run. 4B-26 turns manual item 2 of Q-02 into a scripted check with a control. It is stricter than the approved spec, like 4A-33. The `pg_hba.conf` rewrite now runs before role creation; the three lines and C5 are unchanged. 4B-26 passed in that run on 2026-12-17 (`stack` 24/24).
 
 ## 7. Ordering with WB-005
 
