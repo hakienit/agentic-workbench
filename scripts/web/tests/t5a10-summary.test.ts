@@ -55,6 +55,7 @@ function run(vitest: Outcome[], playwright: Outcome[], env: Record<string, strin
   writeFileSync(p, JSON.stringify(playwrightReport(playwright)));
   const base = { ...process.env };
   delete base.WB_NO_CHROME;
+  delete base.WB_NO_WEBKIT;
   const r = spawnSync(process.execPath, [script, "--vitest", v, "--playwright", p], {
     cwd: repo,
     encoding: "utf8",
@@ -167,5 +168,17 @@ describe("5A-10 web summary", () => {
     expect(withEnv.code).toBe(0);
     expect(withEnv.out).toContain("54/54 criteria");
     expect(withEnv.out).toContain("5A-63 NOT RUN");
+  });
+
+  it("5A-10 WB_NO_WEBKIT=1 prints the webkit NOT RUN line and drops no criterion", () => {
+    const without = run(allVitest(), allPlaywright());
+    expect(without.out).not.toContain("webkit project NOT RUN");
+    const withEnv = run(allVitest(), allPlaywright(), { WB_NO_WEBKIT: "1" });
+    expect(withEnv.code).toBe(0);
+    expect(withEnv.out).toContain("55/55 criteria");
+    expect(withEnv.out).toContain("webkit project NOT RUN on Linux");
+    expect(withEnv.out).toContain(
+      "5A-28, 5A-34, 5A-61 and 5A-62 are proven by chromium and firefox only",
+    );
   });
 });

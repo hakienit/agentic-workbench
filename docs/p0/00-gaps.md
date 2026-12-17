@@ -83,6 +83,22 @@ Các file khác trong `docs/p0/` dùng mã G-xx, Q-xx, D-xx và ĐX-xx của fil
 - Giới hạn của bằng chứng: đó không phải x86_64 và không phải một máy Linux thường, nên 4C-07 và điểm 8 của `docs/p0/10` §12 (security-reviewer ký cho M1) vẫn mở.
 - Ghi nhận: 4B-04 không phát hiện được một `.dockerignore` hỏng; chỉ 4A-22 phát hiện được.
 
+**Duyệt lần 13, bổ sung (2026-12-16): engine WebKit trên Linux.** Probe: Playwright Linux WebKit 27.2 (WebKitGTK) bỏ cookie `Secure` trên `http://127.0.0.1` và `http://localhost` (không lưu, không gửi; cookie không `Secure` đối chứng thì lưu và gửi). Chromium 156 và Firefox 157 trong cùng container Debian trixie arm64 giữ cookie; WebKit của Playwright trên macOS cũng giữ (W3b). PM chọn nguyên văn: "Bỏ qua có ghi rõ trên Linux (khuyến nghị)". Nghĩa là: sản phẩm không đổi (cookie vẫn `Secure`, ĐX-58); trên Linux project e2e `webkit` là NOT RUN có ghi tên, không bao giờ tính là đạt; macOS vẫn chạy nó; Safari thật vẫn là kiểm tay 5B-01. Ghi ở `docs/specs/WB-005.md` (ghi chú engine dưới 5A-62), `docs/specs/WB-005-tasks.md` 2.7, `docs/p0/08` §16, `deploy/README.md` (trình duyệt dựng trên WebKitGTK, ví dụ GNOME Web, không giữ được session qua HTTP thường; dùng HTTPS). 4B-20 chạy lại cùng ngày với phần web: phần Rust và mọi bước web xanh trừ `webkit`; Firefox chạy và đạt 5 test; lần 4B-20 PASS đầu tiên (trước khi có phần web) vẫn đứng cho phần Rust (`docs/specs/WB-004.md` dưới 4B-20). ĐX-58 chưa đóng: còn 5A-63 trên Chrome thật và 5B. (Kết quả cuối của 4B-20 ở lần 14.)
+
+**Duyệt lần 14 (2026-12-17).** PM trả lời nguyên văn: "duyệt theo đề xuất của advisor". EM ánh xạ câu trả lời vào đúng ba việc (mã giữ nguyên, không cấp số ĐX mới):
+- Chấp nhận WB-004 phần B.
+- Chấp nhận WB-005 phần A.
+- Commit cục bộ 12 file đang chờ.
+
+Điều kiện: việc ghi nhận hai lần chấp nhận chỉ có hiệu lực khi một lần review bảo mật và review code cuối trên phần thay đổi chưa được review (nối CI, các sửa sau review, đợt sửa của WB-004) không có phát hiện critical hay high.
+
+Câu trả lời này KHÔNG duyệt: push, tạo remote, đổi ngưỡng hay gate, xoá cache, 5B, phần C của WB-004, phương án (a) cho hạn chế "admin cuối", WB-006.
+
+Sự thật đi kèm, theo báo cáo EM (không phải PM duyệt):
+- 4B-20 PASS ngày 2026-12-17, toàn bộ `scripts/check.sh` gồm phần web, Linux arm64 trong Colima, 855 s, e2e 195/195 (chromium 190, firefox 5), `5A (web) 54/54`, ba dòng NOT RUN có tên (5A-63 và project `chrome` trên aarch64, project `webkit` trên Linux). Bản ghi đầy đủ và giới hạn ở `docs/specs/WB-004.md` dưới 4B-20.
+- Giới hạn: kiểm image (4/4) và stack (23/23) chạy trước khi B-01 và M-1 của WB-005 đổi `wb-server`; chạy lại khi Mac còn 10 GiB trống (không hạ ngưỡng). 4B-20 chỉ chứng minh arm64 trong máy ảo; 4C-07 và điểm 8 của `docs/p0/10` §12 vẫn mở.
+- WB-005 phần A: `scripts/check.sh` chưa từng thoát 0 trên Mac, vì 5 test e2e Firefox không khởi động được trong sandbox của agent. Firefox chỉ được chứng minh trong container Linux; Chrome và WebKit chỉ trên Mac. Nợ còn lại ghi ở "Approval record" của `docs/specs/WB-005.md`.
+
 ## Khoảng trống
 
 **G-01. "12 component" nhưng digest liệt kê 16.** Đã giải quyết bằng văn bản gốc (source-details.md §1): 12 là bảng trách nhiệm (API Gateway, Project Service, Workflow Orchestrator, Task Dispatcher, Agent Registry, Policy Engine, Workflow Backend, Event Store, Message Transport, Node Daemon, Worker Runtime, Framework Adapter). Artifact Storage và 3 nhóm adapter còn lại (LLM Provider, Tool, Testing) không được đếm. Cách đọc trước đây của kiến trúc sư (4 nhóm Extensibility là extension point) bị thay. P0 vẫn cần Artifact Storage cho AC-13: là module `artifacts` của `wb-server`, không phải component thứ 13.

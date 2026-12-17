@@ -27,11 +27,18 @@ export default defineConfig({
       grep: /@engines/,
       use: { ...devices["Desktop Firefox"] },
     },
-    {
-      name: "webkit",
-      grep: /@engines/,
-      use: { ...devices["Desktop Safari"] },
-    },
+    // Playwright's Linux WebKit drops Secure cookies on plain-http loopback (probe 2026-12-16):
+    // scripts/check-web.sh sets WB_NO_WEBKIT=1 on Linux (and says so loudly), and the project is left
+    // out, so the webkit cases are reported as not run and never as passed. macOS keeps it.
+    ...(process.env.WB_NO_WEBKIT === "1"
+      ? []
+      : [
+          {
+            name: "webkit",
+            grep: /@engines/,
+            use: { ...devices["Desktop Safari"] },
+          },
+        ]),
     // The installed Google Chrome (never `playwright install chrome` on macOS). Google ships no Linux
     // arm64 build: scripts/check-web.sh sets WB_NO_CHROME=1 there only (and says so loudly), and the
     // project is left out, so 5A-63 is reported as not run and never as passed.
