@@ -30,6 +30,7 @@ import { errorText, toFailure } from "../api/errors";
 import type { components } from "../api/schema";
 import { useAnnounce } from "../components/live-region";
 import { ListRegion } from "../components/list-region";
+import { useSingleFlight } from "../components/single-flight";
 import { messages } from "../messages";
 import { useCurrentUser } from "../session";
 import { UsersTable, useUsersQuery } from "./users";
@@ -174,28 +175,27 @@ function MembersRegion({ scope, scopeId }: { scope: MemberScope; scopeId: string
   });
   // One failure slot for the whole tab, cleared when the next action starts (5A-37: one alert).
   const [failure, setFailure] = useState<string | null>(null);
-  const busy = useRef(false);
+  // No pending state here: nothing in the tab renders it, so the guard causes no extra render.
+  const { run: runOne } = useSingleFlight(false);
   const afterRemoveFocus = useRef<HTMLDivElement>(null);
 
   /** Runs one write at a time and catches everything: ConfirmDialog needs onConfirm that never rejects. */
-  async function run(action: () => Promise<void>, setsMember: boolean) {
-    if (busy.current) {
+  function run(action: () => Promise<void>, setsMember: boolean) {
+    return runOne(
+      async () => {
+        setFailure(null);
+        try {
+          await action();
+        } catch (e) {
+          const f = toFailure(e);
+          setFailure(actionFailureText(f, setsMember));
+          // A refusal changes nothing; any other failure may mean the list is out of date.
+          if (f.status !== 403) void queryClient.invalidateQueries({ queryKey: key });
+        }
+      },
       // Not a silent drop: say so in the polite live region (focus and controls stay as they are).
-      announce(messages.members.busy);
-      return;
-    }
-    busy.current = true;
-    setFailure(null);
-    try {
-      await action();
-    } catch (e) {
-      const f = toFailure(e);
-      setFailure(actionFailureText(f, setsMember));
-      // A refusal changes nothing; any other failure may mean the list is out of date.
-      if (f.status !== 403) void queryClient.invalidateQueries({ queryKey: key });
-    } finally {
-      busy.current = false;
-    }
+      () => announce(messages.members.busy),
+    );
   }
 
   const changeRole = (member: Member, role: Role) => {
@@ -312,32 +312,27 @@ function AddMemberForm({
   // Least privilege as the starting point.
   const [role, setRole] = useState<Role>("viewer");
   const [failure, setFailure] = useState<string | null>(null);
-  const [pending, setPending] = useState(false);
-  const inFlight = useRef(false);
+  const { run, pending } = useSingleFlight();
 
-  async function submit(event: FormEvent<HTMLFormElement>) {
+  // The guard, not the pending state, blocks the second activation: two in one tick send one request (5A-23).
+  function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    // A ref, not the pending state: two activations in one tick must send one request (5A-23).
-    if (inFlight.current) return;
     const user = users.data?.pages.flatMap((p) => p.items).find((u) => u.id === selected);
     if (!user) {
       setFailure(messages.members.chooseUserFirst);
       return;
     }
-    inFlight.current = true;
-    setPending(true);
-    setFailure(null);
-    try {
-      const member = await putMember(scope, scopeId, user.id, role);
-      announce(messages.done.memberSet(user.displayName, messages.role[member.role]));
-      void queryClient.invalidateQueries({ queryKey: ["members", scope, scopeId] });
-      onClose();
-    } catch (e) {
-      setFailure(actionFailureText(toFailure(e), true));
-    } finally {
-      inFlight.current = false;
-      setPending(false);
-    }
+    return run(async () => {
+      setFailure(null);
+      try {
+        const member = await putMember(scope, scopeId, user.id, role);
+        announce(messages.done.memberSet(user.displayName, messages.role[member.role]));
+        void queryClient.invalidateQueries({ queryKey: ["members", scope, scopeId] });
+        onClose();
+      } catch (e) {
+        setFailure(actionFailureText(toFailure(e), true));
+      }
+    });
   }
 
   return (
@@ -371,7 +366,7 @@ function AddMemberForm({
         <Button variant="secondary" type="button" onPress={onClose}>
           {messages.form.cancel}
         </Button>
-        {/* aria-disabled, not isDisabled: keeps focus (see CreateDialog); the ref blocks a second PUT. */}
+        {/* aria-disabled, not isDisabled: keeps focus (see CreateDialog); the single-flight guard blocks a second PUT. */}
         <Button type="submit" aria-disabled={pending || undefined}>
           {pending && <Spinner />}
           {messages.members.addSubmit}

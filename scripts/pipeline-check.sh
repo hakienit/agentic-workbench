@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Part A checks of WB-004 (docs/specs/WB-004-tasks.md 2.14; criteria 4A-01 to 4A-33 of docs/specs/WB-004.md).
 #
-#   scripts/pipeline-check.sh static    4A-01..06, 4A-11..17, 4A-19..33; builds nothing
+#   scripts/pipeline-check.sh static    4A-01..06, 4A-11..17, 4A-19..33, 7A-01..06; builds nothing
 #   scripts/pipeline-check.sh msrv      4A-07 (check-extra.sh msrv), 4A-08
 #   scripts/pipeline-check.sh release   4A-09, 4A-10 (check-extra.sh release)
 #
@@ -1538,6 +1538,235 @@ s_lf() {
   else ok 4A-30; fi
 }
 
+# ---------------------------------------------------------------- 7A-01..06 (WB-007 area A, Chrome on Linux x86_64)
+
+# Text checks of scripts/ci-linux-setup.sh. Comment lines are ignored. 7A-07 is not here: shellcheck and actionlint
+# of the changed script run through check-extra.sh workflow-lint (s_lint covers the script list).
+cs_lines() {  # cs_lines <file> <ERE> [i]: "<line number>" of every non-comment line that matches (i: ignore case)
+  grep -n${3:+i}E -- "$2" "$1" | grep -Ev '^[0-9]+:[[:space:]]*#' | cut -d: -f1 || true
+}
+cs_first() { cs_lines "$@" | head -n1; }
+cs_last() { cs_lines "$@" | tail -n1; }
+cs_count() { cs_lines "$@" | grep -c . || true; }
+
+cs_install_re='apt-get install .*google-chrome-stable'
+# shellcheck disable=SC2016  # the patterns match a literal $
+cs_keyring_re='^[[:space:]]*install -m 0644 "\$chrome_tmp/pinned\.gpg" "\$chrome_keyring"[[:space:]]*$'
+# shellcheck disable=SC2016
+cs_bypass_re='trusted=yes|allow-unauthenticated|allow-insecure|AllowInsecureRepositories|AllowDowngradeToInsecure|dpkg +(-i|--install)|\.deb([^A-Za-z0-9]|$)|apt-key'
+# shellcheck disable=SC2016
+cs_compare_re='\[ +"\$[a-z_]+" += +"\$chrome_key_fpr" +\] +\|\| +fail '
+
+# shellcheck disable=SC2016  # the patterns match a literal $
+chk_cs_no_playwright() {  # 7A-01
+  chk_file "$1" || return 1
+  if [ -n "$(cs_first "$1" '(playwright|\$pw).*install[^#]*[[:space:]]chrome([[:space:]]|$)')" ]; then
+    reason="$1 installs Chrome with Playwright (unsigned installer); use the pinned apt repository"
+    return 1
+  fi
+}
+chk_cs_bypass() {  # 7A-01 case bypass: no way around the signed repository in any non-comment line of the script
+  chk_file "$1" || return 1
+  local l
+  l=$(cs_first "$1" "$cs_bypass_re" i)
+  [ -z "$l" ] || { reason="$1 line $l uses a way around the signed repository (trusted=yes, allow-unauthenticated, allow-insecure, AllowInsecureRepositories, AllowDowngradeToInsecure, dpkg -i, a .deb file or apt-key)"; return 1; }
+}
+# shellcheck disable=SC2016  # the patterns match a literal $
+chk_cs_source() {  # 7A-02, case source: one signed-by source entry, whose keyring the script writes
+  chk_file "$1" || return 1
+  [ "$(cs_count "$1" 'signed-by=')" -eq 1 ] || { reason="$1 must have exactly one apt source entry with signed-by="; return 1; }
+  [ -n "$(cs_first "$1" 'signed-by=\$chrome_keyring\]')" ] || { reason="the signed-by= entry of $1 does not name \$chrome_keyring"; return 1; }
+  [ "$(cs_count "$1" '^[[:space:]]*chrome_keyring=/etc/apt/keyrings/[A-Za-z0-9._-]+\.gpg$')" -eq 1 ] || { reason="$1 must set chrome_keyring once, to a file under /etc/apt/keyrings"; return 1; }
+  [ -n "$(cs_first "$1" "$cs_keyring_re")" ] || { reason="$1 does not install the pinned key into \$chrome_keyring"; return 1; }
+}
+# shellcheck disable=SC2016  # the patterns match a literal $
+chk_cs_onedeb() {  # 7A-02 case one-source: exactly one "deb " source line, and it is the signed-by= one
+  chk_file "$1" || return 1
+  local n l
+  n=$(cs_count "$1" '(^|["'"'"'[:space:]=])deb(-src)? ')
+  [ "$n" -eq 1 ] || { reason="$1 has $n apt source line(s) ('deb ...'), need exactly 1"; return 1; }
+  l=$(cs_first "$1" '(^|["'"'"'[:space:]=])deb(-src)? ')
+  [ "$l" = "$(cs_first "$1" 'signed-by=\$chrome_keyring\]')" ] || { reason="the one 'deb ' line of $1 (line $l) is not the signed-by=\$chrome_keyring one"; return 1; }
+}
+chk_cs_fprset() {  # 7A-02, case fingerprint set: one pinned constant, and it is compared
+  chk_file "$1" || return 1
+  [ "$(cs_count "$1" '^[[:space:]]*chrome_key_fpr=')" -eq 1 ] || { reason="$1 must set the pinned constant chrome_key_fpr once"; return 1; }
+  [ -n "$(cs_first "$1" "$cs_compare_re")" ] || { reason="$1 does not compare the key file against chrome_key_fpr"; return 1; }
+}
+# shellcheck disable=SC2016  # the patterns match a literal $
+chk_cs_compare() {  # 7A-03: exact comparison (twice: downloaded and exported file) with fail, before keyring and install
+  chk_file "$1" || return 1
+  local n last kr inst ex
+  n=$(cs_count "$1" "$cs_compare_re")
+  [ "$n" -ge 2 ] || { reason="$1 has $n exact comparison(s) '[ \"\$x\" = \"\$chrome_key_fpr\" ] || fail', need 2 (downloaded and exported key file; 'contains' does not count)"; return 1; }
+  last=$(cs_last "$1" "$cs_compare_re")
+  kr=$(cs_first "$1" "$cs_keyring_re")
+  inst=$(cs_first "$1" "$cs_install_re")
+  [ -n "$kr" ] && [ -n "$inst" ] || { reason="$1 has no keyring install or no apt-get install of google-chrome-stable"; return 1; }
+  [ "$last" -lt "$kr" ] || { reason="a fingerprint comparison of $1 (line $last) is not before the keyring install (line $kr)"; return 1; }
+  [ "$kr" -lt "$inst" ] || { reason="the keyring install of $1 (line $kr) is not before the Chrome install (line $inst)"; return 1; }
+  ex=$(cs_first "$1" '^[[:space:]]*got_fprs=.*chrome_primary_fprs "\$chrome_tmp/pinned\.gpg"')
+  [ -n "$ex" ] && [ "$ex" -lt "$kr" ] || { reason="$1 does not read the fingerprints of \$chrome_tmp/pinned.gpg (the file that is installed) before the keyring install"; return 1; }
+}
+# shellcheck disable=SC2016  # the patterns match a literal $
+chk_cs_sources() {  # 7A-02 case second-source (M-2): own list name, package opt-out, hard fail on another source, no swallowed update
+  chk_file "$1" || return 1
+  local inst opt oth fl up
+  [ "$(cs_count "$1" '^[[:space:]]*chrome_list=/etc/apt/sources\.list\.d/wb-google-chrome\.list([[:space:]]|$)')" -eq 1 ] \
+    || { reason="$1 must set chrome_list once, to /etc/apt/sources.list.d/wb-google-chrome.list (a name the Chrome package ignores)"; return 1; }
+  [ "$(cs_count "$1" '^[[:space:]]*chrome_list=')" -eq 1 ] || { reason="$1 sets chrome_list more than once"; return 1; }
+  inst=$(cs_first "$1" "$cs_install_re")
+  [ -n "$inst" ] || { reason="$1 has no apt-get install of google-chrome-stable"; return 1; }
+  opt=$(cs_first "$1" 'repo_add_once="false".*>/etc/default/google-chrome')
+  [ -n "$opt" ] && [ "$opt" -lt "$inst" ] || { reason="$1 does not write repo_add_once=\"false\" to /etc/default/google-chrome before the Chrome install"; return 1; }
+  oth=$(cs_first "$1" '^[[:space:]]*other_sources=.*grep .*dl\\\.google\\\.com/linux/chrome.* /etc/apt/sources\.list /etc/apt/sources\.list\.d ')
+  fl=$(cs_first "$1" '^[[:space:]]*\[ -z "\$other_sources" \] \|\| fail ')
+  [ -n "$oth" ] && [ -n "$fl" ] && [ "$oth" -gt "$inst" ] && [ "$fl" -gt "$oth" ] \
+    || { reason="$1 has no hard fail (grep over /etc/apt/sources.list and /etc/apt/sources.list.d, then '[ -z \"\$other_sources\" ] || fail') after the Chrome install"; return 1; }
+  [ -z "$(cs_first "$1" 'apt-get update.*\|\|')" ] || { reason="$1 swallows the failure of an apt-get update ('||')"; return 1; }
+  up=$(cs_last "$1" '^[[:space:]]*apt-get update$')
+  [ -n "$up" ] && [ "$up" -gt "$fl" ] || { reason="$1 has no apt-get update after the second-source check"; return 1; }
+}
+chk_cs_pinned() {  # 7A-04: the constant holds 40 upper-case hex digits (a placeholder fails)
+  chk_file "$1" || return 1
+  local v
+  v=$(sed -n 's/^[[:space:]]*chrome_key_fpr=//p' "$1" | head -n1)
+  grep -Eq '^[0-9A-F]{40}$' <<<"$v" || { reason="chrome_key_fpr in $1 is '$v', not 40 upper-case hex digits (placeholder?)"; return 1; }
+}
+chk_cs_version() {  # 7A-05
+  chk_file "$1" || return 1
+  local v inst
+  v=$(cs_first "$1" '^[[:space:]]*google-chrome --version[[:space:]]*$')
+  inst=$(cs_first "$1" "$cs_install_re")
+  [ -n "$v" ] && [ -n "$inst" ] || { reason="$1 has no 'google-chrome --version' line (printed, no redirect) or no Chrome install"; return 1; }
+  [ "$v" -gt "$inst" ] || { reason="'google-chrome --version' in $1 (line $v) is not after the Chrome install (line $inst)"; return 1; }
+}
+# shellcheck disable=SC2016  # the patterns match a literal $
+chk_cs_branch() {  # 7A-06: Chrome apt code only in the x86_64 branch; the aarch64 branch keeps its SKIPPED line
+  chk_file "$1" || return 1
+  local r inb ins skp out
+  r=$(awk '
+    /^if \[ "\$arch" = x86_64 \]; then$/ { st = 1; next }
+    st == 1 && /^else$/ { st = 2; next }
+    st >= 1 && /^fi$/ { st = 3; next }
+    /^[[:space:]]*#/ { next }
+    st == 1 { if ($0 ~ /apt-get install .*google-chrome-stable/) ins = 1; next }
+    $0 ~ /google-chrome|chrome_|dl\.google\.com|gpg/ && !/SKIPPED/ { out++ }
+    st == 2 && /SKIPPED/ { skp = 1 }
+    END { printf "%d %d %d %d\n", (st == 3), ins + 0, skp + 0, out + 0 }' "$1")
+  read -r inb ins skp out <<<"$r"
+  [ "$inb" = 1 ] || { reason="$1 has no 'if [ \"\$arch\" = x86_64 ]; then ... else ... fi' block"; return 1; }
+  [ "$ins" = 1 ] || { reason="the x86_64 branch of $1 does not install google-chrome-stable"; return 1; }
+  [ "$skp" = 1 ] || { reason="the aarch64 branch of $1 lost its SKIPPED line"; return 1; }
+  [ "$out" = 0 ] || { reason="$out line(s) of Chrome apt or gpg code in $1 are outside the x86_64 branch"; return 1; }
+}
+
+# mutant <name> <sed|awk> <program text>: a changed copy of the script in $work/cs-mut; the mutation must change it
+cs_real=scripts/ci-linux-setup.sh
+cs_mut_dir=""
+mutant() {
+  local name=$1 tool=$2 prog=$3
+  if [ "$tool" = sed ]; then sed -e "$prog" "$root/$cs_real" >"$cs_mut_dir/$name"; else awk "$prog" "$root/$cs_real" >"$cs_mut_dir/$name"; fi \
+    || { st_msg="${st_msg:+$st_msg; }mutation $name could not be made"; return 0; }
+  ! cmp -s "$root/$cs_real" "$cs_mut_dir/$name" || st_msg="${st_msg:+$st_msg; }mutation $name did not change the script"
+}
+
+mutant_ins() {  # mutant_ins <name> <line>: the line is inserted after the Chrome apt-get install (no backslash in the text)
+  local name=$1 text=$2
+  awk -v t="$text" '{ print } /apt-get install .*google-chrome-stable/ && !d { print t; d = 1 }' "$root/$cs_real" >"$cs_mut_dir/$name" \
+    || { st_msg="${st_msg:+$st_msg; }mutation $name could not be made"; return 0; }
+  ! cmp -s "$root/$cs_real" "$cs_mut_dir/$name" || st_msg="${st_msg:+$st_msg; }mutation $name did not change the script"
+}
+
+# shellcheck disable=SC2016  # the mutation programs hold a literal $
+s_chrome() {
+  local m="" mu real="$root/$cs_real"
+  new_tmp || { bad_all "cannot create a scratch directory" 7A-01 7A-01:bypass 7A-02:source 7A-02:one-source 7A-02:second-source 7A-02:fingerprint 7A-03 7A-04 7A-05 7A-06; return; }
+  cs_mut_dir=$new_tmp_dir
+  # mutants of the real script; the control (the real script passes) is the crit call itself
+  st_reset
+  mutant pw-chrome awk '{ print } /^[[:space:]]*"\$pw" install-deps / { print "\"$pw\" install --with-deps chrome" }'
+  mutant pw-chrome2 awk '{ print } /^[[:space:]]*"\$pw" install-deps / { print "npx playwright install chrome" }'
+  mutant no-signed-by sed 's/ signed-by=\$chrome_keyring//'
+  mutant no-keyring-install sed '/^[[:space:]]*install -m 0644 .*"\$chrome_keyring"[[:space:]]*$/d'
+  mutant no-fpr sed '/^[[:space:]]*chrome_key_fpr=/d'
+  mutant no-compare-dl awk '/"\$chrome_key_fpr" \] \|\| fail / && !d { d = 1; next } { print }'
+  mutant no-compare sed '/"\$chrome_key_fpr" \] || fail /d'
+  mutant loose sed 's/\[ "\$got_fprs" = "\$chrome_key_fpr" \]/[[ "$got_fprs" == *"$chrome_key_fpr"* ]]/'
+  mutant after awk '/"\$chrome_key_fpr" \] \|\| fail / { held = held $0 "\n"; next } { print } /apt-get install .*google-chrome-stable/ { printf "%s", held }'
+  mutant placeholder sed 's/^\([[:space:]]*chrome_key_fpr=\).*/\1NOT_A_FINGERPRINT/'
+  mutant raw-key sed 's#^\([[:space:]]*install -m 0644 \)"\$chrome_tmp/pinned\.gpg"#\1"$chrome_tmp/key.pub"#'
+  mutant exported-unchecked sed 's#^\([[:space:]]*got_fprs=.*chrome_primary_fprs \)"\$chrome_tmp/pinned\.gpg"#\1"$chrome_tmp/key.pub"#'
+  mutant trusted-yes sed 's/arch=amd64 signed-by/arch=amd64 trusted=yes signed-by/'
+  mutant allow-unauth sed 's/google-chrome-stable$/google-chrome-stable --allow-unauthenticated/'
+  mutant allow-insecure sed 's/^  apt-get update$/  apt-get update --allow-insecure-repositories/'
+  mutant_ins acquire-insecure '  apt-get update -o Acquire::AllowInsecureRepositories=true'
+  mutant_ins acquire-downgrade '  apt-get update -o Acquire::AllowDowngradeToInsecureRepositories=true'
+  mutant_ins dpkg-only '  dpkg -i /tmp/x'
+  mutant_ins deb-url '  curl -fsSLO https://example.invalid/chrome.deb'
+  mutant_ins deb-dpkg '  curl -fsSLO https://example.invalid/chrome.deb && dpkg -i chrome.deb'
+  mutant_ins apt-key '  apt-key add /tmp/x'
+  mutant_ins echo-deb-trusted '  echo "deb [arch=amd64 trusted=yes] https://example.invalid/ stable main" >>"$chrome_list"'
+  mutant_ins echo-deb '  echo "deb [arch=amd64] https://example.invalid/ stable main" >>/etc/apt/sources.list'
+  mutant list-name sed 's#wb-google-chrome\.list#google-chrome.list#'
+  mutant no-optout sed '/repo_add_once=/d'
+  mutant optout-after awk '/repo_add_once=/ { held = $0; next } { print } /apt-get install .*google-chrome-stable/ { print held }'
+  mutant no-hardfail sed '/^[[:space:]]*\[ -z "\$other_sources" \] || fail /d'
+  mutant soft-fail sed 's/^\([[:space:]]*\[ -z "\$other_sources" \] || \)fail /\1echo /'
+  mutant narrow-grep sed 's# /etc/apt/sources\.list\.d 2># 2>#'
+  mutant swallow-update sed 's/^  apt-get update$/  apt-get update || true/'
+  mutant no-version sed '/^[[:space:]]*google-chrome --version/d'
+  mutant devnull sed 's#^\([[:space:]]*google-chrome --version\)#\1 >/dev/null#'
+  mutant outside awk '/^echo "ci-linux-setup: done"/ { print "gpg --version" } { print }'
+  mutant else-install awk '/SKIPPED/ { print "  apt-get install -y google-chrome-stable" } { print }'
+  mutant no-skipped sed '/SKIPPED/d'
+  mutant no-branch sed 's/^if \[ "\$arch" = x86_64 \]; then$/if true; then/'
+  m=$st_msg
+  local d=$cs_mut_dir
+
+  st_reset; st_bad chk_cs_no_playwright "$d/pw-chrome"; st_bad chk_cs_no_playwright "$d/pw-chrome2"
+  [ -z "$m" ] || st_msg="${st_msg:+$st_msg; }$m"
+  crit 7A-01 "" chk_cs_no_playwright "$real"
+  st_reset
+  for mu in trusted-yes allow-unauth allow-insecure acquire-insecure acquire-downgrade dpkg-only deb-url deb-dpkg apt-key echo-deb-trusted; do
+    st_bad chk_cs_bypass "$d/$mu"
+  done
+  [ -z "$m" ] || st_msg="${st_msg:+$st_msg; }$m"
+  crit 7A-01 bypass chk_cs_bypass "$real"
+
+  st_reset; st_bad chk_cs_source "$d/no-signed-by"; st_bad chk_cs_source "$d/no-keyring-install"; st_bad chk_cs_source "$d/raw-key"
+  [ -z "$m" ] || st_msg="${st_msg:+$st_msg; }$m"
+  crit 7A-02 source chk_cs_source "$real"
+  st_reset; st_bad chk_cs_onedeb "$d/echo-deb"; st_bad chk_cs_onedeb "$d/echo-deb-trusted"; st_bad chk_cs_onedeb "$d/no-signed-by"
+  [ -z "$m" ] || st_msg="${st_msg:+$st_msg; }$m"
+  crit 7A-02 one-source chk_cs_onedeb "$real"
+  st_reset
+  for mu in list-name no-optout optout-after no-hardfail soft-fail narrow-grep swallow-update; do
+    st_bad chk_cs_sources "$d/$mu"
+  done
+  [ -z "$m" ] || st_msg="${st_msg:+$st_msg; }$m"
+  crit 7A-02 second-source chk_cs_sources "$real"
+  st_reset; st_bad chk_cs_fprset "$d/no-fpr"; st_bad chk_cs_fprset "$d/no-compare"
+  [ -z "$m" ] || st_msg="${st_msg:+$st_msg; }$m"
+  crit 7A-02 fingerprint chk_cs_fprset "$real"
+
+  st_reset; st_bad chk_cs_compare "$d/no-compare"; st_bad chk_cs_compare "$d/no-compare-dl"; st_bad chk_cs_compare "$d/loose"; st_bad chk_cs_compare "$d/after"; st_bad chk_cs_compare "$d/exported-unchecked"; st_bad chk_cs_compare "$d/raw-key"
+  [ -z "$m" ] || st_msg="${st_msg:+$st_msg; }$m"
+  crit 7A-03 "" chk_cs_compare "$real"
+
+  st_reset; st_bad chk_cs_pinned "$d/placeholder"; st_bad chk_cs_pinned "$d/no-fpr"
+  [ -z "$m" ] || st_msg="${st_msg:+$st_msg; }$m"
+  crit 7A-04 "" chk_cs_pinned "$real"
+
+  st_reset; st_bad chk_cs_version "$d/no-version"; st_bad chk_cs_version "$d/devnull"
+  [ -z "$m" ] || st_msg="${st_msg:+$st_msg; }$m"
+  crit 7A-05 "" chk_cs_version "$real"
+
+  st_reset; st_bad chk_cs_branch "$d/outside"; st_bad chk_cs_branch "$d/else-install"; st_bad chk_cs_branch "$d/no-skipped"; st_bad chk_cs_branch "$d/no-branch"
+  [ -z "$m" ] || st_msg="${st_msg:+$st_msg; }$m"
+  crit 7A-06 "" chk_cs_branch "$real"
+}
+
 # ---------------------------------------------------------------- groups
 
 finish() {  # finish <expected number of result lines>
@@ -1561,7 +1790,8 @@ run_static() {
   s_images_user_ignore
   s_lf
   s_ignored
-  finish 54
+  s_chrome
+  finish 64
 }
 
 run_msrv() {

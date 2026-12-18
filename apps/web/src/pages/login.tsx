@@ -6,6 +6,7 @@ import { useLocation, useSearchParams } from "react-router";
 import type { ApiFailure } from "../api/client";
 import { errorText, toFailure } from "../api/errors";
 import { usePageTitle } from "../components/page-title";
+import { useSingleFlight } from "../components/single-flight";
 import { messages } from "../messages";
 import {
   clearSignOutFailedWhenLoginLeft,
@@ -29,50 +30,37 @@ export function LoginPage() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [failure, setFailure] = useState<ApiFailure | null>(null);
-  const [pending, setPending] = useState(false);
-  const inFlight = useRef(false);
+  const { run: runSubmit, pending } = useSingleFlight();
   const passwordRef = useRef<HTMLInputElement>(null);
   const emailRef = useRef<HTMLInputElement>(null);
-  const [retrying, setRetrying] = useState(false);
+  const { run: runRetry, pending: retrying } = useSingleFlight();
   // Counts failed retries: a new key re-inserts the alert text so it is announced again (M-5).
   const [retryFailures, setRetryFailures] = useState(0);
-  const retryInFlight = useRef(false);
 
-  async function signOutAgain() {
-    if (retryInFlight.current) return;
-    retryInFlight.current = true;
-    setRetrying(true);
-    try {
+  const signOutAgain = () =>
+    runRetry(async () => {
       if ((await requestLogout()) === "clean") {
         signOutRetryDone();
         emailRef.current?.focus();
       } else {
         setRetryFailures((n) => n + 1);
       }
-    } finally {
-      retryInFlight.current = false;
-      setRetrying(false);
-    }
-  }
+    });
 
-  async function submit(event: FormEvent<HTMLFormElement>) {
+  // The guard, not the pending state, blocks the second activation: two in one tick send one request (5A-23).
+  function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    // A ref, not the pending state: two activations in one tick must send one request (5A-23).
-    if (inFlight.current) return;
-    inFlight.current = true;
-    setPending(true);
-    setFailure(null);
-    const secret = password;
-    setPassword("");
-    try {
-      await signIn(email, secret, next);
-    } catch (e) {
-      setFailure(toFailure(e));
-      passwordRef.current?.focus();
-    } finally {
-      inFlight.current = false;
-      setPending(false);
-    }
+    return runSubmit(async () => {
+      setFailure(null);
+      const secret = password;
+      setPassword("");
+      try {
+        await signIn(email, secret, next);
+      } catch (e) {
+        setFailure(toFailure(e));
+        passwordRef.current?.focus();
+      }
+    });
   }
 
   return (

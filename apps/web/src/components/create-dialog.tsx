@@ -8,6 +8,7 @@ import type { ApiFailure } from "../api/client";
 import { errorText, toFailure } from "../api/errors";
 import { messages } from "../messages";
 import { useAnnounce } from "./live-region";
+import { useSingleFlight } from "./single-flight";
 
 export interface CreateField {
   /** The request property name; also the `name` of the input and the match for `ErrorBody.field`. */
@@ -60,8 +61,7 @@ function CreateForm({
   // The form exists only while the dialog is open, so every opening starts empty (a password is never kept).
   const [values, setValues] = useState<Record<string, string>>({});
   const [failure, setFailure] = useState<ApiFailure | null>(null);
-  const [pending, setPending] = useState(false);
-  const inFlight = useRef(false);
+  const { run, pending } = useSingleFlight();
   const formRef = useRef<HTMLFormElement>(null);
   const queryClient = useQueryClient();
   const announce = useAnnounce();
@@ -75,29 +75,25 @@ function CreateForm({
     formRef.current?.querySelector<HTMLElement>(`[name="${CSS.escape(failedField)}"]`)?.focus();
   }, [failure, failedField]);
 
-  async function submit(event: FormEvent<HTMLFormElement>) {
+  // The guard, not the pending state, blocks the second activation: two in one tick send one request (5A-23).
+  function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    // A ref, not the pending state: two activations in one tick must send one request (5A-23).
-    if (inFlight.current) return;
-    inFlight.current = true;
-    setPending(true);
-    setFailure(null);
-    const body: Record<string, string> = {};
-    for (const f of fields) {
-      const v = values[f.name] ?? "";
-      if (!(f.optional && v === "")) body[f.name] = v;
-    }
-    try {
-      await create(body);
-      announce(messages.done.created(kind, body[nameField] ?? ""));
-      void queryClient.invalidateQueries({ queryKey: invalidateKey });
-      onClose();
-    } catch (e) {
-      setFailure(toFailure(e));
-    } finally {
-      inFlight.current = false;
-      setPending(false);
-    }
+    return run(async () => {
+      setFailure(null);
+      const body: Record<string, string> = {};
+      for (const f of fields) {
+        const v = values[f.name] ?? "";
+        if (!(f.optional && v === "")) body[f.name] = v;
+      }
+      try {
+        await create(body);
+        announce(messages.done.created(kind, body[nameField] ?? ""));
+        void queryClient.invalidateQueries({ queryKey: invalidateKey });
+        onClose();
+      } catch (e) {
+        setFailure(toFailure(e));
+      }
+    });
   }
 
   return (
@@ -131,7 +127,7 @@ function CreateForm({
           {messages.form.cancel}
         </Button>
         {/* Not isDisabled: a disabled button drops focus to <body>, where Escape no longer reaches the
-            dialog. aria-disabled keeps focus; the ref in submit() blocks a second request. */}
+            dialog. aria-disabled keeps focus; the single-flight guard in submit() blocks a second request. */}
         <Button type="submit" aria-disabled={pending || undefined}>
           {pending && <Spinner />}
           {messages.form.submit}

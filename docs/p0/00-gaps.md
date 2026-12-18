@@ -124,6 +124,29 @@ Nợ mang theo (ghi để không mất; chưa có ticket):
 
 Câu trả lời này KHÔNG duyệt: push, tạo remote, đổi ngưỡng hay gate, xoá cache, phần C của WB-004, ticket mới, WB-006.
 
+**Duyệt lần 16 (2026-12-17).** PM trả lời nguyên văn: "theo đề xuất của advisor đi, không cần hỏi anh quyết nữa". EM ánh xạ câu trả lời theo quyết định của advisor (mã giữ nguyên, không cấp số ĐX mới).
+
+Câu trả lời này DUYỆT:
+- Chọn giữa các phương án đã đưa PM trước đó. Phương án mới hay phạm vi mới vẫn phải hỏi PM.
+- Commit cục bộ.
+- Mở WB-007 "nợ M1". Nội dung chỉ gồm:
+  - ghim khoá ký apt của Google Chrome theo fingerprint;
+  - cho thấy `t5a69` và `t5a10` đỏ khi bỏ thay đổi chúng bảo vệ;
+  - F-6: một hàm chặn bấm hai lần dùng chung;
+  - F-9: `/favicon.ico` trả 404;
+  - chạy thật proxy dev của Vite một lần;
+  - mục tay 3 và 4 của WB-004 Q-02;
+  - phần B tuỳ chọn: bản build web trong image.
+- EM tự duyệt spec WB-007, nhưng chỉ khi spec giữ đúng danh sách nợ đó. Spec có thêm phạm vi thì phải về PM.
+- Chuẩn bị 5B (`docs/specs/WB-005-5B-checklist.md`).
+
+Câu trả lời này KHÔNG duyệt:
+- Push hay tạo remote. Phần C của WB-004 chờ PM tạo và đặt tên remote.
+- Đổi ngưỡng hay gate. Xoá cache.
+- WB-006. Phương án (a) cho hạn chế "admin cuối". Mọi phạm vi mới.
+- Tuyên bố đóng M1: CI hosted và chữ ký điểm 8 của `docs/p0/10` §12 vẫn mở.
+- Bản thân 5B: cần tay PM. EM khởi động demo khi PM đã cài Firefox bản phát hành.
+
 ## Khoảng trống
 
 **G-01. "12 component" nhưng digest liệt kê 16.** Đã giải quyết bằng văn bản gốc (source-details.md §1): 12 là bảng trách nhiệm (API Gateway, Project Service, Workflow Orchestrator, Task Dispatcher, Agent Registry, Policy Engine, Workflow Backend, Event Store, Message Transport, Node Daemon, Worker Runtime, Framework Adapter). Artifact Storage và 3 nhóm adapter còn lại (LLM Provider, Tool, Testing) không được đếm. Cách đọc trước đây của kiến trúc sư (4 nhóm Extensibility là extension point) bị thay. P0 vẫn cần Artifact Storage cho AC-13: là module `artifacts` của `wb-server`, không phải component thứ 13.

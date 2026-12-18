@@ -10,8 +10,9 @@
 # npm packages of the repository, and the Playwright browsers (the system packages of the browsers
 # and Google Chrome as root; the browser cache as wb). No WebKit on Linux: Playwright's Linux WebKit
 # drops Secure cookies on plain-http loopback, so scripts/check-web.sh reports that project as NOT RUN.
-# Linux x86_64 and aarch64 only (other CPUs are refused). Google Chrome has no Linux arm64 build: on aarch64 the Chrome install is skipped, loudly,
-# and scripts/check-web.sh then reports the chrome project as NOT RUN (never as passed).
+# Linux x86_64 and aarch64 only (other CPUs are refused). Google Chrome comes from Google's apt repository
+# with the signing key pinned by fingerprint (step 6). It has no Linux arm64 build: on aarch64 the Chrome
+# install is skipped, loudly, and scripts/check-web.sh then reports the chrome project as NOT RUN (never as passed).
 set -euo pipefail
 
 [ "$#" -eq 0 ] || { echo "ci-linux-setup: takes no argument" >&2; exit 2; }
@@ -95,8 +96,58 @@ runuser -u wb -- env HOME=/home/wb npm --prefix "$repo" ci --ignore-scripts --no
 [ -x "$pw" ] || fail "$pw not found after npm ci"
 "$pw" install-deps chromium firefox
 if [ "$arch" = x86_64 ]; then
-  "$pw" install --with-deps chrome
+  # Google Chrome from Google's signed apt repository (WB-007 area A; replaces Playwright's unsigned
+  # `install chrome`). The signing key is pinned by the fingerprint of its PRIMARY key: the downloaded
+  # key file must hold exactly that one primary key (an extra primary fails), only that primary is
+  # exported into the keyring that the apt source names with signed-by, and everything is checked
+  # before the keyring is installed (fail closed). To rotate: read the new fingerprint at
+  # https://www.google.com/linuxrepositories/ and change chrome_key_fpr.
+  chrome_key_fpr=EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796
+  chrome_key_url=https://dl.google.com/linux/linux_signing_key.pub
+  chrome_keyring=/etc/apt/keyrings/google-chrome.gpg
+  chrome_list=/etc/apt/sources.list.d/wb-google-chrome.list  # a name the Chrome package does not touch (it deletes a google-chrome.list)
+  chrome_source="deb [arch=amd64 signed-by=$chrome_keyring] https://dl.google.com/linux/chrome/deb/ stable main"
+  apt-get update
+  apt-get install -y --no-install-recommends ca-certificates curl gpg gpg-agent
+  chrome_tmp=$(mktemp -d)
+  chmod 700 "$chrome_tmp"
+  mkdir -m 700 "$chrome_tmp/gnupg"
+  trap 'GNUPGHOME="$chrome_tmp/gnupg" gpgconf --kill all >/dev/null 2>&1 || true; rm -rf "$chrome_tmp"' EXIT
+  export GNUPGHOME="$chrome_tmp/gnupg"
+  chrome_primary_fprs() {  # the fingerprints of the primary keys of a key file, one per line (subkeys skipped)
+    gpg --batch --no-tty --show-keys --with-colons --fingerprint "$1" \
+      | awk -F: '$1 == "pub" { want = 1; next } $1 == "fpr" && want { print $10; want = 0 }'
+  }
+  chrome_mismatch="the primary key of the Google signing key is not the pinned $chrome_key_fpr (see https://www.google.com/linuxrepositories/); nothing was installed"
+  curl -fsSL --retry 3 --proto '=https' --tlsv1.2 -o "$chrome_tmp/key.pub" "$chrome_key_url"
+  got_fprs=$(chrome_primary_fprs "$chrome_tmp/key.pub") || fail "cannot read the downloaded key file $chrome_key_url"
+  # Control for the check above: it reads the downloaded file as gpg parses it, so the check on the exported
+  # file below (what gpg --export really wrote, the bytes apt will trust) is the one that binds the keyring.
+  [ "$got_fprs" = "$chrome_key_fpr" ] || fail "downloaded key file holds primary key(s) '$got_fprs': $chrome_mismatch"
+  gpg --batch --no-tty --import "$chrome_tmp/key.pub"
+  gpg --batch --no-tty --export "$chrome_key_fpr" >"$chrome_tmp/pinned.gpg"
+  got_fprs=$(chrome_primary_fprs "$chrome_tmp/pinned.gpg") || fail "cannot read the exported key file"
+  [ "$got_fprs" = "$chrome_key_fpr" ] || fail "exported key file holds primary key(s) '$got_fprs': $chrome_mismatch"
+  install -d -m 0755 /etc/apt/keyrings
+  install -m 0644 "$chrome_tmp/pinned.gpg" "$chrome_keyring"
+  unset GNUPGHOME
+  printf '%s\n' "$chrome_source" >"$chrome_list"
+  # UNVERIFIED until the hosted x86_64 run (read from the Chromium sources, chrome/installer/linux/common/apt.include
+  # and debian/postinst, not run): the google-chrome-stable package deletes a matching google-chrome.list and
+  # writes its OWN signed source /etc/apt/sources.list.d/google-chrome.sources (URI
+  # https://dl.google.com/linux/chrome-stable/deb/, Signed-By=/usr/share/keyrings/google-chrome.gpg, an embedded
+  # key with the same primary). The opt-out is repo_add_once="false" in /etc/default/google-chrome; it does not
+  # work while a matching google-chrome.list exists, which is why our list has another name. Fail closed: any
+  # Google Chrome source other than ours after the install is a hard failure that names the file.
+  printf 'repo_add_once="false"\n' >/etc/default/google-chrome
+  apt-get update
+  apt-get install -y --no-install-recommends google-chrome-stable
+  google-chrome --version
   [ -x /opt/google/chrome/chrome ] || fail "/opt/google/chrome/chrome not found after the Chrome install"
+  other_sources=$(grep -rlE 'dl\.google\.com/linux/chrome' /etc/apt/sources.list /etc/apt/sources.list.d 2>/dev/null | grep -vxF "$chrome_list" || true)
+  [ -z "$other_sources" ] || fail "the Chrome package added a Google Chrome apt source besides $chrome_list: $(printf '%s' "$other_sources" | tr '\n' ' ')(see the comment above; the hosted x86_64 run must show: ls /etc/apt/sources.list.d /usr/share/keyrings; cat /etc/default/google-chrome)"
+  apt-get update
+  rm -rf /var/lib/apt/lists/*
 else
   echo "ci-linux-setup: SKIPPED the Google Chrome install on $arch: no Google Chrome build for this architecture (scripts/check-web.sh reports the chrome project as NOT RUN)"
 fi
