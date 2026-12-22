@@ -184,6 +184,19 @@ Câu trả lời này KHÔNG duyệt:
 - DUYỆT (3), Q-3 (a): ADR-0027, chờ một nhịp heartbeat (mặc định 15 giây) trước khi coi là trùng danh tính, kèm các chốt chặn security-reviewer yêu cầu. Sửa ADR-0017 điểm 4.
 - KHÔNG duyệt: commit, push, nghiệm thu WB-003 D-3; đóng M1.
 
+**Duyệt lần 24 (2026-12-22): WB-003 D-3 và WebKit trên Linux.** EM hỏi hai việc (nghiệm thu, commit và push D-3 cùng thiết kế M2; bật lại WebKit trong bài kiểm Linux); PM trả lời nguyên văn: "ok". Sau đó PM viết: "xong macOS thì commit và push WebKit Linux".
+- DUYỆT: nghiệm thu WB-003 D-3; commit và push D-3 (`d7ea181`), thiết kế WB-008 (`cee25e9`) và WebKit trên Linux (`98c95aa`) lên `main`. Quyết định 2026-12-16 bỏ WebKit trên Linux hết hiệu lực.
+
+**Duyệt lần 25 (2026-12-22): làm nốt WB-004 phần C.** PM trả lời nguyên văn: "ok", sau khi EM xin chạy lại Linux hai lần, mở một pull request thử có lỗi định dạng rồi đóng, và xoá hai nhánh thử của EM.
+- Đã làm: 4C-02 và 4C-09 đạt; pull request đã đóng, không gộp; kho chỉ còn nhánh `main`.
+
+**Duyệt lần 26 (2026-12-22): đóng M1 và ba việc của M2.** EM hỏi bốn việc; PM trả lời nguyên văn: "duyet ca 4".
+- DUYỆT (1): nghiệm thu WB-004 phần C (4C-01 đến 4C-09) và **đóng M1**. Security-reviewer đã ký trước đó trên `98c95aa`, kèm hai điều kiện cho việc sau này (`docs/p0/10` §5, dòng M1).
+- DUYỆT (2): thêm hai tiêu chí bảo mật vào phần A của WB-008: URL cơ sở dữ liệu đọc từ file; `serve` từ chối role Postgres có quyền quá lớn.
+- DUYỆT (3): chủ của một node cá nhân vẫn thấy node đó khi không còn là thành viên của tổ chức, để tự vô hiệu máy của mình; không tạo được mã đăng ký lại. Sửa câu chữ của 8A-25.
+- DUYỆT (4): đẩy mã phần A của WB-008 lên một nhánh thử trong kho private và mở pull request nháp để chạy CI, trước khi nghiệm thu; không gộp vào `main`.
+- KHÔNG duyệt: nghiệm thu phần A của WB-008; push mã M2 lên `main`; đóng M0 hay M2.
+
 ## Khoảng trống
 
 **G-01. "12 component" nhưng digest liệt kê 16.** Đã giải quyết bằng văn bản gốc (source-details.md §1): 12 là bảng trách nhiệm (API Gateway, Project Service, Workflow Orchestrator, Task Dispatcher, Agent Registry, Policy Engine, Workflow Backend, Event Store, Message Transport, Node Daemon, Worker Runtime, Framework Adapter). Artifact Storage và 3 nhóm adapter còn lại (LLM Provider, Tool, Testing) không được đếm. Cách đọc trước đây của kiến trúc sư (4 nhóm Extensibility là extension point) bị thay. P0 vẫn cần Artifact Storage cho AC-13: là module `artifacts` của `wb-server`, không phải component thứ 13.
