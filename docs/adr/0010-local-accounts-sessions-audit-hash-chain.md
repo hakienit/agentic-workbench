@@ -28,11 +28,15 @@ Ticket: P0 Architecture Deep Dive
 
 ## Ghi chú 2026-12-22: cookie `Secure` trên loopback (WB-005 5B-04, ĐX-58)
 
-Không đổi quyết định: cookie vẫn có `Secure`. Phép thử: đăng nhập qua trang, tải lại, đầu trang vẫn hiện người dùng là "giữ". Mỗi dòng gồm cả `http://127.0.0.1` và `http://localhost`, hai địa chỉ cho cùng kết quả.
+Phép thử: đăng nhập qua trang, tải lại, đầu trang vẫn hiện người dùng là "giữ". Mỗi dòng gồm cả `http://127.0.0.1` và `http://localhost`, hai địa chỉ cho cùng kết quả.
 
 | Trình duyệt | Hệ điều hành | Kết quả | Ngày | Tiêu chí |
 |---|---|---|---|---|
 | Safari 27.2 (bản thật, qua `safaridriver`) | macOS 27.2.1 | giữ | 2026-12-22 | 5B-01 |
+| Safari 27.2 (bản thật, qua `safaridriver`) | macOS 26.7.3 (runner GitHub) | **bỏ** | 2026-12-22 | probe, WB-004 phần C |
+| Safari 27.2 (bản thật, qua `safaridriver`) | macOS 15.8.3 (runner GitHub) | **bỏ** | 2026-12-22 | probe, WB-004 phần C |
+| WebKit 27.2 (Playwright) | macOS 26.7.3 và 15.8.3 (runner GitHub) | **bỏ** | 2026-12-22 | probe; 5A-62 lỗi trong job `macos` |
+| Firefox 157 (Playwright) | macOS 26 (runner GitHub) | giữ | 2026-12-22 | 5A-62 trong job `macos` |
 | Google Chrome 159.0.8154.113 (bản thật) | macOS 27.2.1 | giữ | 2026-12-22 | 5A-63 |
 | Chromium 156.0.8078.4 (Playwright) | macOS 27.2.1 | giữ | 2026-12-22 | 5A-62 |
 | WebKit 27.2 (Playwright) | macOS 27.2.1 | giữ | 2026-12-22 | 5A-62 |
@@ -40,5 +44,7 @@ Không đổi quyết định: cookie vẫn có `Secure`. Phép thử: đăng nh
 | WebKitGTK 27.2 (Playwright) | Debian trixie arm64, container | **bỏ** | 2026-12-16 | probe; PM quyết không đổi sản phẩm |
 | Firefox bản phát hành | mọi hệ điều hành | KHÔNG CHẠY: PM chọn không cài (2026-12-22), Firefox 157 của Playwright trên Linux đứng thay | | 5B-02 |
 | WKWebView (vỏ Tauri) | macOS | CHƯA CHẠY | | ĐX-54, ĐX-58 |
+
+Các dòng "probe" ngày 2026-12-22 dùng một server thử đặt hai cookie trên `http://127.0.0.1` và `http://localhost`: cookie không `Secure` (đối chứng) được giữ, cookie `Secure` bị bỏ. Cùng Safari 27.2 mà macOS 27 giữ còn macOS 26 và 15 bỏ, nên kết quả phụ thuộc bản macOS. Hệ quả: người dùng Safari trên macOS 26 trở xuống không đăng nhập được vào bản cài local chạy http. PM-13 (a) của WB-005 vì vậy có hiệu lực: EM mở sửa đổi của WB-003 (bỏ `Secure` chỉ khi `WB_PUBLIC_URL` là http loopback; hosted giữ nguyên), security-reviewer phải duyệt. Tới khi sửa đổi được duyệt và xây, sản phẩm chưa đổi.
 
 Giới hạn: `safaridriver` mở cửa sổ tự động hoá tách biệt của Safari thật, không phải cửa sổ thường mà danh sách kiểm yêu cầu. Kết quả Safari không chứng minh cho WKWebView. Chi tiết: `docs/specs/WB-005-tasks.md` mục 7.
