@@ -73,8 +73,8 @@ CI, check scripts), ADR-0021 (image and secret path), ADR-0022 (CI shape and dep
 - Node and browsers for the web checks: `scripts/ci-linux-setup.sh` (Node tarball pinned by SHA-256,
   `npm ci --ignore-scripts`, Playwright browsers as `wb`; Google Chrome on x86_64 only) and the `macos`
   step of `ci.yml`. No `setup-node`.
-- `scripts/check.sh` calls `scripts/check-web.sh`; `check-web.sh` sets `WB_NO_CHROME` and `WB_NO_WEBKIT`
-  from `uname` only and prints a named NOT RUN line. Never let a caller switch a check off.
+- `scripts/check.sh` calls `scripts/check-web.sh`; `check-web.sh` sets `WB_NO_CHROME`
+  from `uname` only and prints a named NOT RUN line; it unsets `WB_NO_WEBKIT` (webkit runs on Linux again since 2026-12-22). Never let a caller switch a check off.
 - Disk gates in the scripts stay; never lower one without the PM. One cargo build at a time on the
   machine.
 

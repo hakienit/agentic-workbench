@@ -8,8 +8,8 @@
 # toolchain (the image is profile minimal and has neither). For the web checks of scripts/check.sh
 # (WB-005 D-02) it also installs the Node of .nvmrc from the official tarball (pinned SHA-256), the
 # npm packages of the repository, and the Playwright browsers (the system packages of the browsers
-# and Google Chrome as root; the browser cache as wb). No WebKit on Linux: Playwright's Linux WebKit
-# drops Secure cookies on plain-http loopback, so scripts/check-web.sh reports that project as NOT RUN.
+# and Google Chrome as root; the browser cache as wb). WebKit is installed too (since 2026-12-22: the
+# session cookie has no Secure on plain-http loopback, WB-003 amendment D-3, so the webkit project runs on Linux).
 # Linux x86_64 and aarch64 only (other CPUs are refused). Google Chrome comes from Google's apt repository
 # with the signing key pinned by fingerprint (step 6). It has no Linux arm64 build: on aarch64 the Chrome
 # install is skipped, loudly, and scripts/check-web.sh then reports the chrome project as NOT RUN (never as passed).
@@ -94,7 +94,7 @@ runuser -u wb -- env HOME=/home/wb rustup component add --toolchain 1.99.0 rustf
 pw="$repo/node_modules/.bin/playwright"
 runuser -u wb -- env HOME=/home/wb npm --prefix "$repo" ci --ignore-scripts --no-audit --no-fund
 [ -x "$pw" ] || fail "$pw not found after npm ci"
-"$pw" install-deps chromium firefox
+"$pw" install-deps chromium firefox webkit
 if [ "$arch" = x86_64 ]; then
   # Google Chrome from Google's signed apt repository (WB-007 area A; replaces Playwright's unsigned
   # `install chrome`). The signing key is pinned by the fingerprint of its PRIMARY key: the downloaded
@@ -151,6 +151,6 @@ if [ "$arch" = x86_64 ]; then
 else
   echo "ci-linux-setup: SKIPPED the Google Chrome install on $arch: no Google Chrome build for this architecture (scripts/check-web.sh reports the chrome project as NOT RUN)"
 fi
-runuser -u wb -- env HOME=/home/wb "$pw" install chromium firefox
+runuser -u wb -- env HOME=/home/wb "$pw" install chromium firefox webkit
 
 echo "ci-linux-setup: done"

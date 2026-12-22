@@ -26,9 +26,11 @@ const NO_CHROME = process.env.WB_NO_CHROME === "1";
 const EXPECTED_PLAYWRIGHT = [...range(20, 63), ...range(65, 68), "5A-70"].filter(
   (id) => !(NO_CHROME && id === "5A-63"),
 );
-// WB_NO_WEBKIT=1 (set by scripts/check-web.sh on Linux only: Playwright's WebKit drops Secure cookies
-// on plain-http loopback) leaves the webkit project out. No criterion leaves the expected list: each
-// still has chromium (and firefox) tests. The line below says which proof is missing.
+// WB_NO_WEBKIT=1 leaves the webkit project out. Nothing sets it since 2026-12-22: scripts/check-web.sh
+// unsets it and the webkit project is required on macOS and on Linux (it was left out on Linux from
+// 2026-12-16, until WB-003 amendment D-3 removed Secure from the cookie on plain-http loopback). The
+// switch stays for a deliberate, named exception. No criterion leaves the expected list: each still has
+// chromium (and firefox) tests. The line below says which proof is missing.
 const NO_WEBKIT = process.env.WB_NO_WEBKIT === "1";
 const ID = /^(5A-\d\d|3A-37)(?!\d)/;
 
@@ -134,7 +136,7 @@ if (NO_CHROME) {
 
 if (NO_WEBKIT) {
   console.log(
-    "webkit project NOT RUN on Linux (Playwright's Linux WebKit drops Secure cookies on plain-http loopback); the cookie-engine criteria 5A-28, 5A-34, 5A-61 and 5A-62 are proven by chromium and firefox only here; webkit is proven on macOS only (Safari: manual 5B)",
+    "webkit project NOT RUN (WB_NO_WEBKIT=1); the cookie-engine criteria 5A-28, 5A-34, 5A-61 and 5A-62 are proven by chromium and firefox only here; not counted as passed",
   );
 }
 

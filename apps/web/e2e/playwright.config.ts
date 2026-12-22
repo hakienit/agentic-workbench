@@ -27,9 +27,10 @@ export default defineConfig({
       grep: /@engines/,
       use: { ...devices["Desktop Firefox"] },
     },
-    // Playwright's Linux WebKit drops Secure cookies on plain-http loopback (probe 2026-12-16):
-    // scripts/check-web.sh sets WB_NO_WEBKIT=1 on Linux (and says so loudly), and the project is left
-    // out, so the webkit cases are reported as not run and never as passed. macOS keeps it.
+    // The webkit project runs on macOS and Linux. It was left out on Linux from 2026-12-16 (WebKitGTK
+    // dropped the Secure cookie on plain-http loopback) until 2026-12-22 (WB-003 amendment D-3: no
+    // Secure there). scripts/check-web.sh unsets WB_NO_WEBKIT; set to 1 the project is left out, the
+    // summary says so and the webkit cases are never counted as passed.
     ...(process.env.WB_NO_WEBKIT === "1"
       ? []
       : [

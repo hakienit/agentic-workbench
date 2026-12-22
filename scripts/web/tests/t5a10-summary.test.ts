@@ -238,7 +238,7 @@ describe("5A-10 web summary", () => {
     const withEnv = run(allVitest(), allPlaywright(), { WB_NO_WEBKIT: "1" });
     expect(withEnv.code).toBe(0);
     expect(withEnv.out).toContain("55/55 criteria");
-    expect(withEnv.out).toContain("webkit project NOT RUN on Linux");
+    expect(withEnv.out).toContain("webkit project NOT RUN (WB_NO_WEBKIT=1)");
     expect(withEnv.out).toContain(
       "5A-28, 5A-34, 5A-61 and 5A-62 are proven by chromium and firefox only",
     );

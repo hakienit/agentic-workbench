@@ -66,26 +66,18 @@ if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" != x86_64 ]; then
   export WB_NO_CHROME=1
 fi
 
-# Playwright's Linux WebKit (WebKitGTK, libsoup) drops Secure cookies on plain-http loopback (PM
-# decision and probe, 2026-12-16): on Linux, any architecture, the webkit project is an explicit,
-# named NOT RUN, never a pass. macOS keeps webkit mandatory. Same rule as WB_NO_CHROME: set here from
-# the machine, never taken from the caller.
+# The webkit project runs on every platform (it was left out on Linux from 2026-12-16 to 2026-12-22,
+# until WB-003 amendment D-3 sent the session cookie without Secure on plain-http loopback). The
+# variable is unset here and never taken from the caller, so a caller cannot switch the check off.
 unset WB_NO_WEBKIT
-no_webkit_msg=""
-if [ "$(uname -s)" = Linux ]; then
-  no_webkit_msg="check-web: webkit project NOT RUN on Linux: Playwright's Linux WebKit drops Secure cookies on plain-http loopback (probe 2026-12-16); proven on macOS only (Safari: manual 5B)"
-  export WB_NO_WEBKIT=1
-fi
 
 step "browsers present"
-[ -z "$no_webkit_msg" ] || echo "$no_webkit_msg"
 [ -z "$no_chrome_msg" ] || echo "$no_chrome_msg"
 node - <<'EOF'
 const fs = require("node:fs");
 const { chromium, firefox, webkit } = require("@playwright/test");
 const missing = [];
-const engines = [["chromium", chromium], ["firefox", firefox]];
-if (process.env.WB_NO_WEBKIT !== "1") engines.push(["webkit", webkit]);
+const engines = [["chromium", chromium], ["firefox", firefox], ["webkit", webkit]];
 for (const [name, browser] of engines) {
   const path = browser.executablePath();
   if (!path || !fs.existsSync(path)) missing.push(name);
@@ -95,7 +87,7 @@ const chromePath = { darwin: "/Applications/Google Chrome.app", linux: "/opt/goo
 const chrome = process.env.WB_NO_CHROME === "1" || (chromePath !== undefined && fs.existsSync(chromePath));
 if (missing.length > 0 || !chrome) {
   if (missing.length > 0) {
-    console.error(`check-web.sh: Playwright browsers missing (${missing.join(", ")}); run: npx playwright install chromium firefox${process.env.WB_NO_WEBKIT === "1" ? "" : " webkit"}`);
+    console.error(`check-web.sh: Playwright browsers missing (${missing.join(", ")}); run: npx playwright install chromium firefox webkit`);
   }
   if (!chrome) console.error(`check-web.sh: install Google Chrome (${chromePath ?? "no supported path on " + process.platform}) for the chrome project`);
   process.exit(1);
@@ -120,5 +112,4 @@ WB_E2E_DIR="$PWD/target/e2e" cargo test -q -p wb-acceptance --test w_e2e_scan --
 
 step "web summary (5A-10)"
 node scripts/web/summary.mjs --vitest target/web/vitest.json --playwright target/e2e/report.json
-[ -z "$no_webkit_msg" ] || echo "$no_webkit_msg"
 [ -z "$no_chrome_msg" ] || echo "$no_chrome_msg"
