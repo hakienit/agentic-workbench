@@ -8,6 +8,10 @@ target
 !**/.env.example
 !.env.example
 **/node_modules
+# Built web bundle of the host, the e2e specs and the docs are not inputs of any build stage (ADR-0025).
+**/dist
+apps/web/e2e
+docs
 **/.DS_Store
 spikes
 private

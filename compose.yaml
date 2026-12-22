@@ -52,6 +52,8 @@ services:
       WB_PUBLIC_URL: ${WB_PUBLIC_URL:?set WB_PUBLIC_URL in .env}
       WB_HTTP_ADDR: 0.0.0.0:8080
       WB_LOG_FORMAT: json
+      # The web build of the image (ADR-0025); wb-server loads it at start. Not set on wb-migrate.
+      WB_WEB_DIR: /srv/web
     secrets:
       - wb_app_password
     # Hardening (SEC M-1): no tmpfs, because wb-server writes no file (crates/wb-server has no file write);

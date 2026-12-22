@@ -23,16 +23,17 @@ contract and are proven only when the part B checks have run.
    that `Host` and `Origin`.
 3. `<COMPOSE> up -d --build`. The stack is `postgres`, `wb-migrate` (runs once, then exits) and
    `wb-server`. `wb-server` is published on `127.0.0.1:<WB_HOST_PORT>` only. Postgres publishes no
-   port at all.
+   port at all. The image also carries the web build (in `/srv/web`, set by `compose.yaml`), so
+   `wb-server` serves the pages on the same port as the API.
+4. Create the first administrator (next section), then open `http://127.0.0.1:<WB_HOST_PORT>/` in a
+   browser and sign in with that email and password.
 
 Hosted mode: set `WB_PUBLIC_URL=https://...` and put an edge proxy in front of `127.0.0.1:<port>`.
 You run that proxy yourself; it is not part of the compose file. Between `wb-server` and Postgres
 the traffic is clear text inside the compose network at M1 (a decision of ticket WB-003);
 `sslmode=require` is refused.
 
-Browser and plain HTTP (not available in this version: the image carries no web build and `compose.yaml`
-sets no `WB_WEB_DIR` yet, so there is no page to sign in to; this applies once the image serves the web
-build): the session cookie is always `Secure`. Most browsers keep a `Secure` cookie
+Browser and plain HTTP: the session cookie is always `Secure`. Most browsers keep a `Secure` cookie
 on `http://127.0.0.1` and `http://localhost`, but WebKitGTK does not (seen with Playwright's Linux
 WebKit on 2026-12-16). So a WebKitGTK-based browser, such as GNOME Web (Epiphany), cannot keep you
 signed in over plain HTTP. Use another browser, or serve the Workbench over HTTPS.
@@ -94,7 +95,9 @@ security patches arrive only when you bump. The bump is manual:
 1. Image digests. Dockerfile `FROM` lines (the build stage `rust` image and the runtime `debian`
    image) and the `postgres` `image:` line of `compose.yaml`. Look up the digest of the new tag with
    `docker buildx imagetools inspect <image>:<tag>` and copy the `Digest:` line (the multi-platform
-   index digest) after `@sha256:`. Write the tag and the digest together.
+   index digest) after `@sha256:`. Write the tag and the digest together. The `debian` image is on two
+   `FROM` lines (the `web` stage and the runtime stage) with one string; change both (7B-01 fails when
+   they differ).
 2. The `rust` image appears twice with one digest: the Dockerfile build stage and the `container:`
    image of the `linux` job in `.github/workflows/ci.yml`. Change both in the same commit.
 3. `actions/checkout` in `ci.yml`: `git ls-remote https://github.com/actions/checkout refs/tags/<tag>`
@@ -104,11 +107,20 @@ security patches arrive only when you bump. The bump is manual:
    `deny_version` at the top of `scripts/check-extra.sh` and the two download URLs and SHA-256 values
    in the `workflow-lint` job (and the `cargo install --locked cargo-deny@...` line of the `deny`
    job) change together. Compute the SHA-256 yourself with `curl -fsSL <url> | shasum -a 256`.
-5. Run the checks again (`scripts/check.sh`, `scripts/check-extra.sh`, and the part A and B check
+5. The Node version of the web build. `.nvmrc`, the web stage of the `Dockerfile` and
+   `scripts/ci-linux-setup.sh` change together, in one commit: the new version in `.nvmrc`, and in both
+   other files the `node_sha256` line of the new version and of each CPU (`x64` and `arm64`), taken from
+   `https://nodejs.org/dist/v<version>/SHASUMS256.txt`. Check the value yourself: download
+   `node-v<version>-linux-<x64|arm64>.tar.xz` and run `shasum -a 256` on it. The static check
+   (`scripts/pipeline-check.sh static`, line 7B-02) fails when the three differ.
+6. Run the checks again (`scripts/check.sh`, `scripts/check-extra.sh`, and the part A and B check
    scripts) before you rely on the new pins.
 
 ## Disk
 
+- The image build also downloads Node and the npm packages of the web build (the `web` stage of the
+  `Dockerfile`): about 1 GB more build cache in the engine (an estimate), and network access to
+  `deb.debian.org`, `nodejs.org` and the npm registry besides the image registry and crates.io.
 - Builds are large. Without a limit, a debug build of the workspace needs roughly 20 GB (an estimate; the first measured run replaces it). The check
   scripts count free space before each build and stop when it is too low; do not remove that gate.
 - Lean build environment (smaller target directories; it changes no test result):

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Part A checks of WB-004 (docs/specs/WB-004-tasks.md 2.14; criteria 4A-01 to 4A-33 of docs/specs/WB-004.md).
 #
-#   scripts/pipeline-check.sh static    4A-01..06, 4A-11..17, 4A-19..33, 7A-01..06; builds nothing
+#   scripts/pipeline-check.sh static    4A-01..06, 4A-11..17, 4A-19..33, 7A-01..06, 7B-01..06; builds nothing
 #   scripts/pipeline-check.sh msrv      4A-07 (check-extra.sh msrv), 4A-08
 #   scripts/pipeline-check.sh release   4A-09, 4A-10 (check-extra.sh release)
 #
@@ -282,8 +282,15 @@ di_excluded() {  # di_excluded <file> <path>: 0 if the path (or an ancestor dire
   done <"$1"
   [ "$res" -eq 0 ]
 }
+# a re-include line (`!pattern`) can open a hole in an exclude above it; only the .env.example ones are allowed (security review L-3)
+di_bang_ok() {  # di_bang_ok <file>: sets reason, returns 1 on any other `!` line
+  local l
+  l=$({ grep -E '^[[:space:]]*!' "$1" | grep -vxE '!(\*\*/)?\.env\.example' | head -n 1; } || true)
+  [ -z "$l" ] || { reason=".dockerignore re-includes a path with '$l'; only !**/.env.example and !.env.example are allowed"; return 1; }
+}
 chk_dockerignore() {
   chk_file "$1" || return 1
+  di_bang_ok "$1" || return 1
   local p
   for p in .git target secrets .env apps/web/.env.local apps/web/.env.production apps/web/secrets/wb_app_password; do
     di_excluded "$1" "$p" || { reason=".dockerignore does not exclude $p"; return 1; }
@@ -474,6 +481,7 @@ make_fixtures() {
   printf '.git\ntarget\n**/secrets\n**/.env\n!**/.env.example\n**/.env.*\n' >"$fx/di-order"
   printf '.git\ntarget\n**/secrets\n**/.env\n**/.env.*\n' >"$fx/di-noexample"
   printf '.git\ntarget\n**/secrets\n**/.env\n**/.env.*\n!**/.env.example\n!secrets\n' >"$fx/di-reinclude"
+  printf '.git\ntarget\n**/secrets\n**/.env\n**/.env.*\n!**/.env.example\n!**/secrets/keep\n' >"$fx/di-bang"
   # workflows
   cat >"$fx/wf-good.yml" <<EOF
 name: t
@@ -1483,6 +1491,7 @@ s_images_user_ignore() {  # 4A-19, 4A-20, 4A-22
   st_bad chk_dockerignore "$fx/di-order"
   st_bad chk_dockerignore "$fx/di-noexample"
   st_bad chk_dockerignore "$fx/di-reinclude"
+  st_bad chk_dockerignore "$fx/di-bang"
   local p
   for p in .git target secrets .env .env.example; do
     one_ignore_path "$p"
@@ -1767,6 +1776,281 @@ s_chrome() {
   crit 7A-06 "" chk_cs_branch "$real"
 }
 
+# ---------------------------------------------------------------- 7B-01..06 (WB-007 part B, the web stage of the Dockerfile)
+
+# Text checks of Dockerfile, .dockerignore and the rendered compose configuration (ADR-0025). A Dockerfile check
+# reads one stage at a time through df_stage (comment lines and the other stages are blanked, so line numbers stay
+# those of the file) and matches commands as tokens, so `.npmrc`, `npm_config_offline` or `/tmp/npm-cache` are not
+# `npm` and an echo text is not a command. Each check proves itself on mutants of the real file (each must be
+# rejected; a mutation that changes nothing is a failure of the self-test); the control is the real file passing.
+
+df_stage() {  # df_stage <file> <web|last>: the lines of that stage, everything else (FROM lines, comments) blanked
+  awk -v want="$2" '
+    { l[NR] = $0 }
+    END {
+      for (i = 1; i <= NR; i++) if (l[i] ~ /^[Ff][Rr][Oo][Mm][[:space:]]/) nf++
+      for (i = 1; i <= NR; i++) {
+        if (l[i] ~ /^[Ff][Rr][Oo][Mm][[:space:]]/) {
+          idx++
+          cur = (want == "last") ? (idx == nf) : (tolower(l[i]) ~ ("[[:space:]]as[[:space:]]+" want "[[:space:]]*$"))
+          print ""
+        } else if (cur && l[i] !~ /^[[:space:]]*#/) print l[i]
+        else print ""
+      }
+    }' "$1"
+}
+df_at() {  # df_at <text> <ERE> [last]: line number of the first (or last) matching line, empty when none
+  if [ "${3:-}" = last ]; then
+    { grep -nE -- "$2" <<<"$1" | tail -n 1 | cut -d: -f1; } || true
+  else
+    { grep -nE -- "$2" <<<"$1" | head -n 1 | cut -d: -f1; } || true
+  fi
+}
+df_count() { { grep -cE -- "$2" <<<"$1"; } || true; }  # df_count <text> <ERE>
+df_line() { sed -n "${2}p" <<<"$1"; }                 # df_line <text> <line number>
+df_has() { grep -Eq -- "$3" <<<"$(df_line "$1" "$2")"; }  # df_has <text> <line number> <ERE>: that line matches
+
+# mut_make <src> <dir> <name> <sed|awk> <program>: <dir>/<name> is a changed copy of <src>; a no-op is a self-test failure
+mut_make() {
+  local src=$1 dir=$2 name=$3 tool=$4 prog=$5
+  if [ "$tool" = sed ]; then sed -e "$prog" "$src" >"$dir/$name"; else awk "$prog" "$src" >"$dir/$name"; fi \
+    || { st_msg="${st_msg:+$st_msg; }mutation $name could not be made"; return 0; }
+  ! cmp -s "$src" "$dir/$name" || st_msg="${st_msg:+$st_msg; }mutation $name did not change $(basename "$src")"
+}
+
+chk_df_stages() {  # 7B-01
+  chk_file "$1" || return 1
+  local list n i1 n1 i2 n2 i3 n3 img
+  list=$(awk 'toupper($1) == "FROM" { i = 2; while ($i ~ /^--/) i++; nm = ""; if (toupper($(i + 1)) == "AS") nm = tolower($(i + 2)); print $i " " nm }' "$1")
+  n=$(df_count "$list" .)
+  [ "$n" -eq 3 ] || { reason="$1 has $n FROM lines, need exactly 3 stages (build, web, runtime)"; return 1; }
+  { read -r i1 n1; read -r i2 n2; read -r i3 n3; } <<<"$list"
+  [ "$n1" = build ] || { reason="the first stage of $1 is '$n1', not build"; return 1; }
+  [ "$n2" = web ] || { reason="the second stage of $1 is '$n2', not web"; return 1; }
+  [ -z "$n3" ] || { reason="the last stage of $1 is named '$n3'; it stays unnamed"; return 1; }
+  [ "$i2" = "$i3" ] || { reason="the web stage image ($i2) is not the runtime stage image ($i3)"; return 1; }
+  for img in "$i1" "$i2" "$i3"; do
+    case "$img" in
+      node | node:* | node@* | */node | */node:* | */node@*) reason="a FROM of $1 names a node image ($img)"; return 1 ;;
+    esac
+  done
+}
+
+# the two pin lines of ci-linux-setup.sh and of the web stage, as text: "<version>-<arch>) node_sha256=<64 hex> ;;"
+df_pin_re='^[[:space:]]*[0-9][0-9.]*-(x64|arm64)\) node_sha256=[0-9a-f]{64} ;;'
+df_pins() {  # df_pins <text>
+  { grep -E "$df_pin_re" <<<"$1" | sed 's/^[[:space:]]*//; s/[[:space:]]*;;.*$/ ;;/' | sort; } || true
+}
+chk_df_nodepin() {  # 7B-02: chk_df_nodepin <Dockerfile> <ci-linux-setup.sh> <.nvmrc>
+  chk_file "$1" || return 1
+  chk_file "$2" || return 1
+  chk_file "$3" || return 1
+  local web ci_pins df_p v l first star chk tarx run
+  web=$(df_stage "$1" web)
+  ci_pins=$(df_pins "$(cat "$2")")
+  [ "$(df_count "$ci_pins" .)" -eq 2 ] || { reason="$2 does not hold exactly two node_sha256 case lines (x64 and arm64)"; return 1; }
+  df_p=$(df_pins "$web")
+  [ "$df_p" = "$ci_pins" ] || { reason="the node_sha256 case lines of the web stage of $1 differ from those of $2 (version, arch or value)"; return 1; }
+  v=$(tr -d '[:space:]' <"$3")
+  while IFS= read -r l; do
+    [ "${l%%-*}" = "$v" ] || { reason="the Node version of the pins ('${l%%-*}') is not the one of $3 ('$v')"; return 1; }
+  done <<<"$df_p"
+  first=$(df_at "$web" "$df_pin_re")
+  star=$(grep -nE '^[[:space:]]*\*\)' <<<"$web" | cut -d: -f1 | awk -v p="$first" '$1 + 0 > p + 0 { print; exit }')
+  [ -n "$star" ] || { reason="the web stage of $1 has no '*)' branch after the pins"; return 1; }
+  df_has "$web" "$star" 'exit[[:space:]]+[1-9]' || { reason="the '*)' branch of the pins in $1 (line $star) does not exit non-zero"; return 1; }
+  chk=$(df_at "$web" 'sha256sum[[:space:]]+-c')
+  tarx=$(df_at "$web" '(^|[^A-Za-z0-9_-])tar[[:space:]]+(-[A-Za-z-]*x|--extract|x)')
+  [ -n "$chk" ] || { reason="the web stage of $1 has no 'sha256sum -c'"; return 1; }
+  [ -n "$tarx" ] || { reason="the web stage of $1 has no 'tar -x'"; return 1; }
+  # shellcheck disable=SC2016  # the pattern matches a literal $
+  df_has "$web" "$chk" 'node_sha256' || { reason="the 'sha256sum -c' line of $1 (line $chk) does not use \$node_sha256"; return 1; }
+  [ "$chk" -lt "$tarx" ] || { reason="'sha256sum -c' (line $chk) is not before the first 'tar -x' (line $tarx) in $1"; return 1; }
+  # the check must be able to stop the build: the RUN has `set -eu` first (dash has no pipefail, so the last command of the
+  # pipe decides) and the check line has no `||` (security review M-1)
+  run=$(awk -v p="$first" 'NR <= p + 0 && /^RUN[[:space:]]/ { r = $0 } END { print r }' <<<"$web")
+  grep -Eq '^RUN[[:space:]]+set[[:space:]]+-eu([;[:space:]]|$)' <<<"$run" || { reason="the RUN of the Node download in $1 does not start with 'set -eu'"; return 1; }
+  ! df_has "$web" "$chk" '\|\|' || { reason="the 'sha256sum -c' line of $1 (line $chk) has '||', which can swallow a failed check"; return 1; }
+}
+
+df_npm_re='(^|[[:space:];&|(/])npm[[:space:]]+'
+chk_df_npm() {  # 7B-03
+  chk_file "$1" || return 1
+  local web lock rcl first subs ci_l run_l after l
+  web=$(df_stage "$1" web)
+  lock=$(df_at "$web" '^COPY[[:space:]].*package-lock\.json')
+  rcl=$(df_at "$web" '^COPY[[:space:]].*[[:space:]]\.npmrc([[:space:]]|$)')
+  first=$(df_at "$web" "$df_npm_re")
+  [ -n "$first" ] || { reason="the web stage of $1 has no npm command"; return 1; }
+  [ -n "$lock" ] && [ "$lock" -lt "$first" ] || { reason="package-lock.json is not copied before the first npm command (line $first) in the web stage of $1"; return 1; }
+  [ -n "$rcl" ] && [ "$rcl" -lt "$first" ] || { reason=".npmrc is not copied before the first npm command (line $first) in the web stage of $1"; return 1; }
+  subs=$({ grep -oE "${df_npm_re}[A-Za-z-]+" <<<"$web" | sed -E 's/^.*npm[[:space:]]+//' | tr '\n' ' ' | sed 's/ $//'; } || true)
+  [ "$subs" = "ci run" ] || { reason="the npm commands of the web stage of $1 are '$subs', need exactly 'ci' then 'run'"; return 1; }
+  [ -z "$(df_at "$web" '(^|[[:space:];&|(])npx([[:space:]]|$)')" ] || { reason="the web stage of $1 runs npx"; return 1; }
+  ci_l=$(df_at "$web" "${df_npm_re}ci([[:space:]]|\$)")
+  run_l=$(df_at "$web" "${df_npm_re}run[[:space:]]+build([[:space:]]|\$)")
+  [ -n "$ci_l" ] && [ -n "$run_l" ] && [ "$ci_l" -lt "$run_l" ] || { reason="the web stage of $1 has no 'npm ci' followed by 'npm run build'"; return 1; }
+  df_has "$web" "$ci_l" '(^|[[:space:]])--ignore-scripts([[:space:]]|$)' || { reason="'npm ci' of $1 (line $ci_l) does not carry --ignore-scripts"; return 1; }
+  df_has "$web" "$run_l" 'npm_config_offline=true' || { reason="'npm run build' of $1 (line $run_l) does not set npm_config_offline=true"; return 1; }
+  after=$(tail -n +"$run_l" <<<"$web" | { grep -nE '(^|[^A-Za-z0-9_.-])(apt-get|apt|dpkg|curl|wget|git|node|nodejs|fetch|nc|ncat|netcat|ssh|scp|sftp|ftp|telnet|python3?|perl|ruby)([^A-Za-z0-9_-]|$)|npm[[:space:]]+(ci|install|i)([[:space:]]|$)|(^|[[:space:];&|(])npx([[:space:]]|$)|https?://|/dev/tcp|^[[:space:]]*[Aa][Dd][Dd][[:space:]]' || true; } | head -n 1)
+  [ -z "$after" ] || { reason="a network, node or install command follows 'npm run build' in the web stage of $1: $after"; return 1; }
+  # no ADD (it can fetch a URL), no plain http URL, and every curl names --proto (security review M-1)
+  [ -z "$(df_at "$web" '^[[:space:]]*[Aa][Dd][Dd][[:space:]]')" ] || { reason="the web stage of $1 uses ADD (use COPY; ADD can fetch a URL)"; return 1; }
+  [ -z "$(df_at "$web" 'http://')" ] || { reason="the web stage of $1 holds an http:// URL"; return 1; }
+  while IFS= read -r l; do
+    [ -n "$l" ] || continue
+    grep -Eq -- '--proto[ =]' <<<"$l" || { reason="a curl of the web stage of $1 has no --proto: $l"; return 1; }
+  done < <(grep -E '(^|[;&|(/])[[:space:]]*(RUN[[:space:]]+|then[[:space:]]+|do[[:space:]]+|else[[:space:]]+)?curl([[:space:]]|$)' <<<"$web" || true)
+}
+
+chk_df_last() {  # 7B-04
+  chk_file "$1" || return 1
+  local last total inlast d m suid usr x hit
+  last=$(df_stage "$1" last)
+  total=$({ grep -v '^[[:space:]]*#' "$1" | grep -c -- '--from=web'; } || true)
+  inlast=$(df_count "$last" '^COPY[[:space:]].*--from=web')
+  [ "$total" -eq 2 ] && [ "$inlast" -eq 2 ] || { reason="$1 has $total '--from=web' line(s), $inlast in the last stage; need exactly 2, both in the last stage"; return 1; }
+  [ -z "$(df_at "$last" '--from=web.*--chown|--chown.*--from=web')" ] || { reason="a COPY --from=web of the last stage of $1 carries --chown (the files stay root-owned)"; return 1; }
+  d=$(df_at "$last" '^COPY --from=web /src/apps/web/dist /srv/web[[:space:]]*$')
+  m=$(df_at "$last" '^COPY --from=web /src/web-dist\.sha256 /usr/local/share/wb/web-dist\.sha256[[:space:]]*$')
+  [ -n "$d" ] || { reason="the last stage of $1 has no 'COPY --from=web /src/apps/web/dist /srv/web'"; return 1; }
+  [ -n "$m" ] || { reason="the last stage of $1 has no 'COPY --from=web /src/web-dist.sha256 /usr/local/share/wb/web-dist.sha256'"; return 1; }
+  suid=$(df_at "$last" 'perm /6000')
+  usr=$(df_at "$last" '^USER[[:space:]]')
+  [ -n "$suid" ] && [ -n "$usr" ] || { reason="the last stage of $1 has no setuid-strip RUN or no USER"; return 1; }
+  for x in "$d" "$m"; do
+    [ "$x" -lt "$suid" ] && [ "$x" -lt "$usr" ] || { reason="a COPY --from=web of $1 (line $x) is not before the setuid-strip RUN (line $suid) and USER (line $usr)"; return 1; }
+  done
+  # every from= of the last stage is the build stage or the web stage, and there are three (the two web lines and wb-server);
+  # a RUN --mount can read a stage too (security review M-1)
+  x=$({ grep -oE 'from=[^[:space:],]+' <<<"$last" | grep -vxE 'from=(build|web)' | head -n 1; } || true)
+  [ -z "$x" ] || { reason="the last stage of $1 copies from another stage ($x); only build and web are allowed"; return 1; }
+  [ "$(df_count "$(grep -oE 'from=[^[:space:],]+' <<<"$last" || true)" .)" -eq 3 ] || { reason="the last stage of $1 does not have exactly 3 from= references (wb-server from build, the two web lines)"; return 1; }
+  [ -z "$(df_at "$last" '(^|[^A-Za-z0-9_.-])chown([^A-Za-z0-9_-]|$)|--chown')" ] || { reason="the last stage of $1 uses chown or --chown (the web files stay root-owned)"; return 1; }
+  [ -z "$(df_at "$last" '--mount')" ] || { reason="the last stage of $1 uses RUN --mount"; return 1; }
+  hit=$(grep -nE '(^|[^A-Za-z0-9_.-])(node|npm|npx|corepack)([^A-Za-z0-9_-]|$)|node_modules' <<<"$last" | head -n 1 || true)
+  [ -z "$hit" ] || { reason="the last stage of $1 names node, npm or node_modules: $hit"; return 1; }
+}
+
+# 7B-05: the rendered compose JSON sets WB_WEB_DIR=/srv/web on wb-server and on no other service
+chk_web_dir() {
+  jq -e '.services["wb-server"].environment.WB_WEB_DIR == "/srv/web"' "$1" >/dev/null 2>&1 \
+    || { reason="services[\"wb-server\"].environment.WB_WEB_DIR is not /srv/web in the rendered configuration"; return 1; }
+  jq -e '[.services | to_entries[] | select(.key != "wb-server") | select((.value.environment // {}) | has("WB_WEB_DIR"))] | length == 0' "$1" >/dev/null 2>&1 \
+    || { reason="a service other than wb-server (wb-migrate, for one) sets WB_WEB_DIR"; return 1; }
+}
+
+# 7B-06: the paths of the B.3 list of docs/specs/WB-007.md against .dockerignore, with the rule of 4A-22
+chk_dockerignore_web() {
+  chk_file "$1" || return 1
+  di_bang_ok "$1" || return 1
+  local p
+  for p in apps/web/dist apps/web/dist/index.html packages/ui/dist apps/web/node_modules node_modules apps/web/e2e apps/web/e2e/login.spec.ts \
+    docs docs/adr/0025-image-builds-web-bundle-in-pinned-node-stage.md spikes target; do
+    di_excluded "$1" "$p" || { reason=".dockerignore does not exclude $p"; return 1; }
+  done
+  for p in package.json package-lock.json .npmrc .nvmrc tsconfig.base.json apps/web/package.json apps/web/index.html apps/web/vite.config.ts \
+    apps/web/src/main.tsx apps/web/src/icon.svg apps/web/public/assets/inter-ofl.txt packages/ui/package.json packages/ui/src/styles.css \
+    Cargo.toml Cargo.lock crates/wb-server/openapi.json proto deploy/wb-entrypoint.sh; do
+    ! di_excluded "$1" "$p" || { reason=".dockerignore excludes $p, which a build stage needs"; return 1; }
+  done
+}
+
+# shellcheck disable=SC2016  # the mutation programs hold a literal $
+s_web_image() {
+  local d df="$root/Dockerfile" ci="$root/scripts/ci-linux-setup.sh" nv="$root/.nvmrc" di="$root/.dockerignore" m
+  make_fixtures_once
+  new_tmp || { bad_all "cannot create a scratch directory" 7B-01 7B-02 7B-03 7B-04 7B-05 7B-06; return; }
+  d=$new_tmp_dir
+  # 7B-01
+  st_reset
+  mut_make "$df" "$d" node-web sed '/ AS web$/ s#^FROM [^ ]* AS web$#FROM node:26.15.0-trixie-slim@sha256:'"$h64"' AS web#'
+  mut_make "$df" "$d" web-digest sed '/ AS web$/ s#@sha256:[0-9a-f]\{64\}#@sha256:'"$h64"'#'
+  mut_make "$df" "$d" no-web sed '/ AS web$/d'
+  # both web and runtime on the same node image: only the "no node image" rule can reject these (the stages agree)
+  mut_make "$df" "$d" node-both sed 's#^FROM debian:trixie-slim@sha256:[0-9a-f]\{64\}#FROM node:26.15.0-trixie-slim@sha256:'"$h64"'#'
+  mut_make "$df" "$d" node-both-path sed 's#^FROM debian:trixie-slim@sha256:[0-9a-f]\{64\}#FROM registry.example.invalid/library/node:26.15.0@sha256:'"$h64"'#'
+  st_bad chk_df_stages "$d/node-web"
+  st_bad chk_df_stages "$d/web-digest"
+  st_bad chk_df_stages "$d/no-web"
+  st_bad chk_df_stages "$d/node-both"
+  st_bad chk_df_stages "$d/node-both-path"
+  crit 7B-01 "" chk_df_stages "$df"
+  # 7B-02
+  st_reset
+  mut_make "$df" "$d" pin-digit awk '/^[[:space:]]*26\.15\.0-x64\) node_sha256=/ { i = index($0, "node_sha256=") + 12; c = substr($0, i, 1); $0 = substr($0, 1, i - 1) (c == "0" ? "1" : "0") substr($0, i + 1) } { print }'
+  mut_make "$df" "$d" no-arm64 sed '/^[[:space:]]*26\.15\.0-arm64) node_sha256=/d'
+  mut_make "$df" "$d" pin-version sed 's/26\.15\.0-x64)/26.14.0-x64)/; s/26\.15\.0-arm64)/26.14.0-arm64)/'
+  mut_make "$df" "$d" tar-first awk '/sha256sum -c/ { held = $0; next } { print } /tar -xJf/ { print held }'
+  mut_make "$df" "$d" star-noexit sed '/no pinned SHA-256/ s/exit 1/true/'
+  mut_make "$df" "$d" check-unpinned sed '/sha256sum -c/ s/"\$node_sha256"/"0"/'
+  mut_make "$df" "$d" check-or-true sed 's/| sha256sum -c -;/| sha256sum -c - || true;/'
+  mut_make "$df" "$d" no-set-eu sed 's/^RUN set -eu; \\$/RUN \\/'
+  printf '26.16.0\n' >"$d/nvmrc-other"
+  for m in pin-digit no-arm64 pin-version tar-first star-noexit check-unpinned check-or-true no-set-eu; do st_bad chk_df_nodepin "$d/$m" "$ci" "$nv"; done
+  st_bad chk_df_nodepin "$df" "$ci" "$d/nvmrc-other"
+  crit 7B-02 "" chk_df_nodepin "$df" "$ci" "$nv"
+  # 7B-03
+  st_reset
+  mut_make "$df" "$d" npm-install sed 's/npm ci /npm install /'
+  mut_make "$df" "$d" no-ignore sed 's/ --ignore-scripts//'
+  mut_make "$df" "$d" lock-after awk '/^COPY .*package-lock\.json/ { gsub(/ package-lock\.json/, "") } { print } /rm -rf \/tmp\/npm-cache/ { print "COPY package-lock.json ./" }'
+  mut_make "$df" "$d" curl-after awk '{ print } />\/src\/web-dist\.sha256$/ { print "RUN curl -fsSL https://example.invalid/x" }'
+  mut_make "$df" "$d" no-offline sed 's/npm_config_offline=true //'
+  mut_make "$df" "$d" ignore-false sed 's/npm ci --ignore-scripts /npm ci --ignore-scripts=false /'
+  mut_make "$df" "$d" abs-npm awk '{ print } /rm -rf \/tmp\/npm-cache$/ { print "RUN /usr/local/bin/npm install --ignore-scripts=false some-pkg" }'
+  mut_make "$df" "$d" add-url awk '/^COPY tsconfig\.base\.json/ { print "ADD https://example.invalid/x.js apps/web/public/x.js" } { print }'
+  mut_make "$df" "$d" node-after awk '{ print } /\/src\/web-dist\.sha256$/ { print "RUN node -e \"fetch(1)\"" }'
+  mut_make "$df" "$d" add-after awk '{ print } /\/src\/web-dist\.sha256$/ { print "ADD config.json /src/" }'
+  mut_make "$df" "$d" git-after awk '{ print } /\/src\/web-dist\.sha256$/ { print "RUN git clone https://example.invalid/y" }'
+  mut_make "$df" "$d" http-url sed 's#https://nodejs\.org#http://nodejs.org#'
+  mut_make "$df" "$d" no-proto sed "s# --proto '=https' --proto-redir '=https'##"
+  for m in npm-install no-ignore lock-after curl-after no-offline ignore-false abs-npm add-url node-after add-after git-after http-url no-proto; do st_bad chk_df_npm "$d/$m"; done
+  crit 7B-03 "" chk_df_npm "$df"
+  # 7B-04
+  st_reset
+  mut_make "$df" "$d" third-copy awk '{ print } /^COPY --from=web \/src\/apps\/web\/dist / { print "COPY --from=web /src/node_modules /srv/node_modules" }'
+  mut_make "$df" "$d" chown sed 's#^COPY --from=web /src/apps#COPY --from=web --chown=10001:10001 /src/apps#'
+  mut_make "$df" "$d" after-user awk '/^COPY --from=web \/src\/apps\/web\/dist / { held = $0; next } { print } /^USER / { print held }'
+  mut_make "$df" "$d" after-suid awk '/^COPY --from=web \/src\/apps\/web\/dist / { held = $0; next } { print } /perm \/6000/ { print held }'
+  mut_make "$df" "$d" run-npm awk '{ print } /^COPY deploy\/wb-entrypoint\.sh / { print "RUN npm --version" }'
+  mut_make "$df" "$d" from-index awk '{ print } /^COPY --from=web \/src\/web-dist/ { print "COPY --from=1 /usr/local/bin /usr/local/bin" }'
+  mut_make "$df" "$d" run-mount awk '{ print } /^COPY --from=web \/src\/web-dist/ { print "RUN --mount=type=bind,from=web,source=/usr/local,target=/n cp -a /n/bin /usr/local/" }'
+  mut_make "$df" "$d" run-chown awk '{ print } /^COPY --from=web \/src\/web-dist/ { print "RUN chown -R 10001:10001 /srv/web" }'
+  mut_make "$df" "$d" chmod-777 sed 's#^COPY --from=web /src/apps/web/dist /srv/web$#COPY --from=web --chmod=0777 /src/apps/web/dist /srv/web#'
+  for m in third-copy chown after-user after-suid run-npm from-index run-mount run-chown chmod-777; do st_bad chk_df_last "$d/$m"; done
+  crit 7B-04 "" chk_df_last "$df"
+  # 7B-05 (reads the configuration that s_compose rendered; its failure reason is used as 4A-24 does)
+  st_reset
+  if have jq; then
+    jq '.services["wb-server"].environment.WB_WEB_DIR = "/srv/web"' "$fx/good.json" >"$d/web-good.json"
+    jq '.services["wb-migrate"].environment = {"WB_WEB_DIR": "/srv/web"}' "$d/web-good.json" >"$d/web-on-migrate.json"
+    jq '.services["wb-server"].environment.WB_WEB_DIR = "/srv/other"' "$fx/good.json" >"$d/web-other.json"
+    st_ok chk_web_dir "$d/web-good.json"
+    st_bad chk_web_dir "$fx/good.json"
+    st_bad chk_web_dir "$d/web-other.json"
+    st_bad chk_web_dir "$d/web-on-migrate.json"
+    st_bad chk_web_dir "$fx/empty.json"
+  fi
+  if [ -n "$cfg_reason" ] || [ -z "$cfg_json" ]; then
+    bad 7B-05 "${cfg_reason:-no rendered configuration}"
+  else
+    crit 7B-05 "" chk_web_dir "$cfg_json"
+  fi
+  # 7B-06
+  st_reset
+  { cat "$fx/di-good"; printf 'spikes\n**/dist\napps/web/e2e\ndocs\n'; } >"$d/di-web-good"
+  mut_make "$di" "$d" no-dist sed '/^\*\*\/dist$/d'
+  mut_make "$di" "$d" no-docs sed '/^docs$/d'
+  mut_make "$di" "$d" no-e2e sed '/^apps\/web\/e2e$/d'
+  mut_make "$di" "$d" web-excluded awk '{ print } END { print "apps/web" }'
+  mut_make "$di" "$d" bang-secrets awk '{ print } END { print "!**/secrets/keep" }'
+  mut_make "$di" "$d" bang-e2e awk '{ print } END { print "!apps/web/e2e/x" }'
+  st_ok chk_dockerignore_web "$d/di-web-good"
+  for m in no-dist no-docs no-e2e web-excluded bang-secrets bang-e2e; do st_bad chk_dockerignore_web "$d/$m"; done
+  crit 7B-06 "" chk_dockerignore_web "$di"
+}
+
 # ---------------------------------------------------------------- groups
 
 finish() {  # finish <expected number of result lines>
@@ -1791,7 +2075,8 @@ run_static() {
   s_lf
   s_ignored
   s_chrome
-  finish 64
+  s_web_image
+  finish 70
 }
 
 run_msrv() {

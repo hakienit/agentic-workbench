@@ -59,7 +59,7 @@ esac
 if [ "$(/usr/local/bin/node --version 2>/dev/null || true)" != "v$node_version" ]; then
   node_tar="node-v$node_version-linux-$node_arch.tar.xz"
   node_tmp=$(mktemp -d)
-  curl -fsSL -o "$node_tmp/$node_tar" "https://nodejs.org/dist/v$node_version/$node_tar"
+  curl -fsSL --proto '=https' --proto-redir '=https' -o "$node_tmp/$node_tar" "https://nodejs.org/dist/v$node_version/$node_tar"
   (cd "$node_tmp" && printf '%s  %s\n' "$node_sha256" "$node_tar" | sha256sum -c -)
   tar -xJf "$node_tmp/$node_tar" --strip-components=1 -C /usr/local
   rm -rf "$node_tmp"

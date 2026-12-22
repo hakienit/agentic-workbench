@@ -40,7 +40,7 @@ CI, check scripts), ADR-0021 (image and secret path), ADR-0022 (CI shape and dep
   `127.0.0.1:18080..18999`. Never use host port 5432; the test cluster of `scripts/pg-test-cluster.sh`
   and e2e use their own port (54329 for the throwaway e2e Postgres).
 - Base images pinned by tag AND digest: `rust:1.99.0-slim-trixie@sha256:...` (build stage, and the same
-  digest in the `linux` job and `stack-check.sh`), `debian:trixie-slim@sha256:...` (runtime),
+  digest in the `linux` job and `stack-check.sh`), `debian:trixie-slim@sha256:...` (runtime and web stage, same string),
   `postgres:17.12-trixie@sha256:...` (compose). No `latest`, no tag without digest. Bumps are manual
   (`deploy/README.md` "Pin bumps").
 - Compose project name is `wb` (`name: wb`). Services `postgres`, `wb-migrate` (runs `migrate` once, as
@@ -58,8 +58,11 @@ CI, check scripts), ADR-0021 (image and secret path), ADR-0022 (CI shape and dep
   app (`wb_app`, `serve`; refuses to start if it sees the migration URL). `deploy/postgres-init` sets
   `pg_hba.conf` to: local socket trust, TCP `wb_app`/`wb_owner` to `wb` with scram, everything else
   rejected.
+- The image has three stages (ADR-0025). The web stage installs Node from the nodejs.org tarball, pinned by SHA-256
+  per arch; the same two hashes are in `scripts/ci-linux-setup.sh`, so bump both together (7B-02 compares them).
+  Only `dist` (`/srv/web`) and its hash list reach the runtime stage; no Node there. Compose sets `WB_WEB_DIR`.
 - `.dockerignore` keeps `.git`, `target`, `**/secrets`, `**/.env` and `**/.env.*` (except
-  `.env.example`), `**/node_modules`, `spikes`, `private` out of the build context (the last matching
+  `.env.example`), `**/node_modules`, `spikes`, `docs`, `**/dist`, `apps/web/e2e`, `private` out of the build context (the last matching
   line wins). Only 4A-22 detects a broken `.dockerignore`; 4B-04 does not.
 - CI shape (ADR-0022): jobs call repository scripts and copy none of their steps. `linux` (pinned Rust
   container, `scripts/ci-linux-setup.sh`, then `scripts/check.sh` as user `wb`), `macos`

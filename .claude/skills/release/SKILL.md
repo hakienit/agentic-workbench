@@ -12,8 +12,8 @@ Used by devops-engineer and EM. Release checklist: `docs/p0/01` §10. What exist
 **Status (2026-12-17):** M1 has the image (`Dockerfile`, `wb-server` only), `compose.yaml`, `.env.example`,
 `deploy/` and the CI workflow `.github/workflows/ci.yml` (written and proven locally; part C, the hosted run,
 waits for a remote the PM has not created). Chưa có: a registry, image push, release tags, staging, production,
-a deploy job, backup and restore procedure, test node in compose (`wb-daemon`/`wb-worker`, later milestone),
-the web build inside the image (`compose.yaml` sets no `WB_WEB_DIR` yet). Never invent those steps; say chưa có.
+a deploy job, backup and restore procedure, test node in compose (`wb-daemon`/`wb-worker`, later milestone).
+The image holds the web build in `/srv/web` and `compose.yaml` sets `WB_WEB_DIR` (ADR-0025). Never invent those steps; say chưa có.
 
 1. **Pre-flight.** Work accepted by the PM and committed. Local gates green and reported with their summary
    lines: `scripts/check.sh` (Rust and web), `scripts/check-extra.sh deny|msrv|release|workflow-lint`,

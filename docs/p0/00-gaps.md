@@ -147,6 +147,12 @@ Câu trả lời này KHÔNG duyệt:
 - Tuyên bố đóng M1: CI hosted và chữ ký điểm 8 của `docs/p0/10` §12 vẫn mở.
 - Bản thân 5B: cần tay PM. EM khởi động demo khi PM đã cài Firefox bản phát hành.
 
+**Duyệt lần 17 (2026-12-18 và 2026-12-22).** PM trả lời nguyên văn: "làm phần B của WB-007" (2026-12-18), rồi "commit wb-007 phần B" (2026-12-22), sau khi EM báo `image` 7/7, `stack` 31/31, kiểm tĩnh 70/70.
+
+- DUYỆT: đưa bản build web vào image và phục vụ từ stack compose (ADR-0025); commit cục bộ phần này.
+- EM đã nêu với PM và PM không phản đối, nhưng cũng chưa xác nhận: câu "Network: pulls from Docker Hub by tag and digest only" (WB-004-tasks 2.17) được hiểu là chỉ nói về kéo image. PM vẫn có thể bác.
+- KHÔNG duyệt: push, tạo remote, đổi ngưỡng đĩa, đóng M1.
+
 ## Khoảng trống
 
 **G-01. "12 component" nhưng digest liệt kê 16.** Đã giải quyết bằng văn bản gốc (source-details.md §1): 12 là bảng trách nhiệm (API Gateway, Project Service, Workflow Orchestrator, Task Dispatcher, Agent Registry, Policy Engine, Workflow Backend, Event Store, Message Transport, Node Daemon, Worker Runtime, Framework Adapter). Artifact Storage và 3 nhóm adapter còn lại (LLM Provider, Tool, Testing) không được đếm. Cách đọc trước đây của kiến trúc sư (4 nhóm Extensibility là extension point) bị thay. P0 vẫn cần Artifact Storage cho AC-13: là module `artifacts` của `wb-server`, không phải component thứ 13.

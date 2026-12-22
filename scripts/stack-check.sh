@@ -3,8 +3,8 @@
 # docs/specs/WB-004.md). They need a container engine; on the PM's Mac that is the Colima VM.
 #
 #   scripts/stack-check.sh preflight   engine and disk report and gate (no criterion)
-#   scripts/stack-check.sh image       4B-01, 4B-03 (per binary), 4B-04
-#   scripts/stack-check.sh stack       4B-02, 4B-05 to 4B-19, 4B-21 to 4B-26
+#   scripts/stack-check.sh image       4B-01, 4B-03 (per binary), 4B-04, 7B-07 to 7B-09 (WB-007 part B)
+#   scripts/stack-check.sh stack       4B-02, 4B-05 to 4B-19, 4B-21 to 4B-26, 7B-10 to 7B-16 (WB-007 part B)
 #   scripts/stack-check.sh linux       4B-20
 #
 # One line per criterion (per case where it has cases): "PASS 4B-nn" or "FAIL 4B-nn: <reason>", then
@@ -88,6 +88,49 @@ cookie_ok() {
 }
 cookie_value() {  # cookie_value <header file>: prints the wb_session value
   tr -d '\r' <"$1" | awk 'tolower($0) ~ /^set-cookie:[ \t]*wb_session=/ && !done { v = $0; sub(/^[^=]*=/, "", v); sub(/;.*/, "", v); print v; done = 1 }'
+}
+
+# ---- pure helpers of 7B-10 to 7B-16 (WB-007 part B). They read files only, so they are testable by sourcing this file.
+
+# The CSP of the web UI, copied from docs/p0/08-security-sandbox.md section 11 (line 494, the `Content-Security-Policy:` line) and
+# equal to the constant CSP of crates/wb-server/src/api/web.rs.
+web_csp="default-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'"
+web_erofs_re='EROFS|Read-only file system'  # the search expression of 7A-24, used by 7B-16
+
+web_hdr() {  # web_hdr <header file> <name>: the values of that header, one per line (name case-insensitive, CR and edge blanks cut)
+  tr -d '\r' <"$1" | awk -v n="$2" '
+    BEGIN { n = tolower(n) }
+    { i = index($0, ":") }
+    i > 0 && tolower(substr($0, 1, i - 1)) == n { v = substr($0, i + 1); sub(/^[ \t]+/, "", v); sub(/[ \t]+$/, "", v); print v }'
+}
+hdr_is() {  # hdr_is <header file> <name> <value>: the header is there exactly once, with exactly that value; sets reason
+  local got n
+  got=$(web_hdr "$1" "$2")
+  n=$(grep -c . <<<"$got" || true)
+  [ "$n" -eq 1 ] || { reason="header $2 appears $n time(s), expected once"; return 1; }
+  [ "$got" = "$3" ] || { reason="header $2 is '$got', expected '$3'"; return 1; }
+}
+web_index_headers_ok() {  # web_index_headers_ok <header file>: the five headers of the page (7B-10)
+  hdr_is "$1" Content-Type 'text/html; charset=utf-8' \
+    && hdr_is "$1" Content-Security-Policy "$web_csp" \
+    && hdr_is "$1" X-Content-Type-Options nosniff \
+    && hdr_is "$1" Referrer-Policy no-referrer \
+    && hdr_is "$1" Cache-Control no-cache
+}
+asset_urls() {  # asset_urls <index.html>: the /assets/<name> URLs of src and href attributes, one per line, unique
+  { grep -Eo '(src|href)="/assets/[A-Za-z0-9._-]+"' "$1" | sed 's/^[a-z]*="//; s/"$//' | sort -u; } || true
+}
+# is_hashed_name <file name>: the rule of ADR-0024 (is_hashed in crates/wb-server/src/api/web.rs): the stem, up to the first dot,
+# ends in "-" and 8 characters of [A-Za-z0-9_-] with at least one character before the "-"; the extension is [A-Za-z0-9.]+
+is_hashed_name() { grep -Eq '^[^.]+-[A-Za-z0-9_-]{8}\.[A-Za-z0-9.]+$' <<<"$1"; }
+manifest_hash() {  # manifest_hash <manifest> <./path>: the SHA-256 the manifest lists for that path (exactly one entry), else nothing
+  awk -v f="$2" '$2 == f { h = $1; n++ } END { if (n == 1) print h }' "$1"
+}
+json_not_found() {  # json_not_found <status> <header file> <body file>: a 404 JSON error with code not_found, never cached; sets reason
+  [ "$1" = 404 ] || { reason="answered $1, expected 404"; return 1; }
+  hdr_is "$2" Content-Type application/json || return 1
+  jq -e '.error.code == "not_found"' "$3" >/dev/null 2>&1 || { reason="the body is not a JSON error with error.code not_found"; return 1; }
+  hdr_is "$2" Cache-Control no-store
 }
 
 # summary_ok <output file of scripts/check.sh>: 3A 33/33, 3B 27/27, 3C 8/8, 5A 11/11 (no fewer) and every CI group with a
@@ -174,7 +217,8 @@ cleanup() {
     compose_p down -v --remove-orphans >/dev/null 2>&1
   fi
   if [ "$linux_started" = 1 ]; then docker rm -f "$linux_ctr" >/dev/null 2>&1; fi
-  for c in "wb-check-$pid-version" "wb-check-$pid-no-cargo" "wb-check-$pid-no-rustc" "wb-check-$pid-setuid"; do
+  for c in "wb-check-$pid-version" "wb-check-$pid-no-cargo" "wb-check-$pid-no-rustc" "wb-check-$pid-setuid" \
+    "wb-check-$pid-web-sum" "wb-check-$pid-no-node" "wb-check-$pid-web-perm" "wb-check-$pid-web-write"; do
     [ "$image_made" = 1 ] && docker rm -f "$c" >/dev/null 2>&1
   done
   if [ "$image_made" = 1 ]; then docker rmi "$image" >/dev/null 2>&1; fi
@@ -410,9 +454,9 @@ cmd_image() {
   note "docker build -t $image <scratch>"
   run_cap "$out" docker build -t "$image" "$scratch"
   if [ "$rc" -ne 0 ]; then
-    bad_all "docker build exited $rc" 4B-01 4B-03:cargo 4B-03:rustc 4B-04
+    bad_all "docker build exited $rc" 4B-01 4B-03:cargo 4B-03:rustc 4B-04 7B-07 7B-08 7B-09
     show_tail "$out"
-    finish 4
+    finish 7
     return
   fi
   ver=$(awk '/^\[workspace\.package\]/ { s = 1; next } /^\[/ { s = 0 } s && /^version[[:space:]]*=/ { gsub(/[" ]/, "", $0); sub(/^version=/, "", $0); print; exit }' "$scratch/Cargo.toml")
@@ -461,7 +505,65 @@ cmd_image() {
       ok 4B-04
     fi
   fi
-  finish 4
+  web_image_checks
+  finish 7
+}
+
+# 7B-07 to 7B-09 (WB-007 part B): the web build inside the image. Each runs in its own container with the entrypoint replaced
+# by bash (as 4B-03 and 4B-25 do), named wb-check-<pid>-* and removed by cleanup. 7B-08 and 7B-09 run as root so that find reads
+# every directory; the controls are in the same command.
+web_image_checks() {
+  local out info
+  # 7B-07: the files of /srv/web are the ones the manifest lists, read as the image's default user (uid 10001, as wb-server does)
+  out=$(wfile)
+  # shellcheck disable=SC2016  # single quotes are intended: the text runs inside the container
+  run_cap "$out" docker run --rm --name "wb-check-$pid-web-sum" --entrypoint bash "$image" -c '
+    set -eu
+    m=/usr/local/share/wb/web-dist.sha256
+    cd /srv/web
+    sha256sum -c --strict "$m" >/dev/null
+    [ -f index.html ] && [ ! -L index.html ] || exit 1
+    awk '\''$2 == "./index.html" { f = 1 } END { exit !f }'\'' "$m"
+    n=$(find /srv/web -type f | wc -l)
+    lines=$(wc -l <"$m")
+    [ "$n" -eq "$lines" ] && [ "$n" -ge 2 ] || { echo "regular files under /srv/web: $n, manifest lines: $lines"; exit 1; }
+    echo "files=$n du_kb=$(du -sk /srv/web | cut -f1)"'
+  info=$(grep -o 'files=[0-9]* du_kb=[0-9]*' "$out" | tail -n 1 || true)
+  if [ "$rc" -eq 0 ] && [ -n "$info" ]; then ok 7B-07 "$info"
+  else bad 7B-07 "sha256sum -c --strict of the manifest, or the file count, failed in the image (exit $rc): $(oneline "$(cat "$out")")"; fi
+  # 7B-08: no Node, npm, npx, corepack, node_modules directory or file named node; controls: wb-server is found by both ways
+  out=$(wfile)
+  # shellcheck disable=SC2016  # single quotes are intended: the text runs inside the container
+  run_cap "$out" docker run --rm --name "wb-check-$pid-no-node" --user 0:0 --entrypoint bash "$image" -c '
+    command -v wb-server >/dev/null || { echo "control: command -v does not find wb-server"; exit 1; }
+    [ "$(find / -xdev -type f -name wb-server)" = /usr/local/bin/wb-server ] || { echo "control: find does not reach wb-server"; exit 1; }
+    found=""
+    for t in node npm npx corepack; do
+      p=$(command -v "$t" || true)
+      [ -z "$p" ] || found="$found $t=$p"
+    done
+    dirs=$(find / -xdev \( -type d -name node_modules -o -type f -name node \) -print 2>&1)
+    [ -z "$found" ] && [ -z "$dirs" ] || { echo "found:$found $dirs"; exit 1; }'
+  if [ "$rc" -eq 0 ]; then ok 7B-08; else bad 7B-08 "a Node tool or node_modules is in the image, a control failed, or the container did not run (exit $rc): $(oneline "$(cat "$out")")"; fi
+  # 7B-09: owner, modes, links of /srv/web and the manifest (as root), then the default user cannot write there
+  out=$(wfile)
+  # shellcheck disable=SC2016  # single quotes are intended: the text runs inside the container
+  run_cap "$out" docker run --rm --name "wb-check-$pid-web-perm" --user 0:0 --entrypoint bash "$image" -c '
+    m=/usr/local/share/wb/web-dist.sha256
+    [ "$(find /srv/web -type f -name index.html)" = /srv/web/index.html ] || { echo "control: find does not list /srv/web/index.html"; exit 1; }
+    bad=$(find /srv/web "$m" \( ! -uid 0 -o ! -gid 0 -o -perm /022 -o -type l -o -perm /6000 -o \( -type f -links +1 \) \) -print 2>&1)
+    [ -z "$bad" ] || { echo "not root-owned, writable by group or other, a symlink, hard-linked or setuid/setgid: $bad"; exit 1; }'
+  if [ "$rc" -ne 0 ]; then
+    bad 7B-09 "the owner, mode or link check failed (exit $rc): $(oneline "$(cat "$out")")"
+  else
+    out=$(wfile)
+    # shellcheck disable=SC2016  # single quotes are intended: the text runs inside the container
+    run_cap "$out" docker run --rm --name "wb-check-$pid-web-write" --entrypoint bash "$image" -c '
+      [ "$(id -u)" = 10001 ] || { echo "control: the default user is not 10001"; exit 1; }
+      cat /srv/web/index.html >/dev/null || { echo "control: the default user cannot read index.html"; exit 1; }
+      ! touch /srv/web/x 2>/dev/null || { echo "the default user can write in /srv/web"; exit 1; }'
+    if [ "$rc" -eq 0 ]; then ok 7B-09; else bad 7B-09 "as uid 10001 the read control or the refused write failed (exit $rc): $(oneline "$(cat "$out")")"; fi
+  fi
 }
 
 # ---------------------------------------------------------------- stack: 4B-02, 4B-05 to 4B-19, 4B-21 to 4B-26
@@ -537,6 +639,117 @@ login() {  # login: POST the login of the admin; sets login_code, headers in $sc
     "http://127.0.0.1:$port/api/v1/auth/login" 2>/dev/null || true)
 }
 
+# 7B-10 to 7B-16 (WB-007 part B): the web build that the image carries, served by wb-server on the stack of 4B-05. They run
+# after 4B-15 and before the 4B-17 `down`, while WB_PUBLIC_URL is still http://127.0.0.1:<port> (4B-09 changes it later). A SHA-256 is
+# computed inside the container (the Mac has shasum, not sha256sum): the body goes to `exec -T wb-server sha256sum` on stdin and
+# is compared with the manifest that the image holds (`exec -T wb-server cat`). The stdin of every exec is a file or /dev/null.
+cookie3_ok=0
+web_get() {  # web_get <path> <body file> <header file>: GET on the check port; prints the status (000 on a transport error)
+  curl -sS --max-time 15 -D "$3" -o "$2" -w '%{http_code}' "http://127.0.0.1:$port$1" 2>/dev/null || true
+}
+web_sha() {  # web_sha <file>: the SHA-256 of the file, computed inside wb-server; empty when that fails
+  { compose_p exec -T wb-server sha256sum <"$1" 2>/dev/null | awk '{ print $1; exit }'; } || true
+}
+web_asset_ok() {  # web_asset_ok <url> <manifest>: 200, the body has the manifest SHA-256, a hashed name is immutable; sets reason
+  local u=$1 name want got code
+  name=${u#/assets/}
+  code=$(web_get "$u" "$work/web.asset" "$work/web.asset.hdr")
+  [ "$code" = 200 ] || { reason="GET $u answered $code, expected 200"; return 1; }
+  want=$(manifest_hash "$2" "./assets/$name")
+  [ -n "$want" ] || { reason="the manifest of the image has no single entry for ./assets/$name"; return 1; }
+  got=$(web_sha "$work/web.asset")
+  [ -n "$got" ] || { reason="the SHA-256 of $u could not be computed inside wb-server"; return 1; }
+  [ "$got" = "$want" ] || { reason="the body of $u has SHA-256 $got, the manifest says $want"; return 1; }
+  if is_hashed_name "$name"; then
+    hdr_is "$work/web.asset.hdr" Cache-Control 'public, max-age=31536000, immutable' || { reason="$u: $reason"; return 1; }
+  fi
+}
+stack_web_checks() {  # stack_web_checks <exit status of the 4B-14 admin create>
+  local adm=$1 code want got urls u n_url=0 n_js=0 n_css=0 fail="" p out man="$work/web.manifest" erofs_n
+  # the manifest of the image, once (stdin is /dev/null)
+  compose_p exec -T wb-server cat /usr/local/share/wb/web-dist.sha256 </dev/null >"$man" 2>/dev/null || : >"$man"
+  # 7B-10
+  code=$(web_get / "$work/web.index" "$work/web.index.hdr")
+  want=$(manifest_hash "$man" ./index.html)
+  got=$(web_sha "$work/web.index")
+  if [ "$code" != 200 ]; then bad 7B-10 "GET / answered $code, expected 200"
+  elif [ -z "$want" ]; then bad 7B-10 "the manifest of the image is empty or has no single ./index.html entry"
+  elif [ -z "$got" ]; then bad 7B-10 "the SHA-256 of the page could not be computed inside wb-server"
+  elif [ "$got" != "$want" ]; then bad 7B-10 "the body of GET / has SHA-256 $got, the manifest says $want for ./index.html"
+  elif ! web_index_headers_ok "$work/web.index.hdr"; then bad 7B-10 "$reason"
+  else ok 7B-10; fi
+  # 7B-11
+  urls=$(asset_urls "$work/web.index")
+  for u in $urls; do
+    n_url=$((n_url + 1))
+    case "$u" in *.js) n_js=$((n_js + 1)) ;; *.css) n_css=$((n_css + 1)) ;; esac
+    web_asset_ok "$u" "$man" || { fail=$reason; break; }
+  done
+  if [ -n "$fail" ]; then bad 7B-11 "$fail"
+  elif [ "$n_js" -lt 1 ] || [ "$n_css" -lt 1 ]; then bad 7B-11 "control failed: the page lists $n_js .js and $n_css .css URL(s) in src and href attributes of /assets/, need at least one of each ($n_url URL(s))"
+  else ok 7B-11; fi
+  # 7B-12
+  fail=""
+  for p in /api /api/v1/does-not-exist; do
+    code=$(web_get "$p" "$work/web.body" "$work/web.hdr")
+    json_not_found "$code" "$work/web.hdr" "$work/web.body" || { fail="GET $p: $reason"; break; }
+  done
+  if [ -z "$fail" ]; then ok 7B-12; else bad 7B-12 "$fail"; fi
+  # 7B-13: client-side routes answer the page, byte for byte; an unknown asset is a 404 JSON error
+  fail=""
+  for p in /login /organizations/00000000-0000-0000-0000-000000000000; do
+    code=$(web_get "$p" "$work/web.body" "$work/web.hdr")
+    if [ "$code" != 200 ]; then fail="GET $p answered $code, expected 200"; break; fi
+    cmp -s "$work/web.body" "$work/web.index" || { fail="GET $p is not byte-equal to GET /"; break; }
+  done
+  if [ -z "$fail" ]; then
+    code=$(web_get /assets/does-not-exist.js "$work/web.body" "$work/web.hdr")
+    json_not_found "$code" "$work/web.hdr" "$work/web.body" || fail="GET /assets/does-not-exist.js: $reason"
+  fi
+  if [ -z "$fail" ]; then ok 7B-13; else bad 7B-13 "$fail"; fi
+  # 7B-14: the probes are not shadowed by the page
+  fail=""
+  for p in /healthz /readyz; do
+    code=$(web_get "$p" "$work/web.body" "$work/web.hdr")
+    if [ "$code" != 200 ]; then fail="GET $p answered $code, expected 200"; break; fi
+    if grep -qi '^content-type:.*text/html' "$work/web.hdr"; then fail="GET $p answered text/html"; break; fi
+    jq -e '.status == "ok"' "$work/web.body" >/dev/null 2>&1 || { fail="the body of GET $p is not JSON with status ok"; break; }
+    ! cmp -s "$work/web.body" "$work/web.index" || { fail="the body of GET $p equals the page"; break; }
+  done
+  if [ -z "$fail" ]; then ok 7B-14; else bad 7B-14 "$fail"; fi
+  # 7B-15: sign in from the page's origin, then /api/v1/me with the cookie (in a mode-600 header file, never in an argument)
+  if [ "$adm" -ne 0 ]; then
+    bad 7B-15 "no admin (4B-14 failed)"
+  else
+    login
+    if [ "$login_code" != 200 ]; then bad 7B-15 "login from the page origin answered $login_code, expected 200"
+    elif ! cookie_ok "$work/login.hdr"; then bad 7B-15 "$reason"
+    else
+      cookie_value "$work/login.hdr" >"$work/seed.cookie3"
+      chmod 600 "$work/seed.cookie3"
+      cookie3_ok=1
+      printf 'Cookie: wb_session=%s\n' "$(cat "$work/seed.cookie3")" >"$work/cookie3.hdr"
+      chmod 600 "$work/cookie3.hdr"
+      code=$(curl -sS --max-time 15 -o "$work/web.me" -w '%{http_code}' -H "@$work/cookie3.hdr" "http://127.0.0.1:$port/api/v1/me" 2>/dev/null || true)
+      if [ "$code" != 200 ]; then bad 7B-15 "GET /api/v1/me with the cookie answered $code, expected 200"
+      elif ! jq -e --arg e "$admin_email" '.email == $e' "$work/web.me" >/dev/null 2>&1; then bad 7B-15 "GET /api/v1/me did not return the email of the admin"
+      else
+        code=$(http_code /api/v1/me)
+        if [ "$code" = 401 ]; then ok 7B-15; else bad 7B-15 "control failed: GET /api/v1/me without the cookie answered $code, expected 401"; fi
+      fi
+    fi
+  fi
+  # 7B-16: wb-server loaded /srv/web on a read-only root file system; no EROFS in the logs of wb-server and wb-migrate
+  out=$(wfile)
+  run_cap "$out" compose_p logs --no-color wb-server wb-migrate
+  printf 'fixture line one: open /x failed: EROFS\nfixture line two: touch: Read-only file system\n' >"$work/web.erofs.fixture"
+  erofs_n=$(grep -Eic "$web_erofs_re" "$work/web.erofs.fixture" || true)
+  if [ "$rc" -ne 0 ] || [ ! -s "$out" ]; then bad 7B-16 "control failed: the logs of wb-server and wb-migrate could not be fetched or are empty (exit $rc)"
+  elif [ "$erofs_n" != 2 ]; then bad 7B-16 "control failed: the search expression matched $erofs_n of the 2 fixture lines"
+  elif grep -Eiq "$web_erofs_re" "$out"; then bad 7B-16 "EROFS or 'Read-only file system' in the logs: $(oneline "$(grep -Ei -m 3 "$web_erofs_re" "$out")")"
+  else ok 7B-16; fi
+}
+
 cap=""
 login_code=""
 cmd_stack() {
@@ -544,6 +757,7 @@ cmd_stack() {
   engine_check
   gate_disk "$gate_image_gb" "$gate_image_gb"
   have curl || die "curl not found"
+  have jq || die "jq not found"
   compose_detect
   scratch_make
   port=$(free_port) || die "no free host port in 18080..18999"
@@ -577,9 +791,9 @@ cmd_stack() {
     show_tail "$cap/failed-up.logs"
   fi
   if [ "$up_ok" -ne 1 ]; then
-    bad_all "the stack is not up (4B-05)" 4B-02 4B-06 4B-07 4B-08 4B-09 4B-10 4B-11:wb_owner 4B-11:wb_app 4B-12 4B-13 4B-14 4B-15 4B-16:healthz 4B-16:readyz 4B-17 4B-18 4B-21 4B-22 4B-23 4B-24 4B-25 4B-26
+    bad_all "the stack is not up (4B-05)" 4B-02 4B-06 4B-07 4B-08 4B-09 4B-10 4B-11:wb_owner 4B-11:wb_app 4B-12 4B-13 4B-14 4B-15 4B-16:healthz 4B-16:readyz 4B-17 4B-18 4B-21 4B-22 4B-23 4B-24 4B-25 4B-26 7B-10 7B-11 7B-12 7B-13 7B-14 7B-15 7B-16
     stack_teardown_19 4B-19 0
-    finish 24
+    finish 31
     return
   fi
 
@@ -708,6 +922,9 @@ cmd_stack() {
     fi
   fi
 
+  # 7B-10 to 7B-16: the web build served by this stack (helpers above cmd_stack)
+  stack_web_checks "$adm_rc"
+
   # 4B-17, 4B-22: down (volumes kept) and up again; wb-migrate runs again and exits 0; the login still works
   capture_state pre-down
   note "$project: down (volumes kept), then up -d"
@@ -795,6 +1012,7 @@ cmd_stack() {
     req="wb_pg_superuser_password wb_owner_password wb_app_password admin"
     [ "$cookie1_ok" -eq 0 ] || req="$req cookie1"
     [ "$cookie2_ok" -eq 0 ] || req="$req cookie2"
+    [ "$cookie3_ok" -eq 0 ] || req="$req cookie3"
     for seed_name in $req; do
       if [ ! -s "$work/seed.$seed_name" ]; then
         seed_hits="${seed_hits:+$seed_hits, }EMPTY-SEED-$seed_name"
@@ -809,7 +1027,7 @@ cmd_stack() {
     esac
   fi
   stack_teardown_19 4B-19 1
-  finish 24
+  finish 31
 }
 
 # 4B-19: down -v leaves no container, network or volume of the project. Strict mode (the stack came up): the three

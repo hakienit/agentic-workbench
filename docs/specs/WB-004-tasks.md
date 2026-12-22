@@ -428,8 +428,8 @@ scripts/pipeline-check.sh release   4A-09, 4A-10 (check-extra release)
 
 ```
 scripts/stack-check.sh preflight   engine and disk (no criterion; prints and gates)
-scripts/stack-check.sh image       4B-01, 4B-03, 4B-04
-scripts/stack-check.sh stack       4B-02, 4B-05..19, 4B-21..26   (4B-02 needs the running stack; 24 result lines, with 4B-11 and 4B-16 printing two each; 23 before 4B-26, 2026-12-17)
+scripts/stack-check.sh image       4B-01, 4B-03, 4B-04, 7B-07..09   (7 result lines since WB-007 part B)
+scripts/stack-check.sh stack       4B-02, 4B-05..19, 4B-21..26   (4B-02 needs the running stack; 31 result lines since WB-007 part B added 7B-10..16; 4B-11 and 4B-16 print two each; 24 before that)
 scripts/stack-check.sh linux       4B-20
 ```
 
