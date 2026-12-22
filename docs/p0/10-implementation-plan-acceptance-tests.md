@@ -162,8 +162,8 @@ flowchart LR
 - PM đã chấp nhận WB-004 phần B và WB-005 phần A ngày 2026-12-17 (lần 14, nguyên văn "duyệt theo đề xuất của advisor"). Điều kiện review cuối đã đạt (lần 15).
 - Đã chứng minh: `compose up` với `/healthz` và `/readyz` trả 200 trên Colima; 4B-01 đến 4B-26 đạt; `scripts/check.sh` đầy đủ trong container Linux arm64 (4B-20).
 - Còn lại cho M1:
-  - WB-007 (nợ M1, lần 16);
-  - WB-005 phần B (5B, PM kiểm tay Safari và Firefox thật);
+  - WB-007 (nợ M1, lần 16): đã xong, commit `5dda8a3` và `b8c8fab`;
+  - WB-005 phần B (5B): PM chấp nhận ngày 2026-12-22 (lần 18); Firefox bản phát hành không chạy, ĐX-58 còn mở cho WKWebView;
   - WB-004 phần C, tức pipeline CI hosted trên Linux và macOS, chờ PM tạo remote;
   - security-reviewer ký điểm 8 của §12, cần 4C-07.
 - M1 còn mở |

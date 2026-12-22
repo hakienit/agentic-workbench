@@ -621,11 +621,23 @@ Results (the EM fills one row per case; a "dropped" row triggers PM-13 (a)):
 
 | Criterion | Browser and version | Host form | Result | Date | Run by | Evidence |
 |---|---|---|---|---|---|---|
-| 5B-01 | Safari | 127.0.0.1 | | | | |
-| 5B-01 | Safari | localhost | | | | |
-| 5B-02 | Firefox | 127.0.0.1 | | | | |
-| 5B-02 | Firefox | localhost | | | | |
-| 5B-03 | Safari | 127.0.0.1 | | | | |
+| 5B-01 | Safari 27.2 (macOS 27.2.1) | 127.0.0.1 | **kept** | 2026-12-22 | EM through `safaridriver` | header shown after reload; `wb_session` stored with `HttpOnly`, `Secure`, `SameSite=Lax` |
+| 5B-01 | Safari 27.2 (macOS 27.2.1) | localhost | **kept** | 2026-12-22 | EM through `safaridriver` | header shown after reload; `wb_session` stored with `HttpOnly`, `Secure`, `SameSite=Lax` |
+| 5B-02 | Playwright's Firefox 157 on Linux arm64 stands in (release Firefox NOT RUN) | 127.0.0.1 | **kept** (stand-in) | 2026-12-17 | `scripts/check.sh` in the Colima container (WB-004 4B-20) | 5A-62 Firefox case; the PM declined the install on 2026-12-22 |
+| 5B-02 | Playwright's Firefox 157 on Linux arm64 stands in (release Firefox NOT RUN) | localhost | **kept** (stand-in) | 2026-12-17 | `scripts/check.sh` in the Colima container (WB-004 4B-20) | 5A-62 Firefox case; the PM declined the install on 2026-12-22 |
+| 5B-03 | Safari 27.2 (macOS 27.2.1) | 127.0.0.1 | every step completed; result accepted by the PM on 2026-12-22 | 2026-12-22 | EM through `safaridriver` | server log: 201 for organization, workspace, project and user, 200 for the member, 204 for sign-out |
+
+Notes on the Safari run (2026-12-22):
+- The PM asked the EM to do it ("em dùng agent desktop tự làm đi") and turned on Safari's remote automation. This departs from PM-12 (a) (by hand) and from step 2 (normal window): `safaridriver` uses its own isolated window of the real Safari. No Web Inspector screenshot was taken; the cookie flags come from WebDriver, never the value.
+- Final run 19/19 steps. Also checked: Escape closes the create dialog and focus returns to its button; no horizontal scroll at 336 px (Safari's smallest window; 320 px itself was not reached); no CSP violation event between the first load and sign-out. Violations during the first load itself are not observed by this method.
+- Keyboard sign-in (Tab, password, Enter) succeeded in one earlier run and was then dropped from the script, because Enter could open Safari's saved-password sheet. No saved account was chosen.
+- Earlier runs failed because of the driver, not the product: lost keystrokes, mouse events out of order or missing, and the saved-password sheet covering the page. Buttons were therefore activated with `element.click()`; in a separate trace, real mouse clicks signed in and opened the dialog.
+- The demo admin's password was a random one made by the EM's script, not typed by the PM (departs from preparation step 4); it was deleted with the demo database.
+- The screenshots, the server log and the demo database were deleted after the run. The evidence that remains is these rows and notes.
+- Safari's "Allow remote automation" must be off again after the last run; the PM confirmed on 2026-12-22 that it is off.
+- 5B-02 was not run in a release Firefox, on any system: the PM declined the install on 2026-12-22 ("Bỏ Firefox trên Mac"), so 5A-62's Firefox cases stand in, as the criterion allows. They ran on Linux only, so no Firefox result exists for macOS.
+
+5A-62 and 5A-63 rerun on this Mac (macOS 27.2.1) on 2026-12-22, because the Chrome version of the earlier runs was not recorded: `cookie.spec.ts` on both hosts in Chromium 156.0.8078.4 and WebKit 27.2 (Playwright 1.64.0) and in the installed Google Chrome 159.0.8154.113: 6 passed (5A-62 four cases, two each in Chromium and WebKit; 5A-63 two cases). Firefox NOT RUN on macOS: Playwright's build does not start there.
 
 5B-04: the EM copies these rows and the 5A-62 and 5A-63 results into ADR-0010 (dated note) and `docs/p0/00-gaps.md` ĐX-58; the security-reviewer reads them.
 

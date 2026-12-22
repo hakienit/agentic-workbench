@@ -152,6 +152,13 @@ Câu trả lời này KHÔNG duyệt:
 - DUYỆT: đưa bản build web vào image và phục vụ từ stack compose (ADR-0025); commit cục bộ phần này.
 - EM đã nêu với PM và PM không phản đối, nhưng cũng chưa xác nhận: câu "Network: pulls from Docker Hub by tag and digest only" (WB-004-tasks 2.17) được hiểu là chỉ nói về kéo image. PM vẫn có thể bác.
 - KHÔNG duyệt: push, tạo remote, đổi ngưỡng đĩa, đóng M1.
+**Duyệt lần 18 (2026-12-22): WB-005 phần B (5B).** Trước khi chạy, PM trả lời nguyên văn: "em dùng agent desktop tự làm đi" (2026-12-18), rồi "đã bật remote automation" (2026-12-22).
+- Nghĩa là: EM chạy phần Safari của 5B thay PM. Khác với PM-12 (a) (PM kiểm bằng tay). `agent-desktop` không gõ được vào trang trong Safari, nên EM chuyển sang `safaridriver`; PM bật "Allow remote automation" cho việc này.
+- Kết quả: 5B-01 giữ cookie trên cả hai địa chỉ; các bước 5B-03 đều xong; 5B-02 chưa chạy trên Firefox bản phát hành. Chi tiết ở `docs/specs/WB-005-tasks.md` mục 7 và ADR-0010.
+- PM chọn trong hộp thoại, nguyên văn: "Chấp nhận và commit (Recommended)" cho kết quả Safari, sau khi EM nêu rõ là cửa sổ tự động, không phải PM kiểm tay, và không có ảnh chụp mục cookie; "Bỏ Firefox trên Mac (Recommended)"; "Đã tắt" cho "Allow remote automation" của Safari.
+- DUYỆT: kết quả 5B-01 và 5B-03; Firefox 157 của Playwright trên Linux đứng thay cho 5B-02; commit cục bộ phần tài liệu này.
+- Hệ quả: 5B không đóng khoảng trống "Firefox trên Mac" như lần 15 dự kiến; `scripts/check.sh` vẫn chưa thoát 0 trên Mac này.
+- KHÔNG duyệt: push, tạo remote, đóng ĐX-58 (còn WKWebView), đóng M1.
 
 ## Khoảng trống
 
@@ -269,7 +276,7 @@ Mọi mục dưới đây được duyệt theo mặc định khuyến nghị; c
 - ĐX-05: hai điểm chưa xác minh của ADR-0012 chờ SP-07; vỏ Tauri làm sau DoD (ĐX-62).
 - ĐX-09: chỉ áp dụng khi S-03a (SP-02 câu 7) trượt cả đường lùi A; khi đó mới đưa bước duyệt trước dispatch vào P0.
 - ĐX-10: chỉ áp dụng khi SP-02 câu 4 cho thấy `--bare` bỏ subagent. Kết quả SP-02 (2026-12-15, `claude` 2.1.346): theo danh sách tool gửi tới stub, `--bare` không gửi tool delegate với mọi bộ tool đã thử, nên điều kiện được quan sát (chưa có phản hồi của mô hình). Hệ quả: AC-08 chứng minh bằng `cli-login` trên node cá nhân (03 §11.2); với `api-key` chưa chốt, cần API key thử để xác nhận.
-- ĐX-41: cờ `Secure` của cookie trên loopback chờ kiểm ở M1 (ĐX-58, nhóm iii); chuỗi hash audit làm sau DoD (ĐX-62).
+- ĐX-41: cờ `Secure` của cookie trên loopback đã kiểm một phần ở M1, còn WKWebView (ĐX-58, nhóm iii); chuỗi hash audit làm sau DoD (ĐX-62).
 - ĐX-59: relay chỉ thực thi khi SP-02 câu 10 đạt và operator bật `WB_API_KEY_RELAY_VERIFIED`; tới lúc đó, hoặc nếu spike trượt, giữ giai đoạn tạm (key trong môi trường worker, chỉ cho người submit có `secret.write`).
 - ĐX-62: hồ sơ `process` macOS sau DoD vẫn phụ thuộc SP-01. Từ 2026-12-15 (duyệt lần 6): không có cho `cli-login`; cho `api-key` chưa kiểm, chưa quyết.
 - ĐX-63: mạng chặn stream lâu dài không được hỗ trợ trong P0, trừ khi SP-04 hoặc một bản sau thêm lại đường lùi.
@@ -347,7 +354,7 @@ EM chấp nhận cả nhóm, gồm ADR-0018 (ĐX-65) và thứ tự khoá (ĐX-6
 - **ĐX-54** (SP-07; ADR-0012): Tauri không cấp IPC cho URL từ xa; WKWebView giữ cookie session.
 - **ĐX-55** (SP-08; mục 08 §6.1): user namespace không đặc quyền trên runner CI và bản phân phối đích; chọn crate seccomp hoặc `bwrap`.
 - **ĐX-56** (S-09 trong SP-01; mục 08 §7): bind mount Unix socket của egress proxy vào container qua VM trên macOS và Windows.
-- **ĐX-58** (ADR-0010; mục 01 §4.1): cookie `Secure` của session được trình duyệt và WKWebView giữ trên `http://127.0.0.1` ở chế độ local. Không cần spike riêng: kiểm ở mốc M1 khi AT-01 chạy trên stack local bằng Chrome, Firefox, Safari. Trượt thì bỏ cờ `Secure` chỉ khi origin là loopback (security-reviewer duyệt).
+- **ĐX-58** (ADR-0010; mục 01 §4.1): cookie `Secure` của session được trình duyệt và WKWebView giữ trên `http://127.0.0.1` ở chế độ local. Không cần spike riêng: kiểm ở mốc M1 khi AT-01 chạy trên stack local bằng Chrome, Firefox, Safari. Trượt thì bỏ cờ `Secure` chỉ khi origin là loopback (security-reviewer duyệt). **Kết quả đến 2026-12-22 (còn mở):** Safari 27.2 thật (qua `safaridriver`, chưa kiểm cửa sổ thường), Chrome 159 thật, Chromium 156 và WebKit 27.2 của Playwright trên macOS 27.2.1, và Firefox 157 của Playwright trên Linux arm64 đều giữ cookie ở cả `127.0.0.1` và `localhost`; WebKitGTK 27.2 trên Linux bỏ cookie (PM đã quyết không đổi sản phẩm). Firefox bản phát hành không chạy: PM chọn không cài, kết quả Firefox của Playwright trên Linux đứng thay (5B-02). Phần còn mở là WKWebView, kiểm cùng ĐX-54 khi làm vỏ Tauri. Bảng từng trình duyệt ở ADR-0010, ghi chú 2026-12-22.
 
 Các điểm **Chưa xác minh** còn lại trong mục 01 đến 08 không chặn P0 và được chốt trong ticket triển khai hoặc bởi security-reviewer: tên crate và gói sinh kiểu (02 §6.4), tham số Argon2id, phiên bản ASVS và mã OWASP LLM (08 §11, §14), Landlock trong WSL2 (sau P0), lớp lỗi clone kiểu CVE-2024-32002 (04 §9.1, security-reviewer), `RLIMIT_AS` với CLI dựa trên Node (SP-08), biến môi trường tắt traffic không thiết yếu của Claude Code và danh sách file cấu hình agent đầy đủ (SP-02). Log vi phạm của Seatbelt đã đóng bởi SP-01: `/usr/bin/log stream` với predicate `sender == "Sandbox"` thấy từng thao tác bị từ chối, phải lọc thêm theo tên tiến trình (mục 08 §5).
 

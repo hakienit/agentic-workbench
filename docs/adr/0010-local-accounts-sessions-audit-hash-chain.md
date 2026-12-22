@@ -1,6 +1,6 @@
 # 0010: Tài khoản cục bộ, session cookie phía server, audit có chuỗi hash
 
-Status: accepted (PM, 2026-12-14, ĐX-41). Cờ `Secure` của cookie trên `http://127.0.0.1` ở chế độ local còn **Chưa xác minh**, kiểm ở mốc M1 (ĐX-58, nhóm iii). Hướng chung "tài khoản cục bộ, OIDC để sau" đã duyệt theo Q-22 (2026-12-14); ADR này chốt cơ chế. Ghi chú sau review SR-09: hash của chuỗi audit là HMAC với khoá ở `WB_AUDIT_KEY_FILE` ngoài DB, đầu chuỗi xuất ra log mỗi giờ; migration chạy bằng lệnh `wb-server migrate` với role chủ sở hữu, server đang phục vụ không giữ role đó (`docs/p0/08-security-sandbox.md` §12, `docs/p0/07-schema-data-ownership.md` §5); theo ĐX-62 (PM duyệt 2026-12-14), chuỗi audit làm sau DoD. Ghi chú 2026-12-15 (WB-003 T-5, chỉ căn chỉnh chi tiết, không đổi quyết định): `wb-server admin create` đọc mật khẩu một dòng từ stdin, hoặc hỏi hai lần không hiện ký tự khi stdin là terminal, không bao giờ từ tham số dòng lệnh; tham số Argon2id (m=19456, t=2, p=1, theo OWASP), dạng cookie, biến hạn session, chặn dò và tên hành động audit ở `docs/p0/08-security-sandbox.md` §11, §12 và `docs/p0/01-system-context-deployment.md` §9.1; chuỗi audit tạm từ M1 ở ADR-0020
+Status: accepted (PM, 2026-12-14, ĐX-41). Cờ `Secure` của cookie trên `http://127.0.0.1` ở chế độ local đã kiểm một phần ở mốc M1, xem "Ghi chú 2026-12-22" ở cuối; WKWebView còn **Chưa xác minh** (ĐX-58, nhóm iii), Firefox bản phát hành không chạy theo lựa chọn của PM. Hướng chung "tài khoản cục bộ, OIDC để sau" đã duyệt theo Q-22 (2026-12-14); ADR này chốt cơ chế. Ghi chú sau review SR-09: hash của chuỗi audit là HMAC với khoá ở `WB_AUDIT_KEY_FILE` ngoài DB, đầu chuỗi xuất ra log mỗi giờ; migration chạy bằng lệnh `wb-server migrate` với role chủ sở hữu, server đang phục vụ không giữ role đó (`docs/p0/08-security-sandbox.md` §12, `docs/p0/07-schema-data-ownership.md` §5); theo ĐX-62 (PM duyệt 2026-12-14), chuỗi audit làm sau DoD. Ghi chú 2026-12-15 (WB-003 T-5, chỉ căn chỉnh chi tiết, không đổi quyết định): `wb-server admin create` đọc mật khẩu một dòng từ stdin, hoặc hỏi hai lần không hiện ký tự khi stdin là terminal, không bao giờ từ tham số dòng lệnh; tham số Argon2id (m=19456, t=2, p=1, theo OWASP), dạng cookie, biến hạn session, chặn dò và tên hành động audit ở `docs/p0/08-security-sandbox.md` §11, §12 và `docs/p0/01-system-context-deployment.md` §9.1; chuỗi audit tạm từ M1 ở ADR-0020
 Ticket: P0 Architecture Deep Dive
 
 ## Context
@@ -19,9 +19,26 @@ Ticket: P0 Architecture Deep Dive
 - Khó hơn: platform tự giữ băm mật khẩu và chính sách khoá tài khoản; advisory lock tuần tự hoá mọi insert audit (chấp nhận được với khối lượng P0; trần đã biết: nhiều bản `wb-server` hoặc khối lượng audit lớn thì cần chuỗi theo organization).
 - Bảo mật: chuỗi hash chỉ phát hiện, không ngăn, sửa đổi của người có quyền chủ DB (`docs/p0/08-security-sandbox.md` §16). security-reviewer phải xem tham số Argon2id, thời hạn session, kiểm `Origin`.
 - Dữ liệu: bảng `app_user`, `user_session`, cột chuỗi hash của `audit_record` trong migration đầu (`crates/wb-store/migrations/`). Rollback: OIDC về sau là thêm bảng liên kết danh tính, không xoá `app_user`; bỏ chuỗi hash là migration mới bỏ cột, bản ghi giữ nguyên.
-- Local: một admin, HTTP loopback được phép (cookie `Secure` trên `http://127.0.0.1` theo hành vi trình duyệt: **Chưa xác minh** cho mọi trình duyệt và WKWebView; kiểm ở mốc M1, ĐX-58 trong `docs/p0/00-gaps.md`). Hosted: HTTPS bắt buộc (`docs/p0/01-system-context-deployment.md` §5.2).
+- Local: một admin, HTTP loopback được phép (cookie `Secure` trên `http://127.0.0.1` theo hành vi trình duyệt: kết quả từng trình duyệt ở "Ghi chú 2026-12-22"; ĐX-58 trong `docs/p0/00-gaps.md` còn mở). Hosted: HTTPS bắt buộc (`docs/p0/01-system-context-deployment.md` §5.2).
 
 ## Alternatives
 - OIDC ngay từ P0: cần IdP cho cả cài đặt local một người; PM đã chọn để sau (Q-22).
 - JWT không trạng thái: không huỷ được phía server khi đăng xuất hay đổi mật khẩu nếu không thêm danh sách thu hồi, tức là quay lại có trạng thái.
 - Audit không có chuỗi hash: rẻ hơn, nhưng sửa trực tiếp trong DB không để lại dấu.
+
+## Ghi chú 2026-12-22: cookie `Secure` trên loopback (WB-005 5B-04, ĐX-58)
+
+Không đổi quyết định: cookie vẫn có `Secure`. Phép thử: đăng nhập qua trang, tải lại, đầu trang vẫn hiện người dùng là "giữ". Mỗi dòng gồm cả `http://127.0.0.1` và `http://localhost`, hai địa chỉ cho cùng kết quả.
+
+| Trình duyệt | Hệ điều hành | Kết quả | Ngày | Tiêu chí |
+|---|---|---|---|---|
+| Safari 27.2 (bản thật, qua `safaridriver`) | macOS 27.2.1 | giữ | 2026-12-22 | 5B-01 |
+| Google Chrome 159.0.8154.113 (bản thật) | macOS 27.2.1 | giữ | 2026-12-22 | 5A-63 |
+| Chromium 156.0.8078.4 (Playwright) | macOS 27.2.1 | giữ | 2026-12-22 | 5A-62 |
+| WebKit 27.2 (Playwright) | macOS 27.2.1 | giữ | 2026-12-22 | 5A-62 |
+| Firefox 157 (Playwright) | Debian trixie arm64, container | giữ | 2026-12-17 | 5A-62 |
+| WebKitGTK 27.2 (Playwright) | Debian trixie arm64, container | **bỏ** | 2026-12-16 | probe; PM quyết không đổi sản phẩm |
+| Firefox bản phát hành | mọi hệ điều hành | KHÔNG CHẠY: PM chọn không cài (2026-12-22), Firefox 157 của Playwright trên Linux đứng thay | | 5B-02 |
+| WKWebView (vỏ Tauri) | macOS | CHƯA CHẠY | | ĐX-54, ĐX-58 |
+
+Giới hạn: `safaridriver` mở cửa sổ tự động hoá tách biệt của Safari thật, không phải cửa sổ thường mà danh sách kiểm yêu cầu. Kết quả Safari không chứng minh cho WKWebView. Chi tiết: `docs/specs/WB-005-tasks.md` mục 7.
