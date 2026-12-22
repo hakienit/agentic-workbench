@@ -52,3 +52,10 @@ hyper-util = "0.1.22"
 http-body-util = "0.1.5"
 http = "1.6.0"
 bytes = "1.12.2"
+
+# Argon2id is about six times slower without optimization; 20 queued hashes then come close to the
+# 10 s request limit of the acceptance tests on a slow runner. Test builds only: release is unchanged.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

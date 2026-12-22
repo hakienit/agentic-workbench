@@ -30,7 +30,7 @@ const EXPECTED_PLAYWRIGHT = [...range(20, 63), ...range(65, 68), "5A-70"].filter
 // on plain-http loopback) leaves the webkit project out. No criterion leaves the expected list: each
 // still has chromium (and firefox) tests. The line below says which proof is missing.
 const NO_WEBKIT = process.env.WB_NO_WEBKIT === "1";
-const ID = /^(5A-\d\d)(?!\d)/;
+const ID = /^(5A-\d\d|3A-37)(?!\d)/;
 
 function die(message) {
   console.error(`summary: ${message}`);
@@ -143,7 +143,8 @@ for (const [id, entry] of byId) {
   for (const title of entry.failed) console.error(`${id} FAILED: ${title}`);
 }
 const failing = [...byId].filter(([, entry]) => entry.failed.length > 0).map(([id]) => id);
-const missing = expected.filter((id) => !failing.includes(id) && !counts(id));
+// 3A-37 (WB-003) is a browser criterion with no cargo test: required here, outside the 5A count.
+const missing = [...expected, "3A-37"].filter((id) => !failing.includes(id) && !counts(id));
 // Every required browser project must have run at least one passing test (a project that never
 // ran, or ran only failing tests, is not covered by the other engines).
 const requiredProjects = [

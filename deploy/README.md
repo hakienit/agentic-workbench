@@ -33,10 +33,17 @@ You run that proxy yourself; it is not part of the compose file. Between `wb-ser
 the traffic is clear text inside the compose network at M1 (a decision of ticket WB-003);
 `sslmode=require` is refused.
 
-Browser and plain HTTP: the session cookie is always `Secure`. Most browsers keep a `Secure` cookie
-on `http://127.0.0.1` and `http://localhost`, but WebKitGTK does not (seen with Playwright's Linux
-WebKit on 2026-12-16). So a WebKitGTK-based browser, such as GNOME Web (Epiphany), cannot keep you
-signed in over plain HTTP. Use another browser, or serve the Workbench over HTTPS.
+Browser and plain HTTP: over `https://` the session cookie is always `Secure`. On
+`http://127.0.0.1` or `http://localhost` it is sent without `Secure`, because Safari on macOS 26 and
+older and WebKitGTK browsers (such as GNOME Web) drop a `Secure` cookie there. So these browsers can
+now sign in locally. Behind any proxy, set `WB_PUBLIC_URL` to the `https://` address and never rewrite
+`Host` or `Origin`: rewriting them to the loopback form would hand remote users a cookie without
+`Secure`. With an `http://` address, never publish the port beyond `127.0.0.1`.
+
+Changing from `https://` to `http://` on the same host: sign out first. Safari on macOS 26 and WebKitGTK
+browsers otherwise keep the old cookie, and sign-in returns to the login page. Delete the site's
+cookies to fix it; quitting the browser may not be enough. The old session stays valid on the server
+until it expires. Do not rewrite `Host` or `Origin` to work around this.
 
 ## Create the first administrator
 

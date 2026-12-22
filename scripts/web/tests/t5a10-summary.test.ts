@@ -43,6 +43,7 @@ const allPlaywright = (status = "expected"): Outcome[] => [
   { title: "5A-28 firefox case", status, project: "firefox" },
   { title: "5A-34 webkit case", status, project: "webkit" },
   { title: "5A-63 chrome case", status, project: "chrome" },
+  { title: "3A-37 case", status },
 ];
 const without = (tests: Outcome[], project: string) => tests.filter((t) => t.project !== project);
 
@@ -163,6 +164,14 @@ describe("5A-10 web summary", () => {
     const r = run(allVitest(), pw);
     expect(r.code).toBe(1);
     expect(r.err).toContain("no passing test for: 5A-70");
+  });
+
+  it("5A-10 3A-37 is required, outside the 5A count", () => {
+    const pw = allPlaywright().filter((t) => !t.title.startsWith("3A-37 "));
+    const r = run(allVitest(), pw);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("no passing test for: 3A-37");
+    expect(r.out).toContain("55/55 criteria");
   });
 
   it("5A-10 WB_NO_CHROME=1 drops 5A-63 and says so; without it 5A-63 is required", () => {

@@ -71,10 +71,12 @@ fn session_ttl_seconds(state: &AppState) -> i64 {
 }
 
 /// A response body-less answer plus the cookie that clears the session (2.6).
-fn clear_session(status: StatusCode) -> Response {
+fn clear_session(state: &AppState, status: StatusCode) -> Response {
     let mut res = status.into_response();
-    res.headers_mut()
-        .append(header::SET_COOKIE, SessionToken::clear_cookie_header());
+    res.headers_mut().append(
+        header::SET_COOKIE,
+        SessionToken::clear_cookie_header(&state.config.public_url),
+    );
     res
 }
 
@@ -252,8 +254,10 @@ async fn login(
             reservation.success();
             state.metrics.login("ok");
             let mut res = json_response(StatusCode::OK, &user_dto(&user));
-            res.headers_mut()
-                .append(header::SET_COOKIE, token.cookie_header());
+            res.headers_mut().append(
+                header::SET_COOKIE,
+                token.cookie_header(&state.config.public_url),
+            );
             Ok(res)
         }
         Err(LoginError::Denied { user, reason }) => {
@@ -277,7 +281,7 @@ async fn logout(State(state): State<AppState>, caller: Caller) -> Result<Respons
     let tx = wb_store::db::begin(&mut conn).await?;
     wb_store::auth::revoke_session(&tx, &caller.session_id).await?;
     wb_store::db::commit(tx).await?;
-    Ok(clear_session(StatusCode::NO_CONTENT))
+    Ok(clear_session(&state, StatusCode::NO_CONTENT))
 }
 
 /// A valid session means an active user, so the status is always `active`.
@@ -390,7 +394,7 @@ async fn change_password_checked(
     )
     .await?;
     wb_store::db::commit(tx).await?;
-    Ok(clear_session(StatusCode::NO_CONTENT))
+    Ok(clear_session(state, StatusCode::NO_CONTENT))
 }
 
 async fn change_password(

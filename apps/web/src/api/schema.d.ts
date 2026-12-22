@@ -1710,7 +1710,7 @@ export interface operations {
             /** @description OK */
             200: {
                 headers: {
-                    /** @description `wb_session`: HttpOnly, Secure, SameSite=Lax (08 section 11). */
+                    /** @description `wb_session`: HttpOnly, SameSite=Lax, and Secure unless WB_PUBLIC_URL is http on loopback (08 section 11). */
                     "Set-Cookie"?: string;
                     [name: string]: unknown;
                 };

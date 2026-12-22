@@ -1,4 +1,5 @@
-//! WB-003 part A, login, session cookie and session life: 3A-12 to 3A-16 and 3A-18 to 3A-21.
+//! WB-003 part A, login, session cookie and session life: 3A-12 to 3A-16, 3A-18 to 3A-21 and 3A-34
+//! to 3A-36 (amendment D-3).
 //! The throttle (3A-17) is in `a_throttle.rs`: it is the one file that sets small limits.
 
 mod a_common;
@@ -38,6 +39,40 @@ fn cookie_value(line: &str) -> String {
         .to_string()
 }
 
+/// The attributes of a `Set-Cookie` line, sorted. Never the value: it is a live session token.
+fn attributes(line: &str) -> Vec<String> {
+    let mut attrs: Vec<String> = line
+        .split(';')
+        .skip(1)
+        .map(|a| a.trim().to_string())
+        .collect();
+    attrs.sort();
+    attrs
+}
+
+/// `WB_PUBLIC_URL` (`None`: `http://127.0.0.1:<port>`) and whether its cookie carries `Secure`.
+const COOKIE_CASES: [(Option<&str>, bool); 5] = [
+    (None, false),
+    (Some("http://localhost:3000"), false),
+    (Some("https://wb.test"), true),
+    (Some("https://127.0.0.1"), true),
+    (Some("https://localhost"), true),
+];
+
+fn expected_attributes(secure: bool) -> Vec<&'static str> {
+    let mut want = vec!["HttpOnly", "Path=/", "SameSite=Lax"];
+    if secure {
+        want.push("Secure");
+    }
+    want
+}
+
+async fn server_at(db: &support::db::TestDb, public_url: Option<&str>) -> support::Server {
+    let mut opts = ServerOpts::for_db(db);
+    opts.public_url = public_url.map(str::to_string);
+    support::Server::start(opts).await
+}
+
 fn session_id_of(cookie: &str) -> String {
     lower_hex_sha256(cookie)
 }
@@ -48,7 +83,7 @@ fn session_id_of(cookie: &str) -> String {
 
 /// 3A-12: Given an active user, when `POST /auth/login` receives the right email and password, then
 /// it answers 200 with the `UserDto` and a `Set-Cookie: wb_session=<value>` that has `HttpOnly`,
-/// `Secure`, `SameSite=Lax`, `Path=/` and no `Domain`.
+/// `SameSite=Lax`, `Path=/` and no `Domain`; no `Secure` here, over http on loopback (D-3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t3a12_login_answers_200_with_a_hardened_session_cookie() {
     let (_db, server) = admin_server(|o| o).await;
@@ -73,23 +108,12 @@ async fn t3a12_login_answers_200_with_a_hardened_session_cookie() {
     );
 
     let line = session_cookie_line(&r);
-    let attrs: Vec<String> = line
-        .split(';')
-        .skip(1)
-        .map(|a| a.trim().to_ascii_lowercase())
-        .collect();
-    for want in ["httponly", "secure", "samesite=lax", "path=/"] {
-        assert!(
-            attrs.iter().any(|a| a == want),
-            "attribute `{want}` missing in `{}`",
-            {
-                // Print the attributes only: the value is a live session token.
-                attrs.join("; ")
-            }
-        );
-    }
+    let attrs = attributes(&line);
+    assert_eq!(attrs, expected_attributes(false), "cookie attributes");
     assert!(
-        !attrs.iter().any(|a| a.starts_with("domain")),
+        !attrs
+            .iter()
+            .any(|a| a.to_ascii_lowercase().starts_with("domain")),
         "the cookie must have no Domain attribute: {attrs:?}"
     );
     let value = cookie_value(&line);
@@ -520,4 +544,101 @@ async fn t3a21_sessions_expire_by_absolute_and_by_idle_lifetime() {
     assert!(row.get::<_, bool>(0), "the absolute lifetime had not ended");
     assert!(row.get::<_, bool>(1), "the session was not revoked");
     server.finish().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// 3A-34 to 3A-36 (amendment D-3)
+// ---------------------------------------------------------------------------------------------
+
+/// 3A-34: Given `WB_PUBLIC_URL` is `http://` on `127.0.0.1` or `localhost`, or `https://` on a
+/// public host, `127.0.0.1` or `localhost` (per case), when a login succeeds, then the attributes of
+/// the session cookie are exactly `HttpOnly`, `SameSite=Lax`, `Path=/`, plus `Secure` in the `https`
+/// cases only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t3a34_secure_follows_the_public_url_at_login() {
+    let (db, first) = admin_server(|o| o).await;
+    first.finish().await;
+    for (public_url, secure) in COOKIE_CASES {
+        let server = server_at(&db, public_url).await;
+        let r = login(&server, &server.client(), ADMIN_EMAIL, ADMIN_PW).await;
+        assert_eq!(status(&r), 200, "{public_url:?}: {}", r.text());
+        assert_eq!(
+            attributes(&session_cookie_line(&r)),
+            expected_attributes(secure),
+            "{public_url:?}"
+        );
+        server.finish().await;
+    }
+}
+
+/// 3A-35: Given the same cases, when the session is cleared (sign-out; password change), then the
+/// clearing cookie has the attributes of the login cookie of that case plus `Max-Age=0`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t3a35_the_clearing_cookie_matches_the_login_cookie() {
+    let (db, first) = admin_server(|o| o).await;
+    first.finish().await;
+    let mut password = ADMIN_PW.to_string();
+    for (i, (public_url, secure)) in COOKIE_CASES.into_iter().enumerate() {
+        let server = server_at(&db, public_url).await;
+        let next_password = format!("changed-password-{i}-d3");
+        for action in ["sign-out", "password change"] {
+            let c = server.client();
+            let r = login(&server, &c, ADMIN_EMAIL, &password).await;
+            assert_eq!(status(&r), 200, "{public_url:?}: {}", r.text());
+            let mut want = attributes(&session_cookie_line(&r));
+            assert_eq!(want, expected_attributes(secure), "{public_url:?}");
+            want.push("Max-Age=0".to_string());
+            want.sort();
+
+            let cleared = if action == "sign-out" {
+                c.post("/api/v1/auth/logout").send().await
+            } else {
+                seed(&server, "new password", &next_password);
+                let body = serde_json::json!({
+                    "currentPassword": password,
+                    "newPassword": next_password,
+                });
+                password.clone_from(&next_password);
+                c.post("/api/v1/me/password").json(&body).send().await
+            };
+            assert_eq!(status(&cleared), 204, "{public_url:?} {action}");
+            let line = session_cookie_line(&cleared);
+            assert_eq!(cookie_value(&line), "", "{public_url:?} {action}");
+            assert_eq!(attributes(&line), want, "{public_url:?} {action}");
+        }
+        server.finish().await;
+    }
+}
+
+/// 3A-36: Given an `https` configuration and a login sent to `Host: 127.0.0.1:<port>` with
+/// `X-Forwarded-Proto: http`, or an `http` loopback configuration and `X-Forwarded-Proto: https`
+/// (per case), when the login is answered, then `Secure` follows the configuration and not the
+/// header. The `https` configuration accepts that `Host` (the listen address is always served).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t3a36_secure_ignores_the_request_headers() {
+    let (db, first) = admin_server(|o| o).await;
+    first.finish().await;
+    for (public_url, forwarded, secure) in [
+        (Some("https://wb.test"), "http", true),
+        (None, "https", false),
+    ] {
+        let server = server_at(&db, public_url).await;
+        seed(&server, "login password", ADMIN_PW);
+        let host = format!("127.0.0.1:{}", server.port());
+        let r = server
+            .client()
+            .post("/api/v1/auth/login")
+            .header("host", &host)
+            .header("x-forwarded-proto", forwarded)
+            .json(&serde_json::json!({"email": ADMIN_EMAIL, "password": ADMIN_PW}))
+            .send()
+            .await;
+        assert_eq!(status(&r), 200, "{public_url:?}: {}", r.text());
+        assert_eq!(
+            attributes(&session_cookie_line(&r)),
+            expected_attributes(secure),
+            "{public_url:?} with X-Forwarded-Proto: {forwarded}"
+        );
+        server.finish().await;
+    }
 }

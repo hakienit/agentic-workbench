@@ -55,6 +55,6 @@ The image holds the web build in `/srv/web` and `compose.yaml` sets `WB_WEB_DIR`
   disk gates.
 - **Secret regenerated** on an initialised volume: the role password no longer matches.
 - **`down -v`** destroys the `wb-pg-data` volume: operator action only, after a dump, for project `wb` only.
-- **Browsers on plain HTTP:** the session cookie is always `Secure`; WebKitGTK browsers (GNOME Web) do not
-  keep it on `http://` loopback. Use HTTPS or another browser (`deploy/README.md`).
+- **Browsers on plain HTTP:** the session cookie has `Secure` over `https://` always, and never over `http://`
+  loopback, where some browsers would drop it (WB-003 D-3; proxy rules in `deploy/README.md`).
 - **Only rootful engines are tested** (Colima, Docker on Linux); rootless Docker, Podman, SELinux hosts are not.

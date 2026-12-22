@@ -11,6 +11,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
 
+use crate::config::{PublicUrl, Scheme};
+
 const COOKIE_NAME: &str = "wb_session";
 const TOKEN_BYTES: usize = 32;
 const TOKEN_CHARS: usize = 43;
@@ -55,18 +57,31 @@ impl SessionToken {
     }
 
     /// `Set-Cookie` value for login.
-    pub fn cookie_header(&self) -> HeaderValue {
+    pub fn cookie_header(&self, public_url: &PublicUrl) -> HeaderValue {
         header(&format!(
-            "{COOKIE_NAME}={}; HttpOnly; Secure; SameSite=Lax; Path=/",
-            self.0
+            "{COOKIE_NAME}={}; HttpOnly;{} SameSite=Lax; Path=/",
+            self.0,
+            secure_attribute(public_url)
         ))
     }
 
     /// `Set-Cookie` value for logout and password change.
-    pub fn clear_cookie_header() -> HeaderValue {
+    pub fn clear_cookie_header(public_url: &PublicUrl) -> HeaderValue {
         header(&format!(
-            "{COOKIE_NAME}=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0"
+            "{COOKIE_NAME}=; HttpOnly;{} SameSite=Lax; Path=/; Max-Age=0",
+            secure_attribute(public_url)
         ))
+    }
+}
+
+/// `Secure` is left out only for `http` on a loopback host (WB-003 amendment D-3): Safari does not
+/// store a `Secure` cookie set over plain http. Every other case keeps it. Reads the configuration
+/// only, never the request.
+fn secure_attribute(public_url: &PublicUrl) -> &'static str {
+    if public_url.scheme == Scheme::Http && public_url.is_loopback() {
+        ""
+    } else {
+        " Secure;"
     }
 }
 
@@ -140,16 +155,36 @@ mod tests {
     #[test]
     fn cookie_headers_have_the_exact_attributes() {
         let token = SessionToken::parse(&"C".repeat(43)).unwrap();
-        assert_eq!(
-            token.cookie_header().to_str().unwrap(),
-            format!(
-                "wb_session={}; HttpOnly; Secure; SameSite=Lax; Path=/",
-                "C".repeat(43)
-            )
-        );
-        assert_eq!(
-            SessionToken::clear_cookie_header().to_str().unwrap(),
-            "wb_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0"
-        );
+        // Built by hand: the configuration refuses `http` off loopback, the predicate must not rely on it.
+        for (scheme, host, secure) in [
+            (Scheme::Http, "127.0.0.1", ""),
+            (Scheme::Http, "localhost", ""),
+            (Scheme::Http, "wb.example.com", " Secure;"),
+            (Scheme::Http, "127.0.0.1.example.com", " Secure;"),
+            (Scheme::Https, "wb.example.com", " Secure;"),
+            (Scheme::Https, "127.0.0.1", " Secure;"),
+            (Scheme::Https, "localhost", " Secure;"),
+        ] {
+            let url = PublicUrl {
+                scheme,
+                host: host.to_owned(),
+                port: None,
+            };
+            assert_eq!(
+                token.cookie_header(&url).to_str().unwrap(),
+                format!(
+                    "wb_session={}; HttpOnly;{secure} SameSite=Lax; Path=/",
+                    "C".repeat(43)
+                ),
+                "{}",
+                url.origin()
+            );
+            assert_eq!(
+                SessionToken::clear_cookie_header(&url).to_str().unwrap(),
+                format!("wb_session=; HttpOnly;{secure} SameSite=Lax; Path=/; Max-Age=0"),
+                "{}",
+                url.origin()
+            );
+        }
     }
 }

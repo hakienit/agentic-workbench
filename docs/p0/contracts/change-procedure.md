@@ -64,6 +64,12 @@ Each entry names the contract, why it is additive, the hash it changes, and who 
    - Who updates the record: at the EM's request (2026-12-15), the EM copies the new C1 and C3 hashes into `freeze.json`, and only those, after the engineer's change lands and `proto_check` and the `wb-domain` tests pass. This is a named exception to "Only the solution-architect edits `freeze.json`" (end of this file); the solution-architect reviews the diff of `freeze.json`. From the moment the changed files land until that update, the live freeze test is red; this is the planned red window of this change, as in entry 1. The two windows can overlap: while entry 1 is open, a C5 difference belongs to entry 1, and while this entry is open, a C1 or C3 difference belongs to this one; neither is an unreviewed change under step 3 of "Updating a hash". Each update copies only its own hashes, and the live test is green only after both.
    - Reviewed by: the solution-architect against 06 (owner of C1 and C3) and 04 (owner of C1; no text change needed); the code-reviewer for the diff. No security-reviewer: no permission, secret or sandbox rule changes; the fields carry framework names and ids, which pass redaction like any other payload string.
    - Not changed: C2, C4, C5, C6.
+3. **C5, WB-003 amendment D-3 (approved by the security-reviewer on 2026-12-22 with conditions, under WB-005 PM-13 (a)).** Status: built on the Rust side; browser proof on macOS 26 recorded on 2026-12-22 in "Amendment D-3". Content:
+   - Only the description of the `Set-Cookie` header of the login response changes: `Secure` is present unless `WB_PUBLIC_URL` is http on loopback (08 §11). Additive: no route, field, schema, status or permission changes. The behaviour change itself is decided in "Amendment D-3" of `docs/specs/WB-003.md` and ADR-0010.
+   - Hash it changes: C5 only, as printed by `cargo test -p wb-acceptance --test freeze` in the EM's run; no other contract hash differed. The solution-architect copied it into `freeze.json` on 2026-12-22 and did not recompute it (no shell in that task).
+   - `apps/web/src/api/schema.d.ts` is generated from this document and must be regenerated in the same commit.
+   - Reviewed by: the solution-architect against 08 §11 and 02 (no text change needed there); the security-reviewer for the rule; the code-reviewer for the diff.
+   - Not changed: C1, C2, C3, C4, C6. Independent of entry 4.
 
 ## Review by the owning section
 

@@ -70,7 +70,7 @@ CARGO_TERM_COLOR=never cargo test --workspace 2>&1 | tee "$test_out"
 # passing tests: a missing crate or a missing test gives fewer than 9.
 version_min=9
 expected=()
-i=1; while [ "$i" -le 33 ]; do expected+=("3A=t3a$(printf %02d "$i")"); i=$((i + 1)); done
+i=1; while [ "$i" -le 36 ]; do expected+=("3A=t3a$(printf %02d "$i")"); i=$((i + 1)); done
 i=1; while [ "$i" -le 29 ]; do
   case "$i" in 18|25) ;; *) expected+=("3B=t3b$(printf %02d "$i")") ;; esac
   i=$((i + 1))

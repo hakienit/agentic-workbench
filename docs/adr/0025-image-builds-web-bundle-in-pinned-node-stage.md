@@ -25,7 +25,7 @@ Ticket: WB-007 (phần B, vùng G)
 - Pin Node nằm ở hai nơi (Dockerfile và `scripts/ci-linux-setup.sh`); 7B-02 bắt chúng lệch nhau. Nâng Node: sửa `.nvmrc` và hai nơi cùng một commit (`deploy/README.md`, "Pin bumps").
 - Bảo mật: chuỗi cung ứng mới chỉ ở stage `web` (tarball Node ghim SHA-256, gói npm kiểm `integrity` của lockfile, không install script, gói apt của Debian đã ký nhưng phiên bản trôi, giống `ci-linux-setup.sh`). Image chạy chỉ thêm byte tĩnh mà trình duyệt vốn đã tải. Không thêm secret, cổng, tiến trình hay quyền. security-reviewer đọc Dockerfile, `.dockerignore`, `compose.yaml`.
 - Postgres: không migration, không đổi role.
-- Local (compose): trang ở `http://127.0.0.1:<WB_HOST_PORT>/`; cookie `Secure` trên http loopback chạy với Chromium, Firefox và WebKit trên macOS, không với WebKitGTK (WB-005); cổng vẫn chỉ trên loopback (4A-24). Hosted: không có gì mới; vẫn cần front TLS do operator đặt và `WB_PUBLIC_URL=https://...`; front đó thêm HSTS (`docs/p0/08` §11).
+- Local (compose): trang ở `http://127.0.0.1:<WB_HOST_PORT>/`; trên http loopback cookie session không có `Secure`, với `https` luôn có (sửa 2026-12-22, WB-003 D-3, ADR-0010 điểm 2); cổng vẫn chỉ trên loopback (4A-24). Hosted: không có gì mới; vẫn cần front TLS do operator đặt và `WB_PUBLIC_URL=https://...`; front đó thêm HSTS (`docs/p0/08` §11).
 - Đảo ngược được: bỏ `WB_WEB_DIR` khỏi `compose.yaml` là stack về như cũ (không UI); bỏ stage `web` và hai `COPY` là image về như cũ. Không có dữ liệu nào phụ thuộc.
 - Bổ sung ADR-0021 điểm 1 (hai stage thành ba; image chạy có thêm `/srv/web`); các điểm khác của ADR-0021 giữ nguyên. Liên quan: ADR-0023 (toolchain JS), ADR-0024 (phục vụ tĩnh), ADR-0022 (job `compose` của CI dựng image này).
 

@@ -178,7 +178,9 @@ fn success_response(r: &RouteSpec) -> ResponseBuilder {
         "login" => {
             b = b.header(
                 "Set-Cookie",
-                header("`wb_session`: HttpOnly, Secure, SameSite=Lax (08 section 11)."),
+                header(
+                    "`wb_session`: HttpOnly, SameSite=Lax, and Secure unless WB_PUBLIC_URL is http on loopback (08 section 11).",
+                ),
             );
         }
         "getEvidenceContent" => {

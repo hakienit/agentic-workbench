@@ -71,18 +71,23 @@ have() { command -v "$1" >/dev/null 2>&1; }
 
 # ---------------------------------------------------------------- pure checkers (testable by sourcing this file)
 
-# cookie_ok <header file>: the wb_session cookie has HttpOnly, Secure, SameSite=Lax, Path=/ and no Domain
+# cookie_ok <header file>: the wb_session cookie of a plain-http loopback stack has HttpOnly, SameSite=Lax, Path=/,
+# no Domain and no Secure (WB-003 amendment D-3). Every caller runs with an http WB_PUBLIC_URL; an https login needs Secure.
 cookie_ok() {
   local line tok attrs
   line=$(tr -d '\r' <"$1" 2>/dev/null | awk 'tolower($0) ~ /^set-cookie:[ \t]*wb_session=/ && !done { print; done = 1 }')
   [ -n "$line" ] || { reason="no Set-Cookie: wb_session=... header"; return 1; }
   # the attributes after the first ';', lower-cased, one per line
   attrs=$(printf '%s' "${line#*:}" | tr ';' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | tail -n +2 | tr '[:upper:]' '[:lower:]')
-  for tok in httponly secure samesite=lax path=/; do
+  for tok in httponly samesite=lax path=/; do
     grep -qxF "$tok" <<<"$attrs" || { reason="the cookie lacks the attribute $tok"; return 1; }
   done
   if grep -q '^domain=' <<<"$attrs"; then
     reason="the cookie has a Domain attribute"
+    return 1
+  fi
+  if grep -Eq '^secure[[:space:]]*(=|$)' <<<"$attrs"; then
+    reason="the cookie has Secure although WB_PUBLIC_URL is plain http"
     return 1
   fi
 }
@@ -133,13 +138,13 @@ json_not_found() {  # json_not_found <status> <header file> <body file>: a 404 J
   hdr_is "$2" Cache-Control no-store
 }
 
-# summary_ok <output file of scripts/check.sh>: 3A 33/33, 3B 27/27, 3C 8/8, 5A 11/11 (no fewer) and every CI group with a
+# summary_ok <output file of scripts/check.sh>: 3A 36/36, 3B 27/27, 3C 8/8, 5A 11/11 (no fewer) and every CI group with a
 # passing test; check.sh pads the group name (%-6s), so the match allows any run of spaces
 summary_ok() {
   local f=$1 g min res
   [ -s "$f" ] || { reason="no output of scripts/check.sh"; return 1; }
   grep -q '^check.sh: all checks passed' "$f" || { reason="scripts/check.sh did not print 'all checks passed'"; return 1; }
-  for g in 3A:33 3B:27 3C:8 5A:11 CI-01:1 CI-02:1 CI-03:1 CI-05:1 CI-06:1 CI-07:1 CI-08:1 CI-10:1 CI-11:1; do
+  for g in 3A:36 3B:27 3C:8 5A:11 CI-01:1 CI-02:1 CI-03:1 CI-05:1 CI-06:1 CI-07:1 CI-08:1 CI-10:1 CI-11:1; do
     min=${g#*:}
     res=$(awk -v g="${g%%:*}" -v min="$min" '
       $1 == g && $3 == "criteria" && $4 == "with" && $5 == "a" && $6 == "passing" && $7 == "test," {
@@ -1057,7 +1062,7 @@ stack_teardown_19() {  # stack_teardown_19 <id> <strict 0|1>
 mk_summary() {  # mk_summary <file> <3A total> <with CI-11: yes|no> <tests of CI-07> <final line: yes|no>
   local g
   {
-    printf '    %-6s %d/%d criteria with a passing test, 80 passing tests\n' 3A "$2" 33
+    printf '    %-6s %d/%d criteria with a passing test, 80 passing tests\n' 3A "$2" 36
     printf '    %-6s 27/27 criteria with a passing test, 60 passing tests\n' 3B
     printf '    %-6s 8/8 criteria with a passing test, 20 passing tests\n' 3C
     printf '    %-6s 11/11 criteria with a passing test, 30 passing tests\n' 5A
@@ -1073,11 +1078,11 @@ cmd_linux() {
   gate_disk "$gate_linux_gb" "$gate_linux_gb"
   # the summary parser proves itself first
   mkdir -p "$work/sum"
-  mk_summary "$work/sum/good" 33 yes 3 yes
+  mk_summary "$work/sum/good" 36 yes 3 yes
   mk_summary "$work/sum/short" 32 yes 3 yes
-  mk_summary "$work/sum/missing" 33 no 3 yes
-  mk_summary "$work/sum/zero" 33 yes 0 yes
-  mk_summary "$work/sum/nofinal" 33 yes 3 no
+  mk_summary "$work/sum/missing" 36 no 3 yes
+  mk_summary "$work/sum/zero" 36 yes 0 yes
+  mk_summary "$work/sum/nofinal" 36 yes 3 no
   if ! summary_ok "$work/sum/good"; then
     bad 4B-20 "summary parser self-test: the good fixture is rejected ($reason)"
     finish 1

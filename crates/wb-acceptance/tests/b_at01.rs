@@ -69,12 +69,14 @@ async fn at01(hosted: bool) -> Vec<(&'static str, u16)> {
         .copied()
         .unwrap_or("")
         .to_string();
-    for attr in ["HttpOnly", "Secure", "SameSite=Lax", "Path=/"] {
-        assert!(
-            cookie.contains(attr),
-            "hosted={hosted}: the session cookie lacks {attr}"
-        );
+    let mut attrs: Vec<&str> = cookie.split(';').skip(1).map(str::trim).collect();
+    attrs.sort_unstable();
+    // D-3: `Secure` for the hosted `https` URL only; absent over http on loopback.
+    let mut want = vec!["HttpOnly", "Path=/", "SameSite=Lax"];
+    if hosted {
+        want.push("Secure");
     }
+    assert_eq!(attrs, want, "hosted={hosted}: session cookie attributes");
 
     // The three creates.
     let org_r = create_org(&w.admin, "at01-org").await;
