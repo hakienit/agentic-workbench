@@ -198,7 +198,7 @@ Trong mô tả OpenAPI (C5, `crates/wb-server/openapi.json`; bảng route nằm 
 | `POST /users/{userId}/disable`, `POST /users/{userId}/reset-password` | `api::auth` | cài đặt | `user.manage` (thu hồi mọi session của người đó) | Q-22, 08 §11 |
 | `GET /{scope}/{id}/members` với `scope` là `organizations`, `workspaces` hoặc `projects` | `projects` | tầng tương ứng | `scope.read` | Quyền 8 tầng |
 | `PUT, DELETE /{scope}/{id}/members/{userId}` | `projects` | tầng tương ứng | `member.manage` | Quyền 8 tầng |
-| `POST /node-enrollments` | `node_gateway` | người dùng (`personal`), cài đặt (`shared`) | `node.enroll_personal` (loại `personal`, chủ = người gọi) hoặc `node.enroll_shared`; token đăng ký lại chỉ chủ node hoặc admin cài đặt (ADR-0017) | AC-02 |
+| `POST /node-enrollments` | `node_gateway` | người dùng (`personal`), cài đặt (`shared`) | `node.enroll_personal` (loại `personal`, chủ = người gọi) hoặc `node.enroll_shared`; token đăng ký lại chỉ chủ node hoặc admin cài đặt (ADR-0017). Luôn cần `scope.read` ở scope của token; không thấy scope hoặc node thì 404 (08 §2, WB-008) | AC-02 |
 | `POST /nodes/{nodeId}/activate` | `node_gateway` | cài đặt | `node.enroll_shared` (chỉ node `shared` ở `pending` có `enrolled_at`; body `pubkeySha256` phải khớp) | AC-02, ADR-0017 |
 | `GET /nodes`, `GET /nodes/{nodeId}` | `node_gateway` | organization, node | `node.read` | AC-02, AC-03 |
 | `POST /nodes/{nodeId}/disable` | `node_gateway` | node | chủ node hoặc `node.revoke` (ghi `disabled_by`) | AC-02 |

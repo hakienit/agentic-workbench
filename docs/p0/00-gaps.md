@@ -175,6 +175,15 @@ Câu trả lời này KHÔNG duyệt:
 - Hệ quả: được thiết kế và xây M2; chạy lại SP-03 một lần trên runner Linux của GitHub (WB-002 B-04, chỉ cho SP-03). M2 chỉ đóng sau khi M0 và M1 đóng.
 - KHÔNG duyệt: đóng M0, M1 hay M2; phạm vi ngoài spec.
 
+**Duyệt lần 22 (2026-12-22): WB-008 PM-22.** PM trả lời nguyên văn: "PM-22: (a), thêm nút mở khoá máy".
+- DUYỆT: thêm nút "Enable" có hỏi xác nhận vào màn hình node (phần E, bước E2). Đăng ký lại máy vẫn không có trên màn hình.
+
+**Duyệt lần 23 (2026-12-22): ba điểm của thiết kế WB-008.** EM hỏi ba điểm, câu trả lời gợi ý là "M2: đồng ý cả 3"; PM trả lời nguyên văn: "cả 3".
+- DUYỆT (1), gồm Q-2 (a): máy bị hệ thống tự khoá (dùng lại chứng chỉ, trùng phiên) chỉ mở lại được sau khi đăng ký lại; màn hình ghi rõ lý do. Máy do người khoá vẫn mở bằng nút "Enable".
+- DUYỆT (2), Q-1 (a): làm phần D (spool, không mất dữ liệu khi đứt mạng) trong M2; 8C-26 nghiệm thu cùng phần D. Tới M4 mới có dữ liệu thật, trước đó kiểm bằng dữ liệu thử.
+- DUYỆT (3), Q-3 (a): ADR-0027, chờ một nhịp heartbeat (mặc định 15 giây) trước khi coi là trùng danh tính, kèm các chốt chặn security-reviewer yêu cầu. Sửa ADR-0017 điểm 4.
+- KHÔNG duyệt: commit, push, nghiệm thu WB-003 D-3; đóng M1.
+
 ## Khoảng trống
 
 **G-01. "12 component" nhưng digest liệt kê 16.** Đã giải quyết bằng văn bản gốc (source-details.md §1): 12 là bảng trách nhiệm (API Gateway, Project Service, Workflow Orchestrator, Task Dispatcher, Agent Registry, Policy Engine, Workflow Backend, Event Store, Message Transport, Node Daemon, Worker Runtime, Framework Adapter). Artifact Storage và 3 nhóm adapter còn lại (LLM Provider, Tool, Testing) không được đếm. Cách đọc trước đây của kiến trúc sư (4 nhóm Extensibility là extension point) bị thay. P0 vẫn cần Artifact Storage cho AC-13: là module `artifacts` của `wb-server`, không phải component thứ 13.

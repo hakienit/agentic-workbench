@@ -70,6 +70,15 @@ Each entry names the contract, why it is additive, the hash it changes, and who 
    - `apps/web/src/api/schema.d.ts` is generated from this document and must be regenerated in the same commit.
    - Reviewed by: the solution-architect against 08 §11 and 02 (no text change needed there); the security-reviewer for the rule; the code-reviewer for the diff.
    - Not changed: C1, C2, C3, C4, C6. Independent of entry 4.
+4. **C5, WB-008 part A (spec approved by the PM on 2026-12-22).** Status: recorded, not yet built. Built by A-01 of `docs/specs/WB-008-tasks.md`, contract 2.8. Content:
+   - Named schemas `CreateNodeEnrollmentRequest`, `NodeEnrollmentDto`, `NodeDto`, `NodePage` and `ActivateNodeRequest` replace the generic bodies of `createNodeEnrollment`, `listNodes`, `getNode`, `activateNode`, `disableNode` and `enableNode`. No server has served these routes. Additive under "Generic bodies". The last three are served from part C on and are typed now, so C5 is regenerated once.
+   - New error status 404 on `createNodeEnrollment`: the organization, workspace or node is not visible to the caller (08 §2). Additive under "Statuses".
+   - `NodeDto` holds `disabledAutomatically` (boolean, required): the system, not a person, disabled the node (WB-008 Q-2 (a), PM, 2026-12-22). Part of the new schema, so additive.
+   - New error code `conflict.reenroll_required` on the existing 409 of `enableNode` (08 §10). Additive under "Error codes".
+   - Unchanged: the number of operations, every `x-permission` and `x-permission-condition`.
+   - Hash it changes: C5 only. Planned red window of the live freeze test: from the regenerated `openapi.json` until the solution-architect copies the C5 hash into `freeze.json`, at the end of wave A1.
+   - Reviewed by: the solution-architect against 02 and 08; the security-reviewer for the 404 rule and for the absence of certificate and token material in `NodeDto`; the code-reviewer for the diff.
+   - Not changed: C1 (refusals use the gRPC status), C2, C3, C4, C6.
 
 ## Review by the owning section
 
