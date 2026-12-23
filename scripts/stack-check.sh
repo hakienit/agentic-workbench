@@ -267,10 +267,10 @@ compose_detect() {
 
 compose_p() {  # compose of the check project, with a clean environment (no shell value may override .env)
   if [ "$compose_kind" = plugin ]; then
-    env -u WB_PUBLIC_URL -u WB_HOST_PORT -u WB_NODE_GATEWAY_URL -u WB_HOST_NODE_PORT -u WB_IMAGE_TAG -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES \
+    env -u WB_PUBLIC_URL -u WB_HOST_PORT -u WB_NODE_GATEWAY_URL -u WB_HOST_NODE_PORT -u WB_NODE_CONNECTIONS_PER_ADDRESS -u WB_IMAGE_TAG -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES \
       docker compose -p "$project" --project-directory "$scratch" -f "$scratch/compose.yaml" "$@"
   else
-    env -u WB_PUBLIC_URL -u WB_HOST_PORT -u WB_NODE_GATEWAY_URL -u WB_HOST_NODE_PORT -u WB_IMAGE_TAG -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES \
+    env -u WB_PUBLIC_URL -u WB_HOST_PORT -u WB_NODE_GATEWAY_URL -u WB_HOST_NODE_PORT -u WB_NODE_CONNECTIONS_PER_ADDRESS -u WB_IMAGE_TAG -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES \
       docker-compose -p "$project" --project-directory "$scratch" -f "$scratch/compose.yaml" "$@"
   fi
 }
@@ -1153,9 +1153,10 @@ cmd_linux() {
   scratch_make
   out="$work/linux.out"
   # the Linux container installs the setup of ci-linux-setup.sh, then runs the check command of tasks 2.13
-  inner="mkdir -p /work && tar -x -C /work && cd /work && scripts/ci-linux-setup.sh && $linux_check_cmd"
+  # then the root cases of WB-008 B-04, as the step after Check in the linux job of ci.yml (this container runs as root)
+  inner="mkdir -p /work && tar -x -C /work && cd /work && scripts/ci-linux-setup.sh && $linux_check_cmd && scripts/root-refusal-check.sh"
   linux_started=1
-  note "docker run $linux_ctr ($rust_image): scripts/check.sh as user wb"
+  note "docker run $linux_ctr ($rust_image): scripts/check.sh as user wb, then scripts/root-refusal-check.sh as root"
   set +e
   COPYFILE_DISABLE=1 tar -C "$scratch" -cf - . \
     | docker run -i --name "$linux_ctr" -e CARGO_PROFILE_DEV_DEBUG -e CARGO_PROFILE_TEST_DEBUG -e CARGO_BUILD_JOBS "$rust_image" bash -c "$inner" 2>&1 \

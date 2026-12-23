@@ -9,7 +9,7 @@ publish.workspace = true
 wb-domain.workspace = true
 wb-proto = { workspace = true, features = ["grpc"] }
 tonic.workspace = true
-tokio = { workspace = true, features = ["rt", "net", "time"] }
+tokio = { workspace = true, features = ["rt", "net", "time", "macros", "signal", "sync"] }
 rcgen.workspace = true
 x509-parser.workspace = true
 rustls.workspace = true
@@ -18,12 +18,8 @@ rustix = { workspace = true, features = ["fs", "process", "system"] }
 sha2.workspace = true
 base64.workspace = true
 serde_json.workspace = true
-uuid.workspace = true
+uuid = { workspace = true, features = ["v7"] }
 rpassword.workspace = true
-
-[dev-dependencies]
-# `#[tokio::test]` only; the features of the binary are above.
-tokio = { workspace = true, features = ["macros"] }
 
 [features]
 # Test-only switches (docs/specs/WB-008-tasks.md 2.2). `failpoint.rs` (A-05) refuses a release profile.

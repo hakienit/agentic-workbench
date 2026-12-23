@@ -25,7 +25,7 @@ pub const ENROLL_PATH: &str = "/workbench.node.v1.NodeGateway/Enroll";
 /// The ONLY methods that run without a client certificate, by full path.
 pub const ANONYMOUS: [&str; 1] = [ENROLL_PATH];
 
-/// The methods whose request is a stream, by full path: each message has the 4 MiB cap of the
+/// The methods whose request is a stream, by full path: each message has the 64 KiB cap of the
 /// server. Every other call is read whole in the layer under `MAX_UNARY_BODY`, so a new unary method
 /// is capped without a change here.
 pub const STREAMING: [&str; 2] = [
@@ -164,6 +164,10 @@ where
                 // `false` in every build without the `failpoints` feature (8A-21, control case).
                 Err(_) if wb_store::failpoint::armed("node.auth_layer_off") => {}
                 Err(reason) => {
+                    // A peer without a usable certificate does not keep its place (2.7).
+                    if let Some(conn) = conn {
+                        conn.get_ref().close_soon();
+                    }
                     return Box::pin(async move { Ok(refusal(Status::unauthenticated(reason))) });
                 }
             }

@@ -233,8 +233,7 @@ pub struct LoadedMasterKey {
     pub readable_by_others: bool,
 }
 
-/// The node channel (docs/specs/WB-008-tasks.md 2.1). `serve` only. The last five fields are read
-/// from part B on; they are parsed now so that a bad value stops the start.
+/// The node channel (docs/specs/WB-008-tasks.md 2.1). `serve` only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeConfig {
     pub gateway_url: GatewayUrl,
@@ -248,6 +247,8 @@ pub struct NodeConfig {
     pub reconnect_backoff_max_ms: u64,
     pub event_ack_timeout_ms: u64,
     pub max_inflight_events: u64,
+    /// Open connections of the node listener from one address (/64 for IPv6).
+    pub connections_per_address: u64,
 }
 
 impl NodeConfig {
@@ -292,17 +293,23 @@ impl NodeConfig {
                 300_000,
             )?,
             max_inflight_events: integer(lookup, "WB_MAX_INFLIGHT_EVENTS", 5_000, 500, 50_000)?,
+            // 256 is the cap of all connections, so it switches the address cap off.
+            connections_per_address: integer(
+                lookup,
+                "WB_NODE_CONNECTIONS_PER_ADDRESS",
+                32,
+                1,
+                256,
+            )?,
         })
     }
 
     /// `heartbeat_ms * lease_heartbeats`.
-    #[allow(dead_code, reason = "read by the node gateway from WB-008 part B on")]
     pub fn lease_ms(&self) -> u64 {
         self.heartbeat_ms * self.lease_heartbeats
     }
 
     /// `reconnect_backoff_max_ms + lease_ms` (ADR-0018 point 2).
-    #[allow(dead_code, reason = "read by the node gateway from WB-008 part B on")]
     pub fn startup_grace_ms(&self) -> u64 {
         self.reconnect_backoff_max_ms + self.lease_ms()
     }
@@ -1062,6 +1069,7 @@ mod tests {
         assert_eq!(n.reconnect_backoff_max_ms, 60_000);
         assert_eq!(n.event_ack_timeout_ms, 30_000);
         assert_eq!(n.max_inflight_events, 5_000);
+        assert_eq!(n.connections_per_address, 32);
         assert_eq!(n.lease_ms(), 45_000);
         assert_eq!(n.startup_grace_ms(), 105_000);
     }
@@ -1076,6 +1084,7 @@ mod tests {
             ("WB_RECONNECT_BACKOFF_MAX_MS", "4000"),
             ("WB_EVENT_ACK_TIMEOUT_MS", "2000"),
             ("WB_MAX_INFLIGHT_EVENTS", "500"),
+            ("WB_NODE_CONNECTIONS_PER_ADDRESS", "256"),
         ] {
             m.insert(k, v.to_owned());
         }
@@ -1094,6 +1103,7 @@ mod tests {
             (2_000, 500)
         );
         assert_eq!((n.lease_ms(), n.startup_grace_ms()), (4_000, 8_000));
+        assert_eq!(n.connections_per_address, 256);
     }
 
     /// 8A-01 (configuration half) and the serve-only rule of 2.1.
@@ -1237,6 +1247,7 @@ mod tests {
             ("WB_RECONNECT_BACKOFF_MAX_MS", 1_000, 300_000),
             ("WB_EVENT_ACK_TIMEOUT_MS", 1_000, 300_000),
             ("WB_MAX_INFLIGHT_EVENTS", 500, 50_000),
+            ("WB_NODE_CONNECTIONS_PER_ADDRESS", 1, 256),
         ] {
             let ok = |n: u64| node_with(var, &n.to_string());
             assert!(ok(min).is_ok(), "{var} min");

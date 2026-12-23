@@ -476,6 +476,282 @@ pub async fn update_node_reenrolled(
     .transpose()
 }
 
+// ---- sessions (WB-008 2.10, part B) ----
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcceptVerdict {
+    Accepted,
+    Disabled,
+    Expired,
+    /// The previous serial, after the current one was first used (C-01 treats it as reuse).
+    SupersededAfterUse,
+    OtherSerial,
+    /// Answered as `OtherSerial`.
+    UnknownNode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeAccept {
+    /// Of the node row; `None` for an unknown node.
+    pub organization_id: Option<Uuid>,
+    pub verdict: AcceptVerdict,
+}
+
+/// The decision on one node row. A `None` (a NULL column) never accepts. `live` is `None` without
+/// a stored expiry, else whether that date and the one of the certificate are both in the future.
+fn accept(
+    disabled: bool,
+    cert_serial: Option<&str>,
+    prev_cert_serial: Option<&str>,
+    current_first_used: bool,
+    live: Option<bool>,
+    serial: &str,
+) -> AcceptVerdict {
+    if disabled {
+        return AcceptVerdict::Disabled;
+    }
+    let (Some(current), Some(live)) = (cert_serial, live) else {
+        return AcceptVerdict::OtherSerial;
+    };
+    if !live {
+        AcceptVerdict::Expired
+    } else if current == serial {
+        AcceptVerdict::Accepted
+    } else if prev_cert_serial != Some(serial) {
+        AcceptVerdict::OtherSerial
+    } else if current_first_used {
+        AcceptVerdict::SupersededAfterUse
+    } else {
+        AcceptVerdict::Accepted
+    }
+}
+
+/// May the certificate (`serial`, `not_after`) of this node be used for this call or message?
+/// `lock` in a transaction that stores something: then it is the first statement and holds the row
+/// against a concurrent disable until the commit.
+pub async fn get_node_accept(
+    c: &impl GenericClient,
+    node_id: Uuid,
+    serial: &str,
+    not_after: OffsetDateTime,
+    lock: bool,
+) -> Result<NodeAccept, StoreError> {
+    let lock = if lock { " FOR NO KEY UPDATE" } else { "" };
+    let sql = format!(
+        "SELECT organization_id, status, cert_serial, prev_cert_serial, cert_first_used_at IS NOT NULL,
+                CASE WHEN cert_expires_at IS NOT NULL
+                     THEN cert_expires_at > now() AND $2 > now() END
+           FROM execution_node WHERE id = $1{lock}"
+    );
+    let Some(row) = c.query_opt(sql.as_str(), &[&node_id, &not_after]).await? else {
+        return Ok(NodeAccept {
+            organization_id: None,
+            verdict: AcceptVerdict::UnknownNode,
+        });
+    };
+    let status: String = row.try_get(1)?;
+    let current: Option<&str> = row.try_get(2)?;
+    let previous: Option<&str> = row.try_get(3)?;
+    Ok(NodeAccept {
+        organization_id: Some(row.try_get(0)?),
+        verdict: accept(
+            status == NodeStatus::Disabled.as_str(),
+            current,
+            previous,
+            row.try_get(4)?,
+            row.try_get(5)?,
+            serial,
+        ),
+    })
+}
+
+/// `now()` of the database, the clock of the node channel.
+pub async fn get_database_time(c: &impl GenericClient) -> Result<OffsetDateTime, StoreError> {
+    Ok(c.query_one("SELECT now()", &[]).await?.try_get(0)?)
+}
+
+pub struct NodeHello<'a> {
+    pub boot_id: Uuid,
+    pub daemon_version: &'a str,
+    pub protocol_version: &'a str,
+    pub capacity_total: i32,
+    pub capacity_used: i32,
+}
+
+/// The `Hello` of an accepted node; also its first heartbeat. Returns database time.
+pub async fn update_node_hello(
+    tx: &Tx<'_>,
+    node_id: Uuid,
+    hello: &NodeHello<'_>,
+) -> Result<OffsetDateTime, StoreError> {
+    let row = tx
+        .query_one(
+            "UPDATE execution_node SET last_boot_id = $2, daemon_version = $3, protocol_version = $4,
+               capacity_total = $5, capacity_used = $6, last_heartbeat_at = now()
+             WHERE id = $1 RETURNING now()",
+            &[
+                &node_id,
+                &hello.boot_id,
+                &hello.daemon_version,
+                &hello.protocol_version,
+                &hello.capacity_total,
+                &hello.capacity_used,
+            ],
+        )
+        .await?;
+    Ok(row.try_get(0)?)
+}
+
+/// `capacity` is (total, used); `None` keeps both and only moves the time.
+pub async fn update_node_heartbeat(
+    tx: &Tx<'_>,
+    node_id: Uuid,
+    capacity: Option<(i32, i32)>,
+) -> Result<(), StoreError> {
+    let (total, used) = capacity.unzip();
+    tx.execute(
+        "UPDATE execution_node SET capacity_total = coalesce($2, capacity_total),
+           capacity_used = coalesce($3, capacity_used), last_heartbeat_at = now()
+         WHERE id = $1",
+        &[&node_id, &total, &used],
+    )
+    .await?;
+    Ok(())
+}
+
+/// The first accepted `Hello` of the current certificate ends the grace of the previous one.
+pub async fn update_node_first_use(
+    tx: &Tx<'_>,
+    node_id: Uuid,
+    serial: &str,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE execution_node SET cert_first_used_at = now()
+         WHERE id = $1 AND cert_serial = $2 AND cert_first_used_at IS NULL",
+        &[&node_id, &serial],
+    )
+    .await?;
+    Ok(())
+}
+
+/// A status change: the organization of the node and database time, for the event.
+type Changed = Option<(Uuid, OffsetDateTime)>;
+
+fn changed_from(row: Option<tokio_postgres::Row>) -> Result<Changed, StoreError> {
+    row.map(|r| Ok((r.try_get(0)?, r.try_get(1)?))).transpose()
+}
+
+/// `unreachable` to `online`. `Some`: this call made the change and writes `NODE_AVAILABLE`.
+pub async fn update_node_online(tx: &Tx<'_>, node_id: Uuid) -> Result<Changed, StoreError> {
+    changed_from(
+        tx.query_opt(
+            "UPDATE execution_node SET status = 'online'
+             WHERE id = $1 AND status = 'unreachable' RETURNING organization_id, now()",
+            &[&node_id],
+        )
+        .await?,
+    )
+}
+
+/// `online` to `unreachable` when the node has been silent for a lease. Until `grace_until`, a node
+/// without a heartbeat since `grace_from` is skipped (ADR-0018 point 2). The whole condition is in
+/// the statement, so a heartbeat that commits first wins. `Some`: write `NODE_UNAVAILABLE`.
+pub async fn update_node_unreachable(
+    tx: &Tx<'_>,
+    node_id: Uuid,
+    lease_ms: i64,
+    grace_until: OffsetDateTime,
+    grace_from: OffsetDateTime,
+) -> Result<Changed, StoreError> {
+    changed_from(
+        tx.query_opt(
+            "UPDATE execution_node SET status = 'unreachable'
+             WHERE id = $1 AND status = 'online'
+               AND greatest(last_heartbeat_at, enrolled_at) < now() - $2::bigint * interval '1 millisecond'
+               AND (now() >= $3 OR last_heartbeat_at >= $4)
+             RETURNING organization_id, now()",
+            &[&node_id, &lease_ms, &grace_until, &grace_from],
+        )
+        .await?,
+    )
+}
+
+/// The candidates of one sweep, without a lock: `update_node_unreachable` decides.
+pub async fn list_nodes_silent(
+    c: &impl GenericClient,
+    lease_ms: i64,
+) -> Result<Vec<Uuid>, StoreError> {
+    c.query(
+        "SELECT id FROM execution_node WHERE status = 'online'
+           AND greatest(last_heartbeat_at, enrolled_at) < now() - $1::bigint * interval '1 millisecond'",
+        &[&lease_ms],
+    )
+    .await?
+    .iter()
+    .map(|r| Ok(r.try_get(0)?))
+    .collect()
+}
+
+/// One row per status that has nodes.
+pub async fn count_nodes_by_status(
+    c: &impl GenericClient,
+) -> Result<Vec<(NodeStatus, i64)>, StoreError> {
+    c.query(
+        "SELECT status, count(*) FROM execution_node GROUP BY status",
+        &[],
+    )
+    .await?
+    .iter()
+    .map(|r| {
+        let status: String = r.try_get(0)?;
+        let status = status
+            .parse()
+            .map_err(|_| StoreError::Other("unknown node status".into()))?;
+        Ok((status, r.try_get(1)?))
+    })
+    .collect()
+}
+
+pub async fn get_node_status(
+    c: &impl GenericClient,
+    node_id: Uuid,
+) -> Result<Option<NodeStatus>, StoreError> {
+    c.query_opt(
+        "SELECT status FROM execution_node WHERE id = $1",
+        &[&node_id],
+    )
+    .await?
+    .map(|r| {
+        r.try_get::<_, String>(0)?
+            .parse()
+            .map_err(|_| StoreError::Other("unknown node status".into()))
+    })
+    .transpose()
+}
+
+/// Replaces the whole capability set (two statements, one insert for all rows). The keys are
+/// distinct: the caller checked them.
+pub async fn update_node_capabilities(
+    tx: &Tx<'_>,
+    node_id: Uuid,
+    capabilities: &[(String, serde_json::Value)],
+) -> Result<(), StoreError> {
+    tx.execute(
+        "DELETE FROM node_capability WHERE node_id = $1",
+        &[&node_id],
+    )
+    .await?;
+    let keys: Vec<&str> = capabilities.iter().map(|(k, _)| k.as_str()).collect();
+    let values: Vec<&serde_json::Value> = capabilities.iter().map(|(_, v)| v).collect();
+    tx.execute(
+        "INSERT INTO node_capability (node_id, key, value, reported_at)
+         SELECT $1, t.key, t.value, now() FROM unnest($2::text[], $3::jsonb[]) AS t(key, value)",
+        &[&node_id, &keys, &values],
+    )
+    .await?;
+    Ok(())
+}
+
 // ---- enable ----
 
 #[derive(Debug, Clone, PartialEq, Eq)]

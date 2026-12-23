@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use support::Client;
 use support::db::TestDb;
+use support::relay::{Direction, Relay};
 use support::scan::{self, Seeds};
 use support::server::{self, Server, ServerOpts, admin_create_with, finish_commands};
 
@@ -916,6 +917,93 @@ fn q02_unset_removes_a_variable_from_serve_and_admin_create() {
         assert!(!env.contains_key("WB_DATABASE_URL"));
         assert_eq!(env["WB_DATABASE_URL_FILE"], "/x");
     }
+}
+
+/// The echo behind the relay: one byte back for every byte, and `done` when the client's
+/// direction ends.
+async fn echo_server() -> (u16, tokio::sync::mpsc::UnboundedReceiver<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (done, ended) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let done = done.clone();
+            tokio::spawn(async move {
+                let (mut from, mut to) = stream.into_split();
+                let _ = tokio::io::copy(&mut from, &mut to).await;
+                let _ = done.send(());
+            });
+        }
+    });
+    (port, ended)
+}
+
+/// Writes one byte and reads it back; `None` when the connection is closed.
+async fn echoed(stream: &mut tokio::net::TcpStream) -> Option<u8> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    stream.write_all(b"x").await.ok()?;
+    let mut byte = [0u8];
+    stream.read_exact(&mut byte).await.ok()?;
+    Some(byte[0])
+}
+
+#[tokio::test]
+async fn q02_relay_forwards_stalls_half_closes_cuts_and_counts() {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    const LIMIT: Duration = Duration::from_secs(10);
+    let (port, mut ended) = echo_server().await;
+    let relay = Relay::start(port).await;
+    let dial = || async {
+        TcpStream::connect(("127.0.0.1", relay.port()))
+            .await
+            .unwrap()
+    };
+
+    let mut first = dial().await;
+    assert_eq!(echoed(&mut first).await, Some(b'x'));
+
+    relay.silence();
+    first.write_all(b"y").await.unwrap();
+    let mut byte = [0u8];
+    let early = tokio::time::timeout(Duration::from_millis(300), first.read(&mut byte)).await;
+    assert!(early.is_err(), "a silent relay delivered: {early:?}");
+    relay.restore();
+    tokio::time::timeout(LIMIT, first.read_exact(&mut byte))
+        .await
+        .expect("delivered after restore")
+        .unwrap();
+    assert_eq!(&byte, b"y");
+
+    // The server sees the end of its stream; the client stays connected.
+    relay.half_close(Direction::ToServer);
+    tokio::time::timeout(LIMIT, ended.recv())
+        .await
+        .expect("the server sees the end");
+    relay.restore();
+    let mut second = dial().await;
+    assert_eq!(echoed(&mut second).await, Some(b'x'), "after restore");
+    relay.half_close(Direction::ToClient);
+    let read = tokio::time::timeout(LIMIT, second.read(&mut byte)).await;
+    assert_eq!(read.expect("the client sees the end").unwrap(), 0);
+    assert!(ended.try_recv().is_err(), "the other direction is open");
+
+    relay.restore();
+    let mut third = dial().await;
+    assert_eq!(echoed(&mut third).await, Some(b'x'));
+    relay.cut();
+    let read = tokio::time::timeout(LIMIT, third.read(&mut byte)).await;
+    assert!(!matches!(read.expect("cut closes"), Ok(1..)));
+    let mut refused = dial().await;
+    assert_eq!(echoed(&mut refused).await, None, "during a cut");
+    relay.restore();
+    let mut last = dial().await;
+    assert_eq!(echoed(&mut last).await, Some(b'x'));
+
+    let times = relay.connections();
+    assert_eq!(times.len(), 5, "those during a cut count");
+    assert!(times.is_sorted());
 }
 
 #[tokio::test]

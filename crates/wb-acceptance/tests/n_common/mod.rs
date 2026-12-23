@@ -36,7 +36,24 @@ use crate::support::daemon::{Daemon, token_secret};
 use crate::support::node_client::{self as nc, ClientId, TestCa};
 use crate::support::scan::{self, Seeds};
 use crate::support::server::{master_key_hex, workspace_root};
-use crate::support::{Client, Response, Server};
+use crate::support::{Client, Response, Server, ServerOpts};
+
+/// `b_common::world_with` for `n_enroll` and `n_gateway`: a heartbeat of 60 s and a lease of ten,
+/// so from part B on the sweeper does not change a node whose daemon does not run (part A reads the
+/// two values and does not use them). `tweak` comes after and wins.
+pub async fn world_with(tweak: impl FnOnce(ServerOpts) -> ServerOpts) -> World {
+    crate::b_common::world_with(|o| {
+        tweak(
+            o.env("WB_HEARTBEAT_MS", "60000")
+                .env("WB_LEASE_HEARTBEATS", "10"),
+        )
+    })
+    .await
+}
+
+pub async fn world() -> World {
+    world_with(|o| o).await
+}
 
 /// A world in the local or the hosted configuration (as 3B-28 does).
 pub async fn world_in(hosted: bool) -> World {

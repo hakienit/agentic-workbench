@@ -58,6 +58,8 @@ services:
       # and `migrate` need none. The gateway URL is what daemons dial and has no default here: set it in .env.
       WB_NODE_GATEWAY_URL: ${WB_NODE_GATEWAY_URL:?set WB_NODE_GATEWAY_URL in .env}
       WB_GRPC_ADDR: 0.0.0.0:8443
+      # Open node connections per client address, 1 to 256 (WB-008 8B-16). See deploy/README.md before changing it.
+      WB_NODE_CONNECTIONS_PER_ADDRESS: ${WB_NODE_CONNECTIONS_PER_ADDRESS:-32}
       WB_MASTER_KEY_FILE: /run/secrets/wb_master_key
       # The database URL is a file, not a variable (WB-008 8A-37, closes WB-004 R-3): the URL, with the app
       # password in it, is in no environment of this container. scripts/gen-secrets.sh writes the file.

@@ -45,6 +45,11 @@ jobs:
         run: scripts/ci-linux-setup.sh
       - name: Check
         run: runuser -u wb -- env HOME=/home/wb WB_PG_BIN=/usr/lib/postgresql/17/bin bash -c 'scripts/pg-test-cluster.sh start && eval "$(scripts/pg-test-cluster.sh env)" && scripts/check.sh'
+      # WB-008 B-04: the root cases of 8A-35 and 8B-13, with the test binaries that Check built. This job
+      # runs as root in its container, so no sudo and no new permission. Nothing is built here. Waits for the
+      # test of 8B-13 (B-03 step 2): a missing test is a failure.
+      - name: Root refusal
+        run: scripts/root-refusal-check.sh
 
   macos:
     runs-on: macos-26

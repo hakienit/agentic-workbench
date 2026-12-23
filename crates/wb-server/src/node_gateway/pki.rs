@@ -383,16 +383,18 @@ pub struct NodeIdentity {
     pub node_id: Uuid,
     /// 32 lower-case hex characters.
     pub serial: String,
+    /// End of this certificate; the accept check reads it on a connection that stays open.
+    pub not_after: OffsetDateTime,
 }
 
 /// Exactly one node SAN URI and `clientAuth` named in the extended key usage. TLS lets a
 /// certificate without that extension through (08 section 10), so its presence is checked here.
 pub fn node_identity(cert_der: &[u8]) -> Result<NodeIdentity, &'static str> {
-    let (identity, not_before, not_after) = read_identity(cert_der).ok_or(CERTIFICATE_REQUIRED)?;
+    let (identity, not_before) = read_identity(cert_der).ok_or(CERTIFICATE_REQUIRED)?;
     // TLS checks the dates only at a full handshake: a resumed session and an open connection keep
     // a certificate past its end.
     let now = OffsetDateTime::now_utc();
-    if now > not_after {
+    if now > identity.not_after {
         Err(CERTIFICATE_EXPIRED)
     } else if now < not_before {
         Err(CERTIFICATE_REQUIRED)
@@ -401,8 +403,8 @@ pub fn node_identity(cert_der: &[u8]) -> Result<NodeIdentity, &'static str> {
     }
 }
 
-/// The identity a certificate names, and its `notBefore` and `notAfter`.
-fn read_identity(cert_der: &[u8]) -> Option<(NodeIdentity, OffsetDateTime, OffsetDateTime)> {
+/// The identity a certificate names, and its `notBefore`.
+fn read_identity(cert_der: &[u8]) -> Option<(NodeIdentity, OffsetDateTime)> {
     let (_, cert) = X509Certificate::from_der(cert_der).ok()?;
     if !cert.extended_key_usage().ok()??.value.client_auth {
         return None;
@@ -415,16 +417,13 @@ fn read_identity(cert_der: &[u8]) -> Option<(NodeIdentity, OffsetDateTime, Offse
     let (Some(id), None) = (ids.next(), ids.next()) else {
         return None;
     };
+    let validity = cert.validity();
     let identity = NodeIdentity {
         node_id: Uuid::parse_str(id).ok()?,
         serial: hex(cert.raw_serial()),
+        not_after: validity.not_after.to_datetime(),
     };
-    let validity = cert.validity();
-    Some((
-        identity,
-        validity.not_before.to_datetime(),
-        validity.not_after.to_datetime(),
-    ))
+    Some((identity, validity.not_before.to_datetime()))
 }
 
 #[cfg(test)]
@@ -628,7 +627,8 @@ pub(crate) mod tests {
             node_identity(&der),
             Ok(NodeIdentity {
                 node_id: node,
-                serial: issued.serial.clone()
+                serial: issued.serial.clone(),
+                not_after: issued.not_after,
             })
         );
         let ca_der = der_of(ca.pem());

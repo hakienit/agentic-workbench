@@ -1,6 +1,6 @@
 # WB-008 tasks: node channel (milestone M2)
 
-**Status:** design and task split by the solution-architect, 2026-12-22. Spec: `docs/specs/WB-008.md` (approved by the PM on 2026-12-22, "Duyệt lần 21"; PM-22 (a), the "Enable" control, "Duyệt lần 22").
+**Status:** design and task split by the solution-architect, 2026-12-22. Spec: `docs/specs/WB-008.md` (approved by the PM on 2026-12-22, "Duyệt lần 21"; PM-22 (a), the "Enable" control, "Duyệt lần 22"). Part A is accepted (2026-12-23). Part B was checked against the code of part A and corrected on 2026-12-23; four criteria were added ("Duyệt lần 27"). Part B accepted (2026-12-23, "Duyệt lần 29").
 **Precedence:** ADRs, then `docs/p0`, then the spec, then this file. A task that finds a conflict stops and tells the EM.
 **Not built or run:** this file was written without a shell. Section 8 lists what must be checked first.
 
@@ -16,8 +16,8 @@ Parts are accepted one at a time in the order A, B, C, D, with E1 at any point a
 | A3 | A | A-06 qa | A2 merged; its tests for 8A-37 and 8A-38 need A-08 and A-09 |
 | E1.1 | E1 | E-01 frontend | A accepted |
 | E1.2 | E1 | E-02 qa | E-01 merged |
-| B1 | B | B-01 backend (store, server), B-02 backend (daemon) | A accepted |
-| B2 | B | B-03 qa | B1 merged |
+| B1 | B | B-01 backend (store, server), B-02 backend (daemon), B-03 qa (step 1, then helpers and test bodies), B-04 devops | A accepted and the design review of section 5 done (both 2026-12-23) |
+| B2 | B | B-03 qa (step 2: all tests green) | B-01, B-02 and B-03 step 1 merged; B-04 needs the test of 8B-13 for its final run |
 | C1 | C | C-01 backend (store, server), C-02 backend (daemon) | B accepted |
 | C2 | C | C-03 qa | C1 merged |
 | E2.1 | E2 | E-03 frontend | C and E1 accepted |
@@ -26,6 +26,8 @@ Parts are accepted one at a time in the order A, B, C, D, with E1 at any point a
 | D2 | D | D-03 qa | D1 merged |
 
 Gate per wave: `scripts/check.sh`; `scripts/check-web.sh` for E, A2 and A3; `scripts/check-extra.sh deny` for A1 (new crates); `scripts/stack-check.sh` at the end of A. Two planned red windows, both from the regenerated `openapi.json`: the live freeze test for C5, until the architect copies the hash after the regeneration of A-08 (`change-procedure.md` entry 4); and the generated-types check of `check-web.sh`, until A-07 lands. No push to `main` while either is red.
+
+Gate inside B1: part B changes behavior that tests of part A rely on. B-03 step 1 makes those tests valid for both behaviors and is merged first; it must be green against the code of part A. B-01 and B-02 are then green on their own with fmt, clippy (with and without `failpoints`), the unit and store tests and the part A suites. `wb8_parts="a b"` in `check.sh` lands with step 2, so the ids of part B are expected only when their tests exist.
 
 Why A-01 is one task: configuration, dependencies, the store functions and the API document are used by both A-04 and A-05 or by the gate, and only one task per wave may touch `Cargo.toml` and `Cargo.lock`.
 
@@ -45,10 +47,20 @@ Read by `serve` only. `migrate`, `openapi` and `admin create` neither read nor r
 | `WB_RECONNECT_BACKOFF_MAX_MS` | 1000 to 300000 | 60000 |
 | `WB_EVENT_ACK_TIMEOUT_MS` | 1000 to 300000 | 30000 |
 | `WB_MAX_INFLIGHT_EVENTS` | 500 to 50000 | 5000 |
+| `WB_NODE_CONNECTIONS_PER_ADDRESS` (part B) | 1 to 256 | 32 |
+
+**`WB_NODE_CONNECTIONS_PER_ADDRESS`** (8B-16, approved by the PM on 2026-12-23): open connections of the node listener from one address (/64 for IPv6).
+- Parsed by `integer` in `config.rs`; the error is that of its neighbours: `WB_NODE_CONNECTIONS_PER_ADDRESS`, `must be an integer within the documented range`. An empty value is an error.
+- The cap of all connections stays 256 and is not configurable. The value 256 therefore switches the address cap off.
+- `NodeConfig.connections_per_address`, passed to the listener as `Limits.per_address`.
+- Compose names it, because the container gets only the variables that `compose.yaml` lists: `WB_NODE_CONNECTIONS_PER_ADDRESS: ${WB_NODE_CONNECTIONS_PER_ADDRESS:-32}`. `.env.example` has it as a comment line with the default.
+- Plan two places per daemon: after a cut, the old connection can hold its place until the server notices, while the daemon already opens a new one. An operator therefore raises the value when more than about 15 daemons reach the server from one address: behind one NAT, behind an L4 edge, or through the port publishing of a container engine. The sign is a growing `wb_node_connections_refused_total` and the log line `node_connection_refused` with `limit="address"`, while daemons keep reconnecting.
+- The cost: behind a shared address, one client without a certificate can fill all places of that address (each for up to 30 s, again and again) and so keep every daemon there out. With 256 it can fill the whole listener: that value removes this protection.
+- The limit of 10 `Enroll` calls per minute and address stays as it is and gets no setting. Behind a shared address it covers the whole installation. It affects only enrollment, not running or reconnecting daemons; a throttled call leaves the token unused, and the person tries again after a minute. `wb_node_enroll_throttled_total` shows it.
 
 Master key file mode: writable by group or others, refuse to start; readable by others, one `warn` line. Compose mounts mode 644 from the 700 directory `secrets/`, so the warning appears there and is expected; hosted uses 0400 or 0600. At load the server also checks that the CA certificate and the stored fingerprint match the unsealed key (ADR-0026).
 
-`lease_ms = WB_HEARTBEAT_MS * WB_LEASE_HEARTBEATS`. `startup_grace = WB_RECONNECT_BACKOFF_MAX_MS + lease_ms` (ADR-0018 point 2). An error names the variable and never prints its value or the file content. The first two are checked before any bind (8A-01). The last five are read from part B on.
+`lease_ms = WB_HEARTBEAT_MS * WB_LEASE_HEARTBEATS`. `startup_grace = WB_RECONNECT_BACKOFF_MAX_MS + lease_ms` (ADR-0018 point 2). An error names the variable and never prints its value or the file content. The first two are checked before any bind (8A-01). The timings, `WB_MAX_INFLIGHT_EVENTS` and the address cap are used from part B on.
 
 Order in `serve`: configuration, master key file, web build, database, CA (load or create, then verify), node listener bind, HTTP listener bind, serve both. The key file comes before the database, as built in A-01: a bad file fails without a connection. Nothing binds before the CA is verified. A stop signal drains both within the existing 30 s.
 
@@ -105,7 +117,7 @@ Compiled only with the Cargo feature `failpoints` (which refuses a release profi
 `wb-server`, names for `WB_FAILPOINTS`: `node.ca_not_loaded`, `node.listener_down` (both only change `/readyz`), `node.auth_layer_off` (the layer lets every call through, control case of 8A-21).
 `wb-server`, variable: `WB_TEST_NODE_CERT_TTL_SECONDS` (10 to 604800). Without it a node certificate lives 7 days.
 
-`wb-daemon` cannot depend on `wb-store`, so it has its own `failpoints` feature and a small `failpoint.rs` with the same `compile_error!`. Variables: `WB_TEST_DAEMON_VERSION` (reported version), `WB_TEST_KEEPALIVE_MS`, `WB_TEST_SPOOL_CAP_BYTES` and `WB_TEST_EMIT_EVENTS` (part D). Name: `daemon.renew_discard` (part C: drop the new certificate after `RenewCertificate` answers, for 8C-22).
+`wb-daemon` cannot depend on `wb-store`, so it has its own `failpoints` feature and a small `failpoint.rs` with the same `compile_error!`. Variables: `WB_TEST_DAEMON_VERSION` (reported version; the server is 0.1.0, so 0.0.9 is one minor behind and 0.2.0 is outside), `WB_TEST_KEEPALIVE_MS` (interval and timeout of the HTTP/2 keepalive), `WB_TEST_SPOOL_CAP_BYTES` and `WB_TEST_EMIT_EVENTS` (part D). Name: `daemon.renew_discard` (part C: drop the new certificate after `RenewCertificate` answers, for 8C-22).
 
 ### 2.3 Dependencies
 
@@ -174,16 +186,29 @@ Limits, as built: 10 s for the second connection (TCP, TLS and HTTP/2 together),
 | `Enroll`, `RenewCertificate`: bad CSR, over 4 KiB, not P-256, bad hostname | `INVALID_ARGUMENT` | `bad_request` | print, exit 1; renewal retries hourly |
 | `Enroll`: address over the limit | `RESOURCE_EXHAUSTED` | `rate_limited` | print, exit 1 |
 | `Hello`: version not accepted | `FAILED_PRECONDITION` | `upgrade_required` | state, retry at the backoff ceiling |
-| `Hello`: missing, second, malformed, foreign boot id | `INVALID_ARGUMENT` | `protocol_violation` | log, retry |
-| Session replaced by the same boot id | `ABORTED` | `session_replaced` | the live session continues |
+| Stream: `Hello` malformed or not first, a second `Hello`, a capability report over a limit, a message over the cap of 2.13 or one that does not decode, a message this part does not serve; second `Connect` on a connection; from part D a foreign boot id | `INVALID_ARGUMENT` | `protocol_violation` | log, retry |
+| No message for one lease, also when no `Hello` came | `UNAVAILABLE` | `unavailable` | retry |
+| Session replaced by a newer one (part B: any boot id; from C-01: the same boot id) | `ABORTED` | `session_replaced` | retry after the backoff ceiling, never at once |
 | `FetchSecret`, `UploadArtifact` at M2 | `PERMISSION_DENIED` | `not_dispatched` | not called at M2 |
-| Database lost, server draining | `UNAVAILABLE` | `unavailable` | retry |
+| Database lost, server draining; from part B: node id and certificate serial over their budget, or all places of the accept check taken (2.13) | `UNAVAILABLE` | `unavailable` | retry |
 | `RenewCertificate` while unsettled | `UNAVAILABLE` | `session_unsettled` | retry after one heartbeat interval |
 | Quotas of 2.14 | `RESOURCE_EXHAUSTED` | `quarantine_flood`, `stream_quota` | keep the spool, retry at the backoff ceiling |
 
 `Connect` is `UNIMPLEMENTED` behind the layer in part A, `RenewCertificate` until part C. The accepted version rule is that of `docs/p0/01` §10.
 
+**Which refusals close the connection** (from B-01 on; the mechanism is in 2.13):
+- Closes: every refusal of the layer (`certificate_required`, `certificate_expired`), and every refusal of the accept check, in a call or in a session (`node_disabled`, `certificate_expired`, `certificate_superseded`). Also a session that ends because of one lease of silence, although its reason is `unavailable`: a silent peer must not keep its place.
+- Does not close: `not_dispatched`, `bad_request`, `rate_limited`, `token_refused`, `protocol_violation`, `upgrade_required`, `session_replaced`, and `unavailable` for any other cause. These end the call or the stream only. The daemon opens a new connection for every attempt anyway.
+
+With the failpoint `node.auth_layer_off`, a call without a certificate has no `NodeIdentity`. `Connect` then answers `INVALID_ARGUMENT` `protocol_violation` and opens no session; `FetchSecret` and `UploadArtifact` answer `not_dispatched` as in part A.
+
 Certificates that fail TLS (other CA, expired, server-only EKU) never reach a handler (8A-23).
+
+**A TLS alert never stops the daemon** (decided 2026-12-23; `docs/p0/04` §7.3 said the opposite and is corrected). It is a lost connection: state `connecting`, retry with backoff.
+- Reason: anybody on the network path can send a plain alert before the server is authenticated, and the error text does not tell whether an alert was authenticated. Stopping on it would let a stranger switch nodes off. Only two things stop the daemon for good: its own clock against `cert.pem`, and a reason of the table above over gRPC, after `pinned_verifier` accepted the server.
+- When a real alert can occur: the certificate has expired by the clock of the server but not by the clock of the daemon (on a new connection the TLS layer refuses it before our layer does); or `cert.pem` is damaged or of another CA while `ca.pem` still matches the server. If the server has a new CA (database replaced), the daemon refuses the server first and no alert is involved.
+- Printed, with `; next attempt in <n> ms` after it: `the connection was lost` when the alert comes after the connect (TLS 1.3, the usual case); `cannot connect to the control plane: the connection failed` when it comes before; `cannot connect to the control plane: the server certificate was not accepted` for a server of another CA. The text of the alert is never printed.
+- Cost: with such a certificate the daemon retries until its own clock passes the end of the certificate, or without end if the server has another CA, at most once per backoff wait, and `status` shows `connecting`. The person checks the clock, then runs `wb-daemon enroll --force` with a new token.
 
 ### 2.8 HTTP API (C5)
 
@@ -308,6 +333,44 @@ rustls does not check the dates again when it resumes a session, and an open con
 
 `GET` lists filter by membership inside the query, as the WB-003 lists do.
 
+**Part B, statements of B-01.** `NodeIdentity` (`pki.rs`) has only `node_id` and `serial` in part A; B-01 adds `not_after`, which `read_identity` already reads.
+
+```sql
+-- get_node_accept. In a transaction that stores something: with FOR NO KEY UPDATE, first statement.
+-- For FetchSecret, UploadArtifact and the first check of Connect: without the lock.
+SELECT organization_id, status, cert_serial, prev_cert_serial, cert_first_used_at IS NOT NULL,
+       cert_expires_at > now() AND $2 > now()
+  FROM execution_node WHERE id = $1 [FOR NO KEY UPDATE];
+-- Order of the decision: no row, other serial; disabled; a NULL in cert_serial or cert_expires_at, other
+-- serial; expired; then the serial. A NULL never accepts.
+
+-- Hello, after the check, in the same transaction (then first use, back online, capabilities).
+UPDATE execution_node SET last_boot_id = $2, daemon_version = $3, protocol_version = $4,
+  capacity_total = $5, capacity_used = $6, last_heartbeat_at = now() WHERE id = $1;
+-- Heartbeat, after the check, in the same transaction (then back online).
+UPDATE execution_node SET capacity_total = $2, capacity_used = $3, last_heartbeat_at = now() WHERE id = $1;
+
+-- Capabilities, whole set.
+DELETE FROM node_capability WHERE node_id = $1;
+INSERT INTO node_capability (node_id, key, value, reported_at) VALUES ($1, $2, $3, now());
+
+-- Sweeper: candidates without a lock, then one transaction per node with the "Unreachable" statement
+-- above. That statement repeats the whole condition, so a heartbeat that commits first wins.
+SELECT id FROM execution_node WHERE status = 'online'
+   AND greatest(last_heartbeat_at, enrolled_at) < now() - $lease;
+-- Gauge wb_nodes, once per tick.
+SELECT status, count(*) FROM execution_node GROUP BY status;
+```
+
+- "Back online" runs on an accepted `Hello` and on an accepted heartbeat. Otherwise a session that outlives a sweep would stay `unreachable` while it is connected.
+- `greatest` ignores a NULL `last_heartbeat_at`, so a personal node that never connected becomes `unreachable` one lease after its enrollment, once the grace is over. This is intended (T-4).
+- `$grace_from` is `SELECT now()` of the first tick that succeeds, at the start, again after a failed tick, and again when a tick comes more than one lease after the last good tick (a laptop that slept, a database that hung). `$grace_until` is that time plus `startup_grace_ms()`.
+- An event is written in the same transaction: stream number, then `insert_platform_event`, as `enroll.rs` does for `NODE_REGISTERED`. `events.rs` already has all functions.
+- Re-enrollment (`node_gateway/enroll.rs`): when `update_node_reenrolled` turns an `unreachable` personal node `online`, `NODE_AVAILABLE` is written in the same transaction. The status before the update is read in that transaction; the token use has already locked the row. A shared node becomes `pending` and an `online` one stays `online`: no event.
+- `certificate_superseded` is audited as `node.cert_refused` (08 §12, `certSerial` in the details), once per node and window, with `note_refusal`: the answer does not depend on the record. The organization is that of the row, or none for an unknown node. `disabled` and `expired` are logged only.
+- No handler holds one database connection while it waits for a second. A refusal drops its transaction and its connection before it writes the audit record, as `enroll.rs` does.
+- `capacity_total` is `Capacity.max_workers` and `capacity_used` is `Capacity.running_workers`. Values above the range of `integer` are stored as its maximum. A heartbeat without `capacity` keeps both columns and only moves the time. The other fields of `Capacity` are not stored in M2.
+
 ### 2.11 Files of the daemon
 
 Data directory: `--data-dir`, else `WB_DAEMON_DATA_DIR`, else the defaults of `docs/p0/01` §9.2. Directories 0700, files 0600, written as a temporary file in the same directory, `fsync`, rename, `fsync` of the directory. `run` holds an exclusive lock on `<data>/lock`; a second `run` on the same directory exits 1.
@@ -322,21 +385,74 @@ Checks at the start of `enroll` and `run`: the effective user is not root; the d
 - **Renewal under `enroll.lock`** (C-02). Take it without waiting, before the key is made and before `RenewCertificate` is called, and hold it to the end of the swap. If it is busy, skip and try at the next check. After taking it, read `identity/` again: when its certificate is not the one this process loaded, do not renew (else the renewal of the old node would overwrite the new identity); log it and exit 1 with "identity changed, start again".
 - `state.json` also holds `pubkeySha256` of the key in use. `status` and the next start ignore the file when it is not the hash of the current key, so a daemon that still runs with a replaced identity cannot mark the new one as disabled.
 - `state.json`: `{"state": "connected"|"connecting"|"pending"|"disabled"|"upgrade_required"|"reenroll_required", "heartbeatIntervalMs": n, "reconnectBackoffMaxMs": n, "updatedAt": "..."}`. It serves `status` and the next start. A missing or bad file means defaults. It never blocks a start (T-22).
+- As built in part A: `state.rs` reads `state` only, ignores `pubkeySha256`, and nothing writes the file. B-02 adds the writer and the check of `pubkeySha256`; a file without that field is ignored.
+
+**`run` (B-02), in this order:**
+1. The start checks (root first). They also finish an interrupted swap under `enroll.lock`, and release that lock again; if it is busy, they skip this. Then `lock`: if it is busy, `run` tries again for a short time, because `status` holds it for a moment when it tests it. Still busy: exit 1, `another wb-daemon runs on this data directory`.
+2. Take `enroll.lock` without waiting; busy: exit 1, `an enroll is running on this data directory` (`enroll` itself prints the same). Finish an interrupted swap, read the identity, release the lock. None: exit 1, `not enrolled: run wb-daemon enroll first`, and no connection.
+3. Before every attempt, compare the end of `cert.pem` with the local clock. Expired: state `reenroll_required`, exit 4, no connection.
+4. Connect, `Hello`, session (2.12). Every attempt is a new connection.
+5. SIGTERM or SIGINT ends the stream, writes the state `connecting`, exit 0.
+
+As built in B-02 and accepted by the architect (2026-12-23):
+- The recovery in step 1 runs before `lock` is taken. This does not break "take `lock` first" of the two locks: that rule is for a process that holds both at once, and here `enroll.lock` is released before `lock` is tried.
+- A new `run` writes `connecting` over any stored state, also `disabled`: it always connects and the server decides (T-22). `status` shows `disabled` again after the refusal.
+- Limits: 10 s for the connection, then 30 s for the call and `Welcome` together.
+- At a stop the daemon ends its side of the stream and waits up to 2 s for the server to end the other side.
+
+Decided after the code review of B-02 and B-03 (the code-reviewer accepts both after fixes, reported by the EM):
+- `status` prints one more line (EM decision): `process: running`, `process: not running` or `process: unknown` (the test failed). It comes from a test of `lock`, released at once, because `state.json` keeps `connected` after a kill or a power cut. `status` still creates no file: without a `lock` file the answer is `not running`.
+- Exit 4 prints `identity changed, start again` when the hash of the stored key is no longer that of the key in use (an `enroll --force` ran beside the daemon); otherwise the text that asks for a new enrollment. The exit code is 4 in both cases. The renewal check of C-02 uses the same text with exit 1.
+- As built: before exit 4 the daemon waits up to 5 s for `enroll.lock` and then reads the hash of the stored key, because the server can refuse the old certificate before `enroll --force` has stored the new identity. A SIGTERM in this wait takes effect only as the process exits with 4.
+
+Exit codes: 0 stopped by a signal, 1 failed, 2 usage, 3 `node_disabled`, 4 `reenroll_required`. Part A has only 0, 1 and 2, so `Failure` gets two variants. The state is written when it changes, not at each heartbeat. A state file that cannot be written is one warning on stderr, not a stop.
 
 CLI: `enroll [--token-file <f>] [--force] [--data-dir <d>]`, `run [--data-dir <d>]`, `status [--data-dir <d>]`. Any positional argument to `enroll` is a usage error (exit 2) that does not echo it. `status` prints `key: value` lines: `node_id`, `control_plane_url`, `pubkey_sha256` (from the current key), `cert_not_after` (read from `cert.pem` with `x509-parser`; it is not copied into `node.toml`), `state`. An expired certificate prints `state: reenroll_required` whatever the file says. Logs go to stderr and never hold a token, key or CSR.
 
 ### 2.12 Session rules (part B and C)
 
+**Order on the `Connect` stream in part B:**
+
+| Step | Server | Daemon |
+|---|---|---|
+| 1 | layer: certificate and dates | opens a connection, calls `Connect` with the `Hello` already in the request stream |
+| 2 | in this order: take the one-`Connect` flag of the connection, the budget of the node and serial, a place of the accept check (2.13), then `get_node_accept` without a lock; give the place back. A refusal is the status of the call | |
+| 3 | answers the call at once, before it reads `Hello`, so no client can wait on both sides. Later refusals are the last item of the stream | handles a refusal of the call and of the stream in the same way |
+| 4 | reads the first message. Anything but `Hello` is `protocol_violation` | |
+| 5 | checks without the database. `upgrade_required`: `protocol_version` other than 1, or a version outside the rule of 01 §10. `protocol_violation`: `binary_version` not three numbers or over 32 bytes, `boot_id` not a UUID, `capacity` absent, a capability rule broken | |
+| 6 | one transaction: accept check with the lock, `Hello` update, first use, back online with its event, capabilities; commit | |
+| 7 | puts the session in the map; an older session of the node ends with `session_replaced` | |
+| 8 | sends `Welcome` | writes state `connected` with the two values; resets the backoff at the first heartbeat tick after it |
+| 9 | per message: type and content checked, budget, then one transaction with the accept check, then the next message is read | first heartbeat one interval after `Welcome`, then every interval |
+
+- `Welcome` in part B: new `session_id`, `accepted_protocol_version` 1, no `acks`, the timings and `max_in_flight_events` of 2.1, database time.
+- The daemon does not learn from `Welcome` whether a node is `pending`: the message has no such field. It writes `connected` in both cases; `pending` in `state.json` stays unused until a contract carries it. The nodes page shows the real status.
+- `EventBatch` and `CommandReceipt` are `protocol_violation` until D-01 and M4. `Hello.running` and `spool_streams` are not read in part B. The check of 06 §5 that a boot id is not a foreign stream or worker comes with D-01, when such rows can exist.
+- **A decoded message does not live across an `await`.** The code that receives it checks it, copies what it needs into its own small values and drops it, all before the first `await`. A small message can be large in memory (an empty event is 2 bytes on the wire and several hundred decoded), so at most one such message exists per runtime thread.
+- **Size of a capability report.** The limits of 8B-15 (64 entries, key 128 bytes, value 4 KiB) hold for each entry, and the whole message, `Hello` or `CapabilityReport`, must also fit in the 64 KiB of 2.13. So 64 entries of 4 KiB are not possible together; the daemon of M2 sends three short ones. An entry limit is found by our check, the message cap by `tonic` before our code sees the message (`OUT_OF_RANGE` on the request stream). The server answers both, and a message that does not decode, with `INVALID_ARGUMENT` `protocol_violation`, never with the text of `tonic`. In both cases nothing is stored. 8B-15 is unchanged: each of its three cases fits in 64 KiB.
+- **Drop guards.** The map entry, the gauge and the address place are each owned by a value that gives them back in `Drop`, held by the session or the connection. So they are given back also when the client cancels, a task panics, or the global cap refuses a connection that already took its address place.
+- Messages of a session are handled one at a time, so a session uses at most one database connection and a flood waits in the HTTP/2 window.
+- Capability rules, besides the three limits below: the key is not empty and holds only `a-z`, `0-9`, `.`, `_`, `-` and `/`; no key twice; the value is present, its size is that of its JSON text, and it holds no NUL character (`jsonb` refuses it). A NaN or an infinity makes `serde_json::to_value` fail, which is a breach too, never a stored `null`. A breach is `protocol_violation` before any write, never a database error.
+- The daemon reports three capabilities, each a JSON string: `host/os`, `host/arch`, `daemon/version`. OS and architecture in the node row come from `Enroll`; the version comes from `Hello`.
+- The stop signal of the server ends every session with `unavailable`; otherwise an open stream would hold the drain of 30 s. A database error ends the session with `unavailable`.
+- The session leaves the map only if the entry is still its own (compare the session id).
+- Known gap until C-01: two running copies of one identity replace each other and are not detected. The wait of `session_replaced` (2.7) keeps this slow, and `node_session_replaced` shows it. Accepted by the security-reviewer and the EM on 2026-12-23 with two conditions: no release and no hosted use before part C is accepted, and M4 needs C-01 (ADR-0027, note).
+
+Log lines, JSON as the others, no certificate, key, or text of the peer: `node_session_started` (info: `node_id`, `session_id`, `daemon_version`), `node_session_ended` (info: `node_id`, `session_id`, `reason` = `closed`, `silent`, `server_stopping`, `session_replaced`, `protocol_violation`, `upgrade_required`, `node_disabled`, `certificate_expired`, `certificate_superseded` or `unavailable`), `node_session_refused` (warn, once per node and 60 s: `node_id`, `reason`; for an `unavailable` also `cause` = `budget`, `busy` or `database`), `node_session_replaced` (warn, once per node and 60 s, only when the new session has another boot id: `node_id`, both session ids; one line after a restart of the daemon is normal, a repeated one is not), `node_available` and `node_unreachable` (info and warn: `node_id`), `node_sweep_failed` (error, database error text), `node_connection_refused` (warn, once per 60 s and limit: `limit` = `all` or `address`, address). The daemon writes plain lines to stderr, without `tracing`.
+
+Metrics: gauge `wb_grpc_streams_active` (sessions after `Welcome`; lowered by a drop guard), gauge `wb_nodes{status}` with the four statuses always present, set by the sweeper. After a failed tick the last values stay. `wb_node_heartbeat_age_seconds{node_id}` of 09 is not built in M2: no criterion needs it, and the nodes page shows the last heartbeat.
+
+**Rules:**
 - First message is `Hello`; answer `Welcome` with the values of 2.1. Then heartbeats every `heartbeatIntervalMs`. Each heartbeat runs the accept check of 2.10, so a disabled node loses its stream within one heartbeat even if the in-process signal is missed.
 - `CapabilityReport` and the capabilities of `Hello` replace the whole set in one transaction (delete, insert). At M2 the daemon reports only OS, architecture and version, no isolation profile and no adapter (8B-03).
 - A `pending` node connects, reports and stays `pending`. The sweeper reads only `online` rows, so `pending` is never `unreachable` (T-4).
-- The sweeper ticks once per heartbeat interval, one transaction per node. It runs from the start (05 §10 step 4), but until `$grace_until` it skips a node that has not sent a heartbeat since `$grace_from` (ADR-0018 point 2). `$grace_from` is the start, or the moment the database came back after a failed tick; `$grace_until` is `startup_grace` later. ponytail: grace is per process; P0 runs one control plane.
+- The sweeper ticks once per heartbeat interval, one transaction per node. It runs from the start (05 §10 step 4), but until `$grace_until` it skips a node that has not sent a heartbeat since `$grace_from` (ADR-0018 point 2). `$grace_from` is the start, or the moment the database came back after a failed tick, or a tick that comes more than one lease after the last good one; `$grace_until` is `startup_grace` later. ponytail: grace is per process; P0 runs one control plane.
 - Sessions live in one in-process map by node id. `disable` signals the session after commit.
 - A new `Hello` with the same boot id closes the old session at once (`session_replaced`). With another boot id, ADR-0027 applies: the old session is kept for three heartbeat intervals but its messages are not processed. A message read later than one interval after the new `Hello` disables the node (`node.duplicate_session`). Messages inside the first interval are dropped: they can be data a killed daemon left in the socket (8C-24). Both deadlines are fixed when a session is first replaced; later `Hello`s do not move them. The duplicate check runs before the serial check. While a replaced session is open the node is unsettled and gets no renewal; M4 adds no dispatch and no `FetchSecret`.
 - Every message, also `EventBatch`, runs the accept check of 2.10 in the transaction that stores its effect.
 - Capabilities: at most 64 per report, key at most 128 bytes, value at most 4 KiB. More is `protocol_violation`, and the stored set stays.
-- HTTP/2 keepalive on both sides: every 60 s (ADR-0002), timeout 20 s. The silent-relay case of 8B-09 shortens the daemon side with `WB_TEST_KEEPALIVE_MS`. The server also closes a session with no message for one lease.
-- Backoff: random in `[0, min(ceiling, 2^n s)]`, the ceiling from the last `Welcome`, reset after an accepted `Hello`.
+- HTTP/2 keepalive on both sides: every 60 s (ADR-0002), timeout 20 s. The silent-relay case of 8B-09 shortens the daemon side with `WB_TEST_KEEPALIVE_MS`. The server also closes a session with no message for one lease; the clock starts when the stream opens, so it also ends a stream that never sends `Hello`.
+- Backoff: random in `[0, min(ceiling, 2^n s)]`, the ceiling from the last `Welcome` (also from `state.json` at the start, 60 s without one), reset at the first heartbeat tick after `Welcome`, not at `Welcome` itself: a faulty server that sends `Welcome` and ends the stream each time would otherwise get about two attempts per second. `upgrade_required` and `session_replaced` wait the whole ceiling. The daemon takes the heartbeat interval (1000 to 60000) and the ceiling (1000 to 300000) from `Welcome` or `state.json` only within the ranges of 2.1; a value outside is replaced by its default (15000, 60000), each on its own.
 - `max_workers` is reported from one constant (1) until M3 reads `daemon.toml`; no `daemon.toml` is read at M2.
 
 ### 2.13 Audit actions
@@ -347,12 +463,17 @@ Rules of 08 §12 apply. No token, key or CSR in `details`. The table is in 08 §
 
 `Enroll` limit: 10 per minute per address (/64 for IPv6), checked before the token (8A-20). Reuse `Throttle::new(u32::MAX, 10)` with a constant key. Known limit: daemons behind one NAT or edge proxy share the limit. The counter `wb_node_enroll_throttled_total` shows it.
 
-Limits of the node listener: TLS handshake 10 s; 256 open connections, more are closed at accept and counted in `wb_node_connections_refused_total`; a connection is closed when no request with a valid node certificate has arrived within 30 s, also when the TLS client has a certificate; request body at most 16 KiB for every unary RPC (`Enroll`, `RenewCertificate`, `FetchSecret`; limited body in the layer), message at most 4 MiB for the streaming ones (`Connect`, `UploadArtifact`).
+Limits of the node listener: TLS handshake 10 s; 256 open connections, more are closed at accept and counted in `wb_node_connections_refused_total`; a connection is closed when no request with a valid node certificate has arrived within 30 s, also when the TLS client has a certificate; request body at most 16 KiB for every unary RPC (`Enroll`, `RenewCertificate`, `FetchSecret`; limited body in the layer), message at most 4 MiB for the streaming ones (`Connect`, `UploadArtifact`) in part A, 64 KiB from B-01 on.
 
 From B-01 on:
-- At most 32 open connections per address (/64 for IPv6), under the global 256; more are closed at accept and counted in the same counter. Known limit: behind one NAT, an L4 edge or the port publishing of a container engine, all daemons can share one address, so at most 32 of them connect.
-- One `Connect` stream per connection. A second one is `protocol_violation`; the first goes on.
-- A connection whose accept check (2.10) refused a call is closed once the answer is sent, at the latest after 1 s. The daemon always opens a new one.
+- At most `WB_NODE_CONNECTIONS_PER_ADDRESS` open connections per address (2.1; the key is that of `address_key`, /64 for IPv6), under the global 256; more are closed at accept and counted in the same counter. A refused connection takes no global place. The place of an address is given back when the `NodeStream` is dropped, on every path, and the entry of an address with no connection is removed.
+- One `Connect` per connection, for its whole life. The flag is taken before the accept check and never given back, also when the call is refused or the stream has ended. A second call is `protocol_violation`; the first goes on. The daemon opens a new connection for every attempt, so it never meets this.
+- **Message cap: 64 KiB** (`MAX_STREAM_MESSAGE`). `tonic` has one value for the whole service, so it also holds for `UploadArtifact`, which reads nothing before M4. D-01 may raise it for `EventBatch` only after it counts the events in the encoded bytes, before they are decoded. The gRPC clients of the daemon also accept messages of at most 64 KiB; a later part that needs more raises it there.
+- **Budget per node and certificate serial: `2 * ceil(60000 / WB_HEARTBEAT_MS) + 20` per minute**, which is 28 at the default, 140 in the test harness (1000 ms) and 22 at 60000 ms. In memory, keyed by node id and serial of the certificate of the connection, so that the holder of a copied, superseded certificate cannot use up the budget of the real node. A fixed window of one minute from the first count; an entry whose window is over is removed when a new one is added. `Connect`, every message of a stream, `FetchSecret` and `UploadArtifact` count one each, before any database access. Over the budget: `unavailable`, and an open session ends. ponytail: a fixed window allows twice the budget across its border.
+  - A normal reconnect does not meet it. A restart of the server empties it, and one attempt costs 2 (`Connect`, `Hello`) beside 4 heartbeats per minute. If the database is down, the backoff gives about 8 attempts in the first minute (average waits 0.5, 1, 2, 4, 8, 16, 30 s), so about 20 of 28. A daemon that does exceed it goes on with its backoff and gets in with the next window.
+  - `RenewCertificate` and unknown paths touch no database in part B and do not count.
+- **Places of the accept check: 4**, one semaphore for `FetchSecret`, `UploadArtifact` and the first check of `Connect`, held for the check and, for `FetchSecret`, its audit record. Taken without waiting; none free: `unavailable`. The pool has 16 connections, so these calls can never use up the pool. When many daemons return at once after a restart, some are refused and come back with their backoff.
+- A connection with a cause that closes (2.7) ends 1 s after the first such cause, so the answer still reaches the client. Mechanism: a `Notify` in `NodeConnInfo`, and in `NodeStream` one boxed future "notified, then sleep 1 s" that `poll_read` and `poll_write` poll beside the deadline. An idle connection always has a pending read, so it wakes. Calls inside that second are checked and refused like any other.
 
 ### 2.14 Spool (part D)
 
@@ -375,9 +496,10 @@ Quotas per node in a one-hour window (06 §5.1), counted from stored rows so tha
 ### 2.15 Test harness
 
 - `support/server.rs`: `serve_env` adds a generated master key file, `WB_NODE_GATEWAY_URL=https://127.0.0.1:<port>`, `WB_GRPC_ADDR` with a second free port, and the timings heartbeat 1000, lease 3, backoff 4000. `Server` gains `node_port()`.
-- `support/daemon.rs`: `Daemon::{enroll(server, token), run, kill, status, data_dir}`; binary `WB_DAEMON_BIN`, else `target/wb-acceptance/debug/wb-daemon`.
-- `support/relay.rs`: TCP relay with `cut`, `silence`, `half_close(direction)`, `restore`.
-- `support/node_client.rs`: a tonic client with a chosen identity, able to send any message; certificates from any CA with `rcgen`.
+- `support/daemon.rs`: `Daemon::{enroll, status, data_dir, ...}` as built in part A; binary `WB_DAEMON_BIN`, else `target/wb-acceptance/debug/wb-daemon`. B-03 adds `run` (a child process, with extra variables for the switches of 2.2; stderr is kept for `assert_clean_logs`), `kill` (SIGKILL) and `wait` (exit code). No criterion needs SIGTERM; a test that wants it runs `kill -TERM <pid>`, without a new dependency.
+- Marker of a run as root, printed by `t8a35_...` and `t8b13_...` after their checks passed, exactly: `RAN AS ROOT: 8A-35` and `RAN AS ROOT: 8B-13`. B-04 looks for these lines only.
+- `support/relay.rs` (new in B-03): TCP relay with `cut`, `silence`, `half_close(direction)`, `restore`. It counts the connections and the time of each. The gateway URL of the token must name the relay's port on 127.0.0.1.
+- `support/node_client.rs`: a tonic client with a chosen identity; certificates from any CA with `rcgen`. B-03 adds a `Connect` session helper that sends any message and reads the answers and the final status, and a TLS client that finishes the handshake and then sends nothing.
 - Test names `t8aNN_`, `t8bNN_`, `t8cNN_`, `t8dNN_`; e2e titles start with the id.
 - `scripts/check.sh` builds both failpoints binaries into `target/wb-acceptance` and expects ids only for accepted or running parts.
 
@@ -483,38 +605,89 @@ Quotas per node in a one-hour window (06 §5.1), counted from stored rows so tha
 **E-02 e2e of step E1**
 - Owner: qa-engineer. Tier: standard. securityReview: false.
 - Files: `apps/web/e2e/nodes.spec.ts`, `apps/web/e2e/{global-setup.ts,support/api.ts,support/fixtures.ts,support/ui.ts}`, `scripts/web/summary.mjs`.
-- Do: seed node rows in all four states by SQL in the throwaway database (no route can make `unreachable`). Use the real daemon binary for "the token works". Record the token as a seed.
+- Do: seed node rows in all four states by SQL in the throwaway database (no route can make `unreachable`). Once B-01 is merged, the sweeper turns a seeded `online` row without heartbeats to `unreachable`: start that server with `WB_HEARTBEAT_MS=60000` and `WB_LEASE_HEARTBEATS=10`. A seeded `online` node also needs its `event_stream` row (kind `node`), else the sweeper cannot write its event. Use the real daemon binary for "the token works". Record the token as a seed.
 - Covers: 8E-01 to 23, 44, 36 to 43 (E1 part).
 
 **B-01 Sessions, heartbeat, sweeper**
 - Owner: backend-engineer. Tier: critical. securityReview: true.
-- Files: `crates/wb-server/src/node_gateway/{mod,layer,service,session,sweeper}.rs`, `crates/wb-server/src/api/serve.rs`, `crates/wb-server/src/metrics.rs`, `crates/wb-store/src/{nodes,events}.rs`, `crates/wb-store/tests/store_nodes.rs`.
-- Do: 2.12 without duplicate detection (a new session simply replaces the old), the heartbeat and sweeper SQL of 2.10, the accept check on every message, the capability caps. Metrics `wb_grpc_streams_active`, `wb_nodes{status}`.
+- Files: `crates/wb-server/src/node_gateway/{mod,layer,pki,enroll,service,session,sweeper}.rs`, `crates/wb-server/src/{config,metrics}.rs`, `crates/wb-server/src/api/serve.rs`, `crates/wb-store/src/nodes.rs`, `crates/wb-store/tests/store_nodes.rs`. No manifest and no `Cargo.lock`: every need is met (`tokio` has `sync`; `mod.rs` already writes a `Stream` by hand; a capability value becomes JSON with `serde_json::to_value`). `events.rs` already has the functions; a missing one is added there by this task only.
+- Do: 2.12 without duplicate detection (a new session simply replaces the old), the statements "Part B" of 2.10, the refusals and closing rule of 2.7 and 2.13, the setting of 2.1. In `config.rs` remove the two `allow(dead_code)` of `lease_ms` and `startup_grace_ms`. The sweeper runs inside the future that `Gateway::serve` returns, so it ends with the listener; the same future passes the stop signal on to the sessions. Metrics and log lines of 2.12; the whole-text unit tests in `metrics.rs` change with them.
+- Unit and store tests of this task: the count per address with the /64 rule and its release; the close mark on an idle connection; the second `Connect`; the order of the accept decision; heartbeat against sweeper with two connections, exactly one event; the grace; a capability set with a NUL, a repeated key or an entry too many leaves the old set. The unit tests in `mod.rs` that send several refused calls on one connection open one per call.
 - Security conditions (security-reviewer, 2026-12-22), built in this order and before any other work of `Connect`:
   1. `get_node_accept` (2.10): `crates/wb-store/src/nodes.rs`, tests in `store_nodes.rs`. `service.rs` calls it first in `Connect`, `FetchSecret` and `UploadArtifact`; `session.rs` calls it for every message, in the transaction that stores the effect. `RenewCertificate` stays `UNIMPLEMENTED`; C-01 starts it with the same function. Until C-01, "previous serial after first use" is refused as `certificate_superseded`.
   2. Closing a refused connection: a mark in `NodeConnInfo`, set by `layer.rs` (whenever the layer refuses a request), `service.rs` and `session.rs`, read by `NodeStream` in `mod.rs`. The mark must also wake a connection that is idle.
   3. One `Connect` per connection: a flag in `NodeConnInfo` (`mod.rs`), taken in `service.rs`. No store function.
-  4. The cap of 32 per address: `Incoming` in `mod.rs`, with the address key that `Enroll` refusals already use. No store function.
+  4. The cap per address (`WB_NODE_CONNECTIONS_PER_ADDRESS`, default 32): `Incoming` in `mod.rs`, with the address key that `Enroll` refusals already use. No store function.
   5. `secret.denied` gets the organization that `get_node_accept` returns.
-- Covers: 8B-01, 02, 04 to 08, 10 to 12, 14, 15.
+- Security conditions of the design review (security-reviewer, 2026-12-23), with the severity of the finding:
+  6. HIGH: message cap of 64 KiB, and no decoded message across an `await` (2.12, 2.13). Built before any other work on the stream.
+  7. MEDIUM: the budget per node and serial, the order flag, budget, place, accept check, and the 4 places (2.13).
+  8. MEDIUM: one lease of silence also closes the connection (2.7).
+  9. LOW: `NODE_AVAILABLE` at the re-enrollment of an `unreachable` personal node (2.10).
+  10. The audit `node.cert_refused`, the line `node_session_replaced`, the drop guards, NULL refuses, one database connection at a time (2.10, 2.12).
+- Unit and store tests for 6 to 10: the budget formula and window with a passed-in time; a refused call over the budget or without a free place makes no database access; each guard after a cancel and after a refusal by the global cap; a node row with NULL certificate columns; the event of 9, once and only for that case.
+- As built and accepted by the code-reviewer after fixes (reported by the EM): `get_node_accept` has a `lock` parameter for the two forms of 2.10. In the sweep, a node that cannot be written is logged and skipped; a lost database still fails the tick. The refusal check and its audit record run in a spawned task, so a client that cancels cannot suppress the record. Measured: an `EventBatch` of 65,534 bytes with empty events peaks at 30.3 MB while it is decoded.
+- Covers: 8B-01, 02, 04 to 08, 10 to 12, 14 to 18.
 
 **B-02 Daemon: run and reconnect**
 - Owner: backend-engineer. Tier: critical. securityReview: true.
-- Files: `crates/wb-daemon/src/{main,session,state,enroll,failpoint}.rs` (`enroll.rs` only to share `pinned_verifier`).
-- Do: root check first, `lock`, connect, heartbeat, capability, backoff, state file with `pubkeySha256` (2.11).
+- Files: `crates/wb-daemon/src/{main,session,state,enroll,identity,failpoint}.rs`, `crates/wb-daemon/Cargo.toml`, root `Cargo.toml`, `Cargo.lock`. This task is the only owner of the two root files in part B. `enroll.rs` changes only to share `connect` and `pinned_verifier`, with an optional identity; `identity.rs` gets the function for `lock` and shares the atomic `write_file` with `state.rs`.
+- Dependencies: no new crate. `tokio` features `macros`, `signal`, `sync`; `uuid` feature `v7` for the boot id. The random part of the backoff comes from the low 32 bits of a new UUIDv7, so `getrandom` is not needed. No `tracing`.
+- Do: `run` of 2.11, the daemon side of 2.12 and 2.7, the state file with `pubkeySha256`, exit codes 3 and 4, SIGTERM. The unit test in `main.rs` that expects "run is not available yet" changes. A status or message the daemon does not know is a lost connection.
+- Unit tests of this task: every wait is within `[0, ceiling]`; `state.json` of another key is ignored; `lock` busy; an expired certificate makes no connection; each reason of 2.7 gives its state and exit code; the text of a server status is never printed as it came (fixed texts only).
 - Security condition (security-reviewer, 2026-12-22): connect with `pinned_verifier` over the stored `ca.pem` and `.identity()`, never `.ca_certificate()` (2.6).
-- Covers: 8B-01, 03, 05, 07 to 09, 11 to 13.
+- Security conditions of the design review (security-reviewer, 2026-12-23, all LOW), each with a unit test:
+  1. `write_file` (`identity.rs`) removes a leftover `.<name>.tmp` before `create_new`; "not found" is no error. Else one crash blocks every later write of `state.json`. `create_new` stays, so a link is never followed.
+  2. Timings from `Welcome` and `state.json` only within the ranges of 2.1, else the default (2.12).
+  3. Fixed texts for every server or transport error, also in `enroll`: `connect` prints the chain of causes today (`causes`). After `cannot connect to the control plane: ` only `timed out`, `the server certificate was not accepted` or `the connection failed`. The probe follows the same rule.
+  4. Every read of a `WB_TEST_*` variable is in `failpoint.rs`, behind the feature; the other files call its functions, which are constants without the feature.
+- Covers: 8B-01, 03, 05, 07 to 09, 11 to 13, 18.
 
 **B-03 Acceptance tests of part B**
 - Owner: qa-engineer. Tier: standard. securityReview: false.
-- Files: `crates/wb-acceptance/tests/n_channel.rs`, `crates/wb-acceptance/tests/support/{mod,relay,node_client}.rs`.
-- Do: one test per id. 8B-13 as root cannot run on the Mac without `sudo`: unit-test the decision with an injected uid, and run the real case in the Linux job if it has root in a container; else report it as not run. T-16: one manual run of 10 idle minutes at default timings, recorded by the EM.
-- Covers: 8B-01 to 15.
+- Files: `crates/wb-acceptance/tests/{n_channel,n_gateway,n_enroll}.rs`, `crates/wb-acceptance/tests/n_common/mod.rs`, `crates/wb-acceptance/tests/support/{mod,relay,node_client,daemon,server}.rs`, `scripts/check.sh`; `crates/wb-acceptance/Cargo.toml` only for features of present dependencies, and never `Cargo.lock`.
+- **Step 1, merged first, green against the code of part A.** Make the tests of part A valid for part B, without weakening what they prove:
+  - 8A-36: `WB_NODE_CONNECTIONS_PER_ADDRESS=256` for this server (part A ignores the unknown variable).
+  - 8A-21, 8A-22, 8A-23 and `node_a_body_over_16_kib...`: a new connection for each call that is refused with a closing reason. In 8A-23 the first refused answer on the open connection must be exactly `certificate_expired`; the later methods are each called on a connection that resumes the session, and `connects() == 2` is checked before the certificate ends.
+  - The control of 8A-22 calls `FetchSecret` with a certificate for a node that is not in the database and expects `not_dispatched`. Part B answers `certificate_superseded`. Use an enrolled node there. Look for the same in the 16 KiB test.
+  - The budget of 2.13 (22 per minute at the heartbeat below) would stop two tests that call `FetchSecret` in a loop. 8A-36: the 255 other connections call an unknown path with the certificate and expect `UNIMPLEMENTED`; this certifies the connection in the layer without the database. 8A-23: the wait for the end of the certificate also polls an unknown path, until the answer is `certificate_expired`. Both hold in part A too.
+  - 8A-35: the control for `run` expects "not available yet". Expect exit 1 and none of the refusal texts of the start checks. The root branch prints the marker of 2.15.
+  - The servers of `n_enroll.rs` and `n_gateway.rs`: heartbeat 60000 and lease 10, so that the sweeper does not change a node whose daemon does not run. This matters for the lists that expect `online` and for event counts.
+- **30 seconds without a certificate (gap of 8A-36).** One test in `n_gateway.rs` with the real default, named `node_...` because no new criterion covers it: a client that finished TLS without a certificate, and one with a valid certificate that sends no request, are closed after 29 to 40 s; a connection that made one accepted call at the start still answers after that. The unit test of part A covers only a silent TCP client with a short limit.
+- **Step 2.** One test per id, and `check.sh`: `wb8_parts="a b"`, last id 18 for b and 33 for c. Notes:
+  - 8B-13 needs no database: write an identity whose URL is the `Sink`. As root: exit 1, "refusing to run as root", and the sink saw no connection. As another user: the same directory makes a connection (control), and the root case is printed as NOT RUN.
+  - 8B-16: set the cap to 3. The second address 127.0.0.2 exists on Linux; on macOS that half is NOT RUN, as for 8A-20, and the unit test of B-01 covers the count per address.
+  - 8B-18: `WB_TEST_NODE_CERT_TTL_SECONDS`, real daemon; exit code 4 and the output of `status`. Take a life longer than one heartbeat interval, so that the session is open when the certificate ends.
+  - 8B-10 counts events after the restart and also shows that the sweeper works again after the grace.
+  - T-16: one manual run of 10 idle minutes at default timings, recorded by the EM.
+- **Conditions of the design review (2026-12-23), step 2.** Tests named `node_...`, since no criterion names them:
+  - Message cap: a report of 17 entries of just under 4 KiB, each within its limits, is `protocol_violation` and the stored set stays; the same with 10 entries is stored (control).
+  - Budget: heartbeat 60000, one node calls `FetchSecret` 22 times (`not_dispatched`), then gets `unavailable`; a second node is still answered. The calls go one after the other and within one minute.
+  - Budget and serial: enroll a node again, use up the budget with the superseded certificate (the answers go from `certificate_superseded` to `unavailable`; a new connection for each call), then the current certificate still connects, gets `Welcome` and its heartbeat is stored.
+  - `check.sh`: build `wb-server` and `wb-daemon` without features in the default target directory (`cargo test` does not surely build both), then fail if one of them contains `WB_TEST_` or `WB_FAILPOINTS` (`grep -a`). Control: the two failpoints binaries must contain `WB_TEST_`, else the search proves nothing. This runs after B-02 is merged, because the daemon has no such variable before.
+- Covers: 8B-01 to 18, the 30 s gap of 8A-36, and the test half of the root gap of 8A-35.
+
+**B-04 Setting in the stack, and the root refusal in the Linux job**
+- Owner: devops-engineer. Tier: standard. securityReview: true (a step that runs as root).
+- Files: `compose.yaml`, `.env.example`, `deploy/README.md`, `.github/workflows/ci.yml`, `scripts/root-refusal-check.sh` (new), `scripts/pipeline-check.sh`, `scripts/stack-check.sh`.
+- Do, setting: the compose and `.env.example` lines of 2.1. In `deploy/README.md`, next to the node port: two places per daemon, so raise the value above about 15 daemons behind one address; its sign; its cost (one client without a certificate can fill all places of a shared address, and 256 removes this protection); and that the `Enroll` limit of 10 per minute is then shared by all machines behind the address and has no setting.
+- Do, root refusal: the `linux` job already runs as root in its container and drops to `wb` only for the "Check" step. So no `sudo`, no new permission and no new job. After "Check", one step calls `scripts/root-refusal-check.sh`:
+  1. Exit 1 unless the uid is 0 and `/.dockerenv` or `GITHUB_ACTIONS` shows a throwaway container, so nobody runs it as root on a workstation by mistake.
+  2. Find the test binaries `n_enroll` and `n_channel` that "Check" built (`target/debug/deps`, newest file without extension). Build nothing: no `cargo` runs as root. A missing binary is a failure.
+  3. Run `t8a35_...` and `t8b13_...` with `--nocapture`. Each must report exactly 1 passed test and print its marker line of 2.15. Anything else is a failure, also when no test matches.
+  4. The script and its step stay free of `cargo`, secrets and database variables (condition of the design review, 2026-12-23).
+- The local copy of the job (`stack-check.sh linux`) runs the script after `linux_check_cmd`, so it can be proved on the Mac before any push. In `pipeline-check.sh`, add the script to the file lists of 4A-30 and of the check near line 1070. 4A-13 still holds: the step contains no `cargo` gate.
+- This amends `docs/specs/WB-004-tasks.md` 2.13 and the check 4B-20: one more command after the one written there, which itself does not change.
+- Depends on B-03 for `t8b13_...`: the work starts in B1, but the script and its CI step are merged with or after B-03 step 2, because a missing test is a failure.
+- Covers: the setting of 8B-16 in the stack; 8A-35 and 8B-13 as real root.
 
 **C-01 Activate, disable, enable, renew, reuse detection**
 - Owner: backend-engineer. Tier: critical. securityReview: true.
-- Files: `crates/wb-server/src/node_gateway/{admin,enroll,service,session,pki}.rs`, `crates/wb-server/src/api/{nodes,mounts,guard,error}.rs` (`error.rs`: the constructor for `conflict.reenroll_required`; "Enable" is its first caller, and unused code fails clippy in A-04), `crates/wb-server/src/policy.rs`, `crates/wb-server/src/api/planned-routes.txt`, `crates/wb-store/src/nodes.rs`, `crates/wb-store/tests/store_nodes.rs`.
+- Files: `crates/wb-server/src/node_gateway/{admin,enroll,layer,service,session,pki}.rs`, `crates/wb-server/src/api/{nodes,mounts,guard,error}.rs` (`error.rs`: the constructor for `conflict.reenroll_required`; "Enable" is its first caller, and unused code fails clippy in A-04), `crates/wb-server/src/policy.rs`, `crates/wb-server/src/api/planned-routes.txt`, `crates/wb-store/src/nodes.rs`, `crates/wb-store/tests/store_nodes.rs`.
 - Do: routes of 2.8 with the enable condition, automatic disables that leave `disabled_by` NULL (so `disabledAutomatically` is true), renewal of 2.10, duplicate rules of 2.12 in the given order. T-15: a disable by a holder of `node.revoke` on a node its owner disabled replaces `disabled_by` and is audited, without a second event.
+- From the design review of part B (2026-12-23): `RenewCertificate` gets the budget and a place of the accept check (2.13) when it starts to use the database. ADR-0027 takes effect with this task; M4 needs it.
+- Condition from the code review of B-01: one async lock per node, held around the transaction of `Hello` and the map entry together. As built in B-01, two `Hello`s at the same time can commit in one order and enter the map in the other; `last_boot_id` then names the session that was replaced. Duplicate detection relies on this order, so the lock is built before it.
+- Condition from the security review of the code of B-01 (2026-12-23): `certified` is set in `admit` after the accept check, no longer in `layer.rs`, which joins the files of this task. Until then a disabled or superseded node can hold connections with an unknown path or `RenewCertificate`. The tests 8A-36 and 8A-23 certify a connection through an unknown path; the qa-engineer changes them in `n_gateway.rs` (C-03), merged together with this change so that the gate stays green. 8A-36 then needs accepted calls for 255 connections within the budget: for example two nodes at heartbeat 1000 (140 calls each).
 - Covers: 8C-01 to 07, 09 to 14, 16, 18 to 24, 27 to 31.
 
 **C-02 Daemon: renew, stop, re-enroll**
@@ -522,13 +695,13 @@ Quotas per node in a one-hour window (06 §5.1), counted from stored rows so tha
 - Files: `crates/wb-daemon/src/{main,renew,session,enroll,identity,failpoint}.rs`.
 - Do: renew at start and hourly after two thirds of the life, counted from the time of issue; check every second when the life is under one hour (test build). Swap, then reconnect with the same boot id. Exit codes of 2.7. Renewal follows "Renewal under `enroll.lock`" of 2.11 (condition of the security-reviewer), with a unit test for a busy lock and for an identity replaced meanwhile. `enroll --force` replaces the identity whatever `state.json` says, and removes that file (built in A-05); with an ordinary token the machine becomes a new node (8C-32).
 - Security condition (security-reviewer, 2026-12-22): the renewal call and the reconnect after it use `pinned_verifier` over the stored `ca.pem` and `.identity()`, never `.ca_certificate()` (2.6).
-- Covers: 8C-08, 12, 15, 17, 22, 24, 25, 32.
+- Covers: 8C-08, 12, 15, 17, 22, 24, 25, 32, 33.
 
 **C-03 Acceptance tests of part C**
 - Owner: qa-engineer. Tier: standard. securityReview: false.
-- Files: `crates/wb-acceptance/tests/n_lifecycle.rs`, `crates/wb-acceptance/tests/support/{daemon,node_client}.rs`.
+- Files: `crates/wb-acceptance/tests/n_lifecycle.rs`, `crates/wb-acceptance/tests/n_gateway.rs` (8A-36 and 8A-23, together with C-01), `crates/wb-acceptance/tests/support/{daemon,node_client}.rs`.
 - Do: one test per id except 8C-26. 8C-08 checks a marker file under `spool/` is untouched, since the spool arrives in part D. 8C-11 reads the state from the answer of `enable`: a personal node with no daemon turns `unreachable` at the next sweep, which is correct. 8C-24 kills the daemon while it is sending.
-- Covers: 8C-01 to 25, 27 to 32.
+- Covers: 8C-01 to 25, 27 to 33.
 
 **E-03 Activate, disable and enable on the page**
 - Owner: frontend-engineer. Tier: critical. securityReview: true.
@@ -546,6 +719,7 @@ Quotas per node in a one-hour window (06 §5.1), counted from stored rows so tha
 - Owner: backend-engineer. Tier: critical. securityReview: true.
 - Files: `crates/wb-server/src/node_gateway/{ingest,session,service,mod}.rs`, `crates/wb-store/src/events.rs`, `crates/wb-store/tests/store_events.rs`.
 - Do: ingest of 2.14 with the accept check inside the ingest transaction and the two quotas, acks at most 200 ms after commit, windowed audits.
+- Security condition (design review of part B, 2026-12-23, HIGH): the server counts the events of an `EventBatch` in the encoded bytes, before `tonic` decodes them, and refuses more than 500. Only then may the message cap rise above 64 KiB, to what 1 MiB of events needs. The budget per node and serial of 2.13 is set again for event batches in the same change.
 - Covers: 8D-01, 04 to 07, 10, 11.
 
 **D-02 Daemon spool**
@@ -579,7 +753,10 @@ The test of an id carries the id in its name. A row with several ids has one tes
 | 8B-01, 8B-05, 8B-07, 8B-08, 8B-11, 8B-12 | B-01, B-02 | B-03 `n_channel.rs` |
 | 8B-02, 8B-04, 8B-06, 8B-10, 8B-14 | B-01 | B-03 `n_channel.rs` |
 | 8B-03, 8B-09 | B-02 | B-03 `n_channel.rs` |
-| 8B-13 | B-02 | B-02 unit test; B-03 on Linux as root |
+| 8B-13 | B-02 | B-03 `n_channel.rs`; as real root by B-04 `scripts/root-refusal-check.sh` in the Linux job |
+| 8B-16 | B-01, B-04 | B-03 `n_channel.rs` (second address on Linux only), B-01 unit test |
+| 8B-17 | B-01 | B-03 `n_channel.rs` |
+| 8B-18 | B-01, B-02 | B-03 `n_channel.rs` |
 | 8C-01, 8C-02, 8C-03, 8C-04, 8C-05 | C-01 | C-03 `n_lifecycle.rs` |
 | 8C-06, 8C-07, 8C-09, 8C-10, 8C-11 | C-01 | C-03 `n_lifecycle.rs` |
 | 8C-08, 8C-15, 8C-17, 8C-25 | C-02 | C-03 `n_lifecycle.rs` |
@@ -595,7 +772,7 @@ The test of an id carries the id in its name. A row with several ids has one tes
 | 8A-38 | A-08 | A-06 `n_gateway.rs`, A-08 store test |
 | 8B-15 | B-01 | B-03 `n_channel.rs` |
 | 8C-27, 8C-28, 8C-29, 8C-30, 8C-31 | C-01 (8C-27, 8C-28 also A-01) | C-03 `n_lifecycle.rs` |
-| 8C-32 | C-02 | C-03 `n_lifecycle.rs` |
+| 8C-32, 8C-33 | C-02 | C-03 `n_lifecycle.rs` |
 | 8D-10, 8D-11 | D-01 (8D-11 also D-02) | D-03 `n_spool.rs` |
 | 8E-53, 8E-54 | A-01, C-01, E-03 | E-04 `nodes-actions.spec.ts` |
 | 8D-01 | D-01, D-02 | D-03 `n_spool.rs` |
@@ -610,7 +787,7 @@ The test of an id carries the id in its name. A row with several ids has one tes
 | 8E-44 | E-01 | E-02 with `w_e2e_scan.rs` |
 | 8E-45, 8E-46, 8E-47, 8E-48, 8E-49, 8E-50, 8E-51, 8E-52 | E-03 (8E-48 also C-01) | E-04 `nodes-actions.spec.ts` |
 
-Total: 38 + 15 + 32 + 11 + 54 = 150 ids.
+Total: 38 + 18 + 33 + 11 + 54 = 154 ids.
 
 ## 5. Risks and who verifies them
 
@@ -627,9 +804,27 @@ Total: 38 + 15 + 32 + 11 + 54 = 150 ids.
 | A token on the page is a credential for one hour | security-reviewer, 8E-19 to 21, 44 |
 | A crash between key and certificate writes would lose the node identity | code-reviewer, `identity.new` swap, 8C-22 |
 
+**Security review of the part B design: accepted with conditions by the security-reviewer on 2026-12-23; the EM accepts all of them.** One HIGH (message cap), two MEDIUM (budget and places; places per daemon) and the LOW ones are now conditions of B-01 to B-04 and D-01. Also accepted: a replaced session waits the whole ceiling, `state.json` never says `pending`, and two copies of one identity are not detected before C-01, on condition that there is no release and no hosted use before part C is accepted and that M4 needs C-01. No condition needs a new acceptance criterion.
+
+**Security review of the code of B-01 and B-04: accepted by the security-reviewer on 2026-12-23 with one condition** (reported by the EM): the budget is keyed by node id and serial (2.13), built in B-01 and tested in B-03. All conditions of the design review for these two tasks are met in the code. The message cap stays at 64 KiB: each worker thread holds at most one decoded message, so the peak is about 30 MB times the number of threads (calculated, not measured). One further condition goes to C-01 (`certified` after the accept check). The condition on the budget is met in the code (`session.rs:70` and `:219`, 2026-12-23); its acceptance test is part of B-03.
+
+**Security review of the code of B-02: accepted by the security-reviewer on 2026-12-23** (reported by the EM), with four low findings that are being fixed. The reviewer agrees that a TLS alert never stops the daemon (2.7).
+
+The design review looked at:
+1. The accept check: present in every handler and first in every transaction that stores; the order disabled, expired, serial; an expired or replaced certificate on a session that stays open (2.7, 2.10).
+2. Closing: the list of 2.7, the 1 s after the first refusal, the wake of an idle connection.
+3. The places per address: given back on every path, no growth of the map, the /64 rule, and what a shared address means (2.1, 2.13).
+4. Time and load: one lease without a message or `Hello`; one message at a time; the pool of the database when many sessions send, and when an enrolled node repeats `FetchSecret`, which now reads the node row each time.
+5. `Hello` and capabilities as untrusted input: the rules of 2.12, what reaches the log, `jsonb` and the page.
+6. Two copies of one identity before C-01: they replace each other without detection. Part B is not released without part C; confirm that this is acceptable between the two.
+7. The lock order of 2.10 with `Enroll`, the session and the sweeper, and one event per change.
+8. The failpoint `node.auth_layer_off` with `Connect`: no identity, no session.
+9. The daemon: only `pinned_verifier`; no text of the server on the terminal; content and mode of `state.json`; exit code 4 decided by the local clock.
+10. The step that runs as root (B-04): only binaries built in the same job, no secret, no new permission.
+
 ## 6. Gates, disk and CI time
 
-Cannot run on the dev machine: the Linux x86_64 job; 8B-13 as real root; the daemon on Linux paths. They run only in hosted CI or are reported as not run. AT-02 is only partly covered: real isolation profile, `AdapterHealth` and the reference scenario on an N-1 daemon need M3 and M4.
+Cannot run on the dev machine: the Linux x86_64 job; a second loopback address on macOS (8A-20, 8B-16). The cases for the root user run in the Linux job from B-04 on, and locally only in the container of `stack-check.sh linux`. What does not run is reported as not run. AT-02 is only partly covered: real isolation profile, `AdapterHealth` and the reference scenario on an N-1 daemon need M3 and M4.
 
 Disk: two failpoints binaries share `target/wb-acceptance`. Check free space before A1 and use the lean profile variables.
 
@@ -692,16 +887,22 @@ Way 1 is the one to write in the operator text, since way 2 needs a hand-made AP
 
 Documents changed with this design: ADR-0026 and ADR-0027; AT-02 and FJ-5 in `docs/p0/10`; 02 §6.2; 04 §10 (spool bytes; no ADR, since 04 already decided the structure); 08 §2, §10 and §12; the default of `WB_GRPC_ADDR` in 01 §9.1; `change-procedure.md` entry 4.
 
-**Proposed criteria, waiting for the PM. Not approved, not counted in the 150, and no task covers them.** The EM asks before part B starts.
-- 8B-16: Given 32 open connections from one address, when one more is opened from it, then it is closed, and a daemon on another address still connects.
-- 8B-17: Given a connection with a running `Connect`, when a second `Connect` is called on it, then the second is refused and the first continues.
-- 8B-18: Given an open connection whose certificate has expired since, when the daemon sends its next message, then it is refused and `status` says that the machine must enroll again.
-- 8C-33: Given `enroll --force` replaced the identity while the daemon runs, when a renewal of the old identity falls due, then the new identity is unchanged.
+**Criteria approved after the design** (PM, 2026-12-23, `docs/p0/00-gaps.md` "Duyệt lần 27"): 8B-16, 8B-17, 8B-18 and 8C-33. Their text is in the spec; they count in the 154.
 
-**Open problem for 8B-16.** Behind Docker port publishing or an L4 edge, all daemons can reach the server from one address. The cap of 32 per address (B-01 condition 4) then limits the whole installation to 32 connections. The same shared address also shares the `Enroll` limit of 10 per minute. Option, recommended: a setting, for example `WB_NODE_CONNECTIONS_PER_ADDRESS`, default 32, from 1 to 256 (256 is the cap of all connections, so it switches the address cap off). The operator raises it behind such an edge. Not proposed: trusting a forwarded address (PROXY protocol), which needs a trusted-edge setting and a parser before TLS. The EM asks the PM together with 8B-16.
+**Shared address, decided with 8B-16.** Behind Docker port publishing or an L4 edge, all daemons can reach the server from one address. The cap per address is therefore a setting, `WB_NODE_CONNECTIONS_PER_ADDRESS` (2.1). Not chosen: trusting a forwarded address (PROXY protocol), which needs a trusted-edge setting and a parser before TLS.
 
 For later tickets:
+- Open item, no ticket yet: the one that writes the service units of `wb-daemon` (systemd and launchd, `docs/p0/01` §3; deferred in `docs/specs/WB-004.md`). A unit must not restart the daemon on exit codes 3 (disabled) and 4 (must enroll again). systemd has `RestartPreventExitStatus=3 4`. To check for launchd: `KeepAlive` is believed to tell only success from failure, so it may need a small wrapper. The unit also needs a restart delay of some seconds, because `run` exits 1 at once while an `enroll` waits at its prompt. After `enroll --force` beside a running daemon, exit 4 leaves the service stopped, so the operator text must say to start it again.
 - The next migration that is opened anyway revokes UPDATE and DELETE on `pki_ca` from `wb_app` (LOW, older than this work). The operator step of ADR-0026 for a lost key uses the owner role, so it still works.
 - A ticket that adds archiving of an organization or workspace disables the nodes of that scope in the same transaction.
 
 To check first, because no shell was available: `rcgen` features and licences of new crates; whether ADR 0026 or 0027 is taken on another branch; the login predicate for a disabled user; free disk; how `tonic` 0.14.10 sets a handshake timeout and accepts a wrapped listener for the connection cap.
+
+**Time limits of database work, as built (2026-12-23, after the security review of the spawned tasks).** The accept check, the token work of `Enroll` and the throttled record each have a limit of 20 s inside their task. `admit` and `Enroll` then answer `unavailable`, and the place is free again. The pool checks a connection before it hands it out (`Verified`, limit 5 s), so a connection with an unanswered query is discarded; the cost is one round trip per checkout for the whole server. The 5 s apply to each connection, not to the whole checkout. The 20 s of `Enroll` start when it has a place, so a caller can wait longer than the 30 s of the daemon, and its task can still commit and use up the token. When the limit cuts a `COMMIT`, the enrollment may hold although the client got `unavailable`; a retry with the same token gets `token_refused`.
+
+Open, before hosted use or before a database on another host, whichever comes first (accepted until then by the security-reviewer, 2026-12-23):
+- A time limit for the writes of a session and for the sweeper. Session writes share the pool of 16 connections with the HTTP API, so when the network to the database goes silent, 16 waiting heartbeats can block the whole server. A sweeper that hangs marks no node `unreachable`.
+- A `statement_timeout` for the role of `serve`, so that discarded connections do not pile up in Postgres. It ends lock waits, but it does not help when the network is silent. For that case `tcp_user_timeout` in `db.rs` works on Linux only, so a limit in the server is needed as well.
+- One limit for the whole checkout around `pool.get()` in `Db::client`, and all idle connections discarded when a check times out. Today 16 silent connections are tried one after another, about 80 s.
+
+Conditions of C-01 (LOW, both reviewers): `node.cert_refused` gives its slot back when the limit cuts the write (`session.rs`, call `record_refusal` and log its error), so that the next refusal is recorded. The `time_limit` line at the end of `admit` is written without the log window, so that a lost record always leaves a trace.

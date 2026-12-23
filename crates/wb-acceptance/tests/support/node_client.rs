@@ -1,6 +1,6 @@
 //! What a node, or an attacker on the node port, can send (WB-008 contract 2.15): a tonic channel
-//! with a chosen identity, certificates from any CA, raw TLS probes and the certificate chain the
-//! listener presents. No message of this file holds a key or a certificate request.
+//! with a chosen identity, certificates from any CA, raw TLS probes, the two sides of a `Connect`
+//! stream and the certificate chain the listener presents. No message of this file holds a key or a certificate request.
 //!
 //! `unseal_ca` opens the CA of the server with the master key of the test (the format of WB-008
 //! 2.5), so a test can make a certificate of the right CA with the wrong content (8A-22, 8A-23).
@@ -28,8 +28,13 @@ use rustls::{ClientConfig, DigitallySignedStruct, HandshakeKind, RootCertStore, 
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
+use tokio::sync::mpsc;
+use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::codegen::{Service, http};
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
+use tonic::{Status, Streaming};
+use wb_proto::pb;
+use wb_proto::pb::node_gateway_client::NodeGatewayClient;
 
 /// Longest wait for one answer on the node port.
 const ANSWER: Duration = Duration::from_secs(30);
@@ -344,6 +349,48 @@ pub fn gateway_methods() -> Vec<String> {
         .collect()
 }
 
+/// The two sides of one `Connect` stream. It sends what it is told to, in any order.
+pub struct Session {
+    send: mpsc::Sender<pb::DaemonMessage>,
+    answers: Streaming<pb::ControlMessage>,
+}
+
+impl Session {
+    /// Calls `Connect` with `first` already in the request stream (2.12 step 1; at most 64). `Err`
+    /// is a refusal of the call itself; a later refusal is the last item of `next`.
+    pub async fn open(
+        channel: &Channel,
+        first: Vec<pb::daemon_message::Body>,
+    ) -> Result<Session, Status> {
+        let (send, stream) = mpsc::channel(64);
+        for body in first {
+            send.try_send(pb::DaemonMessage { body: Some(body) })
+                .expect("room for the first messages");
+        }
+        let mut client = NodeGatewayClient::new(channel.clone());
+        let answers = tokio::time::timeout(ANSWER, client.connect(ReceiverStream::new(stream)))
+            .await
+            .expect("Connect answers in time")?
+            .into_inner();
+        Ok(Session { send, answers })
+    }
+
+    /// `false` when the stream has ended and takes no message.
+    pub async fn send(&self, body: pb::daemon_message::Body) -> bool {
+        self.send
+            .send(pb::DaemonMessage { body: Some(body) })
+            .await
+            .is_ok()
+    }
+
+    /// The next answer; `Ok(None)` is a clean end, `Err` the final status.
+    pub async fn next(&mut self) -> Result<Option<pb::ControlMessage>, Status> {
+        tokio::time::timeout(ANSWER, self.answers.message())
+            .await
+            .expect("an answer or an end in time")
+    }
+}
+
 // ---- raw TLS ----
 
 fn client_config(ca_pem: &str, id: Option<&ClientId>) -> ClientConfig {
@@ -465,6 +512,15 @@ impl TlsClient {
             .connect_with_connector(connector)
             .await
             .map_err(|e| format!("connect: {e:?}"))
+    }
+
+    /// A connection that has finished the TLS handshake and sends nothing; the caller reads or
+    /// drops it, before `Server::finish`: the drain of the server waits for this connection.
+    pub async fn silent(
+        &self,
+        port: u16,
+    ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
+        handshake(self.config.clone(), port, "127.0.0.1", self.source).await
     }
 
     pub fn connects(&self) -> usize {

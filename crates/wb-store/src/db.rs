@@ -207,8 +207,11 @@ impl Db {
         let mgr = deadpool_postgres::Manager::from_config(
             cfg,
             tokio_postgres::NoTls,
+            // A caller may drop a query that has not been answered (a time limit, a cancelled
+            // call). `Fast` would hand that connection to the next caller, behind the query.
+            // `Verified` asks the server first; `recycle_timeout` discards one that is silent.
             ManagerConfig {
-                recycling_method: RecyclingMethod::Fast,
+                recycling_method: RecyclingMethod::Verified,
             },
         );
         // The timeouts keep an unreachable or saturated database from hanging a request forever.
@@ -217,6 +220,7 @@ impl Db {
             .runtime(Runtime::Tokio1)
             .wait_timeout(Some(Duration::from_secs(10)))
             .create_timeout(Some(Duration::from_secs(10)))
+            .recycle_timeout(Some(Duration::from_secs(5)))
             .build()
             .map_err(|_| StoreError::Other("pool build".into()))?;
         let db = Db { pool, target };

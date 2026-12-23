@@ -48,6 +48,49 @@ pub fn token_secret(token: &str) -> &str {
     token.rsplit('.').next().unwrap_or("")
 }
 
+/// A `wb-daemon run` of `Daemon::run`.
+pub struct Running {
+    child: tokio::process::Child,
+    log: PathBuf,
+}
+
+impl Running {
+    /// `None` once the process has been waited for.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    /// What it has written so far (stdout and stderr).
+    pub fn log(&self) -> String {
+        std::fs::read_to_string(&self.log)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", self.log.display()))
+    }
+
+    /// SIGTERM, by the `kill` command (2.15: no new dependency). `wait` gives the exit code.
+    pub fn terminate(&self) {
+        let pid = self.pid().expect("a running wb-daemon").to_string();
+        let sent = std::process::Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .expect("cannot run kill");
+        assert!(sent.success(), "kill -TERM {pid} failed");
+    }
+
+    /// SIGKILL, then waits for the end.
+    pub async fn kill(&mut self) {
+        self.child.kill().await.expect("kill wb-daemon");
+    }
+
+    /// The exit code, `None` for a death by signal.
+    pub async fn wait(&mut self) -> Option<i32> {
+        tokio::time::timeout(COMMAND_TIMEOUT, self.child.wait())
+            .await
+            .expect("wb-daemon did not end in time")
+            .expect("wait for wb-daemon")
+            .code()
+    }
+}
+
 pub struct Daemon {
     /// A directory of this daemon (mode 0700) that holds `home/` and, by default, `data/`.
     pub root: PathBuf,
@@ -174,6 +217,29 @@ impl Daemon {
             None,
         )
         .await
+    }
+
+    /// `wb-daemon run` on the data directory, left running, with `vars` (the switches of 2.2) in
+    /// its environment. What it writes goes to the log directory as it is written, so
+    /// `assert_clean_logs` and `Server::finish` read it. Dropping the handle kills the process.
+    pub fn run(&self, vars: &[(&str, &str)]) -> Running {
+        self.seed_key();
+        let log = self.log_dir.join(format!("daemon-{}.log", next_id()));
+        let out = std::fs::File::create(&log)
+            .unwrap_or_else(|e| panic!("cannot create {}: {e}", log.display()));
+        let child = tokio::process::Command::new(bin())
+            .args(["run", "--data-dir", self.dir_arg()])
+            .env_clear()
+            .env("HOME", self.root.join("home"))
+            .envs(vars.iter().copied())
+            .current_dir(&self.root)
+            .stdin(Stdio::null())
+            .stdout(out.try_clone().expect("a second handle"))
+            .stderr(out)
+            .kill_on_drop(true)
+            .spawn()
+            .expect("cannot run wb-daemon");
+        Running { child, log }
     }
 
     pub async fn status(&self) -> Output {

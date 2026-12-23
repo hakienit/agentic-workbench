@@ -2,11 +2,12 @@
 
 use std::fmt::Write;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rcgen::{KeyPair, PublicKeyData};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 use x509_parser::pem::parse_x509_pem;
+use x509_parser::time::ASN1Time;
 
 use crate::{Failure, identity};
 
@@ -19,13 +20,51 @@ const STATES: [&str; 6] = [
     "reenroll_required",
 ];
 
-/// A missing or bad file means the default, `connecting`; it never blocks a command.
-fn read(data: &Path) -> &'static str {
-    identity::read_small(&data.join("state.json"), 4096)
+/// Smallest, largest and default value of a timing, the ranges of 2.1.
+pub const HEARTBEAT_MS: (u64, u64, u64) = (1_000, 60_000, 15_000);
+pub const BACKOFF_MAX_MS: (u64, u64, u64) = (1_000, 300_000, 60_000);
+
+/// A value from `Welcome` or `state.json`. Outside the range means the default, so that no peer and
+/// no file can make a busy loop.
+pub fn within(value: Option<u64>, (min, max, default): (u64, u64, u64)) -> u64 {
+    value.filter(|v| (min..=max).contains(v)).unwrap_or(default)
+}
+
+/// The content of `state.json`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Saved {
+    pub state: &'static str,
+    pub heartbeat_ms: u64,
+    pub backoff_max_ms: u64,
+}
+
+/// A missing or bad file, and the file of another key, mean the defaults; they never block a
+/// command.
+pub fn read(data: &Path, pubkey_sha256: &str) -> Saved {
+    let json = identity::read_small(&data.join("state.json"), 4096)
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|json| STATES.into_iter().find(|s| json["state"] == *s))
-        .unwrap_or(STATES[0])
+        .filter(|json| json["pubkeySha256"] == *pubkey_sha256)
+        .unwrap_or_default();
+    Saved {
+        state: STATES
+            .into_iter()
+            .find(|s| json["state"] == *s)
+            .unwrap_or(STATES[0]),
+        heartbeat_ms: within(json["heartbeatIntervalMs"].as_u64(), HEARTBEAT_MS),
+        backoff_max_ms: within(json["reconnectBackoffMaxMs"].as_u64(), BACKOFF_MAX_MS),
+    }
+}
+
+pub fn write(data: &Path, saved: Saved, pubkey_sha256: &str) -> std::io::Result<()> {
+    let json = serde_json::json!({
+        "state": saved.state,
+        "heartbeatIntervalMs": saved.heartbeat_ms,
+        "reconnectBackoffMaxMs": saved.backoff_max_ms,
+        "updatedAt": rfc3339(ASN1Time::now()),
+        "pubkeySha256": pubkey_sha256,
+    });
+    identity::write_file(data, "state.json", format!("{json}\n").as_bytes())
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -38,45 +77,82 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         })
 }
 
-pub fn status(data: &Path) -> Result<String, Failure> {
-    let failed = |why: &str| Failure::Failed(format!("{}: {why}", data.display()));
-    let dir = identity::current(data)
-        .map_err(|e| failed(&e.to_string()))?
-        .ok_or_else(|| failed("not enrolled"))?;
-    let load = |name| {
-        identity::read_small(&dir.join(name), 16 * 1024)
-            .map_err(|e| failed(&format!("cannot read {name}: {e}")))
-    };
-    let (node_id, url) = identity::parse_node_toml(&load("node.toml")?)
-        .ok_or_else(|| failed("node.toml is not valid"))?;
-    let key =
-        KeyPair::from_pem(&load("key.pem")?).map_err(|_| failed("key.pem is not a valid key"))?;
-    let bad_cert = || failed("cert.pem is not a valid certificate");
-    let (_, pem) = parse_x509_pem(load("cert.pem")?.as_bytes())
-        .map(|(rest, pem)| (rest.len(), pem))
-        .map_err(|_| bad_cert())?;
-    let cert = pem.parse_x509().map_err(|_| bad_cert())?;
-    let not_after = cert.validity().not_after;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs().cast_signed());
-    let state = if not_after.timestamp() <= now {
-        "reenroll_required"
-    } else {
-        read(data)
-    };
-    let t = not_after.to_datetime();
-    Ok(format!(
-        "node_id: {node_id}\ncontrol_plane_url: {}\npubkey_sha256: {}\n\
-         cert_not_after: {:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z\nstate: {state}\n",
-        url.text,
-        sha256_hex(&key.subject_public_key_info()),
+fn rfc3339(time: ASN1Time) -> String {
+    let t = time.to_datetime();
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
         t.year(),
         t.month() as u8,
         t.day(),
         t.hour(),
         t.minute(),
         t.second(),
+    )
+}
+
+/// The stored identity of one directory, read and parsed.
+pub struct Loaded {
+    pub node_id: Uuid,
+    pub url: identity::Url,
+    pub key_pem: String,
+    pub cert_pem: String,
+    pub not_after: ASN1Time,
+    pub pubkey_sha256: String,
+}
+
+impl Loaded {
+    pub fn expired(&self) -> bool {
+        self.not_after.timestamp() <= ASN1Time::now().timestamp()
+    }
+}
+
+/// `dir` is the answer of `identity::current`.
+pub fn load(data: &Path, dir: &Path) -> Result<Loaded, Failure> {
+    let failed = |why: &str| Failure::Failed(format!("{}: {why}", data.display()));
+    let file = |name| {
+        identity::read_small(&dir.join(name), 16 * 1024)
+            .map_err(|e| failed(&format!("cannot read {name}: {e}")))
+    };
+    let (node_id, url) = identity::parse_node_toml(&file("node.toml")?)
+        .ok_or_else(|| failed("node.toml is not valid"))?;
+    let key_pem = file("key.pem")?;
+    let key = KeyPair::from_pem(&key_pem).map_err(|_| failed("key.pem is not a valid key"))?;
+    let cert_pem = file("cert.pem")?;
+    let bad_cert = || failed("cert.pem is not a valid certificate");
+    let (_, pem) = parse_x509_pem(cert_pem.as_bytes()).map_err(|_| bad_cert())?;
+    let not_after = pem
+        .parse_x509()
+        .map_err(|_| bad_cert())?
+        .validity()
+        .not_after;
+    Ok(Loaded {
+        node_id,
+        url,
+        key_pem,
+        cert_pem,
+        not_after,
+        pubkey_sha256: sha256_hex(&key.subject_public_key_info()),
+    })
+}
+
+pub fn status(data: &Path) -> Result<String, Failure> {
+    let failed = |why: &str| Failure::Failed(format!("{}: {why}", data.display()));
+    let dir = identity::current(data)
+        .map_err(|e| failed(&e.to_string()))?
+        .ok_or_else(|| failed("not enrolled"))?;
+    let id = load(data, &dir)?;
+    let state = if id.expired() {
+        "reenroll_required"
+    } else {
+        read(data, &id.pubkey_sha256).state
+    };
+    Ok(format!(
+        "node_id: {}\ncontrol_plane_url: {}\npubkey_sha256: {}\ncert_not_after: {}\nstate: {state}\nprocess: {}\n",
+        id.node_id,
+        id.url.text,
+        id.pubkey_sha256,
+        rfc3339(id.not_after),
+        identity::daemon_process(data),
     ))
 }
 
@@ -108,21 +184,60 @@ mod tests {
              pubkey_sha256: {}\ncert_not_after: 2999-03-04T00:00:00Z\n",
             sha256_hex(&key.subject_public_key_info())
         );
+        let hash = sha256_hex(&key.subject_public_key_info());
+        let other = "0".repeat(64);
         for (file, state) in [
             (None, "connecting"),
-            (Some(r#"{"state":"pending"}"#), "pending"),
-            (Some(r#"{"state":"disabled","extra":1}"#), "disabled"),
-            (Some(r#"{"state":"something\nnode_id: x"}"#), "connecting"),
-            (Some("not json"), "connecting"),
+            (Some((r#""state":"pending""#, &hash)), "pending"),
+            (Some((r#""state":"disabled","extra":1"#, &hash)), "disabled"),
+            // Of the key of an identity that was replaced: ignored.
+            (Some((r#""state":"disabled""#, &other)), "connecting"),
+            (
+                Some((r#""state":"something\nnode_id: x""#, &hash)),
+                "connecting",
+            ),
         ] {
-            if let Some(file) = file {
-                std::fs::write(tmp.path().join("state.json"), file).unwrap();
+            if let Some((fields, hash)) = file {
+                let text = format!(r#"{{{fields},"pubkeySha256":"{hash}"}}"#);
+                std::fs::write(tmp.path().join("state.json"), text).unwrap();
             }
             assert_eq!(
                 status(tmp.path()).unwrap(),
-                format!("{head}state: {state}\n"),
+                format!("{head}state: {state}\nprocess: not running\n"),
                 "{file:?}"
             );
+        }
+        // A file without the field, as no writer makes it, and no JSON at all.
+        for text in [r#"{"state":"pending"}"#, "not json"] {
+            std::fs::write(tmp.path().join("state.json"), text).unwrap();
+            assert!(
+                status(tmp.path())
+                    .unwrap()
+                    .contains("\nstate: connecting\n")
+            );
+        }
+    }
+
+    #[test]
+    fn timings_of_the_state_file_are_taken_only_within_their_ranges() {
+        let tmp = TempDir::new();
+        for (heartbeat, ceiling, want) in [
+            (1_000, 1_000, (1_000, 1_000)),
+            (60_000, 300_000, (60_000, 300_000)),
+            (999, 999, (15_000, 60_000)),
+            (60_001, 300_001, (15_000, 60_000)),
+            (0, 5_000, (15_000, 5_000)),
+        ] {
+            let saved = Saved {
+                state: "connected",
+                heartbeat_ms: heartbeat,
+                backoff_max_ms: ceiling,
+            };
+            write(tmp.path(), saved, "k").unwrap();
+            let got = read(tmp.path(), "k");
+            assert_eq!((got.heartbeat_ms, got.backoff_max_ms), want);
+            assert_eq!(read(tmp.path(), "another key").state, "connecting");
+            assert_eq!(read(tmp.path(), "another key").backoff_max_ms, 60_000);
         }
     }
 
@@ -130,9 +245,13 @@ mod tests {
     fn an_expired_certificate_wins_over_the_state_file() {
         let tmp = TempDir::new();
         enrolled(tmp.path(), 2001);
-        std::fs::write(tmp.path().join("state.json"), r#"{"state":"connected"}"#).unwrap();
+        let hash = load(tmp.path(), &tmp.path().join("identity"))
+            .unwrap_or_else(|_| panic!("load"))
+            .pubkey_sha256;
+        let text = format!(r#"{{"state":"connected","pubkeySha256":"{hash}"}}"#);
+        std::fs::write(tmp.path().join("state.json"), text).unwrap();
         let out = status(tmp.path()).unwrap();
-        assert!(out.ends_with("state: reenroll_required\n"), "{out}");
+        assert!(out.contains("\nstate: reenroll_required\n"), "{out}");
     }
 
     #[test]

@@ -278,7 +278,7 @@ Ghi chú 2026-12-15 (WB-003, M1): M1 chỉ có `wb_http_requests_total{route,met
 
 Control plane:
 - API: `wb_http_requests_total{route,method,status}`, `wb_http_request_duration_seconds{route}`, `wb_auth_logins_total{outcome}`, `wb_authz_denied_total{action}` (D-2, ghi chú trên).
-- Kênh node: `wb_grpc_streams_active`, `wb_nodes{status}`, `wb_node_heartbeat_age_seconds{node_id}`.
+- Kênh node: `wb_grpc_streams_active`, `wb_nodes{status}`, `wb_node_heartbeat_age_seconds{node_id}` (chưa xây ở M2: không tiêu chí nào của WB-008 cần; trang Nodes đã hiện nhịp cuối).
 - Workflow: `wb_workflow_runs{state}`, `wb_workflow_task_transitions_total{from,to}`, `wb_workflow_tasks_suspended`, `wb_approvals_pending`, `wb_timers_overdue`.
 - Thực thi: `wb_agent_executions_total{framework,outcome}`, `wb_agent_execution_duration_seconds{framework}`, `wb_dispatch_latency_seconds` (Queued tới Running), `wb_retries_total{class,code}`, `wb_failures_total{class,code}`.
 - Lease và fence: `wb_lease_expired_total{idempotent}`, `wb_fence_rejected_total`.

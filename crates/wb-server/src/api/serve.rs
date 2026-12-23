@@ -230,7 +230,13 @@ pub async fn run(mut config: Config, mounts: Vec<Mount>) -> Result<(), ServeErro
     // The master key leaves the configuration here, so no HTTP handler ever holds it, and it is
     // wiped as soon as the CA is open.
     let master = node.master_key.take().ok_or_else(not_configured)?;
-    let (gateway_url, grpc_addr) = (node.gateway_url.clone(), node.grpc_addr);
+    let node = node.clone();
+    let grpc_addr = node.grpc_addr;
+    let limits = Limits {
+        // At most 256.
+        per_address: usize::try_from(node.connections_per_address).unwrap_or(usize::MAX),
+        ..Limits::default()
+    };
     // Before any bind: a CA that does not open or does not match refuses the start (8A-34).
     let ca = load_ca(&db, &master).await.map_err(ServeError)?;
     drop(master);
@@ -253,8 +259,8 @@ pub async fn run(mut config: Config, mounts: Vec<Mount>) -> Result<(), ServeErro
         Some(web) => state.with_web(web),
         None => state,
     };
-    let gateway = Gateway::new(state.db.clone(), ca, gateway_url, state.metrics.clone())
-        .map_err(ServeError)?;
+    let gateway =
+        Gateway::new(state.db.clone(), ca, node, state.metrics.clone()).map_err(ServeError)?;
     let gateway = Arc::new(gateway);
     let app = build(state.with_node(gateway.clone()), mounts);
 
@@ -264,7 +270,7 @@ pub async fn run(mut config: Config, mounts: Vec<Mount>) -> Result<(), ServeErro
         let _ = stop.send(true);
     });
     let node_server = gateway
-        .serve(node_listener, Limits::default(), signalled(stopped.clone()))
+        .serve(node_listener, limits, signalled(stopped.clone()))
         .map_err(ServeError)?;
     let cut_off = signalled(stopped.clone());
     let node_task = tokio::spawn(async move {

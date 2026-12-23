@@ -1,13 +1,16 @@
 //! Prometheus text metrics, hand-written (docs/specs/WB-003-tasks.md 2.16, section 9 item 7).
 //!
 //! Three counter families at M1: `wb_http_requests_total{route,method,status}`,
-//! `wb_auth_logins_total{outcome}` and `wb_authz_denied_total{action}` (D-2).
+//! `wb_auth_logins_total{outcome}` and `wb_authz_denied_total{action}` (D-2). M2 adds the node
+//! channel: two counters and the gauges `wb_grpc_streams_active` and `wb_nodes{status}`.
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use wb_domain::entity::NodeStatus;
 
 /// Login outcomes (docs/specs/WB-003-tasks.md 2.11), in the order of the `Metrics::logins` slots.
 const LOGIN_OUTCOMES: [&str; 5] = [
@@ -36,6 +39,14 @@ pub(crate) const WRITE_ACTIONS: [&str; 12] = [
     "workspace.created",
 ];
 
+/// The label values of `wb_nodes`, all four always present.
+const NODE_STATUSES: [NodeStatus; 4] = [
+    NodeStatus::Disabled,
+    NodeStatus::Online,
+    NodeStatus::Pending,
+    NodeStatus::Unreachable,
+];
+
 /// The methods that get their own label value; every other one is `OTHER`, so a client cannot grow
 /// the label set.
 const KNOWN_METHODS: [&str; 7] = ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"];
@@ -48,6 +59,9 @@ pub struct Metrics {
     authz_denied: [AtomicU64; WRITE_ACTIONS.len()],
     node_enroll_throttled: AtomicU64,
     node_connections_refused: AtomicU64,
+    streams_active: AtomicU64,
+    /// In the order of `NODE_STATUSES`.
+    nodes: [AtomicU64; 4],
 }
 
 impl Metrics {
@@ -90,6 +104,23 @@ impl Metrics {
     pub fn node_connection_refused(&self) {
         self.node_connections_refused
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A node session after its `Welcome`; `stream_closed` takes it back.
+    pub fn stream_opened(&self) {
+        self.streams_active.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn stream_closed(&self) {
+        self.streams_active.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// The nodes by status, as the last sweep saw them; a status without a row is 0.
+    pub fn set_nodes(&self, counts: &[(NodeStatus, i64)]) {
+        for (status, slot) in NODE_STATUSES.iter().zip(&self.nodes) {
+            let n = counts.iter().find(|(s, _)| s == status).map_or(0, |c| c.1);
+            slot.store(n.unsigned_abs(), Ordering::Relaxed);
+        }
     }
 
     pub fn render(&self) -> String {
@@ -146,6 +177,15 @@ impl Metrics {
                 "# HELP {name} {help}\n# TYPE {name} counter\n{name} {n}"
             );
         }
+        out.push_str("# HELP wb_grpc_streams_active Open node sessions.\n");
+        out.push_str("# TYPE wb_grpc_streams_active gauge\n");
+        let streams = self.streams_active.load(Ordering::Relaxed);
+        let _ = writeln!(out, "wb_grpc_streams_active {streams}");
+        out.push_str("# HELP wb_nodes Execution nodes by status.\n# TYPE wb_nodes gauge\n");
+        for (status, n) in NODE_STATUSES.iter().zip(&self.nodes) {
+            let n = n.load(Ordering::Relaxed);
+            let _ = writeln!(out, "wb_nodes{{status=\"{}\"}} {n}", status.as_str());
+        }
         out
     }
 }
@@ -199,6 +239,15 @@ wb_node_enroll_throttled_total 0
 # HELP wb_node_connections_refused_total Node listener connections closed at accept because of the cap.
 # TYPE wb_node_connections_refused_total counter
 wb_node_connections_refused_total 0
+# HELP wb_grpc_streams_active Open node sessions.
+# TYPE wb_grpc_streams_active gauge
+wb_grpc_streams_active 0
+# HELP wb_nodes Execution nodes by status.
+# TYPE wb_nodes gauge
+wb_nodes{status=\"disabled\"} 0
+wb_nodes{status=\"online\"} 0
+wb_nodes{status=\"pending\"} 0
+wb_nodes{status=\"unreachable\"} 0
 ";
 
     const HTTP_HEAD: &str = "\
@@ -348,6 +397,24 @@ wb_auth_logins_total{outcome=\"unknown_email\"} 1
         assert!(text.contains("status=\"200\"} 2000\n"), "{text}");
         assert!(text.contains("outcome=\"ok\"} 2000\n"), "{text}");
         assert!(text.contains("action=\"user.created\"} 2000\n"), "{text}");
+    }
+
+    #[test]
+    fn the_node_gauges_follow_the_sessions_and_the_last_sweep() {
+        let m = Metrics::new();
+        m.stream_opened();
+        m.stream_opened();
+        m.stream_closed();
+        m.set_nodes(&[(NodeStatus::Online, 3), (NodeStatus::Pending, 1)]);
+        m.set_nodes(&[(NodeStatus::Unreachable, 2)]);
+        let text = m.render();
+        assert!(text.contains("\nwb_grpc_streams_active 1\n"), "{text}");
+        assert!(
+            text.contains(
+                "wb_nodes{status=\"online\"} 0\nwb_nodes{status=\"pending\"} 0\nwb_nodes{status=\"unreachable\"} 2\n"
+            ),
+            "{text}"
+        );
     }
 
     #[test]

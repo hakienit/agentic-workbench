@@ -16,6 +16,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::sync::Arc;
 
 use b_common::*;
+use n_common::world;
 use n_common::*;
 use rcgen::{
     CertificateParams, DnType, ExtendedKeyUsagePurpose, KeyPair, KeyUsagePurpose, PublicKeyData,
@@ -1163,6 +1164,14 @@ async fn t8a32_the_token_of_a_creator_without_the_right_is_refused() {
     w.server.finish().await;
 }
 
+/// The texts of the start checks of `enroll` and `run`; the first is the one for root.
+const START_REFUSALS: [&str; 4] = [
+    "refusing to run as root",
+    "is not a real directory",
+    "is owned by another user",
+    "is open to group or others",
+];
+
 /// A line the harness of cargo does not capture.
 fn not_run(what: &str) {
     let _ = writeln!(std::io::stderr(), "NOT RUN: {what}");
@@ -1184,7 +1193,7 @@ async fn both_refuse(d: &Daemon, sink: &Sink, dir: &std::path::Path, why: &str, 
             "{case} {command}: {}",
             text_of(&out)
         );
-        // `run` also exits 1 on a good directory in part A: the message tells the two apart.
+        // `run` also exits 1 on a good directory (no identity): the message tells the two apart.
         assert!(
             text_of(&out).contains(why),
             "{case} {command}: {}",
@@ -1208,7 +1217,10 @@ async fn t8a35_a_bad_data_directory_or_root_stops_before_any_connection() {
         == 0;
     if is_root {
         let dir = d.data_dir.clone();
-        both_refuse(&d, &sink, &dir, "root", "a root user").await;
+        both_refuse(&d, &sink, &dir, START_REFUSALS[0], "a root user").await;
+        d.assert_clean_logs();
+        // The line `scripts/root-refusal-check.sh` looks for (2.15): the root case ran and passed.
+        let _ = writeln!(std::io::stderr(), "RAN AS ROOT: 8A-35");
         not_run("8A-35 symlink, open and other-owner directories: the tests run as root");
         return;
     }
@@ -1256,10 +1268,20 @@ async fn t8a35_a_bad_data_directory_or_root_stops_before_any_connection() {
     // Control: the good directory lets both commands pass the checks.
     let dir = good.to_str().unwrap();
     let out = d.exec(&["run", "--data-dir", dir], None).await;
+    let text = text_of(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    for refusal in START_REFUSALS {
+        assert!(!text.contains(refusal), "{text}");
+    }
+    // It stopped behind the start checks, for the missing identity (2.11).
     assert!(
-        text_of(&out).contains("not available yet"),
-        "{}",
-        text_of(&out)
+        text.contains("not enrolled: run wb-daemon enroll first"),
+        "{text}"
+    );
+    assert_eq!(
+        sink.connections().await,
+        0,
+        "`run` without an identity connected"
     );
     let out = d
         .exec(

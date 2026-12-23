@@ -3,13 +3,15 @@
 //! node, its stream and event, and writes the audit record last.
 
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 use std::time::Instant;
 
-use serde_json::{Value, json};
+use serde_json::json;
 use tonic::Status;
 use uuid::Uuid;
+use wb_domain::entity::NodeStatus;
 use wb_domain::entity::{ActorType, AuditOutcome};
-use wb_domain::event::{EventPayload, NodeRegisteredPayload};
+use wb_domain::event::{EventPayload, NodeAvailablePayload, NodeRegisteredPayload};
 use wb_domain::ids::UserId;
 use wb_domain::values::NodeKind;
 use wb_proto::pb;
@@ -19,7 +21,7 @@ use wb_store::db::Tx;
 
 use crate::api::auth::throttle::Verdict;
 use crate::node_gateway::pki::{self, NodeCert, NodeKey};
-use crate::node_gateway::{Gateway, address_key};
+use crate::node_gateway::{Gateway, address_key, append_node_event};
 use crate::policy::{Decision, ScopeRoles, decide_enrollment};
 
 /// Longest `NodeInfo.hostname`, and longest of the other three strings, in bytes.
@@ -79,24 +81,65 @@ fn still_allowed(grant: &wb_store::nodes::TokenGrant<'_>) -> bool {
     ) == Decision::Allow
 }
 
+/// The limit, then the work in a task of its own: the caller needs no certificate, and one that
+/// cancels drops only the wait. So a refusal keeps no window slot without its record, and the
+/// transaction commits or rolls back as a whole. A task has one of the `enroll_places`, so
+/// cancelled calls leave at most that many behind.
 pub async fn enroll(
+    gw: Arc<Gateway>,
+    peer: Option<IpAddr>,
+    req: pb::EnrollRequest,
+) -> Result<pb::EnrollResponse, Status> {
+    // The limit comes before the token, which stays unused (T-6). Counted here, so that a
+    // cancelled call counts too.
+    let addr = peer.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    if gw.throttle.check(THROTTLE_KEY, addr, Instant::now()) != Verdict::Allow {
+        gw.metrics.node_enroll_throttled();
+        // Never waits. Without a free place no slot is taken: a later call writes the record.
+        if let Ok(place) = gw.live.enroll_places.clone().try_acquire_owned() {
+            let gw = gw.clone();
+            let noted = tokio::spawn(async move {
+                let _place = place;
+                let rec = refusal_record("node.enroll_throttled", "rate_limited", peer);
+                let work = gw.note_refusal(address_key(peer), "node.enroll_throttled", &rec);
+                if gw.live.within_limit(work).await.is_none() {
+                    tracing::error!(kind = "audit_failed", "refusal not recorded in time");
+                }
+            });
+            // Only a panic of the task; the answer does not depend on the record.
+            let _ = noted.await;
+        }
+        return Err(Status::resource_exhausted("rate_limited"));
+    }
+    gw.throttle.record_success(THROTTLE_KEY);
+
+    // Waited for here: a caller that cancels now leaves nothing behind, and its token unused.
+    let place = gw
+        .live
+        .enroll_places
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(unavailable)?;
+    let task = gw.clone();
+    tokio::spawn(async move {
+        let _place = place;
+        // Past the limit the transaction is dropped, so it rolls back, unless its `COMMIT` was
+        // already sent: then the caller gets `unavailable` for an enrollment that may hold.
+        let work = use_token(&task, peer, req);
+        let done = task.live.within_limit(work).await;
+        done.unwrap_or_else(|| Err(unavailable("time limit")))
+    })
+    .await
+    .map_err(unavailable)?
+}
+
+async fn use_token(
     gw: &Gateway,
     peer: Option<IpAddr>,
     req: pb::EnrollRequest,
 ) -> Result<pb::EnrollResponse, Status> {
     let db = |e: StoreError| unavailable(e);
-
-    // The limit comes before the token, which stays unused (T-6).
-    let addr = peer.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-    if gw.throttle.check(THROTTLE_KEY, addr, Instant::now()) != Verdict::Allow {
-        gw.metrics.node_enroll_throttled();
-        let rec = refusal_record("node.enroll_throttled", "rate_limited", peer);
-        gw.note_refusal(address_key(peer), "node.enroll_throttled", &rec)
-            .await;
-        return Err(Status::resource_exhausted("rate_limited"));
-    }
-    gw.throttle.record_success(THROTTLE_KEY);
-
     let mut conn = gw.db.client().await.map_err(db)?;
     let tx = wb_store::db::begin(&mut conn).await.map_err(db)?;
     let hash = pki::sha256_hex(req.token_secret.as_bytes());
@@ -133,10 +176,9 @@ pub async fn enroll(
         .issue_node(node_id, &key, gw.cert_ttl)
         .map_err(unavailable)?;
     let action = if token.reenroll_node_id.is_some() {
-        if reenroll(&tx, node_id, &cert, &key)
+        if !reenroll(&tx, token.organization_id, node_id, &cert, &key)
             .await
             .map_err(db)?
-            .is_none()
         {
             // Dropping `tx` rolls the token use back; the refusal is recorded on its own.
             drop(tx);
@@ -189,20 +231,35 @@ pub async fn enroll(
     Ok(response)
 }
 
+/// `false`: no such node. An `unreachable` node that comes back `online` (a personal one) gets
+/// `NODE_AVAILABLE`; the token use has locked the row, so the status read here holds.
 async fn reenroll(
     tx: &Tx<'_>,
+    organization_id: Uuid,
     node_id: Uuid,
     cert: &NodeCert,
     key: &NodeKey,
-) -> Result<Option<wb_store::nodes::NodeRow>, StoreError> {
-    wb_store::nodes::update_node_reenrolled(
+) -> Result<bool, StoreError> {
+    let before = wb_store::nodes::get_node_status(tx, node_id).await?;
+    let Some(node) = wb_store::nodes::update_node_reenrolled(
         tx,
         node_id,
         &cert.serial,
         cert.not_after,
         &key.pubkey_sha256,
     )
-    .await
+    .await?
+    else {
+        return Ok(false);
+    };
+    if before == Some(NodeStatus::Unreachable)
+        && node.status == NodeStatus::Online
+        && let Some(at) = node.enrolled_at
+    {
+        let payload = EventPayload::NodeAvailable(NodeAvailablePayload {});
+        append_node_event(tx, node_id, organization_id, &payload, at).await?;
+    }
+    Ok(true)
 }
 
 /// A new node: its row, its `node` stream and `NODE_REGISTERED` as event 1. Kind, owner and scope
@@ -236,38 +293,17 @@ async fn register(
         },
     )
     .await?;
-    let missing = || StoreError::Other("the new node has no stream or time".into());
     wb_store::events::insert_node_stream(tx, node_id, token.organization_id).await?;
-    let seq = wb_store::events::update_stream_last_seq(tx, node_id)
-        .await?
-        .ok_or_else(missing)?;
-    let payload: Value =
-        wb_proto::convert::payload_to_json(&EventPayload::NodeRegistered(NodeRegisteredPayload {
-            kind: token.node_kind,
-            owner_user_id: owner.map(UserId::from_uuid),
-            cert_serial: cert.serial.clone(),
-        }));
-    wb_store::events::insert_platform_event(
-        tx,
-        &wb_store::events::NewPlatformEvent {
-            stream_id: node_id,
-            seq,
-            event_id: Uuid::now_v7(),
-            event_type: "NODE_REGISTERED",
-            schema_version: 1,
-            organization_id: token.organization_id,
-            workspace_id: None,
-            node_id: Some(node_id),
-            source_type: "platform",
-            source_id: "wb-server",
-            correlation_id: node_id,
-            causation_id: None,
-            // Database time, as every time of the node channel.
-            occurred_at: node.enrolled_at.ok_or_else(missing)?,
-            payload: &payload,
-        },
-    )
-    .await
+    let payload = EventPayload::NodeRegistered(NodeRegisteredPayload {
+        kind: token.node_kind,
+        owner_user_id: owner.map(UserId::from_uuid),
+        cert_serial: cert.serial.clone(),
+    });
+    // Database time, as every time of the node channel.
+    let at = node
+        .enrolled_at
+        .ok_or_else(|| StoreError::Other("the new node has no time".into()))?;
+    append_node_event(tx, node_id, token.organization_id, &payload, at).await
 }
 
 #[cfg(test)]

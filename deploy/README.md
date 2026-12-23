@@ -41,6 +41,22 @@ the traffic is clear text inside the compose network at M1 (a decision of ticket
 The node port carries TLS that `wb-server` makes itself (a certificate for each node, checked on every
 call). An edge in front of it must forward plain TCP and never terminate that TLS.
 
+Connections per address: `WB_NODE_CONNECTIONS_PER_ADDRESS` (1 to 256, default 32, in `.env`; `.env.example`
+has it as a comment) limits the open node connections from one client address (a /64 block for IPv6).
+- Plan two places for each daemon: after a cut, the old connection can keep its place until the server
+  notices, while the daemon already opens a new one. Raise the value when more than about 15 daemons reach
+  the server from one address: behind one NAT, behind an L4 edge, or through the port publishing of the
+  container engine (all daemons then look like one address). The sign is a growing
+  `wb_node_connections_refused_total` and the log line `node_connection_refused` with `limit="address"`,
+  while daemons keep reconnecting.
+- The cost: behind a shared address, one client without a certificate can fill all places of that address
+  and keep every daemon there out. The value 256 removes this protection (the limit of all connections is 256
+  and has no setting).
+- The limit of 10 `Enroll` calls per minute is shared by all machines behind one address and has no setting.
+  Running daemons are not affected by it.
+- No hosted use before part C of WB-008 is accepted: until then two copies of one node identity are not
+  detected.
+
 Browser and plain HTTP: over `https://` the session cookie is always `Secure`. On
 `http://127.0.0.1` or `http://localhost` it is sent without `Secure`, because Safari on macOS 26 and
 older and WebKitGTK browsers (such as GNOME Web) drop a `Secure` cookie there. So these browsers can

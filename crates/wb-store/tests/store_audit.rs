@@ -10,6 +10,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use common::TestDb;
 use serde_json::json;
@@ -28,6 +29,26 @@ async fn setup(pool: usize) -> (TestDb, Db) {
     migrate(&t.owner_url).await.expect("migrate");
     let db = Db::connect(&t.app_url, pool).await.expect("connect");
     (t, db)
+}
+
+/// A query that was dropped before its answer is not handed to the next caller.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_with_a_dropped_query_is_not_handed_out_again() {
+    let (t, db) = setup(1).await;
+    let owner = t.owner().await;
+    owner
+        .batch_execute("BEGIN; LOCK TABLE audit_record IN ACCESS EXCLUSIVE MODE")
+        .await
+        .expect("lock");
+    let conn = db.client().await.expect("connection");
+    let stuck = conn.query("SELECT 1 FROM audit_record", &[]);
+    let waited = tokio::time::timeout(Duration::from_millis(500), stuck).await;
+    assert!(waited.is_err(), "the query waits for the lock");
+    drop(conn);
+    // The lock is still held: only another connection answers.
+    let next = tokio::time::timeout(Duration::from_secs(15), db.ping()).await;
+    next.expect("not behind the dropped query").expect("ping");
+    owner.batch_execute("ROLLBACK").await.expect("unlock");
 }
 
 fn rec(action: &str, details: serde_json::Value) -> NewAudit<'_> {

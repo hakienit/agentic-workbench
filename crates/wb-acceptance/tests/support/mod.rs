@@ -9,7 +9,9 @@
 //! - `scan`: the JSON-line check (3A-32) and the seed scan (3C-06).
 //! - `daemon` (WB-008 2.15): the real `wb-daemon` binary on a data directory of the test.
 //! - `node_client` (WB-008 2.15): a gRPC client with a chosen identity, certificates from any CA
-//!   (the CA of the server included: the test holds its master key) and raw TLS probes.
+//!   (the CA of the server included: the test holds its master key), raw TLS probes and the two
+//!   sides of a `Connect` stream.
+//! - `relay` (WB-008 2.15): a TCP relay that cuts, stalls or half closes connections.
 //!
 //! Every test calls `server.finish().await` at its end. Test names start with the criterion id.
 #![allow(
@@ -24,6 +26,7 @@ pub mod db;
 pub mod client;
 pub mod daemon;
 pub mod node_client;
+pub mod relay;
 pub mod scan;
 pub mod server;
 

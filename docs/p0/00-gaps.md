@@ -203,6 +203,17 @@ Câu trả lời này KHÔNG duyệt:
 - Hệ quả: bắt đầu xây phần B.
 - KHÔNG duyệt: nghiệm thu hay push mã của phần B trở đi; đóng M0 hay M2.
 
+**Duyệt lần 28 (2026-12-23): nhánh thử cho phần B của WB-008.** EM xin phép trước; PM trả lời nguyên văn: "ok cho phép, hỏi thêm ý kiến advisor".
+- DUYỆT: đẩy mã phần B lên một nhánh thử trong kho private và mở pull request nháp để chạy CI; không gộp vào `main`.
+- Advisor đồng ý, và khuyên: chốt cây mã trước lượt kiểm chung, đọc trước bước chạy bằng root, quét lại khoá và email trước khi đẩy.
+- KHÔNG duyệt: nghiệm thu phần B; push mã phần B lên `main`; đóng M0 hay M2.
+
+**Duyệt lần 29 (2026-12-23): nghiệm thu phần B của WB-008.** EM gửi kết quả và các giới hạn; PM trả lời nguyên văn: "chấp nhận phần B".
+- DUYỆT: nghiệm thu phần B của WB-008 (8B-01 đến 8B-18); commit và push lên `main`; đóng pull request nháp số 3 và xoá nhánh thử.
+- EM đã nêu rõ trước khi PM trả lời: chưa phát hiện được hai bản sao của một máy cho tới khi xong phần C, nên chưa phát hành và chưa chạy thật; phải có giới hạn thời gian cho việc với cơ sở dữ liệu trước khi chạy hosted hoặc đặt cơ sở dữ liệu ở máy khác; chưa có ticket cài daemon thành dịch vụ.
+- Hệ quả: bắt đầu phần C.
+- KHÔNG duyệt: nghiệm thu hay push mã của phần C trở đi; phát hành; đóng M0 hay M2.
+
 ## Khoảng trống
 
 **G-01. "12 component" nhưng digest liệt kê 16.** Đã giải quyết bằng văn bản gốc (source-details.md §1): 12 là bảng trách nhiệm (API Gateway, Project Service, Workflow Orchestrator, Task Dispatcher, Agent Registry, Policy Engine, Workflow Backend, Event Store, Message Transport, Node Daemon, Worker Runtime, Framework Adapter). Artifact Storage và 3 nhóm adapter còn lại (LLM Provider, Tool, Testing) không được đếm. Cách đọc trước đây của kiến trúc sư (4 nhóm Extensibility là extension point) bị thay. P0 vẫn cần Artifact Storage cho AC-13: là module `artifacts` của `wb-server`, không phải component thứ 13.

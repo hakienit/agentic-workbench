@@ -5,6 +5,7 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use uuid::Uuid;
 
@@ -95,7 +96,7 @@ pub fn start_checks(data: &Path) -> Result<(), Failure> {
         check_dir(&path, euid)?;
     }
     // Not while an `enroll` is in the middle of its swap: `recover` would move its files.
-    match try_lock_enroll(data).map_err(|e| lock_failed(data, &e))? {
+    match try_lock(data, "enroll.lock").map_err(|e| lock_failed(data, "enroll.lock", &e))? {
         Some(_lock) => recover(data).map_err(failed),
         None => Ok(()),
     }
@@ -149,8 +150,14 @@ fn sync_dir(path: &Path) -> io::Result<()> {
 }
 
 /// A temporary file (exclusive create, 0600), `fsync`, rename, `fsync` of the directory.
-fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+pub fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let tmp = dir.join(format!(".{name}.tmp"));
+    // Left by a process that was killed during a write; `create_new` below would fail for ever.
+    // Removing a link removes the link only.
+    match fs::remove_file(&tmp) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -193,31 +200,67 @@ fn locked(result: rustix::io::Result<()>) -> io::Result<bool> {
     }
 }
 
-/// `None`: another `enroll` runs.
-fn try_lock_enroll(data: &Path) -> io::Result<Option<File>> {
+/// `None`: somebody else holds it.
+fn try_lock(data: &Path, name: &str) -> io::Result<Option<File>> {
     let file = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .open(data.join("enroll.lock"))?;
+        .open(data.join(name))?;
     let lock = rustix::fs::FlockOperation::NonBlockingLockExclusive;
     Ok(locked(rustix::fs::flock(&file, lock))?.then_some(file))
 }
 
-fn lock_failed(data: &Path, error: &io::Error) -> Failure {
-    Failure::Failed(format!(
-        "{}: cannot lock enroll.lock: {error}",
-        data.display()
-    ))
+fn lock_failed(data: &Path, name: &str, error: &io::Error) -> Failure {
+    Failure::Failed(format!("{}: cannot lock {name}: {error}", data.display()))
 }
 
-/// One `enroll` at a time on a data directory; held until the returned file is dropped. Not the
-/// `lock` of `run`: an `enroll --force` beside a running daemon stays possible.
+fn lock_or(data: &Path, name: &str, busy: &str) -> Result<File, Failure> {
+    try_lock(data, name)
+        .map_err(|e| lock_failed(data, name, &e))?
+        .ok_or_else(|| Failure::Failed(format!("{}: {busy}", data.display())))
+}
+
+/// "One daemon": `run` holds it for its whole life. `enroll` never takes it, and a process that
+/// needs both locks takes this one first.
+pub fn lock_run(data: &Path) -> Result<File, Failure> {
+    // `status` holds it for the moment in which it tests it.
+    for _ in 1..5 {
+        if let Some(lock) = try_lock(data, "lock").map_err(|e| lock_failed(data, "lock", &e))? {
+            return Ok(lock);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    lock_or(
+        data,
+        "lock",
+        "another wb-daemon runs on this data directory",
+    )
+}
+
+/// The `process:` line of `status`: whether somebody holds `lock`. It creates no file, and its
+/// shared lock ends here, so two `status` at once do not see each other.
+pub fn daemon_process(data: &Path) -> &'static str {
+    let lock = rustix::fs::FlockOperation::NonBlockingLockShared;
+    let free =
+        File::open(data.join("lock")).and_then(|file| locked(rustix::fs::flock(&file, lock)));
+    match free {
+        Ok(true) => "not running",
+        Ok(false) => "running",
+        Err(e) if e.kind() == io::ErrorKind::NotFound => "not running",
+        Err(_) => "unknown",
+    }
+}
+
+/// Guards every read-then-write of the identity directories; held until the returned file is
+/// dropped. Not the `lock` of `run`: an `enroll --force` beside a running daemon stays possible.
 pub fn lock_enroll(data: &Path) -> Result<File, Failure> {
-    try_lock_enroll(data)
-        .map_err(|e| lock_failed(data, &e))?
-        .ok_or_else(|| Failure::Failed(format!("{}: another enroll is running", data.display())))
+    lock_or(
+        data,
+        "enroll.lock",
+        "an enroll is running on this data directory",
+    )
 }
 
 /// At most `max` bytes of a text file.
@@ -527,6 +570,55 @@ mod tests {
             };
             assert!(message.contains("cannot lock enroll.lock: "), "{message}");
         }
+    }
+
+    #[test]
+    fn status_tells_whether_the_lock_is_held_and_run_waits_for_a_moment() {
+        let tmp = TempDir::new();
+        let data = tmp.path();
+        assert_eq!(daemon_process(data), "not running");
+        assert!(!present(&data.join("lock")).unwrap(), "status made a file");
+
+        let held = lock_run(data).ok().unwrap();
+        assert_eq!(daemon_process(data), "running");
+        drop(held);
+        assert_eq!(daemon_process(data), "not running");
+
+        // Another `status` at the same moment holds the same kind of lock.
+        let other = File::open(data.join("lock")).unwrap();
+        rustix::fs::flock(&other, rustix::fs::FlockOperation::NonBlockingLockShared).unwrap();
+        assert_eq!(daemon_process(data), "not running");
+        // And a daemon that starts now takes the lock as soon as it is free.
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            drop(other);
+        });
+        assert!(lock_run(data).is_ok());
+        release.join().unwrap();
+
+        // A link to itself cannot be opened, also not by root.
+        fs::remove_file(data.join("lock")).unwrap();
+        std::os::unix::fs::symlink("lock", data.join("lock")).unwrap();
+        assert_eq!(daemon_process(data), "unknown");
+    }
+
+    #[test]
+    fn a_leftover_temporary_file_is_removed_and_never_followed() {
+        let tmp = TempDir::new();
+        let outside = tmp.path().join("outside");
+        fs::write(&outside, "kept").unwrap();
+        let dir = tmp.path();
+        for round in ["a file", "a link"] {
+            let left = dir.join(".state.json.tmp");
+            match round {
+                "a file" => fs::write(&left, "half").unwrap(),
+                _ => std::os::unix::fs::symlink(&outside, &left).unwrap(),
+            }
+            write_file(dir, "state.json", round.as_bytes()).unwrap();
+            assert_eq!(fs::read_to_string(dir.join("state.json")).unwrap(), round);
+            assert!(!present(&left).unwrap());
+        }
+        assert_eq!(fs::read_to_string(outside).unwrap(), "kept");
     }
 
     #[test]

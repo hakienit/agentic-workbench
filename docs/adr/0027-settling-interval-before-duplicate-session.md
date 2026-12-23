@@ -3,6 +3,8 @@
 Status: accepted (PM, 2026-12-22, `docs/p0/00-gaps.md` "Duyệt lần 23"; WB-008 Q-3 (a)). Refines ADR-0017 point 4. Reviewed by the security-reviewer on 2026-12-22; the rules it required are in the decision.
 Ticket: WB-008
 
+Note (2026-12-23, design review of WB-008 part B; the decision is unchanged): this ADR takes effect with task C-01. In part B a new session replaces the old one whatever its `bootId`, and two copies of one identity are not detected. The security-reviewer and the EM accept this on two conditions: no release and no hosted use before part C is accepted, and M4 needs C-01.
+
 ## Context
 - ADR-0017 point 4 disables a node when an old session sends any message after the `Hello` of a new session with another `bootId`. It states that a killed and restarted daemon never meets this rule, because the old session sends nothing more.
 - That is not always true. Messages a killed daemon wrote can still sit in socket buffers, and the server may read them after the new `Hello`. The node would be disabled without cause (criterion 8C-24).

@@ -6,24 +6,28 @@ mod enroll;
 mod layer;
 mod pki;
 mod service;
+mod session;
+mod sweeper;
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{Sleep, sleep};
 use tonic::codegen::tokio_stream::Stream;
 use tonic::transport::server::Connected;
 use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 use uuid::Uuid;
+use wb_domain::event::EventPayload;
 use wb_proto::pb::node_gateway_server::NodeGatewayServer;
 use wb_store::audit::NewAudit;
 use wb_store::db::Tx;
@@ -31,13 +35,16 @@ use wb_store::{Db, StoreError};
 
 use crate::api::auth::throttle::Throttle;
 use crate::api::guard::DenyWindow;
-use crate::config::{GatewayUrl, MasterKey};
+use crate::config::{MasterKey, NodeConfig};
 use crate::metrics::Metrics;
 
 /// `Enroll` calls per minute and address (/64 for IPv6), T-6.
 const ENROLL_PER_MINUTE: u32 = 10;
-/// Largest message of a stream (`Connect`, 2.13). `Enroll` has its own body cap in `layer`.
-const MAX_STREAM_MESSAGE: usize = 4 * 1024 * 1024;
+/// Largest message of a stream (`Connect`, `UploadArtifact`; 2.13). `Enroll` has its own body cap
+/// in `layer`. Small, because a message can be far larger decoded than on the wire.
+const MAX_STREAM_MESSAGE: usize = 64 * 1024;
+/// How long after the first refusal a connection still runs, so that the answer reaches the client.
+const CLOSE_AFTER: Duration = Duration::from_secs(1);
 /// ADR-0002.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -50,6 +57,8 @@ const NODE_CERT_DAYS: i64 = 7;
 pub struct Limits {
     pub handshake: Duration,
     pub connections: usize,
+    /// Of those, how many may come from one address (/64 for IPv6).
+    pub per_address: usize,
     /// A connection on which no request has shown a node certificate is closed after this.
     pub uncertified: Duration,
 }
@@ -59,6 +68,7 @@ impl Default for Limits {
         Limits {
             handshake: Duration::from_secs(10),
             connections: 256,
+            per_address: 32,
             uncertified: Duration::from_secs(30),
         }
     }
@@ -72,20 +82,112 @@ pub struct NodeConnInfo {
     pub peer: Option<SocketAddr>,
     /// Set by the layer once a request of this connection showed a node certificate.
     pub certified: Arc<AtomicBool>,
+    /// Set by the first `Connect` of the connection, for its whole life.
+    connected: Arc<AtomicBool>,
+    close: Arc<Notify>,
 }
 
-/// A TCP connection that holds one of the slots and ends at its deadline unless certified.
+impl NodeConnInfo {
+    fn new(peer: Option<SocketAddr>) -> NodeConnInfo {
+        NodeConnInfo {
+            peer,
+            certified: Arc::default(),
+            connected: Arc::default(),
+            close: Arc::default(),
+        }
+    }
+
+    /// Ends the connection `CLOSE_AFTER` after the first call of this.
+    fn close_soon(&self) {
+        // Stored when the stream does not wait yet.
+        self.close.notify_one();
+    }
+
+    /// Takes the one `Connect` of the connection; `true` when it was taken before.
+    fn take_connect(&self) -> bool {
+        self.connected.swap(true, Ordering::Relaxed)
+    }
+}
+
+/// Open connections per address key; an address without one has no entry.
+#[derive(Clone, Default)]
+struct Addresses(Arc<Mutex<HashMap<Uuid, usize>>>);
+
+impl Addresses {
+    fn take(&self, ip: IpAddr, max: usize) -> Option<AddressPlace> {
+        let key = address_key(Some(ip));
+        let mut open = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let count = open.get(&key).copied().unwrap_or(0);
+        (count < max).then(|| {
+            open.insert(key, count + 1);
+            AddressPlace {
+                of: self.clone(),
+                key,
+            }
+        })
+    }
+}
+
+/// One connection of one address, given back on drop.
+struct AddressPlace {
+    of: Addresses,
+    key: Uuid,
+}
+
+impl Drop for AddressPlace {
+    fn drop(&mut self) {
+        let mut open = self.of.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = open.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                open.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// A TCP connection that holds a place of its address and one of the slots. It ends at its deadline
+/// unless certified, and after a refusal that closes it (2.7).
 struct NodeStream {
     tcp: TcpStream,
     info: NodeConnInfo,
     deadline: Pin<Box<Sleep>>,
+    /// Told to close, then `CLOSE_AFTER`. An idle connection has a pending read, so it wakes.
+    close: Pin<Box<dyn Future<Output = ()> + Send>>,
+    closed: bool,
+    _place: AddressPlace,
     _slot: OwnedSemaphorePermit,
 }
 
 impl NodeStream {
+    fn new(
+        tcp: TcpStream,
+        info: NodeConnInfo,
+        uncertified: Duration,
+        place: AddressPlace,
+        slot: OwnedSemaphorePermit,
+    ) -> NodeStream {
+        let close = info.close.clone();
+        NodeStream {
+            tcp,
+            info,
+            deadline: Box::pin(sleep(uncertified)),
+            close: Box::pin(async move {
+                close.notified().await;
+                sleep(CLOSE_AFTER).await;
+            }),
+            closed: false,
+            _place: place,
+            _slot: slot,
+        }
+    }
+
     fn check_deadline(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
-        if !self.info.certified.load(Ordering::Relaxed)
-            && self.deadline.as_mut().poll(cx).is_ready()
+        // A finished future is not polled again.
+        self.closed = self.closed || self.close.as_mut().poll(cx).is_ready();
+        if self.closed
+            || (!self.info.certified.load(Ordering::Relaxed)
+                && self.deadline.as_mut().poll(cx).is_ready())
         {
             return Err(io::ErrorKind::TimedOut.into());
         }
@@ -131,14 +233,33 @@ impl Connected for NodeStream {
     }
 }
 
-/// Accepts up to `connections` at once; more are closed at accept and counted.
+/// Accepts up to `connections` at once and `per_address` of one address; more are closed at accept
+/// and counted.
 struct Incoming {
     listener: TcpListener,
     slots: Arc<Semaphore>,
+    addresses: Addresses,
+    per_address: usize,
+    /// One log line per 60 s and limit.
+    warned: DenyWindow,
     uncertified: Duration,
     metrics: Arc<Metrics>,
     /// Set after a failed accept, so that a lasting error does not spin.
     pause: Option<Pin<Box<Sleep>>>,
+}
+
+impl Incoming {
+    fn refused(&self, limit: &'static str, peer: SocketAddr) {
+        self.metrics.node_connection_refused();
+        if self.warned.reserve(Uuid::nil(), limit, Instant::now()) {
+            tracing::warn!(
+                kind = "node_connection_refused",
+                limit,
+                address = %peer.ip(),
+                "connection closed at accept"
+            );
+        }
+    }
 }
 
 impl Stream for Incoming {
@@ -155,21 +276,22 @@ impl Stream for Incoming {
                     tracing::warn!(kind = "node_accept_failed", error = %e, "accept failed");
                     self.pause = Some(Box::pin(sleep(Duration::from_millis(100))));
                 }
-                Ok((tcp, peer)) => match self.slots.clone().try_acquire_owned() {
-                    Err(_) => self.metrics.node_connection_refused(),
-                    Ok(slot) => {
-                        let _ = tcp.set_nodelay(true);
-                        return Poll::Ready(Some(Ok(NodeStream {
-                            tcp,
-                            info: NodeConnInfo {
-                                peer: Some(peer),
-                                certified: Arc::new(AtomicBool::new(false)),
-                            },
-                            deadline: Box::pin(sleep(self.uncertified)),
-                            _slot: slot,
-                        })));
-                    }
-                },
+                Ok((tcp, peer)) => {
+                    // The address first: a refused connection takes no global slot, and the place
+                    // is given back when the global cap refuses it.
+                    let Some(place) = self.addresses.take(peer.ip(), self.per_address) else {
+                        self.refused("address", peer);
+                        continue;
+                    };
+                    let Ok(slot) = self.slots.clone().try_acquire_owned() else {
+                        self.refused("all", peer);
+                        continue;
+                    };
+                    let _ = tcp.set_nodelay(true);
+                    let info = NodeConnInfo::new(Some(peer));
+                    let stream = NodeStream::new(tcp, info, self.uncertified, place, slot);
+                    return Poll::Ready(Some(Ok(stream)));
+                }
             }
         }
     }
@@ -258,8 +380,9 @@ impl Drop for Listening {
 pub struct Gateway {
     db: Arc<Db>,
     ca: pki::Ca,
-    /// `WB_NODE_GATEWAY_URL`, the text a token carries.
-    url: GatewayUrl,
+    /// The gateway URL, which a token carries, and the timings of the sessions.
+    config: NodeConfig,
+    live: session::Live,
     metrics: Arc<Metrics>,
     throttle: Throttle,
     /// The 60 s window of the refusal records, keyed by (address or node, action).
@@ -272,14 +395,15 @@ impl Gateway {
     pub fn new(
         db: Arc<Db>,
         ca: pki::Ca,
-        url: GatewayUrl,
+        config: NodeConfig,
         metrics: Arc<Metrics>,
     ) -> Result<Gateway, String> {
         layer::check_allowlist(&layer::ANONYMOUS, wb_proto::FILE_DESCRIPTOR_SET)?;
         Ok(Gateway {
             db,
             ca,
-            url,
+            live: session::Live::new(config.heartbeat_ms),
+            config,
             metrics,
             throttle: Throttle::new(u32::MAX, ENROLL_PER_MINUTE),
             refusals: DenyWindow::default(),
@@ -304,7 +428,10 @@ impl Gateway {
     ) -> Result<impl Future<Output = Result<(), String>> + Send + 'static, String> {
         let (chain, key) = self
             .ca
-            .listener_identity(&self.url.host, self.url.host_is_ip())
+            .listener_identity(
+                &self.config.gateway_url.host,
+                self.config.gateway_url.host_is_ip(),
+            )
             .map_err(|e| e.to_string())?;
         // The client certificate is optional in TLS; the layer requires it per method.
         let tls = ServerTlsConfig::new()
@@ -325,19 +452,42 @@ impl Gateway {
         let incoming = Incoming {
             listener,
             slots: Arc::new(Semaphore::new(limits.connections)),
+            addresses: Addresses::default(),
+            per_address: limits.per_address,
+            warned: DenyWindow::default(),
             uncertified: limits.uncertified,
             metrics: self.metrics.clone(),
             pause: None,
         };
         self.listening.store(true, Ordering::Relaxed);
         let listening = Listening(self.listening.clone());
+        let gateway = self.clone();
+        let sweeper = sweeper::run(self.clone());
+        // The stop signal also ends the sessions, as an open stream would hold the drain, and the
+        // sweeper.
+        let stop = async move {
+            shutdown.await;
+            gateway.live.stop();
+        };
+        let gateway = self.clone();
         Ok(async move {
             let _listening = listening;
-            server
-                .serve_with_incoming_shutdown(incoming, shutdown)
-                .await
-                .map_err(|e| format!("node listener: {e}"))
+            let serving = async {
+                let served = server.serve_with_incoming_shutdown(incoming, stop).await;
+                // Also when the server ends on its own: the sweeper ends on this signal.
+                gateway.live.stop();
+                served.map_err(|e| format!("node listener: {e}"))
+            };
+            tokio::join!(serving, sweeper).0
         })
+    }
+
+    /// The slot of a refusal in its window, `None` when it is taken.
+    fn slot(&self, key: Uuid, action: &'static str) -> Option<Slot<'_>> {
+        let now = Instant::now();
+        self.refusals
+            .reserve(key, action, now)
+            .then(|| Slot(Some((&self.refusals, key, action, now))))
     }
 
     /// Commits `tx`, first appending `rec` when it is the first refusal of (`key`, `action`) in the
@@ -349,19 +499,15 @@ impl Gateway {
         action: &'static str,
         rec: &NewAudit<'_>,
     ) -> Result<(), StoreError> {
-        let now = Instant::now();
-        let first = self.refusals.reserve(key, action, now);
-        let done = async {
-            if first {
-                wb_store::audit::append(&tx, rec).await?;
-            }
-            wb_store::db::commit(tx).await
+        let slot = self.slot(key, action);
+        if slot.is_some() {
+            wb_store::audit::append(&tx, rec).await?;
         }
-        .await;
-        if first && done.is_err() {
-            self.refusals.release(key, action, now);
+        wb_store::db::commit(tx).await?;
+        if let Some(slot) = slot {
+            slot.keep();
         }
-        done
+        Ok(())
     }
 
     /// The same in a transaction of its own. Within the window it does not touch the database, so a
@@ -372,15 +518,12 @@ impl Gateway {
         action: &'static str,
         rec: &NewAudit<'_>,
     ) -> Result<(), StoreError> {
-        let now = Instant::now();
-        if !self.refusals.reserve(key, action, now) {
+        let Some(slot) = self.slot(key, action) else {
             return Ok(());
-        }
-        let done = self.append_alone(rec).await;
-        if done.is_err() {
-            self.refusals.release(key, action, now);
-        }
-        done
+        };
+        self.append_alone(rec).await?;
+        slot.keep();
+        Ok(())
     }
 
     /// The record of a refusal whose answer does not depend on it (a throttled call). A failure is
@@ -399,6 +542,59 @@ impl Gateway {
         wb_store::audit::append(&tx, rec).await?;
         wb_store::db::commit(tx).await
     }
+}
+
+/// A reserved slot of the refusal window. Given back on drop, so also when the write fails or a
+/// time limit drops it, unless `keep` was called.
+struct Slot<'a>(Option<(&'a DenyWindow, Uuid, &'static str, Instant)>);
+
+impl Slot<'_> {
+    fn keep(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        if let Some((window, key, action, at)) = self.0 {
+            window.release(key, action, at);
+        }
+    }
+}
+
+/// Appends one event of a node to its stream, in the transaction of the change it records.
+/// `occurred_at` is database time.
+async fn append_node_event(
+    tx: &Tx<'_>,
+    node_id: Uuid,
+    organization_id: Uuid,
+    event: &EventPayload,
+    occurred_at: time::OffsetDateTime,
+) -> Result<(), StoreError> {
+    let seq = wb_store::events::update_stream_last_seq(tx, node_id)
+        .await?
+        .ok_or_else(|| StoreError::Other("the node has no stream".into()))?;
+    let payload = wb_proto::convert::payload_to_json(event);
+    wb_store::events::insert_platform_event(
+        tx,
+        &wb_store::events::NewPlatformEvent {
+            stream_id: node_id,
+            seq,
+            event_id: Uuid::now_v7(),
+            event_type: event.event_type().as_str(),
+            schema_version: 1,
+            organization_id,
+            workspace_id: None,
+            node_id: Some(node_id),
+            source_type: "platform",
+            source_id: "wb-server",
+            correlation_id: node_id,
+            causation_id: None,
+            occurred_at,
+            payload: &payload,
+        },
+    )
+    .await
 }
 
 /// The window key of an address: IPv6 by its /64, as the throttle counts it.
@@ -570,13 +766,25 @@ pub(crate) mod testing {
     /// A gateway with an open CA on `db`, not listening.
     pub async fn gateway(db: &TestDb) -> Arc<super::Gateway> {
         let ca = super::load_ca(&db.app, &master()).await.expect("CA");
-        let url = crate::config::GatewayUrl {
-            url: "https://127.0.0.1:8443".into(),
-            host: "127.0.0.1".into(),
-            port: Some(8443),
-        };
         let metrics = Arc::new(crate::metrics::Metrics::new());
-        Arc::new(super::Gateway::new(db.app.clone(), ca, url, metrics).expect("gateway"))
+        let config = node_config(8443, &[]);
+        Arc::new(super::Gateway::new(db.app.clone(), ca, config, metrics).expect("gateway"))
+    }
+
+    /// The configuration of the node channel on `port`: the defaults, then `vars`.
+    pub fn node_config(port: u16, vars: &[(&str, &str)]) -> crate::config::NodeConfig {
+        let url = format!("https://127.0.0.1:{port}");
+        crate::config::NodeConfig::from_env(&|name| {
+            vars.iter()
+                .find(|(var, _)| *var == name)
+                .map(|(_, value)| (*value).to_owned())
+                .or_else(|| match name {
+                    "WB_NODE_GATEWAY_URL" => Some(url.clone()),
+                    "WB_MASTER_KEY_FILE" => Some("/unused".to_owned()),
+                    _ => None,
+                })
+        })
+        .expect("node configuration")
     }
 
     pub fn master() -> MasterKey {
@@ -589,7 +797,7 @@ pub(crate) mod testing {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::Read;
 
     use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256, PublicKeyData};
@@ -603,31 +811,32 @@ mod tests {
     use wb_proto::pb;
     use wb_proto::pb::node_gateway_client::NodeGatewayClient;
 
-    use super::testing::{TestDb, master};
+    use super::testing::{TestDb, master, node_config};
     use super::*;
     use crate::api::state::Caller;
 
-    struct Node {
-        db: TestDb,
-        gw: Arc<Gateway>,
-        port: u16,
-        metrics: Arc<Metrics>,
+    pub(crate) struct Node {
+        pub db: TestDb,
+        pub gw: Arc<Gateway>,
+        pub port: u16,
+        pub metrics: Arc<Metrics>,
         stop: oneshot::Sender<()>,
         server: tokio::task::JoinHandle<Result<(), String>>,
     }
 
     async fn start(limits: Limits) -> Node {
+        start_with(limits, &[]).await
+    }
+
+    /// A listening gateway on its own database; `vars` are variables of the node channel.
+    pub(crate) async fn start_with(limits: Limits, vars: &[(&str, &str)]) -> Node {
         let db = TestDb::create().await;
         let ca = load_ca(&db.app, &master()).await.expect("CA");
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let metrics = Arc::new(Metrics::new());
-        let url = GatewayUrl {
-            url: format!("https://127.0.0.1:{port}"),
-            host: "127.0.0.1".into(),
-            port: Some(port),
-        };
-        let gw = Arc::new(Gateway::new(db.app.clone(), ca, url, metrics.clone()).unwrap());
+        let config = node_config(port, vars);
+        let gw = Arc::new(Gateway::new(db.app.clone(), ca, config, metrics.clone()).unwrap());
         assert!(!gw.is_listening(), "not before the accept task exists");
         let (stop, stopped) = oneshot::channel::<()>();
         let server = tokio::spawn(
@@ -648,7 +857,7 @@ mod tests {
     }
 
     impl Node {
-        async fn channel(&self, identity: Option<(&str, &str)>) -> Channel {
+        pub(crate) async fn channel(&self, identity: Option<(&str, &str)>) -> Channel {
             self.try_channel(identity).await.expect("connect")
         }
 
@@ -667,7 +876,7 @@ mod tests {
                 .ok()
         }
 
-        async fn token(
+        pub(crate) async fn token(
             &self,
             caller: &Caller,
             org: Uuid,
@@ -687,7 +896,7 @@ mod tests {
             token.rsplit('.').next().unwrap().to_owned()
         }
 
-        async fn stop(self) {
+        pub(crate) async fn stop(self) {
             let _ = self.stop.send(());
             self.server.await.unwrap().expect("the listener stops");
             assert!(!self.gw.is_listening(), "not after it");
@@ -696,7 +905,7 @@ mod tests {
         }
     }
 
-    fn request(secret: &str, hostname: &str) -> (KeyPair, pb::EnrollRequest) {
+    pub(crate) fn request(secret: &str, hostname: &str) -> (KeyPair, pb::EnrollRequest) {
         let key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
         let csr = CertificateParams::default()
             .serialize_request(&key)
@@ -714,7 +923,10 @@ mod tests {
         (key, request)
     }
 
-    async fn enroll(node: &Node, secret: &str) -> Result<(KeyPair, pb::EnrollResponse), Status> {
+    pub(crate) async fn enroll(
+        node: &Node,
+        secret: &str,
+    ) -> Result<(KeyPair, pb::EnrollResponse), Status> {
         let (key, req) = request(secret, "host-1");
         let response = NodeGatewayClient::new(node.channel(None).await)
             .enroll(req)
@@ -857,7 +1069,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn without_a_certificate_only_the_full_path_of_enroll_is_let_through() {
         let node = start(Limits::default()).await;
-        let channel = node.channel(None).await;
         for path in [
             "/workbench.node.v1.NodeGateway/Connect",
             "/workbench.node.v1.NodeGateway/RenewCertificate",
@@ -867,13 +1078,14 @@ mod tests {
             "/evil.v1.NodeGateway/Enroll",
             "/Enroll",
         ] {
+            // A refused call closes its connection: one per call.
             assert_eq!(
-                raw(&channel, path).await,
+                raw(&node.channel(None).await, path).await,
                 ("16".to_owned(), "certificate_required".to_owned()),
                 "{path}"
             );
         }
-        let (status, message) = raw(&channel, layer::ENROLL_PATH).await;
+        let (status, message) = raw(&node.channel(None).await, layer::ENROLL_PATH).await;
         assert_ne!(
             (status.as_str(), message.as_str()),
             ("16", "certificate_required")
@@ -1144,6 +1356,7 @@ mod tests {
         let node = start(Limits {
             handshake: Duration::from_secs(3),
             connections: 1,
+            per_address: 32,
             uncertified: Duration::from_secs(30),
         })
         .await;
@@ -1223,15 +1436,16 @@ mod tests {
         let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (tcp, _) = listener.accept().await.unwrap();
         let slots = Arc::new(Semaphore::new(1));
-        let mut stream = NodeStream {
+        let place = Addresses::default()
+            .take("127.0.0.1".parse().unwrap(), 1)
+            .unwrap();
+        let mut stream = NodeStream::new(
             tcp,
-            info: NodeConnInfo {
-                peer: None,
-                certified: Arc::new(AtomicBool::new(false)),
-            },
-            deadline: Box::pin(sleep(Duration::from_millis(20))),
-            _slot: slots.try_acquire_owned().unwrap(),
-        };
+            NodeConnInfo::new(None),
+            Duration::from_millis(20),
+            place,
+            slots.try_acquire_owned().unwrap(),
+        );
         sleep(Duration::from_millis(60)).await;
         let check = |s: &mut NodeStream| {
             s.check_deadline(&mut Context::from_waker(std::task::Waker::noop()))
@@ -1242,6 +1456,105 @@ mod tests {
         );
         stream.info.certified.store(true, Ordering::Relaxed);
         assert!(check(&mut stream).is_ok());
+    }
+
+    /// 8B-16: the count per address, the /64 rule, and the place given back on drop.
+    #[test]
+    fn an_address_has_its_places_and_gets_each_back() {
+        let addresses = Addresses::default();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let one = addresses.take(ip("2001:db8::1"), 2).unwrap();
+        let two = addresses.take(ip("2001:db8::2"), 2).unwrap();
+        assert!(addresses.take(ip("2001:db8::3"), 2).is_none(), "one /64");
+        assert!(addresses.take(ip("2001:db8:0:1::1"), 2).is_some());
+        let mapped = addresses.take(ip("192.0.2.1"), 1).unwrap();
+        assert!(addresses.take(ip("::ffff:192.0.2.1"), 1).is_none());
+        assert!(addresses.take(ip("192.0.2.2"), 1).is_some());
+        drop(one);
+        let again = addresses.take(ip("2001:db8::3"), 2).expect("given back");
+        drop((two, again, mapped));
+        assert!(addresses.0.lock().unwrap().is_empty(), "no entry stays");
+    }
+
+    /// 8B-16 on the listener: the cap per address, and a place that the global cap refuses is given
+    /// back.
+    #[tokio::test]
+    async fn a_refused_connection_leaves_no_place_and_no_slot_behind() {
+        for (per_address, slots, refused_by) in [(1, 8, "address"), (8, 1, "all")] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let at = listener.local_addr().unwrap();
+            let metrics = Arc::new(Metrics::new());
+            let mut incoming = Incoming {
+                listener,
+                slots: Arc::new(Semaphore::new(slots)),
+                addresses: Addresses::default(),
+                per_address,
+                warned: DenyWindow::default(),
+                uncertified: Duration::from_secs(30),
+                metrics: metrics.clone(),
+                pause: None,
+            };
+            let _one = std::net::TcpStream::connect(at).unwrap();
+            let _two = std::net::TcpStream::connect(at).unwrap();
+            let mut next = async || {
+                std::future::poll_fn(|cx| Pin::new(&mut incoming).poll_next(cx))
+                    .await
+                    .unwrap()
+                    .unwrap()
+            };
+            let first = next().await;
+            let waited = tokio::time::timeout(Duration::from_millis(300), next()).await;
+            assert!(waited.is_err(), "{refused_by}: the second is not passed on");
+            let open = |a: &Addresses| a.0.lock().unwrap().values().sum::<usize>();
+            assert_eq!(open(&incoming.addresses), 1, "{refused_by}");
+            assert_eq!(incoming.slots.available_permits(), slots - 1);
+            assert!(
+                metrics
+                    .render()
+                    .contains("\nwb_node_connections_refused_total 1\n")
+            );
+            drop(first);
+            assert_eq!(open(&incoming.addresses), 0, "{refused_by}");
+            assert_eq!(incoming.slots.available_permits(), slots);
+        }
+    }
+
+    /// 2.13: a connection told to close ends one second later, also when it is idle; a finished
+    /// close is not polled again.
+    #[tokio::test]
+    async fn an_idle_connection_told_to_close_ends_a_second_later() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (tcp, _) = listener.accept().await.unwrap();
+        let place = Addresses::default()
+            .take("127.0.0.1".parse().unwrap(), 1)
+            .unwrap();
+        let info = NodeConnInfo::new(None);
+        info.certified.store(true, Ordering::Relaxed);
+        // Told before the first poll: not lost.
+        info.close_soon();
+        let slots = Arc::new(Semaphore::new(1));
+        let slot = slots.try_acquire_owned().unwrap();
+        let mut stream = NodeStream::new(tcp, info, Duration::from_secs(30), place, slot);
+        let started = Instant::now();
+        let mut byte = [0u8; 1];
+        // The peer sends nothing: only the close wakes this read.
+        let read = tokio::time::timeout(
+            Duration::from_secs(5),
+            std::future::poll_fn(|cx| {
+                Pin::new(&mut stream).poll_read(cx, &mut ReadBuf::new(&mut byte))
+            }),
+        )
+        .await
+        .expect("woken");
+        assert_eq!(read.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_millis(900), "{waited:?}");
+        assert!(
+            stream
+                .check_deadline(&mut Context::from_waker(std::task::Waker::noop()))
+                .is_err()
+        );
     }
 
     #[test]

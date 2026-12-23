@@ -614,6 +614,16 @@ impl Server {
     /// Stop, then start again on the same port and database (FJ-3).
     pub async fn restart(&mut self) {
         self.stop().await;
+        self.start_again().await;
+    }
+
+    /// Changes one variable of `serve` for its next start.
+    pub fn set_env(&mut self, name: &str, value: &str) {
+        self.env.insert(name.to_string(), value.to_string());
+    }
+
+    /// Starts a stopped server again on the same ports and database.
+    pub async fn start_again(&mut self) {
         self.spawn()
             .await
             .unwrap_or_else(|why| panic!("restart failed: {why}"));

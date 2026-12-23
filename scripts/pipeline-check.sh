@@ -406,6 +406,22 @@ chk_job_calls_only() {  # as chk_job_calls, and the job copies no step of script
   fi
 }
 
+# WB-008 B-04 (design review of 2026-12-23): the linux job calls scripts/root-refusal-check.sh at the start of a command, in a
+# run: line that comes after the call of scripts/check.sh, and that script holds no build tool call, credential, data store
+# variable or privilege escalation (a word list; the script keeps its comments free of these words too)
+chk_root_refusal() {  # chk_root_refusal <workflow> <script>
+  chk_job_calls "$1" linux 'scripts/root-refusal-check\.sh' start || return 1
+  local lines n_check n_root bad
+  lines=$(job_runs "$1" linux)
+  n_check=$(grep -nE "${cmd_start}scripts/check\.sh|bash -c .*scripts/check\.sh" <<<"$lines" | head -n 1 | cut -d: -f1 || true)
+  n_root=$(grep -nE "${cmd_start}scripts/root-refusal-check\.sh" <<<"$lines" | head -n 1 | cut -d: -f1 || true)
+  { [ -n "$n_check" ] && [ -n "$n_root" ] && [ "$n_root" -gt "$n_check" ]; } \
+    || { reason="the call of scripts/root-refusal-check.sh does not come after the call of scripts/check.sh in job linux"; return 1; }
+  [ -f "$2" ] || { reason="$2 not found"; return 1; }
+  bad=$(grep -noiE 'cargo|rustc|secret|password|database|WB_TEST_|PGPASS|sudo|doas' "$2" | head -n 1 || true)
+  [ -z "$bad" ] || { reason="$2 holds a word that the design review forbids (line:word $bad)"; return 1; }
+}
+
 # 4A-14: every uses: is owner/repo@<40 hex> with an optional comment
 chk_uses() {
   chk_file "$1" || return 1
@@ -1067,7 +1083,7 @@ s_lint() {
   elif [ ! -f "$root/.github/workflows/ci.yml" ]; then
     bad_all ".github/workflows/ci.yml not found" 4A-11 4A-17
   else
-    for f in scripts/gen-secrets.sh scripts/ci-linux-setup.sh scripts/check-extra.sh scripts/pipeline-check.sh scripts/stack-check.sh scripts/check.sh scripts/pg-test-cluster.sh deploy/wb-entrypoint.sh deploy/postgres-init/10-wb-roles.sh; do
+    for f in scripts/gen-secrets.sh scripts/ci-linux-setup.sh scripts/check-extra.sh scripts/pipeline-check.sh scripts/stack-check.sh scripts/check.sh scripts/pg-test-cluster.sh scripts/root-refusal-check.sh deploy/wb-entrypoint.sh deploy/postgres-init/10-wb-roles.sh; do
       [ -f "$root/$f" ] || shell_missing="${shell_missing:+$shell_missing, }$f"
     done
     run_extra workflow-lint
@@ -1135,6 +1151,26 @@ s_workflow() {
     st_bad chk_job_calls_only "$fx/wf-good.yml" nosuchjob 'scripts/check\.sh'
     crit 4A-13 "$job" chk_job_calls_only "$root/$ci" "$job" 'scripts/check\.sh'
   done
+  # 4A-13, WB-008 B-04: the root step after Check, and the script itself
+  st_reset
+  printf 'on: push\njobs:\n  linux:\n    steps:\n      - run: scripts/check.sh\n      - run: scripts/root-refusal-check.sh\n' >"$fx/wf-root-good.yml"
+  printf 'on: push\njobs:\n  linux:\n    steps:\n      - run: scripts/root-refusal-check.sh\n      - run: scripts/check.sh\n' >"$fx/wf-root-order.yml"
+  printf 'on: push\njobs:\n  linux:\n    steps:\n      - run: scripts/check.sh\n      - run: echo scripts/root-refusal-check.sh\n' >"$fx/wf-root-echo.yml"
+  printf '#!/usr/bin/env bash\nset -e\nid -u\n' >"$fx/root-good.sh"
+  printf '#!/usr/bin/env bash\n%s build\n' cargo >"$fx/root-bad-build.sh"
+  printf '#!/usr/bin/env bash\n%s -n true\n' sudo >"$fx/root-bad-sudo.sh"
+  printf '#!/usr/bin/env bash\necho WB_TEST_%s\n' OWNER_URL >"$fx/root-bad-var.sh"
+  printf '#!/usr/bin/env bash\n# reads the %s\n' password >"$fx/root-bad-comment.sh"
+  st_ok chk_root_refusal "$fx/wf-root-good.yml" "$fx/root-good.sh"
+  st_bad chk_root_refusal "$fx/wf-good.yml" "$fx/root-good.sh"
+  st_bad chk_root_refusal "$fx/wf-root-order.yml" "$fx/root-good.sh"
+  st_bad chk_root_refusal "$fx/wf-root-echo.yml" "$fx/root-good.sh"
+  st_bad chk_root_refusal "$fx/wf-root-good.yml" "$fx/root-bad-build.sh"
+  st_bad chk_root_refusal "$fx/wf-root-good.yml" "$fx/root-bad-sudo.sh"
+  st_bad chk_root_refusal "$fx/wf-root-good.yml" "$fx/root-bad-var.sh"
+  st_bad chk_root_refusal "$fx/wf-root-good.yml" "$fx/root-bad-comment.sh"
+  st_bad chk_root_refusal "$fx/wf-root-good.yml" "$fx/no-such-script.sh"
+  crit 4A-13 root-refusal chk_root_refusal "$root/$ci" "$root/scripts/root-refusal-check.sh"
   # 4A-32: each of the four jobs calls the second script with its own subcommand (check-extra.sh <job>)
   for job in msrv deny release workflow-lint; do
     st_reset
@@ -1431,9 +1467,9 @@ elif have docker-compose; then
 fi
 compose_exec() {  # compose in the scratch tree with a clean environment (no shell value may override .env)
   if [ "$compose_kind" = plugin ]; then
-    ( cd "$scratch_dir" && env -u WB_PUBLIC_URL -u WB_HOST_PORT -u WB_NODE_GATEWAY_URL -u WB_HOST_NODE_PORT -u WB_IMAGE_TAG -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES docker compose "$@" )
+    ( cd "$scratch_dir" && env -u WB_PUBLIC_URL -u WB_HOST_PORT -u WB_NODE_GATEWAY_URL -u WB_HOST_NODE_PORT -u WB_NODE_CONNECTIONS_PER_ADDRESS -u WB_IMAGE_TAG -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES docker compose "$@" )
   else
-    ( cd "$scratch_dir" && env -u WB_PUBLIC_URL -u WB_HOST_PORT -u WB_NODE_GATEWAY_URL -u WB_HOST_NODE_PORT -u WB_IMAGE_TAG -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES docker-compose "$@" )
+    ( cd "$scratch_dir" && env -u WB_PUBLIC_URL -u WB_HOST_PORT -u WB_NODE_GATEWAY_URL -u WB_HOST_NODE_PORT -u WB_NODE_CONNECTIONS_PER_ADDRESS -u WB_IMAGE_TAG -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES docker-compose "$@" )
   fi
 }
 
@@ -1640,7 +1676,7 @@ s_lf() {
   st_bad chk_no_cr "$fx/no-such-file"
   # the files of the ticket: the tracked and untracked (not ignored) files of these paths, plus a short list of names
   # that must exist (a file that is not there is not listed by git, so it needs its own name)
-  required="deny.toml deploy/data-licences.md Dockerfile .dockerignore deploy/wb-entrypoint.sh deploy/postgres-init/10-wb-roles.sh compose.yaml .env.example .gitignore scripts/gen-secrets.sh .github/workflows/ci.yml scripts/ci-linux-setup.sh scripts/check-extra.sh scripts/pipeline-check.sh scripts/stack-check.sh deploy/README.md scripts/check.sh scripts/pg-test-cluster.sh docs/specs/WB-004.md docs/specs/WB-004-tasks.md docs/p0/00-gaps.md docs/p0/10-implementation-plan-acceptance-tests.md"
+  required="deny.toml deploy/data-licences.md Dockerfile .dockerignore deploy/wb-entrypoint.sh deploy/postgres-init/10-wb-roles.sh compose.yaml .env.example .gitignore scripts/gen-secrets.sh .github/workflows/ci.yml scripts/ci-linux-setup.sh scripts/check-extra.sh scripts/pipeline-check.sh scripts/stack-check.sh deploy/README.md scripts/check.sh scripts/pg-test-cluster.sh scripts/root-refusal-check.sh docs/specs/WB-004.md docs/specs/WB-004-tasks.md docs/p0/00-gaps.md docs/p0/10-implementation-plan-acceptance-tests.md"
   if have git && git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     list=$(git -C "$root" ls-files -co --exclude-standard -- deny.toml Dockerfile .dockerignore .gitignore compose.yaml .env.example deploy .github scripts 'docs/specs/WB-004*.md' 'docs/adr/0021-*.md' 'docs/adr/0022-*.md')
   else
@@ -2184,7 +2220,7 @@ run_static() {
   s_ignored
   s_chrome
   s_web_image
-  finish 79
+  finish 80
 }
 
 run_msrv() {

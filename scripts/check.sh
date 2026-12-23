@@ -50,6 +50,20 @@ step "cargo build -p wb-server -p wb-daemon --features failpoints"
 cargo build -q -p wb-server -p wb-daemon --features failpoints --target-dir "$acceptance_target"
 export WB_SERVER_BIN="$acceptance_target/debug/wb-server"
 export WB_DAEMON_BIN="$acceptance_target/debug/wb-daemon"
+# CI-11 on the binaries themselves: a build without features holds no test-only switch. Both are built
+# here, since `cargo test` does not surely build both. The failpoints binaries are the control: without
+# a hit there, the search would prove nothing.
+step "no test-only switch in wb-server and wb-daemon"
+cargo build -q -p wb-server -p wb-daemon
+for name in wb-server wb-daemon; do
+  grep -a -q 'WB_TEST_' "$acceptance_target/debug/$name" \
+    || { echo "check.sh: control failed: no WB_TEST_ in the failpoints build of $name" >&2; exit 1; }
+  plain="${CARGO_TARGET_DIR:-$PWD/target}/debug/$name"
+  [ -f "$plain" ] || { echo "check.sh: $plain is missing" >&2; exit 1; }
+  if grep -a -q -e 'WB_TEST_' -e 'WB_FAILPOINTS' "$plain"; then
+    echo "check.sh: $name built without features holds a test-only switch" >&2; exit 1
+  fi
+done
 step "cargo test --workspace"
 mkdir -p target
 test_out="$PWD/target/check-cargo-test.out"  # cargo test output only: no secrets (tests never print them)
@@ -86,15 +100,15 @@ i=9; while [ "$i" -le 19 ]; do
   i=$((i + 1))
 done
 expected+=("5A=t5a69")
-# 8A to 8D (WB-008, tests t8aNN_ to t8dNN_ of crates/wb-acceptance): ids are expected only for a part that is
-# accepted or running, so a part that is not built yet is never a failure here. A-06 (wave A3) sets wb8_parts to
-# "a" when part A has its tests; each later part adds its letter. One id has one test: 8A has 38 ids, 8B 15,
-# 8C 32, 8D 11 (docs/specs/WB-008-tasks.md section 4). The set is fixed here, never taken from the environment.
+# 8A to 8D (WB-008, tests t8aNN_ to t8dNN_ of crates/wb-acceptance): ids are expected only for a part that has
+# its tests, so a part that is not built yet is never a failure here. Parts a (A-06) and b (B-03) have them;
+# each later part adds its letter. One id has one test: 8A has 38 ids, 8B 18, 8C 33, 8D 11
+# (docs/specs/WB-008-tasks.md section 4). The set is fixed here, never taken from the environment.
 # 8A-28 has no Rust test and is left out by name: scripts/stack-check.sh proves it (WB-008 task A-02).
 # The test of 8A-37 is its server half; the compose half is in stack-check.sh too.
-wb8_parts="a"
+wb8_parts="a b"
 for part in $wb8_parts; do
-  case "$part" in a) last=38 ;; b) last=15 ;; c) last=32 ;; d) last=11 ;; *) echo "check.sh: unknown WB-008 part '$part'" >&2; exit 1 ;; esac
+  case "$part" in a) last=38 ;; b) last=18 ;; c) last=33 ;; d) last=11 ;; *) echo "check.sh: unknown WB-008 part '$part'" >&2; exit 1 ;; esac
   i=1; while [ "$i" -le "$last" ]; do
     case "$part$i" in
       a28) ;;  # 8A-28: stack-check.sh

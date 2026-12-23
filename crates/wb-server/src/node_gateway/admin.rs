@@ -66,8 +66,13 @@ pub async fn create_token(
     new: &Enrollment,
 ) -> Result<(String, OffsetDateTime), StoreError> {
     let secret = pki::random::<32>().map_err(|e| StoreError::Other(e.to_string()))?;
-    let (text, hash) = token(&gw.url.url, gw.ca.fingerprint(), new.kind, &secret)
-        .ok_or_else(|| StoreError::Other("the token payload does not serialize".into()))?;
+    let (text, hash) = token(
+        &gw.config.gateway_url.url,
+        gw.ca.fingerprint(),
+        new.kind,
+        &secret,
+    )
+    .ok_or_else(|| StoreError::Other("the token payload does not serialize".into()))?;
     let mut conn = gw.db.client().await?;
     let tx = wb_store::db::begin(&mut conn).await?;
     let row = wb_store::nodes::insert_enrollment_token(

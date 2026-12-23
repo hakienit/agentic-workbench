@@ -27,10 +27,13 @@ use wb_store::events::{
     update_stream_last_seq,
 };
 use wb_store::nodes::{
-    EnableOutcome, NewEnrollmentToken, NewNode, NewPkiCa, TokenGrant, TokenUse, get_active_ca,
-    get_node_visible, insert_ca_if_absent, insert_enrollment_token, insert_node,
-    list_nodes_visible, update_enrollment_token_node, update_enrollment_token_used,
-    update_node_enabled, update_node_reenrolled,
+    AcceptVerdict, EnableOutcome, NewEnrollmentToken, NewNode, NewPkiCa, NodeHello, TokenGrant,
+    TokenUse, count_nodes_by_status, get_active_ca, get_database_time, get_node_accept,
+    get_node_status, get_node_visible, insert_ca_if_absent, insert_enrollment_token, insert_node,
+    list_nodes_silent, list_nodes_visible, update_enrollment_token_node,
+    update_enrollment_token_used, update_node_capabilities, update_node_enabled,
+    update_node_first_use, update_node_heartbeat, update_node_hello, update_node_online,
+    update_node_reenrolled, update_node_unreachable,
 };
 use wb_store::{Db, migrate};
 
@@ -1642,4 +1645,311 @@ async fn the_app_role_cannot_see_the_token_hash_it_never_selects() {
         panic!("live")
     };
     assert!(!format!("{row:?}").contains(h));
+}
+
+// ---- sessions (WB-008 2.10, part B) ----
+
+const SERIAL_A: &str = "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a";
+const SERIAL_B: &str = "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b";
+
+/// An organization with one personal node that was enrolled an hour ago and never sent anything.
+async fn session_node(t: &TestDb) -> (Session, Uuid, Uuid) {
+    let owner = t.owner().await;
+    let org = seed_org(&owner, "sessions").await;
+    let user = seed_user(&owner, "sessions@example.com").await;
+    let node = seed_node(&owner, org).await;
+    owner
+        .execute(
+            "UPDATE execution_node SET kind = 'personal', owner_user_id = $3, status = 'online',
+               cert_serial = $2, cert_expires_at = now() + interval '1 day',
+               enrolled_at = now() - interval '1 hour'
+             WHERE id = $1",
+            &[&node, &SERIAL_A, &user],
+        )
+        .await
+        .expect("certificate columns");
+    (owner, org, node)
+}
+
+async fn verdict(db: &Db, node: Uuid, serial: &str, days: i64) -> AcceptVerdict {
+    let conn = db.client().await.unwrap();
+    let not_after = OffsetDateTime::now_utc() + time::Duration::days(days);
+    get_node_accept(&conn, node, serial, not_after, false)
+        .await
+        .expect("accept check")
+        .verdict
+}
+
+/// The order of the decision, and a NULL that never accepts.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_accept_check_refuses_in_its_order_and_on_a_null() {
+    use AcceptVerdict::*;
+    let (t, db) = setup().await;
+    let (owner, org, node) = session_node(&t).await;
+    let set = async |sql: &str| {
+        owner
+            .execute(
+                &format!("UPDATE execution_node SET {sql} WHERE id = $1"),
+                &[&node],
+            )
+            .await
+            .expect("set");
+    };
+    let conn = db.client().await.unwrap();
+    let later = OffsetDateTime::now_utc() + time::Duration::days(1);
+    let accepted = get_node_accept(&conn, node, SERIAL_A, later, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        (accepted.organization_id, accepted.verdict),
+        (Some(org), Accepted)
+    );
+    let unknown = get_node_accept(&conn, Uuid::now_v7(), SERIAL_A, later, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        (unknown.organization_id, unknown.verdict),
+        (None, UnknownNode)
+    );
+    drop(conn);
+
+    assert_eq!(verdict(&db, node, SERIAL_B, 1).await, OtherSerial);
+    // The certificate of the connection has ended, the stored one has not.
+    assert_eq!(verdict(&db, node, SERIAL_A, -1).await, Expired);
+    set("cert_serial = '0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b', prev_cert_serial = '0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a'").await;
+    assert_eq!(
+        verdict(&db, node, SERIAL_A, 1).await,
+        Accepted,
+        "previous, unused"
+    );
+    set("cert_first_used_at = now()").await;
+    assert_eq!(verdict(&db, node, SERIAL_A, 1).await, SupersededAfterUse);
+    assert_eq!(verdict(&db, node, SERIAL_B, 1).await, Accepted);
+    set("cert_expires_at = now() - interval '1 second'").await;
+    assert_eq!(
+        verdict(&db, node, SERIAL_A, 1).await,
+        Expired,
+        "before the serial"
+    );
+    set("status = 'disabled'").await;
+    assert_eq!(
+        verdict(&db, node, SERIAL_B, -1).await,
+        Disabled,
+        "before all"
+    );
+    set("status = 'online', cert_expires_at = NULL").await;
+    for days in [1, -1] {
+        assert_eq!(
+            verdict(&db, node, SERIAL_B, days).await,
+            OtherSerial,
+            "{days}"
+        );
+    }
+    set("cert_expires_at = now() + interval '1 day', cert_serial = NULL").await;
+    for serial in [SERIAL_A, SERIAL_B, ""] {
+        assert_eq!(
+            verdict(&db, node, serial, 1).await,
+            OtherSerial,
+            "{serial:?}"
+        );
+    }
+    assert_eq!(verdict(&db, node, SERIAL_B, -1).await, OtherSerial);
+}
+
+/// `WB_HEARTBEAT_MS * WB_LEASE_HEARTBEATS` of the tests below.
+const LEASE_MS: i64 = 3_000;
+
+fn past() -> OffsetDateTime {
+    OffsetDateTime::UNIX_EPOCH
+}
+
+/// A heartbeat that holds the row first wins against the sweeper; a sweep that holds it first is
+/// followed by exactly one return. Two connections each time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_heartbeat_and_a_sweep_change_the_status_once() {
+    let (t, db) = setup().await;
+    let (_owner, _org, node) = session_node(&t).await;
+    let sup = t.superuser().await;
+    let not_after = OffsetDateTime::now_utc() + time::Duration::days(1);
+
+    // The heartbeat first: the sweeper waits for it and then finds a live node.
+    let mut beat = db.client().await.unwrap();
+    let tx = begin(&mut beat).await.unwrap();
+    get_node_accept(&tx, node, SERIAL_A, not_after, true)
+        .await
+        .unwrap();
+    update_node_heartbeat(&tx, node, None).await.unwrap();
+    let sweep = tokio::spawn(sweep_one(db.clone(), node));
+    wait_for_a_blocked_statement(&sup, &t.name).await;
+    commit(tx).await.unwrap();
+    assert!(!sweep.await.unwrap(), "the heartbeat won");
+
+    // Two sweeps: the second waits for the first and then changes nothing.
+    let owner = t.owner().await;
+    owner
+        .execute(
+            "UPDATE execution_node SET last_heartbeat_at = now() - interval '1 minute'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let mut first = db.client().await.unwrap();
+    let tx = begin(&mut first).await.unwrap();
+    assert!(
+        update_node_unreachable(&tx, node, LEASE_MS, past(), past())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let second = tokio::spawn(sweep_one(db.clone(), node));
+    wait_for_a_blocked_statement(&sup, &t.name).await;
+    commit(tx).await.unwrap();
+    assert!(!second.await.unwrap(), "already unreachable");
+
+    // Two returns: one of them makes the change.
+    let mut first = db.client().await.unwrap();
+    let tx = begin(&mut first).await.unwrap();
+    assert!(update_node_online(&tx, node).await.unwrap().is_some());
+    let other = db.clone();
+    let second = tokio::spawn(async move {
+        let mut conn = other.client().await.unwrap();
+        let tx = begin(&mut conn).await.unwrap();
+        let changed = update_node_online(&tx, node).await.unwrap().is_some();
+        commit(tx).await.unwrap();
+        changed
+    });
+    wait_for_a_blocked_statement(&sup, &t.name).await;
+    commit(tx).await.unwrap();
+    assert!(!second.await.unwrap(), "already online");
+}
+
+async fn sweep_one(db: Arc<Db>, node: Uuid) -> bool {
+    let mut conn = db.client().await.unwrap();
+    let tx = begin(&mut conn).await.unwrap();
+    let changed = update_node_unreachable(&tx, node, LEASE_MS, past(), past())
+        .await
+        .unwrap()
+        .is_some();
+    commit(tx).await.unwrap();
+    changed
+}
+
+/// ADR-0018 point 2: until the grace ends, a node without a heartbeat since it started is left.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_grace_skips_a_node_that_has_not_been_heard_since() {
+    let (t, db) = setup().await;
+    let (owner, org, node) = session_node(&t).await;
+    let conn = db.client().await.unwrap();
+    let now = get_database_time(&conn).await.unwrap();
+    let ahead = now + time::Duration::hours(1);
+    let sweep = async |until, from| {
+        let mut conn = db.client().await.unwrap();
+        let tx = begin(&mut conn).await.unwrap();
+        // Rolled back: each case starts from `online`.
+        update_node_unreachable(&tx, node, LEASE_MS, until, from)
+            .await
+            .unwrap()
+            .map(|(organization, _)| organization)
+    };
+    assert_eq!(list_nodes_silent(&conn, LEASE_MS).await.unwrap(), [node]);
+    assert_eq!(sweep(ahead, now).await, None, "never heard, in the grace");
+    assert_eq!(sweep(past(), now).await, Some(org), "the grace is over");
+    owner
+        .execute(
+            "UPDATE execution_node SET last_heartbeat_at = now() - interval '10 seconds'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let before = now - time::Duration::minutes(1);
+    assert_eq!(
+        sweep(ahead, before).await,
+        Some(org),
+        "heard since the start"
+    );
+    assert_eq!(sweep(ahead, now).await, None, "not heard since the start");
+    // A lease that is not over, and a status other than `online`.
+    owner
+        .execute("UPDATE execution_node SET last_heartbeat_at = now()", &[])
+        .await
+        .unwrap();
+    assert_eq!(sweep(past(), past()).await, None);
+    assert!(list_nodes_silent(&conn, LEASE_MS).await.unwrap().is_empty());
+    owner
+        .execute(
+            "UPDATE execution_node SET status = 'pending', last_heartbeat_at = NULL",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(sweep(past(), past()).await, None, "never a pending node");
+    assert_eq!(
+        count_nodes_by_status(&conn).await.unwrap(),
+        [(NodeStatus::Pending, 1)]
+    );
+    assert_eq!(
+        get_node_status(&conn, node).await.unwrap(),
+        Some(NodeStatus::Pending)
+    );
+}
+
+/// The `Hello`, the heartbeat and the capability set, as the session stores them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hello_a_heartbeat_and_a_report_replace_what_was_stored() {
+    let (t, db) = setup().await;
+    let (owner, _org, node) = session_node(&t).await;
+    let boot = Uuid::now_v7();
+    let mut conn = db.client().await.unwrap();
+    let tx = begin(&mut conn).await.unwrap();
+    let hello = NodeHello {
+        boot_id: boot,
+        daemon_version: "0.1.0",
+        protocol_version: "1",
+        capacity_total: 3,
+        capacity_used: 1,
+    };
+    update_node_hello(&tx, node, &hello).await.unwrap();
+    // Another serial than the current one does not mark it used.
+    update_node_first_use(&tx, node, SERIAL_B).await.unwrap();
+    let report = [
+        ("host/os".to_owned(), serde_json::json!("linux")),
+        ("x".to_owned(), serde_json::json!({ "n": [1, null] })),
+    ];
+    update_node_capabilities(&tx, node, &report).await.unwrap();
+    commit(tx).await.unwrap();
+    let row = owner
+        .query_one(
+            "SELECT last_boot_id, cert_first_used_at IS NULL, capacity_total, capacity_used,
+                    (SELECT jsonb_object_agg(key, value)::text FROM node_capability)
+             FROM execution_node",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, Uuid>(0), boot);
+    assert!(row.get::<_, bool>(1));
+    assert_eq!((row.get::<_, i32>(2), row.get::<_, i32>(3)), (3, 1));
+    let stored: serde_json::Value = serde_json::from_str(row.get(4)).unwrap();
+    assert_eq!(
+        stored,
+        serde_json::json!({ "host/os": "linux", "x": { "n": [1, null] } })
+    );
+
+    let tx = begin(&mut conn).await.unwrap();
+    update_node_first_use(&tx, node, SERIAL_A).await.unwrap();
+    update_node_heartbeat(&tx, node, None).await.unwrap();
+    update_node_capabilities(&tx, node, &[]).await.unwrap();
+    commit(tx).await.unwrap();
+    let row = owner
+        .query_one(
+            "SELECT cert_first_used_at IS NOT NULL, capacity_total, capacity_used,
+                    (SELECT count(*) FROM node_capability)
+             FROM execution_node",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(row.get::<_, bool>(0));
+    assert_eq!((row.get::<_, i32>(1), row.get::<_, i32>(2)), (3, 1));
+    assert_eq!(row.get::<_, i64>(3), 0);
 }

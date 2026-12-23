@@ -1,9 +1,10 @@
 //! `wb-daemon enroll`: the CA pin bootstrap of docs/specs/WB-008-tasks.md 2.6. The token and the
 //! key are never logged, printed or put in an error.
 
-use std::error::Error;
+use std::io::Write as _;
 use std::io::{BufRead, IsTerminal, Read};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -14,8 +15,10 @@ use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
-use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
+use rustls::{
+    CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
+};
+use tonic::transport::{Channel, ClientTlsConfig, Endpoint, Identity};
 use tonic::{Code, Status};
 use uuid::Uuid;
 use wb_proto::pb::node_gateway_client::NodeGatewayClient;
@@ -28,8 +31,15 @@ use crate::{Failure, identity};
 
 /// TCP connect and TLS handshake of the probe, together.
 const PROBE_LIMIT: Duration = Duration::from_secs(10);
+/// The only texts about a failed connection. Nothing that a peer or a library says is printed.
+const TIMED_OUT: &str = "cannot connect to the control plane: timed out";
+const NOT_ACCEPTED: &str =
+    "cannot connect to the control plane: the server certificate was not accepted";
+const FAILED: &str = "cannot connect to the control plane: the connection failed";
+/// The largest message that the daemon takes from the control plane, on every call.
+pub const MAX_MESSAGE: usize = 64 * 1024;
 /// The second connection: TCP, TLS and HTTP/2 together. Nothing is sent yet.
-const CONNECT_LIMIT: Duration = Duration::from_secs(10);
+pub const CONNECT_LIMIT: Duration = Duration::from_secs(10);
 /// The `Enroll` call. No retry: the token works once.
 const CALL_LIMIT: Duration = Duration::from_secs(30);
 /// The one refusal that the server gives before it looks at the token (2.13).
@@ -96,18 +106,8 @@ pub fn read_token(file: Option<&Path>) -> Result<String, Failure> {
     Ok(line)
 }
 
-fn causes(error: &dyn Error) -> String {
-    let mut text = error.to_string();
-    let mut next = error.source();
-    while let Some(cause) = next {
-        text = format!("{text}: {cause}");
-        next = cause.source();
-    }
-    text
-}
-
-fn unreachable_plane(why: impl std::fmt::Display) -> Failure {
-    Failure::Failed(format!("cannot connect to the control plane: {why}"))
+fn unreachable_plane(why: &'static str) -> Failure {
+    Failure::Failed(why.to_owned())
 }
 
 /// The provider that `tonic` takes too (feature `tls-ring`).
@@ -128,10 +128,23 @@ fn has_server_auth(der: &[u8]) -> bool {
 }
 
 /// The standard verifier with the pinned CA as the only trust root, then one more refusal. It runs
-/// in the handshake of every connection that carries the token, not only in the probe.
-fn pinned_verifier(ca: &[u8]) -> Result<Arc<dyn ServerCertVerifier>, Failure> {
+/// in the handshake of every connection that carries the token or the identity, not only in the
+/// probe. `refused` is set when it says no, so the caller need not read the error of a library.
+fn pinned_verifier(
+    ca: &[u8],
+    refused: Arc<AtomicBool>,
+) -> Result<Arc<dyn ServerCertVerifier>, rustls::Error> {
     #[derive(Debug)]
-    struct RequireServerAuth(Arc<WebPkiServerVerifier>);
+    struct RequireServerAuth(Arc<WebPkiServerVerifier>, Arc<AtomicBool>);
+
+    impl RequireServerAuth {
+        fn note<T>(&self, result: Result<T, rustls::Error>) -> Result<T, rustls::Error> {
+            if result.is_err() {
+                self.1.store(true, Ordering::Relaxed);
+            }
+            result
+        }
+    }
 
     impl ServerCertVerifier for RequireServerAuth {
         fn verify_server_cert(
@@ -148,13 +161,16 @@ fn pinned_verifier(ca: &[u8]) -> Result<Arc<dyn ServerCertVerifier>, Failure> {
                 server_name,
                 ocsp_response,
                 now,
-            )?;
-            if !has_server_auth(end_entity) {
-                return Err(rustls::Error::General(
-                    "the server certificate has no extended key usage serverAuth".to_owned(),
-                ));
-            }
-            Ok(verified)
+            );
+            self.note(verified.and_then(|verified| {
+                if has_server_auth(end_entity) {
+                    Ok(verified)
+                } else {
+                    Err(rustls::Error::InvalidCertificate(
+                        CertificateError::InvalidPurpose,
+                    ))
+                }
+            }))
         }
 
         fn verify_tls12_signature(
@@ -163,7 +179,7 @@ fn pinned_verifier(ca: &[u8]) -> Result<Arc<dyn ServerCertVerifier>, Failure> {
             cert: &CertificateDer<'_>,
             dss: &DigitallySignedStruct,
         ) -> Result<HandshakeSignatureValid, rustls::Error> {
-            self.0.verify_tls12_signature(message, cert, dss)
+            self.note(self.0.verify_tls12_signature(message, cert, dss))
         }
 
         fn verify_tls13_signature(
@@ -172,7 +188,7 @@ fn pinned_verifier(ca: &[u8]) -> Result<Arc<dyn ServerCertVerifier>, Failure> {
             cert: &CertificateDer<'_>,
             dss: &DigitallySignedStruct,
         ) -> Result<HandshakeSignatureValid, rustls::Error> {
-            self.0.verify_tls13_signature(message, cert, dss)
+            self.note(self.0.verify_tls13_signature(message, cert, dss))
         }
 
         fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -181,13 +197,11 @@ fn pinned_verifier(ca: &[u8]) -> Result<Arc<dyn ServerCertVerifier>, Failure> {
     }
 
     let mut roots = RootCertStore::empty();
-    roots
-        .add(CertificateDer::from(ca.to_vec()))
-        .map_err(unreachable_plane)?;
+    roots.add(CertificateDer::from(ca.to_vec()))?;
     let standard = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), ring_provider())
         .build()
-        .map_err(unreachable_plane)?;
-    Ok(Arc::new(RequireServerAuth(standard)))
+        .map_err(|_| rustls::Error::InvalidCertificate(CertificateError::BadEncoding))?;
+    Ok(Arc::new(RequireServerAuth(standard, refused)))
 }
 
 /// Reads the certificate chain that the listener presents and returns the certificate whose DER
@@ -253,12 +267,12 @@ async fn probe(url: &Url, ca_sha256: &str, limit: Duration) -> Result<Vec<u8>, F
     });
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(unreachable_plane)?
+        .map_err(|_| unreachable_plane(FAILED))?
         .dangerous()
         .with_custom_certificate_verifier(record.clone())
         .with_no_client_auth();
     config.alpn_protocols = vec![b"h2".to_vec()];
-    let name = ServerName::try_from(url.host.clone()).map_err(unreachable_plane)?;
+    let name = ServerName::try_from(url.host.clone()).map_err(|_| unreachable_plane(FAILED))?;
     let handshake = async {
         let tcp =
             tokio::net::TcpStream::connect((url.host.as_str(), url.port.unwrap_or(443))).await?;
@@ -269,15 +283,14 @@ async fn probe(url: &Url, ca_sha256: &str, limit: Duration) -> Result<Vec<u8>, F
     };
     let outcome = tokio::time::timeout(limit, handshake)
         .await
-        .map_err(|_| unreachable_plane("timed out"))?;
+        .map_err(|_| unreachable_plane(TIMED_OUT))?;
 
     let mut chain =
         std::mem::take(&mut *record.chain.lock().unwrap_or_else(PoisonError::into_inner));
+    // The handshake always fails here; an empty chain means that it failed before the certificate.
+    drop(outcome);
     if chain.is_empty() {
-        return Err(match outcome {
-            Err(e) => unreachable_plane(causes(&e)),
-            Ok(()) => unreachable_plane("no certificate"),
-        });
+        return Err(unreachable_plane(FAILED));
     }
     if too_large(&chain) {
         return Err(Failure::Failed(
@@ -322,17 +335,35 @@ fn refusal(status: &Status) -> String {
     }
 }
 
-/// The second connection: the pinned CA is the only trust root; chain, host, expiry and EKU are
-/// checked by `pinned_verifier`. No client identity, also with `--force` (docs/p0/04 section 6).
-async fn connect(url: &Url, ca: &[u8], limit: Duration) -> Result<Channel, Failure> {
-    let verifier = pinned_verifier(ca)?;
+/// The connection that carries the token (`enroll`) or the identity (`run`): the pinned CA is the
+/// only trust root, and `pinned_verifier` checks chain, host, expiry and EKU. `enroll` gives no
+/// identity, also with `--force` (docs/p0/04 section 6). The error is one of the three fixed texts.
+pub async fn connect(
+    url: &Url,
+    ca: &[u8],
+    identity: Option<Identity>,
+    limit: Duration,
+    tune: impl FnOnce(Endpoint) -> Endpoint,
+) -> Result<Channel, &'static str> {
+    let refused = Arc::new(AtomicBool::new(false));
+    let verifier = pinned_verifier(ca, refused.clone()).map_err(|_| NOT_ACCEPTED)?;
+    let mut tls = ClientTlsConfig::new();
+    if let Some(identity) = identity {
+        tls = tls.identity(identity);
+    }
     let endpoint = Endpoint::from_shared(url.text.clone())
-        .and_then(|e| e.tls_config_with_verifier(ClientTlsConfig::new(), verifier))
-        .map_err(|e| unreachable_plane(causes(&e)))?;
-    tokio::time::timeout(limit, endpoint.connect())
+        .and_then(|e| e.tls_config_with_verifier(tls, verifier))
+        .map_err(|_| FAILED)?;
+    tokio::time::timeout(limit, tune(endpoint).connect())
         .await
-        .map_err(|_| unreachable_plane("timed out"))?
-        .map_err(|e| unreachable_plane(causes(&e)))
+        .map_err(|_| TIMED_OUT)?
+        .map_err(|_| {
+            if refused.load(Ordering::Relaxed) {
+                NOT_ACCEPTED
+            } else {
+                FAILED
+            }
+        })
 }
 
 /// Everything from the send on. The error is the reason only; the caller adds [`TOKEN_SPENT`] in
@@ -346,7 +377,7 @@ async fn send_and_store(
     url: &Url,
     limit: Duration,
 ) -> Result<Uuid, String> {
-    let mut client = NodeGatewayClient::new(channel);
+    let mut client = NodeGatewayClient::new(channel).max_decoding_message_size(MAX_MESSAGE);
     let answer = tokio::time::timeout(limit, client.enroll(request))
         .await
         .map_err(|_| "the control plane did not answer in time".to_owned())?
@@ -404,7 +435,7 @@ fn hostname() -> String {
 }
 
 /// The DER of the first PEM block.
-fn der_of(text: &str) -> Option<Vec<u8>> {
+pub fn der_of(text: &str) -> Option<Vec<u8>> {
     let (_, block) = parse_x509_pem(text.as_bytes()).ok()?;
     (block.label == "CERTIFICATE").then_some(block.contents)
 }
@@ -460,7 +491,9 @@ async fn enroll_checked(
             daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
         }),
     };
-    let channel = connect(&token.url, &ca, connect_limit).await?;
+    let channel = connect(&token.url, &ca, None, connect_limit, |endpoint| endpoint)
+        .await
+        .map_err(unreachable_plane)?;
     let node_id = send_and_store(data, channel, request, &key, &ca, &token.url, call_limit)
         .await
         .map_err(|why| {
@@ -473,9 +506,13 @@ async fn enroll_checked(
     // The state of an earlier identity says nothing about this one. The new identity is stored,
     // so a failure here is not a failure of the command.
     match std::fs::remove_file(data.join("state.json")) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => eprintln!(
-            "wb-daemon: warning: cannot remove state.json: {e}; `status` may show an old state"
-        ),
+        // Not `eprintln!`: with a closed stderr it panics, and the command has succeeded.
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "wb-daemon: warning: cannot remove state.json: {e}; `status` may show an old state"
+            );
+        }
         _ => {}
     }
     Ok(format!(
@@ -484,42 +521,28 @@ async fn enroll_checked(
     ))
 }
 
+/// The test PKI, also of the session tests.
 #[cfg(test)]
-mod tests {
-    use std::io::ErrorKind;
-    use std::net::{IpAddr, Ipv4Addr, TcpListener};
-    use std::os::unix::fs::{PermissionsExt, symlink};
-    use std::path::PathBuf;
+pub mod testing {
+    use std::net::{IpAddr, Ipv4Addr};
 
     use rcgen::{
-        BasicConstraints, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyUsagePurpose, SanType,
-        SignatureAlgorithm,
+        BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+        KeyUsagePurpose, SanType,
     };
-    use tonic::transport::server::TcpIncoming;
-    use tonic::transport::{Identity, Server, ServerTlsConfig};
-    use tonic::{Request, Response};
-    use wb_proto::pb;
-    use wb_proto::pb::EnrollResponse;
-    use wb_proto::pb::node_gateway_server::{NodeGateway, NodeGatewayServer};
-    use x509_parser::prelude::FromDer;
 
-    use super::*;
-    use crate::identity::testing::TempDir;
-
-    const NODE_ID: &str = "0195c3a0-0000-7000-8000-000000000001";
-
-    fn p256() -> KeyPair {
+    pub fn p256() -> KeyPair {
         KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap()
     }
 
-    struct Ca {
-        pem: String,
-        der: Vec<u8>,
-        issuer: Issuer<'static, KeyPair>,
+    pub struct Ca {
+        pub pem: String,
+        pub der: Vec<u8>,
+        pub issuer: Issuer<'static, KeyPair>,
     }
 
     impl Ca {
-        fn new() -> Self {
+        pub fn new() -> Self {
             let key = p256();
             let mut params = CertificateParams::new(Vec::new()).unwrap();
             params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
@@ -537,7 +560,7 @@ mod tests {
         }
 
         /// Certificate and key of a listener.
-        fn leaf(&self, ip: u8, usage: Option<ExtendedKeyUsagePurpose>) -> (String, String) {
+        pub fn leaf(&self, ip: u8, usage: Option<ExtendedKeyUsagePurpose>) -> (String, String) {
             let key = p256();
             let mut params = CertificateParams::new(Vec::new()).unwrap();
             params.subject_alt_names =
@@ -548,11 +571,34 @@ mod tests {
         }
 
         /// The listener of a correct control plane: its own leaf, then this CA.
-        fn chain(&self) -> (String, String) {
+        pub fn chain(&self) -> (String, String) {
             let (leaf, key) = self.leaf(1, Some(ExtendedKeyUsagePurpose::ServerAuth));
             (format!("{leaf}{}", self.pem), key)
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::ErrorKind;
+    use std::net::TcpListener;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::PathBuf;
+
+    use rcgen::{ExtendedKeyUsagePurpose, SignatureAlgorithm};
+    use tonic::transport::server::TcpIncoming;
+    use tonic::transport::{Identity, Server, ServerTlsConfig};
+    use tonic::{Request, Response};
+    use wb_proto::pb;
+    use wb_proto::pb::EnrollResponse;
+    use wb_proto::pb::node_gateway_server::{NodeGateway, NodeGatewayServer};
+    use x509_parser::prelude::FromDer;
+
+    use super::testing::{Ca, p256};
+    use super::*;
+    use crate::identity::testing::TempDir;
+
+    const NODE_ID: &str = "0195c3a0-0000-7000-8000-000000000001";
 
     /// The public key bits of a CSR.
     struct CsrKey(Vec<u8>);
@@ -576,6 +622,8 @@ mod tests {
         Refused(Code, &'static str),
         /// Takes the request and never answers.
         Silent,
+        /// An answer above `MAX_MESSAGE`.
+        Huge,
         /// Takes the request and breaks the stream: no gRPC answer at all.
         Broken,
     }
@@ -627,6 +675,7 @@ mod tests {
             Ok(Response::new(EnrollResponse {
                 node_id: match self.answer {
                     Answer::NodeIdNotUuid => "../../escape".to_owned(),
+                    Answer::Huge => "x".repeat(MAX_MESSAGE),
                     _ => NODE_ID.to_owned(),
                 },
                 client_certificate_pem: cert.pem(),
@@ -814,29 +863,72 @@ mod tests {
     async fn the_genuine_ca_certificate_beside_a_foreign_leaf_is_not_enough() {
         let ca = Arc::new(Ca::new());
         let (leaf, key) = Ca::new().leaf(1, Some(ExtendedKeyUsagePurpose::ServerAuth));
-        refused_without_a_token(&ca, (format!("{leaf}{}", ca.pem), key), "BadSignature").await;
+        refused_without_a_token(&ca, (format!("{leaf}{}", ca.pem), key), NOT_ACCEPTED).await;
     }
 
     #[tokio::test]
     async fn a_wrong_host_or_a_certificate_without_server_auth_is_refused() {
         let ca = Arc::new(Ca::new());
-        for (ip, usage, why) in [
-            (
-                2,
-                Some(ExtendedKeyUsagePurpose::ServerAuth),
-                "not valid for",
-            ),
-            (
-                1,
-                Some(ExtendedKeyUsagePurpose::ClientAuth),
-                "extended key usage",
-            ),
+        for (ip, usage) in [
+            (2, Some(ExtendedKeyUsagePurpose::ServerAuth)),
+            (1, Some(ExtendedKeyUsagePurpose::ClientAuth)),
             // No extension at all: the standard verifier alone would accept it.
-            (1, None, "no extended key usage serverAuth"),
+            (1, None),
         ] {
             let (leaf, key) = ca.leaf(ip, usage);
-            refused_without_a_token(&ca, (format!("{leaf}{}", ca.pem), key), why).await;
+            refused_without_a_token(&ca, (format!("{leaf}{}", ca.pem), key), NOT_ACCEPTED).await;
         }
+    }
+
+    /// Why the verifier says no, one case for each cause.
+    #[test]
+    fn the_verifier_refuses_each_bad_certificate_for_its_own_reason_and_records_it() {
+        let ca = Ca::new();
+        let server_auth = Some(ExtendedKeyUsagePurpose::ServerAuth);
+        let client_auth = Some(ExtendedKeyUsagePurpose::ClientAuth);
+        let cases = [
+            (ca.leaf(1, server_auth.clone()).0, "accepted"),
+            (Ca::new().leaf(1, server_auth.clone()).0, "BadSignature"),
+            (ca.leaf(2, server_auth).0, "NotValidForName"),
+            (ca.leaf(1, client_auth).0, "InvalidPurpose"),
+            (ca.leaf(1, None).0, "InvalidPurpose"),
+        ];
+        let name = ServerName::try_from("127.0.0.1").unwrap();
+        for (leaf, expected) in cases {
+            let refused = Arc::new(AtomicBool::new(false));
+            let verifier = pinned_verifier(&ca.der, refused.clone()).unwrap();
+            let der = CertificateDer::from(der_of(&leaf).unwrap());
+            let result = verifier.verify_server_cert(&der, &[], &name, &[], UnixTime::now());
+            let got = match &result {
+                Ok(_) => "accepted".to_owned(),
+                Err(e) => format!("{e:?}"),
+            };
+            assert!(got.contains(expected), "{expected}: {got}");
+            assert_eq!(refused.load(Ordering::Relaxed), result.is_err(), "{got}");
+        }
+    }
+
+    /// A connection that fails says one of three texts and nothing of the library.
+    #[tokio::test]
+    async fn a_failed_connection_has_a_fixed_text() {
+        let ca = Arc::new(Ca::new());
+        let pinned = ca.der.clone();
+        let try_port = async |port: u16, limit| {
+            let url = identity::parse_url(&format!("https://127.0.0.1:{port}")).unwrap();
+            connect(&url, &pinned, None, limit, |e| e).await.map(drop)
+        };
+        let (leaf, key) = ca.leaf(2, Some(ExtendedKeyUsagePurpose::ServerAuth));
+        let (wrong_host, _) = serve(&ca, (format!("{leaf}{}", ca.pem), key), Answer::Good);
+        assert_eq!(try_port(wrong_host, CONNECT_LIMIT).await, Err(NOT_ACCEPTED));
+        // Accepts and closes: a port that is only free could be taken by another test.
+        let closing = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closing.local_addr().unwrap().port();
+        std::thread::spawn(move || closing.incoming().for_each(drop));
+        assert_eq!(try_port(port, CONNECT_LIMIT).await, Err(FAILED));
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let limit = Duration::from_millis(200);
+        assert_eq!(try_port(port, limit).await, Err(TIMED_OUT));
     }
 
     #[tokio::test]
@@ -879,6 +971,7 @@ mod tests {
                 "enrollment failed (Unavailable)",
             ),
             (Answer::Silent, "did not answer in time"),
+            (Answer::Huge, "enrollment failed (OutOfRange)"),
             (Answer::Broken, "enrollment failed ("),
         ] {
             let (port, seen) = serve(&ca, ca.chain(), answer);
@@ -1053,7 +1146,10 @@ mod tests {
         let tmp = TempDir::new();
         let _held = identity::lock_enroll(tmp.path()).unwrap();
         let error = refused_before_anything(tmp.path()).await;
-        assert!(error.contains("another enroll is running"), "{error}");
+        assert!(
+            error.contains("an enroll is running on this data directory"),
+            "{error}"
+        );
     }
 
     #[tokio::test]

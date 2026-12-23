@@ -1,11 +1,14 @@
-//! `wb-daemon`: `enroll`, `status`, and the start checks of `run` (docs/specs/WB-008-tasks.md 2.11).
+//! `wb-daemon`: `enroll`, `run` and `status` (docs/specs/WB-008-tasks.md 2.11).
 
 mod enroll;
 mod failpoint;
 mod identity;
+mod session;
 mod state;
 
 use std::ffi::OsString;
+use std::future::Future;
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -22,6 +25,12 @@ pub enum Failure {
     Usage(Option<&'static str>),
     /// Exit 1.
     Failed(String),
+    /// Exit 3: the control plane says `node_disabled`.
+    NodeDisabled,
+    /// Exit 4: the certificate is expired or no longer accepted.
+    ReenrollRequired,
+    /// Exit 4: the same, but another identity is stored by now: a restart is enough.
+    IdentityChanged,
 }
 
 enum Command {
@@ -88,19 +97,52 @@ fn execute(args: &[OsString], env: &dyn Fn(&str) -> Option<OsString>) -> Result<
             data_dir,
         } => {
             let data = dir(data_dir)?;
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| Failure::Failed(format!("cannot start: {e}")))?
-                .block_on(enroll::enroll(&data, force, || {
-                    enroll::read_token(token_file.as_deref())
-                }))
+            runtime()?.block_on(enroll::enroll(&data, force, || {
+                enroll::read_token(token_file.as_deref())
+            }))
         }
         Command::Run { data_dir } => {
-            identity::start_checks(&dir(data_dir)?)?;
-            Err(Failure::Failed("run is not available yet".to_owned()))
+            let data = dir(data_dir)?;
+            identity::start_checks(&data)?;
+            run_and_leave(session::run(&data, env))
         }
         Command::Status { data_dir } => state::status(&dir(data_dir)?),
+    }
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime, Failure> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| Failure::Failed(format!("cannot start: {e}")))
+}
+
+/// `block_on`, then an end that waits for no blocking task: a name lookup that hangs would delay
+/// the exit otherwise.
+fn run_and_leave<T>(future: impl Future<Output = Result<T, Failure>>) -> Result<T, Failure> {
+    let runtime = runtime()?;
+    let result = runtime.block_on(future);
+    runtime.shutdown_background();
+    result
+}
+
+/// The exit code of 2.11 and what goes to stderr.
+fn ending(failure: Failure) -> (u8, String) {
+    match failure {
+        Failure::Usage(None) => (2, USAGE.to_owned()),
+        Failure::Usage(Some(reason)) => (2, format!("{USAGE}\nwb-daemon: {reason}\n")),
+        Failure::Failed(message) => (1, format!("wb-daemon: {message}\n")),
+        Failure::NodeDisabled => (
+            3,
+            "wb-daemon: this node is disabled on the control plane\n".to_owned(),
+        ),
+        Failure::ReenrollRequired => (
+            4,
+            "wb-daemon: the certificate of this node is no longer accepted: \
+             enroll again (wb-daemon enroll --force)\n"
+                .to_owned(),
+        ),
+        Failure::IdentityChanged => (4, "wb-daemon: identity changed, start again\n".to_owned()),
     }
 }
 
@@ -108,19 +150,15 @@ fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match execute(&args, &|name| std::env::var_os(name)) {
         Ok(out) => {
-            print!("{out}");
+            // As for stderr below: a command that succeeded exits 0 with a closed stdout too.
+            let _ = write!(std::io::stdout(), "{out}");
             ExitCode::SUCCESS
         }
-        Err(Failure::Usage(reason)) => {
-            eprint!("{USAGE}");
-            if let Some(reason) = reason {
-                eprintln!("\nwb-daemon: {reason}");
-            }
-            ExitCode::from(2)
-        }
-        Err(Failure::Failed(message)) => {
-            eprintln!("wb-daemon: {message}");
-            ExitCode::FAILURE
+        Err(failure) => {
+            let (code, text) = ending(failure);
+            // A closed stderr must not change the exit code, as `eprint!` would with its panic.
+            let _ = write!(std::io::stderr(), "{text}");
+            ExitCode::from(code)
         }
     }
 }
@@ -156,7 +194,38 @@ mod tests {
     }
 
     #[test]
-    fn run_does_the_start_checks_and_then_ends() {
+    fn run_does_not_wait_for_a_blocked_task_when_it_ends() {
+        let start = std::time::Instant::now();
+        let ended = run_and_leave(async {
+            let (started, running) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                std::thread::sleep(std::time::Duration::from_secs(5));
+            });
+            let _ = running.await;
+            Ok(())
+        });
+        assert!(ended.is_ok());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn each_failure_has_its_exit_code() {
+        for (failure, code) in [
+            (Failure::Failed("x".to_owned()), 1),
+            (Failure::Usage(None), 2),
+            (Failure::NodeDisabled, 3),
+            (Failure::ReenrollRequired, 4),
+            (Failure::IdentityChanged, 4),
+        ] {
+            assert_eq!(ending(failure).0, code);
+        }
+        let changed = ending(Failure::IdentityChanged).1;
+        assert_eq!(changed, "wb-daemon: identity changed, start again\n");
+    }
+
+    #[test]
+    fn run_does_the_start_checks_before_it_reads_an_identity() {
         use std::os::unix::fs::{PermissionsExt, symlink};
 
         let tmp = identity::testing::TempDir::new();
@@ -172,7 +241,7 @@ mod tests {
             }
         };
         let good = tmp.path().join("good");
-        assert_eq!(run(&good), "run is not available yet");
+        assert!(run(&good).ends_with("not enrolled: run wb-daemon enroll first"));
         let link = tmp.path().join("link");
         symlink(&good, &link).unwrap();
         assert!(run(&link).contains("link: is not a real directory"));

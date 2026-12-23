@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use b_common::*;
 use n_common::*;
+use n_common::{world, world_with};
 use rcgen::{ExtendedKeyUsagePurpose, SanType};
 use support::db::{TestDb, check_local_url, connect, guarded_url};
 use support::node_client::{self as nc, ClientId, Leaf, TestCa, TlsClient};
@@ -26,6 +27,11 @@ use wb_proto::pb;
 use wb_proto::pb::node_gateway_client::NodeGatewayClient;
 
 const NODE: &str = "0195c3a0-0000-7000-8000-000000000001";
+
+/// A path no method has. With a node certificate it passes the layer and answers `UNIMPLEMENTED`,
+/// with an expired one `certificate_expired`; it reaches no database, so a loop on it stays outside
+/// the request budget of a node (2.13, part B).
+const GONE: &str = "/workbench.node.v1.NodeGateway/Gone";
 
 /// Two listeners of the test on the ports the server is told to use: a server that binds before it
 /// refuses fails with "address in use" instead of the reason the test expects.
@@ -222,6 +228,18 @@ fn certificate_required() -> Result<(i32, String), String> {
     ))
 }
 
+/// One call on a connection of its own: from part B on a refusal of the layer or of the accept
+/// check closes the connection (2.7).
+async fn call_once(
+    port: u16,
+    ca_pem: &str,
+    id: Option<&ClientId>,
+    path: &str,
+) -> Result<(i32, String), String> {
+    let channel = nc::channel(port, ca_pem, id).await?;
+    nc::raw_call(&channel, path).await
+}
+
 /// 8A-21: without a client certificate every method but `Enroll`, and every unknown path, is
 /// `UNAUTHENTICATED`; with the check switched off (test build) the calls get through.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -239,11 +257,9 @@ async fn t8a21_without_a_certificate_only_enroll_is_reachable() {
             }
         })
         .await;
-        let channel = nc::channel(w.server.node_port(), &ca_pem(&w).await, None)
-            .await
-            .expect("anonymous connection");
+        let (port, ca) = (w.server.node_port(), ca_pem(&w).await);
         for path in &paths {
-            let answer = nc::raw_call(&channel, path).await;
+            let answer = call_once(port, &ca, None, path).await;
             if check_off {
                 let (code, _) = answer.unwrap_or_else(|e| panic!("control {path}: {e}"));
                 assert_ne!(code, Code::Unauthenticated as i32, "control: {path}");
@@ -252,7 +268,8 @@ async fn t8a21_without_a_certificate_only_enroll_is_reachable() {
             }
         }
         // `Enroll` passes the check and reaches its handler.
-        let (code, message) = nc::raw_call(&channel, "/workbench.node.v1.NodeGateway/Enroll")
+        let enroll = "/workbench.node.v1.NodeGateway/Enroll";
+        let (code, message) = call_once(port, &ca, None, enroll)
             .await
             .expect("Enroll answers");
         assert_ne!(code, Code::Unauthenticated as i32, "{message}");
@@ -299,19 +316,27 @@ async fn t8a22_a_certificate_without_a_node_name_or_usage_is_unauthenticated() {
             usages,
             expired: false,
         });
-        let channel = nc::channel(w.server.node_port(), &stored.cert_pem, Some(&id))
-            .await
-            .unwrap_or_else(|e| panic!("{case}: TLS accepts this certificate: {e}"));
         for path in not_enroll() {
-            let answer = nc::raw_call(&channel, &path).await;
+            // A certificate that TLS did not accept would give a connection error here.
+            let answer = call_once(w.server.node_port(), &stored.cert_pem, Some(&id), &path).await;
             assert_eq!(answer, certificate_required(), "{case}: {path}");
         }
     }
-    // Control: the certificate the test makes with both is accepted.
+    // Control: the certificate the test makes with both passes the layer. The service answers it.
+    // The node is not in the database.
     let id = stored.ca.sign(Leaf::node(NODE));
-    let channel = nc::channel(w.server.node_port(), &stored.cert_pem, Some(&id))
+    let fetch = "/workbench.node.v1.NodeGateway/FetchSecret";
+    let (_, reason) = call_once(w.server.node_port(), &stored.cert_pem, Some(&id), fetch)
         .await
         .expect("a good certificate");
+    assert_eq!(reason, "certificate_superseded");
+    // Control: the certificate of an enrolled node is served.
+    let org = org(&w, "a22").await;
+    let token = mint(&w, &w.admin, "personal", &org).await;
+    let (_, id) = enroll_raw(&w, &token, "host").await;
+    let channel = nc::channel(w.server.node_port(), &stored.cert_pem, Some(&id))
+        .await
+        .expect("an issued certificate");
     assert_eq!(fetch_secret(&channel).await, not_dispatched());
     w.server.finish().await;
 }
@@ -426,30 +451,55 @@ async fn t8a23_a_bad_client_certificate_reaches_no_handler() {
     let second = client.channel(port).await.expect("a second connection");
     assert_eq!(fetch_secret(&second).await, not_dispatched());
     assert!(client.resumed(), "control: this client resumes its session");
+    assert_eq!(client.connects(), 2);
+    // From part B on the first refusal closes its connection (2.7). So: one open connection for each
+    // method, from a second client with its own count.
+    let holder = TlsClient::new(&stored.cert_pem, Some(&identity));
+    let mut waiting = Vec::new();
+    for path in not_enroll() {
+        let channel = holder.channel(port).await.expect("an open connection");
+        assert_eq!(fetch_secret(&channel).await, not_dispatched(), "{path}");
+        waiting.push((path, channel));
+    }
 
-    let fetch = "/workbench.node.v1.NodeGateway/FetchSecret";
+    let first = std::sync::Mutex::new(None);
     poll(
         "the open connection to lose its expired certificate",
         Duration::from_secs(TTL + 60),
         || async {
-            !matches!(nc::raw_call(&open, fetch).await,
-                Ok((code, _)) if code == Code::PermissionDenied as i32)
+            let answer = nc::raw_call(&open, GONE).await;
+            let served = matches!(&answer,
+                Ok((code, _)) if *code == Code::Unimplemented as i32);
+            if !served {
+                *first.lock().unwrap() = Some(answer);
+            }
+            !served
         },
     )
     .await;
+    assert_eq!(
+        first.into_inner().unwrap(),
+        Some(certificate_expired()),
+        "the first refused answer on the open connection"
+    );
+    assert_eq!(
+        client.connects(),
+        2,
+        "that answer came on the open connection"
+    );
     let not_after = format!(
         "SELECT count(*) FROM execution_node WHERE id = '{node}' AND cert_expires_at <= now()"
     );
     assert_eq!(w.count(&not_after).await, 1, "shut out before its end");
-    for path in not_enroll() {
-        let answer = nc::raw_call(&open, &path).await;
+    for (path, channel) in &waiting {
+        let answer = nc::raw_call(channel, path).await;
         assert_eq!(answer, certificate_expired(), "open: {path}");
     }
-    assert_eq!(client.connects(), 2, "still the two connections");
+    assert_eq!(holder.connects(), waiting.len(), "no connection was remade");
     // A new connection of the same client resumes its session: no certificate check in TLS.
-    let resumed = client.channel(port).await.expect("a resumed connection");
-    assert!(client.resumed(), "the session was not resumed");
     for path in not_enroll() {
+        let resumed = client.channel(port).await.expect("a resumed connection");
+        assert!(client.resumed(), "{path}: the session was not resumed");
         let answer = nc::raw_call(&resumed, &path).await;
         assert_eq!(answer, certificate_expired(), "resumed: {path}");
     }
@@ -1243,7 +1293,7 @@ async fn t8a38_serve_refuses_a_database_role_that_could_change_the_audit_log() {
 // ---- limits ----
 
 /// The time from `since` until the server closes `tcp`; panics when it stays open.
-async fn closed_after(mut tcp: tokio::net::TcpStream, since: Instant) -> Duration {
+async fn closed_after(mut tcp: impl tokio::io::AsyncRead + Unpin, since: Instant) -> Duration {
     let mut rest = Vec::new();
     // End of stream or a reset: both are closed.
     let _ = tokio::time::timeout(Duration::from_secs(60), tcp.read_to_end(&mut rest))
@@ -1264,7 +1314,13 @@ async fn tcp(port: u16) -> tokio::net::TcpStream {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn t8a36_the_limits_of_the_listener_spare_the_connected_node() {
     use tokio::io::AsyncWriteExt;
-    let w = world_with(|o| o.metrics_token(METRICS_TOKEN)).await;
+    // From part B on one address has a cap of its own (2.1): raised to the global 256, so that this
+    // test still measures the global one. Part A does not know the variable.
+    let w = world_with(|o| {
+        o.metrics_token(METRICS_TOKEN)
+            .env("WB_NODE_CONNECTIONS_PER_ADDRESS", "256")
+    })
+    .await;
     let org = org(&w, "a36").await;
     let port = w.server.node_port();
     let token = mint(&w, &w.admin, "personal", &org).await;
@@ -1303,12 +1359,8 @@ async fn t8a36_the_limits_of_the_listener_spare_the_connected_node() {
         // A place of a closed connection may be freed a moment late: then try again.
         let answered = match filler.channel(port).await {
             Ok(channel) => {
-                let answer = NodeGatewayClient::new(channel.clone())
-                    .fetch_secret(pb::FetchSecretRequest::default())
-                    .await;
-                answer
-                    .err()
-                    .is_some_and(|s| s.code() == Code::PermissionDenied)
+                let answer = nc::raw_call(&channel, GONE).await;
+                matches!(&answer, Ok((code, _)) if *code == Code::Unimplemented as i32)
                     .then_some(channel)
             }
             Err(_) => None,
@@ -1375,25 +1427,66 @@ async fn t8a36_the_limits_of_the_listener_spare_the_connected_node() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn node_a_body_over_16_kib_is_refused_on_every_unary_method() {
     let w = world().await;
-    let stored = unsealed(&w).await;
-    let channel = nc::channel(
-        w.server.node_port(),
-        &stored.cert_pem,
-        Some(&stored.ca.sign(Leaf::node(NODE))),
-    )
-    .await
-    .expect("a node certificate");
+    // An enrolled node: from part B on the certificate of an unknown node is refused (2.10).
+    let org = org(&w, "a16k").await;
+    let token = mint(&w, &w.admin, "personal", &org).await;
+    let (_, id) = enroll_raw(&w, &token, "host").await;
+    let channel = nc::channel(w.server.node_port(), &ca_pem(&w).await, Some(&id))
+        .await
+        .expect("a node certificate");
     let bad = Ok((Code::InvalidArgument as i32, "bad_request".to_string()));
     for path in [
         "/workbench.node.v1.NodeGateway/FetchSecret",
         "/workbench.node.v1.NodeGateway/RenewCertificate",
-        "/workbench.node.v1.NodeGateway/Gone",
+        GONE,
     ] {
         let over = nc::raw_call_sized(&channel, path, 17 * 1024).await;
         assert_eq!(over, bad, "{path}");
         let under = nc::raw_call_sized(&channel, path, 15 * 1024).await;
         assert!(under.is_ok() && under != bad, "{path}: {under:?}");
     }
+    w.server.finish().await;
+}
+
+/// The 30 s limit with the real default (gap of 8A-36, no criterion of its own): a connection with
+/// no request of a node certificate is closed, one that made such a call stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn node_a_connection_without_a_certified_request_is_closed_after_30_seconds() {
+    let w = world().await;
+    let org = org(&w, "a30s").await;
+    let token = mint(&w, &w.admin, "personal", &org).await;
+    let (_, id) = enroll_raw(&w, &token, "host").await;
+    let (port, ca) = (w.server.node_port(), ca_pem(&w).await);
+    let node = TlsClient::new(&ca, Some(&id));
+    let served = node.channel(port).await.expect("the node connects");
+    assert_eq!(fetch_secret(&served).await, not_dispatched());
+    // A call of an unknown path certifies a connection too: 8A-36 and 8A-23 rest on that.
+    let gone = TlsClient::new(&ca, Some(&id));
+    let unknown = gone.channel(port).await.expect("a second connection");
+    let answered = Ok(Code::Unimplemented as i32);
+    let call = nc::raw_call(&unknown, GONE).await;
+    assert_eq!(call.map(|(code, _)| code), answered);
+
+    // The clock starts before the connects, so before the clocks of the server.
+    let since = Instant::now();
+    let anonymous = TlsClient::new(&ca, None)
+        .silent(port)
+        .await
+        .expect("TLS without a certificate");
+    let quiet = node.silent(port).await.expect("TLS with a certificate");
+    let (anonymous, quiet) =
+        tokio::join!(closed_after(anonymous, since), closed_after(quiet, since));
+    for (case, after) in [("no certificate", anonymous), ("no request", quiet)] {
+        assert!(
+            after >= Duration::from_secs(29) && after < Duration::from_secs(40),
+            "{case}: closed after {after:?}"
+        );
+    }
+    assert_eq!(fetch_secret(&served).await, not_dispatched(), "after 30 s");
+    assert_eq!(node.connects(), 1, "served on its first connection");
+    let call = nc::raw_call(&unknown, GONE).await;
+    assert_eq!(call.map(|(code, _)| code), answered, "after 30 s");
+    assert_eq!(gone.connects(), 1, "served on its first connection");
     w.server.finish().await;
 }
 
