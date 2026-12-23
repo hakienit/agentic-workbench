@@ -1,9 +1,11 @@
-//! Node routes of WB-008 part A (docs/specs/WB-008-tasks.md 2.8): `createNodeEnrollment`,
-//! `listNodes`, `getNode`. No SQL and no `tonic`: reads go to `wb-store`, the write to
-//! `node_gateway::admin`.
+//! Node routes of WB-008 (docs/specs/WB-008-tasks.md 2.8): `createNodeEnrollment`, `listNodes`,
+//! `getNode`, `activateNode`, `disableNode`, `enableNode`. No SQL and no `tonic`: reads go to
+//! `wb-store`, the writes to `node_gateway::admin`.
 //!
 //! The order of the checks is: visible (else 404), permitted (else 403), then the rest. The scope of
 //! a re-enrollment comes from the stored node row, never from the request.
+
+use std::sync::Arc;
 
 use axum::extract::State;
 use axum::http::{StatusCode, Uri};
@@ -13,15 +15,17 @@ use uuid::Uuid;
 use wb_domain::ids::{NodeId, OrganizationId, UserId, WorkspaceId};
 use wb_domain::values::NodeKind;
 
-use crate::api::dto::{CreateNodeEnrollmentRequest, NodeDto, NodeEnrollmentDto, NodePage};
+use crate::api::dto::{
+    ActivateNodeRequest, CreateNodeEnrollmentRequest, NodeDto, NodeEnrollmentDto, NodePage,
+};
 use crate::api::error::ApiError;
 use crate::api::extract::{ApiBody, IdPath, PageQuery, encode_uuid_cursor, json_response, rfc3339};
 use crate::api::guard;
 use crate::api::router::Mount;
-use crate::api::routes::Method;
+use crate::api::routes::{Method, Permission};
 use crate::api::state::{AppState, Caller};
-use crate::node_gateway::admin;
-use crate::policy::{Decision, ScopeRoles, decide_enrollment};
+use crate::node_gateway::{Gateway, admin};
+use crate::policy::{Decision, ScopeRoles, decide, decide_enrollment};
 
 /// The audit action of `createNodeEnrollment`, also on its refusal.
 const TOKEN_CREATED: &str = "node.token_created";
@@ -42,6 +46,21 @@ pub fn mounts() -> Vec<Mount> {
             method: Method::Get,
             path: "/api/v1/nodes/{nodeId}",
             handler: get(get_node),
+        },
+        Mount {
+            method: Method::Post,
+            path: "/api/v1/nodes/{nodeId}/activate",
+            handler: post(activate_node),
+        },
+        Mount {
+            method: Method::Post,
+            path: "/api/v1/nodes/{nodeId}/disable",
+            handler: post(disable_node),
+        },
+        Mount {
+            method: Method::Post,
+            path: "/api/v1/nodes/{nodeId}/enable",
+            handler: post(enable_node),
         },
     ]
 }
@@ -131,10 +150,7 @@ async fn create_enrollment(
         }
     }
 
-    let gateway = state
-        .node
-        .as_deref()
-        .ok_or_else(|| ApiError::internal_logged("the node gateway is not running"))?;
+    let gateway = gateway(&state)?;
     let new = admin::Enrollment {
         organization_id,
         workspace_id,
@@ -155,6 +171,136 @@ async fn create_enrollment(
             expires_at: rfc3339(expires_at)?,
         },
     ))
+}
+
+fn gateway(state: &AppState) -> Result<&Arc<Gateway>, ApiError> {
+    state
+        .node
+        .as_ref()
+        .ok_or_else(|| ApiError::internal_logged("the node gateway is not running"))
+}
+
+/// A node the caller sees, and what they may do with it, from its stored row and scope.
+struct Seen {
+    node_id: Uuid,
+    chain: Option<wb_store::projects::ScopeChain>,
+    is_owner: bool,
+    /// The caller holds `node.revoke` on the scope of the node.
+    can_revoke: bool,
+}
+
+/// 404 for a node the caller cannot see. `guard::check` is not used: it answers 404 to the owner of
+/// a personal node without a membership.
+async fn seen_node(state: &AppState, caller: &Caller, node_id: Uuid) -> Result<Seen, ApiError> {
+    let conn = state.db.client().await?;
+    let node = wb_store::nodes::get_node_visible(&conn, caller.user_id, node_id)
+        .await?
+        .ok_or_else(ApiError::not_found)?;
+    let scope = node.workspace_id.map_or(
+        wb_store::projects::ScopeRef::Organization(node.organization_id),
+        wb_store::projects::ScopeRef::Workspace,
+    );
+    let chain = wb_store::projects::scope_chain(&conn, caller.user_id, scope).await?;
+    let roles = chain.as_ref().map(|c| ScopeRoles {
+        org: c.org_role,
+        workspace: c.workspace_role,
+        project: None,
+    });
+    let can_revoke = decide(
+        Permission::NodeRevoke,
+        caller.is_installation_admin,
+        roles.as_ref(),
+    ) == Decision::Allow;
+    Ok(Seen {
+        node_id,
+        chain,
+        is_owner: node.kind == NodeKind::Personal && node.owner_user_id == Some(caller.user_id),
+        can_revoke,
+    })
+}
+
+/// The 403 of a write on a node the caller sees, with its `denied` record.
+async fn denied(state: &AppState, caller: &Caller, seen: &Seen, action: &'static str) -> ApiError {
+    let chain = seen.chain.as_ref();
+    match guard::append_denied_on(state, caller, chain, action, Some(seen.node_id)).await {
+        Ok(()) => ApiError::forbidden(),
+        Err(e) => e,
+    }
+}
+
+/// `node.enroll_shared` (an installation permission). The body is read after it.
+async fn activate_node(
+    State(state): State<AppState>,
+    caller: Caller,
+    IdPath([node_id]): IdPath<1>,
+    body: ApiBody,
+) -> Result<Response, ApiError> {
+    let seen = seen_node(&state, &caller, node_id).await?;
+    let may = decide(
+        Permission::NodeEnrollShared,
+        caller.is_installation_admin,
+        None,
+    );
+    if may != Decision::Allow {
+        return Err(denied(&state, &caller, &seen, "node.activated").await);
+    }
+    let req: ActivateNodeRequest = body.parse()?;
+    let hash = req.pubkey_sha256;
+    if hash.len() != 64 || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(ApiError::invalid(
+            Some("pubkeySha256"),
+            "pubkeySha256 must be 64 lower-case hex characters",
+        ));
+    }
+    match admin::activate(gateway(&state)?, &caller, node_id, &hash).await? {
+        admin::ActivateOutcome::Activated(node) => {
+            Ok(json_response(StatusCode::OK, &node_dto(&node)?))
+        }
+        admin::ActivateOutcome::Conflict => Err(ApiError::node_conflict()),
+        admin::ActivateOutcome::NotPermitted => {
+            Err(denied(&state, &caller, &seen, "node.activated").await)
+        }
+    }
+}
+
+/// The owner of a personal node, or `node.revoke`.
+async fn disable_node(
+    State(state): State<AppState>,
+    caller: Caller,
+    IdPath([node_id]): IdPath<1>,
+) -> Result<Response, ApiError> {
+    let seen = seen_node(&state, &caller, node_id).await?;
+    if !(seen.is_owner || seen.can_revoke) {
+        return Err(denied(&state, &caller, &seen, "node.disabled").await);
+    }
+    let gw = gateway(&state)?.clone();
+    let node = admin::disable(gw, caller, node_id, seen.can_revoke)
+        .await?
+        .ok_or_else(ApiError::node_conflict)?;
+    Ok(json_response(StatusCode::OK, &node_dto(&node)?))
+}
+
+/// `node.revoke`, or the owner of a node they disabled themselves: the store decides the second part
+/// again on the locked row.
+async fn enable_node(
+    State(state): State<AppState>,
+    caller: Caller,
+    IdPath([node_id]): IdPath<1>,
+) -> Result<Response, ApiError> {
+    let seen = seen_node(&state, &caller, node_id).await?;
+    if !(seen.is_owner || seen.can_revoke) {
+        return Err(denied(&state, &caller, &seen, "node.enabled").await);
+    }
+    match admin::enable(gateway(&state)?, &caller, node_id).await? {
+        wb_store::nodes::EnableOutcome::Enabled(node) => {
+            Ok(json_response(StatusCode::OK, &node_dto(&node)?))
+        }
+        wb_store::nodes::EnableOutcome::NotDisabled => Err(ApiError::node_conflict()),
+        wb_store::nodes::EnableOutcome::ReenrollRequired => Err(ApiError::reenroll_required()),
+        wb_store::nodes::EnableOutcome::NotPermitted => {
+            Err(denied(&state, &caller, &seen, "node.enabled").await)
+        }
+    }
 }
 
 fn node_dto(r: &wb_store::nodes::NodeRow) -> Result<NodeDto, ApiError> {
@@ -422,6 +568,225 @@ mod tests {
         assert_eq!(status, 200);
         let (status, _) = token(&state, &owner, again).await;
         assert_eq!(status, 404);
+        drop(state);
+        db.drop_database().await;
+    }
+
+    /// A node of `org` with its stream, as an enrollment leaves it.
+    async fn node_row(db: &TestDb, org: Uuid, kind: &str, owner: Option<Uuid>) -> Uuid {
+        let node = Uuid::now_v7();
+        let owner = owner.map_or_else(|| "NULL".to_owned(), |o| format!("'{o}'"));
+        let status = if kind == "shared" {
+            "pending"
+        } else {
+            "online"
+        };
+        db.run(&format!(
+            "INSERT INTO execution_node
+               (id, organization_id, name, kind, owner_user_id, status, pubkey_sha256, enrolled_at)
+             VALUES ('{node}', '{org}', 'n', '{kind}', {owner}, '{status}', '{KEY}', now())"
+        ))
+        .await;
+        db.run(&format!(
+            "INSERT INTO event_stream (stream_id, kind, organization_id, node_id)
+             VALUES ('{node}', 'node', '{org}', '{node}')"
+        ))
+        .await;
+        node
+    }
+
+    async fn join(db: &TestDb, user: &Caller, org: Uuid, role: &str) {
+        db.run(&format!(
+            "INSERT INTO membership (id, user_id, organization_id, role)
+             VALUES ('{}', '{}', '{org}', '{role}')",
+            Uuid::now_v7(),
+            user.user_id
+        ))
+        .await;
+    }
+
+    const KEY: &str = "ab00000000000000000000000000000000000000000000000000000000000000";
+
+    async fn post_node(
+        state: &AppState,
+        caller: &Caller,
+        node: Uuid,
+        action: &str,
+        body: Value,
+    ) -> (u16, Value) {
+        let uri = format!("/api/v1/nodes/{node}/{action}");
+        send(state, caller, "POST", &uri, body).await
+    }
+
+    /// The events of the stream of `node`, and its audit records with their outcome, oldest first.
+    async fn history(db: &TestDb, node: Uuid) -> (String, String) {
+        let row = db
+            .sql()
+            .await
+            .query_one(
+                "SELECT
+                   (SELECT coalesce(string_agg(event_type || coalesce(' ' || (payload->>'reason'), ''),
+                                               ',' ORDER BY seq), '')
+                      FROM platform_event WHERE stream_id = $1),
+                   (SELECT coalesce(string_agg(action || ' ' || outcome, ',' ORDER BY chain_seq), '')
+                      FROM audit_record WHERE target_id = $1::text)",
+                &[&node],
+            )
+            .await
+            .unwrap();
+        (row.get(0), row.get(1))
+    }
+
+    fn code(answer: &(u16, Value)) -> (u16, &str) {
+        (answer.0, answer.1["error"]["code"].as_str().unwrap_or(""))
+    }
+
+    /// 8C-01 to 8C-05.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn activate_needs_the_installation_admin_and_the_compared_key() {
+        let db = TestDb::create().await;
+        let state = app_state(&db).await;
+        let (org, viewer) = db.org_and_user("viewer", false).await;
+        let (_, admin) = db.org_and_user("viewer", true).await;
+        join(&db, &admin, org, "viewer").await;
+        let (_, stranger) = db.org_and_user("admin", false).await;
+        let node = node_row(&db, org, "shared", None).await;
+        let right = json!({ "pubkeySha256": KEY });
+        let activate = async |who: &Caller, body: &Value| {
+            post_node(&state, who, node, "activate", body.clone()).await
+        };
+
+        assert_eq!(activate(&stranger, &right).await.0, 404);
+        // The permission comes before the body.
+        assert_eq!(activate(&viewer, &json!({})).await.0, 403);
+        for bad in [json!({}), json!({ "pubkeySha256": KEY.to_uppercase() })] {
+            assert_eq!(activate(&admin, &bad).await.0, 400, "{bad}");
+        }
+        let (status, got) = activate(&admin, &json!({ "pubkeySha256": "ab" })).await;
+        assert_eq!(
+            (status, got["error"]["field"].as_str()),
+            (400, Some("pubkeySha256"))
+        );
+        let other = json!({ "pubkeySha256": KEY.replace('a', "c") });
+        assert_eq!(
+            code(&activate(&admin, &other).await),
+            (409, "conflict.concurrent_change")
+        );
+        let (status, got) = activate(&admin, &right).await;
+        assert_eq!((status, got["status"].as_str()), (200, Some("online")));
+        assert_eq!(activate(&admin, &right).await.0, 409, "twice");
+        assert_eq!(
+            history(&db, node).await,
+            (
+                String::new(),
+                "node.activated denied,node.activated success".to_owned()
+            )
+        );
+        drop(state);
+        db.drop_database().await;
+    }
+
+    /// 8C-04, 8C-05, 8C-07, 8C-10, 8C-11 and 8C-27, 8C-28.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn disable_and_enable_follow_the_owner_node_revoke_and_who_disabled() {
+        let db = TestDb::create().await;
+        let state = app_state(&db).await;
+        let (org, owner) = db.org_and_user("viewer", false).await;
+        let (_, admin) = db.org_and_user("viewer", false).await;
+        join(&db, &admin, org, "admin").await;
+        let (_, viewer) = db.org_and_user("viewer", false).await;
+        join(&db, &viewer, org, "viewer").await;
+        let (_, stranger) = db.org_and_user("admin", true).await;
+        let node = node_row(&db, org, "personal", Some(owner.user_id)).await;
+        let call = async |who: &Caller, node: Uuid, action: &str| {
+            post_node(&state, who, node, action, Value::Null).await
+        };
+
+        for action in ["disable", "enable"] {
+            assert_eq!(call(&stranger, node, action).await.0, 404, "{action}");
+            assert_eq!(call(&viewer, node, action).await.0, 403, "{action}");
+        }
+        assert_eq!(
+            code(&call(&admin, node, "enable").await),
+            (409, "conflict.concurrent_change")
+        );
+        // The owner, also without a membership.
+        db.run(&format!(
+            "DELETE FROM membership WHERE user_id = '{}'",
+            owner.user_id
+        ))
+        .await;
+        let (status, got) = call(&owner, node, "disable").await;
+        assert_eq!(
+            (
+                status,
+                got["status"].as_str(),
+                got["disabledAutomatically"].as_bool()
+            ),
+            (200, Some("disabled"), Some(false))
+        );
+        assert_eq!(call(&owner, node, "disable").await.0, 409);
+        let (status, got) = call(&owner, node, "enable").await;
+        assert_eq!((status, got["status"].as_str()), (200, Some("online")));
+        // T-15: the administrator takes the disable of the owner over, without a second event.
+        assert_eq!(call(&owner, node, "disable").await.0, 200);
+        assert_eq!(call(&admin, node, "disable").await.0, 200);
+        assert_eq!(call(&admin, node, "disable").await.0, 409);
+        assert_eq!(call(&owner, node, "enable").await.0, 403);
+        assert_eq!(call(&admin, node, "enable").await.0, 200);
+        let (events, records) = history(&db, node).await;
+        assert_eq!(
+            events,
+            "NODE_UNAVAILABLE disabled,NODE_AVAILABLE,NODE_UNAVAILABLE disabled,NODE_AVAILABLE"
+        );
+        assert_eq!(
+            records,
+            "node.disabled denied,node.enabled denied,node.disabled success,node.enabled success,\
+             node.disabled success,node.disabled success,node.enabled denied,node.enabled success"
+        );
+
+        // Disabled by the system: not before a new enrollment.
+        db.run(&format!(
+            "UPDATE execution_node SET status = 'disabled', disabled_at = now() WHERE id = '{node}'"
+        ))
+        .await;
+        assert_eq!(call(&owner, node, "enable").await.0, 403);
+        assert_eq!(call(&owner, node, "disable").await.0, 409);
+        let (status, got) = call(&admin, node, "enable").await;
+        assert_eq!(
+            (status, got["error"]["code"].as_str()),
+            (409, Some("conflict.reenroll_required"))
+        );
+        db.run(&format!(
+            "UPDATE execution_node SET enrolled_at = now() + interval '1 second' WHERE id = '{node}'"
+        ))
+        .await;
+        assert_eq!(call(&admin, node, "enable").await.0, 200);
+
+        // A shared node waits for its activation again, and its stream says nothing.
+        let shared = node_row(&db, org, "shared", None).await;
+        assert_eq!(call(&admin, shared, "disable").await.0, 200);
+        let (status, got) = call(&admin, shared, "enable").await;
+        assert_eq!((status, got["status"].as_str()), (200, Some("pending")));
+        assert_eq!(history(&db, shared).await.0, "NODE_UNAVAILABLE disabled");
+        drop(state);
+        db.drop_database().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_disable_requests_at_once_write_one_event() {
+        let db = TestDb::create().await;
+        let state = app_state(&db).await;
+        let (org, admin) = db.org_and_user("admin", false).await;
+        let node = node_row(&db, org, "shared", None).await;
+        let call = || post_node(&state, &admin, node, "disable", Value::Null);
+        let (one, two) = tokio::join!(call(), call());
+        let mut statuses = [one.0, two.0];
+        statuses.sort_unstable();
+        assert_eq!(statuses, [200, 409]);
+        let (events, records) = history(&db, node).await;
+        assert_eq!(events, "NODE_UNAVAILABLE disabled");
+        assert_eq!(records, "node.disabled success");
         drop(state);
         db.drop_database().await;
     }

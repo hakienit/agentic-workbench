@@ -3,6 +3,7 @@
 mod enroll;
 mod failpoint;
 mod identity;
+mod renew;
 mod session;
 mod state;
 

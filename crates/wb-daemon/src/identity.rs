@@ -259,7 +259,7 @@ pub fn lock_enroll(data: &Path) -> Result<File, Failure> {
     lock_or(
         data,
         "enroll.lock",
-        "an enroll is running on this data directory",
+        "an enroll or a renewal is running on this data directory, try again",
     )
 }
 

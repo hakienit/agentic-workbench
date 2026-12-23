@@ -2,12 +2,11 @@
 //! needs a node certificate except the full paths of `ANONYMOUS`. A tower layer, not a `tonic`
 //! interceptor: an interceptor does not see the method name. Unknown paths need a certificate.
 //!
-//! It also marks the connection as certified (the listener closes the others, 2.13) and reads the
+//! It reads the
 //! whole body of every call but the client streams of `STREAMING` under a 16 KiB cap.
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 
 use tonic::Status;
@@ -156,9 +155,6 @@ where
                 .unwrap_or(Err(CERTIFICATE_REQUIRED));
             match identity {
                 Ok(identity) => {
-                    if let Some(conn) = conn {
-                        conn.get_ref().certified.store(true, Ordering::Relaxed);
-                    }
                     req.extensions_mut().insert(identity);
                 }
                 // `false` in every build without the `failpoints` feature (8A-21, control case).

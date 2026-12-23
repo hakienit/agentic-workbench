@@ -96,6 +96,8 @@ pub struct Loaded {
     pub url: identity::Url,
     pub key_pem: String,
     pub cert_pem: String,
+    /// The time of issue; renewal is due at two thirds of the life.
+    pub not_before: ASN1Time,
     pub not_after: ASN1Time,
     pub pubkey_sha256: String,
 }
@@ -106,11 +108,14 @@ impl Loaded {
     }
 }
 
+/// No file of an identity is read beyond this.
+pub const FILE_LIMIT: usize = 16 * 1024;
+
 /// `dir` is the answer of `identity::current`.
 pub fn load(data: &Path, dir: &Path) -> Result<Loaded, Failure> {
     let failed = |why: &str| Failure::Failed(format!("{}: {why}", data.display()));
     let file = |name| {
-        identity::read_small(&dir.join(name), 16 * 1024)
+        identity::read_small(&dir.join(name), FILE_LIMIT as u64)
             .map_err(|e| failed(&format!("cannot read {name}: {e}")))
     };
     let (node_id, url) = identity::parse_node_toml(&file("node.toml")?)
@@ -120,17 +125,14 @@ pub fn load(data: &Path, dir: &Path) -> Result<Loaded, Failure> {
     let cert_pem = file("cert.pem")?;
     let bad_cert = || failed("cert.pem is not a valid certificate");
     let (_, pem) = parse_x509_pem(cert_pem.as_bytes()).map_err(|_| bad_cert())?;
-    let not_after = pem
-        .parse_x509()
-        .map_err(|_| bad_cert())?
-        .validity()
-        .not_after;
+    let validity = pem.parse_x509().map_err(|_| bad_cert())?.validity().clone();
     Ok(Loaded {
         node_id,
         url,
         key_pem,
         cert_pem,
-        not_after,
+        not_before: validity.not_before,
+        not_after: validity.not_after,
         pubkey_sha256: sha256_hex(&key.subject_public_key_info()),
     })
 }

@@ -773,7 +773,7 @@ async fn t8b15_a_capability_report_over_a_limit_changes_nothing() {
     w.server.finish().await;
 }
 
-/// A connection from `source` that answers behind the certificate check, or `None`.
+/// A connection from `source` on which the server accepted a `FetchSecret`, or `None`.
 async fn certified(
     w: &World,
     machine: &Machine,
@@ -784,8 +784,8 @@ async fn certified(
         .channel(w.server.node_port())
         .await
         .ok()?;
-    let answer = nc::raw_call(&channel, GONE).await;
-    matches!(answer, Ok((code, _)) if code == Code::Unimplemented as i32).then_some(channel)
+    let accepted = (Code::PermissionDenied, "not_dispatched".to_string());
+    (fetch_secret(&channel).await == accepted).then_some(channel)
 }
 
 /// 8B-16: at the cap of one address (3 here) one more connection from it is closed, and another
@@ -878,7 +878,7 @@ fn logged(server: &Server, parts: &[&str]) -> bool {
 /// daemon ends with exit 4 and `status` says that the machine must enroll again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t8b18_an_expired_certificate_ends_the_open_session() {
-    let w = b_common::world_with(|o| o.env("WB_TEST_NODE_CERT_TTL_SECONDS", "15")).await;
+    let w = b_common::world_with(|o| o.env("WB_TEST_NODE_CERT_TTL_SECONDS", "30")).await;
     let org = org(&w, "b18").await;
     let token = mint(&w, &w.admin, "personal", &org).await;
     let (d, id) = enrolled_daemon(&w, &token).await;
@@ -890,6 +890,12 @@ async fn t8b18_an_expired_certificate_ends_the_open_session() {
     assert_eq!(w.owner.execute(later.as_str(), &[]).await.ok(), Some(1));
     let running = d.run(&[]);
     connected(&running, 1).await;
+    // No renewal may be sent: each one sets the stored end 30 s ahead again, and one that comes
+    // first after the expiry is refused outside the stream. A directory at `enroll.lock` makes the
+    // daemon skip it (2.11); it is in place long before the first one is due, at 20 s.
+    let lock = d.data_dir.join("enroll.lock");
+    std::fs::remove_file(&lock).expect("enroll.lock");
+    std::fs::create_dir(&lock).expect("a directory at enroll.lock");
     let mut node = Connected { d, running, id };
     wait_status(&w, &node.id, "online").await;
     assert_eq!(node.running.wait().await, Some(4), "{}", node.running.log());
@@ -906,12 +912,13 @@ async fn t8b18_an_expired_certificate_ends_the_open_session() {
     })
     .await;
     let sql = format!(
-        "SELECT cert_expires_at > now() FROM execution_node WHERE id = '{}'",
+        "SELECT cert_expires_at > now() + interval '1 hour' FROM execution_node WHERE id = '{}'",
         node.id
     );
     assert!(holds(&w, &sql).await, "the stored date is still ahead");
     let state = std::fs::read_to_string(node.d.data_dir.join("state.json")).expect("state.json");
     assert!(state.contains("reenroll_required"), "{state}");
+    std::fs::remove_dir(&lock).expect("the directory at enroll.lock");
     let out = node.d.status().await;
     assert!(
         text_of(&out).contains("state: reenroll_required"),

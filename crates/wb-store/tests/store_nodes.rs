@@ -27,13 +27,14 @@ use wb_store::events::{
     update_stream_last_seq,
 };
 use wb_store::nodes::{
-    AcceptVerdict, EnableOutcome, NewEnrollmentToken, NewNode, NewPkiCa, NodeHello, TokenGrant,
-    TokenUse, count_nodes_by_status, get_active_ca, get_database_time, get_node_accept,
-    get_node_status, get_node_visible, insert_ca_if_absent, insert_enrollment_token, insert_node,
-    list_nodes_silent, list_nodes_visible, update_enrollment_token_node,
-    update_enrollment_token_used, update_node_capabilities, update_node_enabled,
-    update_node_first_use, update_node_heartbeat, update_node_hello, update_node_online,
-    update_node_reenrolled, update_node_unreachable,
+    AcceptVerdict, DisableOutcome, EnableOutcome, NewEnrollmentToken, NewNode, NewPkiCa,
+    NodeAccept, NodeHello, RenewedCert, TokenGrant, TokenUse, count_nodes_by_status, get_active_ca,
+    get_database_time, get_node_accept, get_node_status, get_node_visible, insert_ca_if_absent,
+    insert_enrollment_token, insert_node, list_nodes_silent, list_nodes_visible,
+    update_enrollment_token_node, update_enrollment_token_used, update_node_activated,
+    update_node_capabilities, update_node_disabled, update_node_enabled, update_node_first_use,
+    update_node_heartbeat, update_node_hello, update_node_online, update_node_reenrolled,
+    update_node_renewed, update_node_unreachable,
 };
 use wb_store::{Db, migrate};
 
@@ -1952,4 +1953,385 @@ async fn a_hello_a_heartbeat_and_a_report_replace_what_was_stored() {
     assert!(row.get::<_, bool>(0));
     assert_eq!((row.get::<_, i32>(1), row.get::<_, i32>(2)), (3, 1));
     assert_eq!(row.get::<_, i64>(3), 0);
+}
+
+// ---- activate and disable (WB-008 2.10, part C) ----
+
+const KEY_HASH: &str = "ab00000000000000000000000000000000000000000000000000000000000000";
+
+async fn inserted(w: &World, kind: NodeKind, owner: Option<Uuid>) -> Uuid {
+    let id = Uuid::now_v7();
+    let mut conn = w.db.client().await.unwrap();
+    let tx = begin(&mut conn).await.unwrap();
+    insert_node(&tx, &new_node(id, w.org, kind, owner, SERIAL_1))
+        .await
+        .unwrap();
+    commit(tx).await.unwrap();
+    id
+}
+
+async fn disable(db: &Db, node: Uuid, actor: Option<Uuid>, can_revoke: bool) -> DisableOutcome {
+    let mut conn = db.client().await.unwrap();
+    let tx = begin(&mut conn).await.unwrap();
+    let out = update_node_disabled(&tx, node, actor, can_revoke)
+        .await
+        .unwrap();
+    commit(tx).await.unwrap();
+    out
+}
+
+async fn activate(db: &Db, node: Uuid, actor: Uuid, hash: &str) -> bool {
+    let mut conn = db.client().await.unwrap();
+    let tx = begin(&mut conn).await.unwrap();
+    let out = update_node_activated(&tx, node, actor, hash).await.unwrap();
+    commit(tx).await.unwrap();
+    out.is_some()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn activate_takes_only_a_pending_shared_node_that_has_the_compared_key() {
+    let w = world().await;
+    let shared = inserted(&w, NodeKind::Shared, None).await;
+    let other = "cd00000000000000000000000000000000000000000000000000000000000000";
+    assert!(
+        !activate(&w.db, shared, w.creator, other).await,
+        "another key"
+    );
+    let set = async |node: Uuid, sql: &str| {
+        w.owner
+            .execute(
+                &format!("UPDATE execution_node SET {sql} WHERE id = $1"),
+                &[&node],
+            )
+            .await
+            .unwrap();
+    };
+    for (change, back) in [
+        ("status = 'disabled'", "status = 'pending'"),
+        ("enrolled_at = NULL", "enrolled_at = now()"),
+        ("activated_at = now()", "activated_at = NULL"),
+    ] {
+        set(shared, change).await;
+        assert!(
+            !activate(&w.db, shared, w.creator, KEY_HASH).await,
+            "{change}"
+        );
+        set(shared, back).await;
+    }
+    let personal = inserted(&w, NodeKind::Personal, Some(w.creator)).await;
+    set(personal, "status = 'pending'").await;
+    assert!(!activate(&w.db, personal, w.creator, KEY_HASH).await);
+
+    assert!(activate(&w.db, shared, w.creator, KEY_HASH).await);
+    let row = w
+        .owner
+        .query_one(
+            "SELECT status, activated_by, activated_at IS NOT NULL FROM execution_node WHERE id = $1",
+            &[&shared],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            row.get::<_, String>(0),
+            row.get::<_, Uuid>(1),
+            row.get::<_, bool>(2)
+        ),
+        ("online".to_owned(), w.creator, true)
+    );
+    assert!(!activate(&w.db, shared, w.creator, KEY_HASH).await, "twice");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_disables_only_their_own_node_without_node_revoke() {
+    let w = world().await;
+    let other = seed_user(&w.owner, "other@example.test").await;
+    let personal = inserted(&w, NodeKind::Personal, Some(w.creator)).await;
+    let shared = inserted(&w, NodeKind::Shared, None).await;
+    for node in [personal, shared] {
+        assert_eq!(
+            disable(&w.db, node, Some(other), false).await,
+            DisableOutcome::NotChanged
+        );
+        assert_ne!(node_state(&w.owner, node).await.0, "disabled");
+    }
+    let DisableOutcome::Disabled { node, at } =
+        disable(&w.db, personal, Some(w.creator), false).await
+    else {
+        panic!("the owner disables their node");
+    };
+    assert_eq!(node.status, NodeStatus::Disabled);
+    assert!(!node.disabled_automatically);
+    let stored: OffsetDateTime = w
+        .owner
+        .query_one(
+            "SELECT disabled_at FROM execution_node WHERE id = $1",
+            &[&personal],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(at, stored);
+    assert_eq!(node_state(&w.owner, personal).await.1, Some(w.creator));
+    assert!(matches!(
+        disable(&w.db, shared, Some(other), true).await,
+        DisableOutcome::Disabled { .. }
+    ));
+}
+
+/// T-15, and an automatic disable that no person can turn into a manual one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_disable_of_the_owner_is_taken_over_and_only_once() {
+    let w = world().await;
+    let admin = seed_user(&w.owner, "admin2@example.test").await;
+    let own = inserted(&w, NodeKind::Personal, Some(w.creator)).await;
+    disable(&w.db, own, Some(w.creator), false).await;
+    // Neither the owner, even with `node.revoke`, nor somebody without it.
+    for (actor, can_revoke) in [(w.creator, true), (w.creator, false), (admin, false)] {
+        assert_eq!(
+            disable(&w.db, own, Some(actor), can_revoke).await,
+            DisableOutcome::NotChanged
+        );
+    }
+    assert!(matches!(
+        disable(&w.db, own, Some(admin), true).await,
+        DisableOutcome::TakenOver(_)
+    ));
+    assert_eq!(
+        node_state(&w.owner, own).await,
+        ("disabled".to_owned(), Some(admin), false)
+    );
+    assert_eq!(
+        disable(&w.db, own, Some(admin), true).await,
+        DisableOutcome::NotChanged
+    );
+    assert_eq!(
+        enable(&w.db, own, w.creator, false).await,
+        EnableOutcome::NotPermitted
+    );
+
+    let system = inserted(&w, NodeKind::Personal, Some(w.creator)).await;
+    let DisableOutcome::Disabled { node, .. } = disable(&w.db, system, None, false).await else {
+        panic!("the system disables");
+    };
+    assert!(node.disabled_automatically);
+    assert_eq!(
+        disable(&w.db, system, Some(admin), true).await,
+        DisableOutcome::NotChanged
+    );
+    assert_eq!(node_state(&w.owner, system).await.1, None);
+}
+
+/// The disable waits for the row first, so it sees the enable and disables the node again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disable_behind_an_enable_of_the_owner_disables_again() {
+    let w = world().await;
+    let admin = seed_user(&w.owner, "admin2@example.test").await;
+    let sup = w.t.superuser().await;
+    let node = inserted(&w, NodeKind::Personal, Some(w.creator)).await;
+    disable(&w.db, node, Some(w.creator), false).await;
+    let mut conn = w.db.client().await.unwrap();
+    let tx = begin(&mut conn).await.unwrap();
+    let one = update_node_enabled(&tx, node, w.creator, false)
+        .await
+        .unwrap();
+    assert!(matches!(one, EnableOutcome::Enabled(_)), "{one:?}");
+    let db = w.db.clone();
+    let two = tokio::spawn(async move { disable(&db, node, Some(admin), true).await });
+    wait_for_a_blocked_statement(&sup, &w.t.name).await;
+    commit(tx).await.unwrap();
+    let two = two.await.unwrap();
+    assert!(matches!(two, DisableOutcome::Disabled { .. }), "{two:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_disables_at_once_give_one_disable() {
+    let w = world().await;
+    let admin = seed_user(&w.owner, "admin2@example.test").await;
+    let sup = w.t.superuser().await;
+    for (first, second_is_taken_over) in [(admin, false), (w.creator, true)] {
+        let node = inserted(&w, NodeKind::Personal, Some(w.creator)).await;
+        let mut conn = w.db.client().await.unwrap();
+        let tx = begin(&mut conn).await.unwrap();
+        let one = update_node_disabled(&tx, node, Some(first), first == admin)
+            .await
+            .unwrap();
+        assert!(matches!(one, DisableOutcome::Disabled { .. }));
+        let db = w.db.clone();
+        let two = tokio::spawn(async move { disable(&db, node, Some(admin), true).await });
+        wait_for_a_blocked_statement(&sup, &w.t.name).await;
+        commit(tx).await.unwrap();
+        let two = two.await.unwrap();
+        if second_is_taken_over {
+            assert!(matches!(two, DisableOutcome::TakenOver(_)), "{two:?}");
+        } else {
+            assert_eq!(two, DisableOutcome::NotChanged);
+        }
+    }
+}
+
+/// The heartbeat locks the row by its accept check, so one of the two sees the other's result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disable_and_a_heartbeat_wait_for_each_other() {
+    let w = world().await;
+    let sup = w.t.superuser().await;
+    let later = OffsetDateTime::now_utc() + time::Duration::days(1);
+
+    let node = inserted(&w, NodeKind::Personal, Some(w.creator)).await;
+    let mut conn = w.db.client().await.unwrap();
+    let tx = begin(&mut conn).await.unwrap();
+    let seen = get_node_accept(&tx, node, SERIAL_1, later, true)
+        .await
+        .unwrap();
+    assert_eq!(seen.verdict, AcceptVerdict::Accepted);
+    update_node_heartbeat(&tx, node, None).await.unwrap();
+    let (db, creator) = (w.db.clone(), w.creator);
+    let after = tokio::spawn(async move { disable(&db, node, Some(creator), false).await });
+    wait_for_a_blocked_statement(&sup, &w.t.name).await;
+    commit(tx).await.unwrap();
+    assert!(matches!(
+        after.await.unwrap(),
+        DisableOutcome::Disabled { .. }
+    ));
+
+    let node = inserted(&w, NodeKind::Personal, Some(w.creator)).await;
+    let tx = begin(&mut conn).await.unwrap();
+    update_node_disabled(&tx, node, Some(creator), false)
+        .await
+        .unwrap();
+    let db = w.db.clone();
+    let heartbeat = tokio::spawn(async move {
+        let mut conn = db.client().await.unwrap();
+        let tx = begin(&mut conn).await.unwrap();
+        get_node_accept(&tx, node, SERIAL_1, later, true)
+            .await
+            .unwrap()
+            .verdict
+    });
+    wait_for_a_blocked_statement(&sup, &w.t.name).await;
+    commit(tx).await.unwrap();
+    assert_eq!(heartbeat.await.unwrap(), AcceptVerdict::Disabled);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disable_and_a_re_enrollment_leave_the_node_disabled() {
+    let w = world().await;
+    let sup = w.t.superuser().await;
+    let end = OffsetDateTime::now_utc() + time::Duration::days(1);
+
+    // The re-enrollment first.
+    let node = inserted(&w, NodeKind::Personal, Some(w.creator)).await;
+    let mut conn = w.db.client().await.unwrap();
+    let tx = begin(&mut conn).await.unwrap();
+    update_node_reenrolled(&tx, node, SERIAL_2, end, KEY_HASH)
+        .await
+        .unwrap();
+    let (db, creator) = (w.db.clone(), w.creator);
+    let after = tokio::spawn(async move { disable(&db, node, Some(creator), false).await });
+    wait_for_a_blocked_statement(&sup, &w.t.name).await;
+    commit(tx).await.unwrap();
+    assert!(matches!(
+        after.await.unwrap(),
+        DisableOutcome::Disabled { .. }
+    ));
+    assert_eq!(node_state(&w.owner, node).await.0, "disabled");
+
+    // The disable first.
+    let node = inserted(&w, NodeKind::Personal, Some(w.creator)).await;
+    let tx = begin(&mut conn).await.unwrap();
+    update_node_disabled(&tx, node, Some(creator), false)
+        .await
+        .unwrap();
+    let db = w.db.clone();
+    let again = tokio::spawn(async move {
+        let mut conn = db.client().await.unwrap();
+        let tx = begin(&mut conn).await.unwrap();
+        let row = update_node_reenrolled(&tx, node, SERIAL_2, end, KEY_HASH)
+            .await
+            .unwrap()
+            .expect("the node");
+        commit(tx).await.unwrap();
+        row.status
+    });
+    wait_for_a_blocked_statement(&sup, &w.t.name).await;
+    commit(tx).await.unwrap();
+    assert_eq!(again.await.unwrap(), NodeStatus::Disabled);
+    assert_eq!(
+        node_state(&w.owner, node).await,
+        ("disabled".to_owned(), Some(creator), false)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_renewal_keeps_the_used_certificate_until_the_new_one_is_used() {
+    let w = world().await;
+    let node = inserted(&w, NodeKind::Personal, Some(w.creator)).await;
+    let end = OffsetDateTime::now_utc() + time::Duration::days(3);
+    let later = OffsetDateTime::now_utc() + time::Duration::days(1);
+    let check = async |serial: &str| -> NodeAccept {
+        let conn = w.db.client().await.unwrap();
+        get_node_accept(&conn, node, serial, later, false)
+            .await
+            .unwrap()
+    };
+    let renew = async |used: &str, new: &str| {
+        let mut conn = w.db.client().await.unwrap();
+        let tx = begin(&mut conn).await.unwrap();
+        let cert = RenewedCert {
+            serial: new,
+            expires_at: end,
+            pubkey_sha256: KEY_HASH,
+        };
+        update_node_renewed(&tx, node, used, &cert).await.unwrap();
+        commit(tx).await.unwrap();
+    };
+    let (third, boot) = ("33333333333333333333333333333333", Uuid::now_v7());
+    w.owner
+        .execute(
+            "UPDATE execution_node SET cert_first_used_at = now(), last_boot_id = $2 WHERE id = $1",
+            &[&node, &boot],
+        )
+        .await
+        .unwrap();
+
+    renew(SERIAL_1, SERIAL_2).await;
+    // The answer was lost: the previous certificate renews again (8C-22).
+    renew(SERIAL_1, third).await;
+    let previous = check(SERIAL_1).await;
+    assert_eq!(previous.verdict, AcceptVerdict::Accepted);
+    assert!(previous.previous);
+    assert!(previous.current_unused);
+    assert_eq!(previous.last_boot_id, Some(boot));
+    // To the microsecond of Postgres.
+    let stored = previous.cert_expires_at.expect("an end");
+    assert!((stored - end).abs() < time::Duration::milliseconds(1));
+    assert_eq!(check(SERIAL_2).await.verdict, AcceptVerdict::OtherSerial);
+    let current = check(third).await;
+    assert_eq!(
+        (current.verdict, current.previous),
+        (AcceptVerdict::Accepted, false)
+    );
+
+    let mut conn = w.db.client().await.unwrap();
+    let tx = begin(&mut conn).await.unwrap();
+    update_node_first_use(&tx, node, third).await.unwrap();
+    commit(tx).await.unwrap();
+    assert_eq!(
+        check(SERIAL_1).await.verdict,
+        AcceptVerdict::SupersededAfterUse
+    );
+    assert!(!check(third).await.current_unused, "used now");
+    let conn = w.db.client().await.unwrap();
+    let unknown = get_node_accept(&conn, Uuid::now_v7(), third, later, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            unknown.cert_expires_at,
+            unknown.last_boot_id,
+            unknown.previous,
+            unknown.current_unused
+        ),
+        (None, None, false, false)
+    );
 }

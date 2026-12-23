@@ -95,6 +95,24 @@ impl ApiError {
         )
     }
 
+    /// The node is not in the state the request needs (WB-008 2.8).
+    pub fn node_conflict() -> ApiError {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "conflict.concurrent_change",
+            "the node is not in the state this needs",
+        )
+    }
+
+    /// "Enable" of a node the system disabled (WB-008 2.8).
+    pub fn reenroll_required() -> ApiError {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "conflict.reenroll_required",
+            "enroll the node again before enabling it",
+        )
+    }
+
     pub fn last_admin() -> ApiError {
         ApiError::new(
             StatusCode::CONFLICT,

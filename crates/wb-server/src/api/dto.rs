@@ -763,10 +763,6 @@ pub struct NodeDto {
 /// Body of `activateNode`: the key hash the administrator compared with `wb-daemon status`.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[allow(
-    dead_code,
-    reason = "route activateNode, WB-008 C-01 (no handler reads it yet)"
-)]
 pub struct ActivateNodeRequest {
     #[schema(pattern = "^[0-9a-f]{64}$")]
     pub pubkey_sha256: String,

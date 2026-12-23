@@ -5,6 +5,7 @@ pub mod admin;
 mod enroll;
 mod layer;
 mod pki;
+mod renew;
 mod service;
 mod session;
 mod sweeper;
@@ -15,7 +16,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
@@ -80,10 +81,15 @@ impl Default for Limits {
 #[derive(Debug, Clone)]
 pub struct NodeConnInfo {
     pub peer: Option<SocketAddr>,
-    /// Set by the layer once a request of this connection showed a node certificate.
+    /// When the listener accepted it (2.17 rule (d)).
+    accepted: Instant,
+    /// Set once an accept check of this connection said accepted (`admit`, `RenewCertificate`).
     pub certified: Arc<AtomicBool>,
     /// Set by the first `Connect` of the connection, for its whole life.
     connected: Arc<AtomicBool>,
+    /// The session and boot id of the accepted `Hello` of this connection. The boot id goes into
+    /// no log, event or record.
+    session: Arc<OnceLock<(Uuid, Uuid)>>,
     close: Arc<Notify>,
 }
 
@@ -91,8 +97,10 @@ impl NodeConnInfo {
     fn new(peer: Option<SocketAddr>) -> NodeConnInfo {
         NodeConnInfo {
             peer,
+            accepted: Instant::now(),
             certified: Arc::default(),
             connected: Arc::default(),
+            session: Arc::default(),
             close: Arc::default(),
         }
     }
@@ -106,6 +114,15 @@ impl NodeConnInfo {
     /// Takes the one `Connect` of the connection; `true` when it was taken before.
     fn take_connect(&self) -> bool {
         self.connected.swap(true, Ordering::Relaxed)
+    }
+
+    fn opened(&self, session_id: Uuid, boot_id: Uuid) {
+        // One `Connect` per connection, so this is set once.
+        let _ = self.session.set((session_id, boot_id));
+    }
+
+    fn session(&self) -> Option<(Uuid, Uuid)> {
+        self.session.get().copied()
     }
 }
 
@@ -861,7 +878,7 @@ pub(crate) mod tests {
             self.try_channel(identity).await.expect("connect")
         }
 
-        async fn try_channel(&self, identity: Option<(&str, &str)>) -> Option<Channel> {
+        pub(crate) async fn try_channel(&self, identity: Option<(&str, &str)>) -> Option<Channel> {
             let mut tls =
                 ClientTlsConfig::new().ca_certificate(Certificate::from_pem(self.gw.ca.pem()));
             if let Some((cert, key)) = identity {
@@ -1171,13 +1188,14 @@ pub(crate) mod tests {
             .refusals
             .reserve(id, "artifact.refused", Instant::now());
         assert!(!window, "the upload took the log slot of this node");
+        // No session on the connection: nothing is renewed, and the CSR is not read.
         refused(
             client
                 .renew_certificate(pb::RenewCertificateRequest::default())
                 .await
                 .unwrap_err(),
-            Code::Unimplemented,
-            "unimplemented",
+            Code::Unavailable,
+            "session_unsettled",
         );
 
         // Re-enrollment keeps the node and replaces its certificate.

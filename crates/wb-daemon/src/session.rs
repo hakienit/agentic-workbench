@@ -12,7 +12,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior};
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
-use tonic::transport::Identity;
+use tonic::transport::{Channel, Identity};
 use tonic::{Code, Streaming};
 use uuid::Uuid;
 use wb_proto::pb::node_gateway_client::NodeGatewayClient;
@@ -23,7 +23,8 @@ use wb_proto::pb::{
 
 use crate::enroll::{self, CONNECT_LIMIT, MAX_MESSAGE};
 use crate::failpoint::{self, Env};
-use crate::state::{self, BACKOFF_MAX_MS, HEARTBEAT_MS, Loaded, Saved, within};
+use crate::renew::{self, Answer, Renewed};
+use crate::state::{self, BACKOFF_MAX_MS, FILE_LIMIT, HEARTBEAT_MS, Loaded, Saved, within};
 use crate::{Failure, identity};
 
 /// The call and the `Welcome`.
@@ -34,12 +35,44 @@ const CLOSE_LIMIT: Duration = Duration::from_secs(2);
 const MAX_WORKERS: u32 = 1;
 const PROTOCOL_VERSION: u32 = 1;
 
-/// An open stream: what goes out, what comes in, and the `Welcome`.
+/// An open stream: what goes out, what comes in, the `Welcome`, and the channel under it.
 type Open = (
     mpsc::Sender<DaemonMessage>,
     Streaming<ControlMessage>,
     Welcome,
+    Channel,
 );
+
+/// What survives a session.
+struct Pace {
+    /// Failed attempts since the last session that beat.
+    failures: u32,
+    /// The next check whether the certificate is due (2.11 step 2). A reconnect does not move it.
+    renewal_at: Instant,
+    /// The identity that the session has stored; the next attempt uses it.
+    renewed: Option<Box<Renewed>>,
+    /// The last line about a renewal that was printed; the same one is not printed again.
+    said: Option<&'static str>,
+}
+
+impl Pace {
+    fn say(&mut self, log: &dyn Fn(&str), line: &'static str) {
+        if self.said != Some(line) {
+            self.said = Some(line);
+            log(line);
+        }
+    }
+}
+
+/// The renewal call that runs, if one does.
+type InFlight<'a> = Option<Pin<Box<dyn Future<Output = Answer> + 'a>>>;
+
+async fn answer(call: &mut InFlight<'_>) -> Answer {
+    match call {
+        Some(call) => call.await,
+        None => std::future::pending().await,
+    }
+}
 
 /// What follows a session.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -50,6 +83,10 @@ enum Next {
     Wait(&'static str),
     Disabled,
     Reenroll,
+    /// At once: the certificate was renewed.
+    Again,
+    /// Exit 1: `identity/` no longer holds the certificate in use.
+    Changed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -108,7 +145,8 @@ fn backoff(failures: u32, ceiling_ms: u64, random: u32) -> Duration {
 /// Writes `state.json` when its content changes. A failure is one warning, not a stop.
 struct Report<'a> {
     data: &'a Path,
-    pubkey_sha256: &'a str,
+    /// Of the key in use.
+    pubkey_sha256: String,
     now: Saved,
     written: Option<Saved>,
     warned: bool,
@@ -121,7 +159,7 @@ impl Report<'_> {
         if self.written == Some(self.now) {
             return;
         }
-        match state::write(self.data, self.now, self.pubkey_sha256) {
+        match state::write(self.data, self.now, &self.pubkey_sha256) {
             Ok(()) => self.written = Some(self.now),
             Err(e) if !self.warned => {
                 self.warned = true;
@@ -132,7 +170,7 @@ impl Report<'_> {
     }
 }
 
-/// What does not change between two attempts.
+/// What a session needs. Only a renewal changes it, and only the identity.
 struct Node<'a> {
     data: &'a Path,
     identity: Loaded,
@@ -141,6 +179,8 @@ struct Node<'a> {
     keepalive: (Duration, Duration),
     /// One for each process.
     boot_id: Uuid,
+    /// The failpoint `daemon.renew_discard`.
+    renew_discard: Option<&'static str>,
 }
 
 impl Node<'_> {
@@ -204,7 +244,7 @@ impl Node<'_> {
             return Err(lost("the connection was lost"));
         }
         let opened = tokio::time::timeout(WELCOME_LIMIT, async {
-            let mut inbound = NodeGatewayClient::new(channel)
+            let mut inbound = NodeGatewayClient::new(channel.clone())
                 .max_decoding_message_size(MAX_MESSAGE)
                 .connect(ReceiverStream::new(requests))
                 .await?
@@ -221,7 +261,7 @@ impl Node<'_> {
         let Some(control_message::Body::Welcome(welcome)) = first.and_then(|m| m.body) else {
             return Err(lost("the connection was lost"));
         };
-        Ok((outbound, inbound, welcome))
+        Ok((outbound, inbound, welcome, channel))
     }
 
     /// One session, to its end. `failures` restarts at the first heartbeat tick, not at `Welcome`: a
@@ -229,10 +269,10 @@ impl Node<'_> {
     async fn session(
         &self,
         report: &mut Report<'_>,
-        failures: &mut u32,
+        pace: &mut Pace,
         mut stop: Pin<&mut impl Future<Output = ()>>,
     ) -> Option<End> {
-        let (outbound, mut inbound, welcome) = tokio::select! {
+        let (outbound, mut inbound, welcome, channel) = tokio::select! {
             () = stop.as_mut() => return None,
             opened = self.open() => match opened {
                 Ok(opened) => opened,
@@ -248,8 +288,12 @@ impl Node<'_> {
         let every = Duration::from_millis(report.now.heartbeat_ms);
         let mut ticks = tokio::time::interval_at(Instant::now() + every, every);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        // A branch of this loop and no task of its own: it ends with the session, and its lock too.
+        let mut renewal: InFlight<'_> = None;
         loop {
             tokio::select! {
+                // The answer of a renewal is taken before an end of the stream that is ready too.
+                biased;
                 () = stop.as_mut() => {
                     // Half-close, then wait for the server to end the stream: the runtime ends
                     // with `serve`, and would drop the connection in the middle of this.
@@ -260,8 +304,50 @@ impl Node<'_> {
                     .await;
                     return None;
                 }
+                answer = answer(&mut renewal) => {
+                    renewal = None;
+                    match answer {
+                        // No `await` from the store to here and to the return: the old
+                        // certificate is not used again, and the old stream is not read.
+                        Answer::Renewed(new) => {
+                            report.pubkey_sha256.clone_from(&new.pubkey_sha256);
+                            report.written = None;
+                            report.set("connected");
+                            (report.log)(renew::RENEWED);
+                            pace.said = None;
+                            pace.renewed = Some(new);
+                            return Some(End { next: Next::Again, why: renew::RENEWED });
+                        }
+                        Answer::Soon(line) => {
+                            pace.say(report.log, line);
+                            pace.renewal_at = Instant::now() + every;
+                        }
+                        Answer::Later(line) => pace.say(report.log, line),
+                        Answer::Changed => {
+                            return Some(End { next: Next::Changed, why: "identity changed" });
+                        }
+                        Answer::Disabled => {
+                            return Some(refused(Code::PermissionDenied, "node_disabled"));
+                        }
+                        Answer::Reenroll => {
+                            return Some(refused(Code::Unauthenticated, "certificate_superseded"));
+                        }
+                    }
+                }
+                () = tokio::time::sleep_until(pace.renewal_at), if renewal.is_none() => {
+                    pace.renewal_at = Instant::now() + renew::check_every(&self.identity);
+                    if renew::is_due(&self.identity) {
+                        renewal = Some(Box::pin(renew::renew(
+                            self.data,
+                            &self.identity,
+                            &self.ca,
+                            channel.clone(),
+                            self.renew_discard,
+                        )));
+                    }
+                }
                 _ = ticks.tick() => {
-                    *failures = 0;
+                    pace.failures = 0;
                     let body = daemon_message::Body::Heartbeat(Heartbeat {
                         capacity: Some(self.capacity()),
                         running: Vec::new(),
@@ -270,34 +356,54 @@ impl Node<'_> {
                     // answer of the server says why.
                     let _ = outbound.try_send(DaemonMessage { body: Some(body) });
                 }
-                message = inbound.message() => return Some(match message {
-                    Err(status) => refused(status.code(), status.message()),
-                    // The end of the stream, or a message that part B does not know.
-                    Ok(_) => lost("the connection was lost"),
-                }),
+                message = inbound.message() => {
+                    // A call that still runs is dropped, and made again in the next session.
+                    if renewal.is_some() {
+                        pace.renewal_at = Instant::now();
+                    }
+                    return Some(match message {
+                        Err(status) => refused(status.code(), status.message()),
+                        // The end of the stream, or a message that part B does not know.
+                        Ok(_) => lost("the connection was lost"),
+                    });
+                }
             }
         }
     }
 
     /// One attempt after another. `None`: stopped.
     async fn attempts(
-        &self,
+        &mut self,
         report: &mut Report<'_>,
         mut stop: Pin<&mut impl Future<Output = ()>>,
     ) -> Option<Failure> {
-        let mut failures = 0;
+        let mut pace = Pace {
+            failures: 0,
+            renewal_at: Instant::now(),
+            renewed: None,
+            said: None,
+        };
         loop {
             if self.identity.expired() {
                 report.set("reenroll_required");
                 return Some(Failure::ReenrollRequired);
             }
-            let end = self.session(report, &mut failures, stop.as_mut()).await?;
+            let end = self.session(report, &mut pace, stop.as_mut()).await?;
+            if let Some(new) = pace.renewed.take() {
+                let identity = &mut self.identity;
+                identity.key_pem = new.key_pem;
+                identity.cert_pem = new.cert_pem;
+                identity.not_before = new.not_before;
+                identity.not_after = new.not_after;
+                identity.pubkey_sha256 = new.pubkey_sha256;
+                pace.renewal_at = Instant::now() + renew::check_every(identity);
+            }
             let ceiling = report.now.backoff_max_ms;
             let (state, wait) = match end.next {
                 Next::Retry => {
                     // The low 32 bits of a new UUIDv7 are random.
                     let random = Uuid::now_v7().as_u128() as u32;
-                    ("connecting", backoff(failures, ceiling, random))
+                    ("connecting", backoff(pace.failures, ceiling, random))
                 }
                 Next::Wait(state) => (state, Duration::from_millis(ceiling)),
                 Next::Disabled => {
@@ -308,6 +414,11 @@ impl Node<'_> {
                     report.set("reenroll_required");
                     return Some(Failure::ReenrollRequired);
                 }
+                Next::Again => continue,
+                // `state.json` is left to the identity that is there now.
+                Next::Changed => {
+                    return Some(Failure::Failed("identity changed, start again".to_owned()));
+                }
             };
             report.set(state);
             (report.log)(&format!(
@@ -315,7 +426,7 @@ impl Node<'_> {
                 end.why,
                 wait.as_millis()
             ));
-            failures = failures.saturating_add(1);
+            pace.failures = pace.failures.saturating_add(1);
             tokio::select! {
                 () = stop.as_mut() => return None,
                 () = tokio::time::sleep(wait) => {}
@@ -359,23 +470,24 @@ async fn serve(
         let dir = identity::current(data)
             .map_err(|e| failed(e.to_string()))?
             .ok_or_else(|| failed("not enrolled: run wb-daemon enroll first".to_owned()))?;
-        let ca = identity::read_small(&dir.join("ca.pem"), 16 * 1024)
+        let ca = identity::read_small(&dir.join("ca.pem"), FILE_LIMIT as u64)
             .ok()
             .and_then(|pem| enroll::der_of(&pem))
             .ok_or_else(|| failed("ca.pem is not a valid certificate".to_owned()))?;
         (state::load(data, &dir)?, ca)
     };
-    let node = Node {
+    let mut node = Node {
         data,
         identity,
         ca,
         version: failpoint::daemon_version(env),
         keepalive: failpoint::keepalive(env),
         boot_id: Uuid::now_v7(),
+        renew_discard: failpoint::renew_discard(env),
     };
     let mut report = Report {
         data,
-        pubkey_sha256: &node.identity.pubkey_sha256,
+        pubkey_sha256: node.identity.pubkey_sha256.clone(),
         now: state::read(data, &node.identity.pubkey_sha256),
         written: None,
         warned: false,
@@ -420,25 +532,58 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::{Arc, Mutex};
 
-    use rcgen::{CertificateParams, ExtendedKeyUsagePurpose};
+    use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, PublicKeyData};
     use tokio::sync::oneshot;
     use tonic::transport::server::TcpIncoming;
     use tonic::transport::{Certificate, Server, ServerTlsConfig};
     use tonic::{Request, Response, Status, Streaming};
     use wb_proto::pb;
     use wb_proto::pb::node_gateway_server::{NodeGateway, NodeGatewayServer};
+    use x509_parser::prelude::FromDer;
+    use x509_parser::time::ASN1Time;
 
     use super::*;
-    use crate::enroll::testing::{Ca, p256};
+    use crate::enroll::testing::{Ca, CsrKey, node_params, p256};
     use crate::identity::testing::TempDir;
+
+    fn now() -> i64 {
+        ASN1Time::now().timestamp()
+    }
+
+    /// `offset` seconds from now, in the type that `rcgen` takes.
+    macro_rules! at_offset {
+        ($offset:expr) => {
+            rcgen::date_time_ymd(1970, 1, 1)
+                + Duration::from_secs(now().saturating_add($offset).unsigned_abs())
+        };
+    }
+
+    /// What the fake does with one `RenewCertificate`. The last one repeats.
+    #[derive(Clone, Copy)]
+    enum Renew {
+        /// A certificate for the CSR that ends in 4000 s.
+        Issue,
+        OtherKey,
+        OtherCa,
+        /// Ends at this time, in seconds since 1970.
+        EndsAt(i64),
+        Refuse(Code, &'static str),
+        Hang,
+        /// `Issue`, and then the open stream ends with `unavailable`.
+        IssueThenCut,
+        /// `Issue` in an answer above `MAX_MESSAGE`.
+        IssueHuge,
+        /// A certificate that is due at once and checked every second.
+        IssueDue,
+    }
 
     /// What the fake does with one `Connect`. The last step repeats.
     #[derive(Clone)]
     enum Step {
         /// Refuses the call.
         Call(Code, &'static str),
-        /// Refuses the call once the test says so.
-        Held(Arc<tokio::sync::Notify>, Code, &'static str),
+        /// The step, once the test says so.
+        Held(Arc<tokio::sync::Notify>, Box<Step>),
         /// Answers the call, reads `Hello`, sends these, then ends with the status or stays.
         Stream(Vec<pb::control_message::Body>, Option<(Code, &'static str)>),
     }
@@ -450,12 +595,29 @@ mod tests {
         messages: Vec<daemon_message::Body>,
         /// Request streams that the client ended.
         closed: u32,
+        /// The client certificate of each `RenewCertificate`.
+        renewals: Vec<Vec<u8>>,
+        /// Every certificate that the fake issued.
+        issued: Vec<Vec<u8>>,
     }
 
     #[derive(Clone)]
     struct Fake {
+        ca: Arc<Ca>,
         steps: Arc<Mutex<VecDeque<Step>>>,
+        renewals: Arc<Mutex<VecDeque<Renew>>>,
+        /// Ends the open stream with `unavailable`.
+        cut: Arc<tokio::sync::Notify>,
         seen: Arc<Mutex<Seen>>,
+    }
+
+    fn next<T: Clone>(queue: &Mutex<VecDeque<T>>) -> T {
+        let mut queue = queue.lock().unwrap();
+        if queue.len() > 1 {
+            queue.pop_front().unwrap()
+        } else {
+            queue[0].clone()
+        }
     }
 
     #[tonic::async_trait]
@@ -468,24 +630,19 @@ mod tests {
         ) -> Result<Response<Self::ConnectStream>, Status> {
             let cert = request.peer_certs().unwrap()[0].to_vec();
             self.seen.lock().unwrap().calls.push(cert);
-            let step = {
-                let mut steps = self.steps.lock().unwrap();
-                if steps.len() > 1 {
-                    steps.pop_front().unwrap()
-                } else {
-                    steps[0].clone()
-                }
-            };
+            let mut step = next(&self.steps);
+            while let Step::Held(gate, then) = step {
+                gate.notified().await;
+                step = *then;
+            }
             let (send, end) = match step {
                 Step::Call(code, reason) => return Err(Status::new(code, reason)),
-                Step::Held(gate, code, reason) => {
-                    gate.notified().await;
-                    return Err(Status::new(code, reason));
-                }
+                Step::Held(..) => unreachable!(),
                 Step::Stream(send, end) => (send, end),
             };
             let (tx, rx) = mpsc::channel(8);
             let seen = self.seen.clone();
+            let cut = self.cut.clone();
             let mut inbound = request.into_inner();
             tokio::spawn(async move {
                 let Ok(Some(hello)) = inbound.message().await else {
@@ -501,7 +658,14 @@ mod tests {
                     return;
                 }
                 loop {
-                    match inbound.message().await {
+                    let message = tokio::select! {
+                        message = inbound.message() => message,
+                        () = cut.notified() => {
+                            let _ = tx.send(Err(Status::unavailable("unavailable"))).await;
+                            return;
+                        }
+                    };
+                    match message {
                         Ok(Some(message)) => seen.lock().unwrap().messages.extend(message.body),
                         // Only a clean end of the request stream counts.
                         Ok(None) => break seen.lock().unwrap().closed += 1,
@@ -521,9 +685,60 @@ mod tests {
 
         async fn renew_certificate(
             &self,
-            _: Request<pb::RenewCertificateRequest>,
+            request: Request<pb::RenewCertificateRequest>,
         ) -> Result<Response<pb::RenewCertificateResponse>, Status> {
-            Err(Status::unimplemented(""))
+            let peer = request.peer_certs().unwrap()[0].to_vec();
+            self.seen.lock().unwrap().renewals.push(peer);
+            let renewal = next(&self.renewals);
+            let (mut end, mut other_key, mut other_ca) = (at_offset!(4_000), false, false);
+            let mut from = at_offset!(-1);
+            match renewal {
+                Renew::Issue | Renew::IssueThenCut | Renew::IssueHuge => {}
+                // A life of 3550 s, of which 2500 s are over.
+                Renew::IssueDue => (from, end) = (at_offset!(-2_500), at_offset!(1_050)),
+                Renew::OtherKey => other_key = true,
+                Renew::OtherCa => other_ca = true,
+                Renew::EndsAt(time) => end = at_offset!(time - now()),
+                Renew::Refuse(code, reason) => return Err(Status::new(code, reason)),
+                Renew::Hang => std::future::pending().await,
+            }
+            let csr = request.into_inner().csr_der;
+            let (_, csr) =
+                x509_parser::certification_request::X509CertificationRequest::from_der(&csr)
+                    .unwrap();
+            let key = if other_key {
+                p256().der_bytes().to_vec()
+            } else {
+                csr.certification_request_info
+                    .subject_pki
+                    .subject_public_key
+                    .data
+                    .to_vec()
+            };
+            let mut params = node_params(&Uuid::from_u128(1).to_string());
+            params.not_before = from;
+            params.not_after = end;
+            let foreign = Ca::new();
+            let issuer = if other_ca { &foreign } else { &self.ca };
+            let cert = params.signed_by(&CsrKey(key), &issuer.issuer).unwrap();
+            self.seen.lock().unwrap().issued.push(cert.der().to_vec());
+            if matches!(renewal, Renew::IssueThenCut) {
+                let cut = self.cut.clone();
+                tokio::spawn(async move {
+                    // After the answer, and only to a stream that is open now.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    cut.notify_waiters();
+                });
+            }
+            Ok(Response::new(pb::RenewCertificateResponse {
+                client_certificate_pem: cert.pem(),
+                cert_serial: if matches!(renewal, Renew::IssueHuge) {
+                    "0".repeat(MAX_MESSAGE)
+                } else {
+                    String::new()
+                },
+                ..Default::default()
+            }))
         }
 
         async fn upload_artifact(
@@ -542,11 +757,28 @@ mod tests {
     }
 
     /// A listener that demands a client certificate of `ca`.
-    fn listen(ca: &Ca, (chain, key): (String, String), steps: Vec<Step>) -> (u16, Fake) {
+    fn listen(ca: &Arc<Ca>, chain: (String, String), steps: Vec<Step>) -> (u16, Fake) {
+        listen_renewing(
+            ca,
+            chain,
+            steps,
+            vec![Renew::Refuse(Code::Unimplemented, "")],
+        )
+    }
+
+    fn listen_renewing(
+        ca: &Arc<Ca>,
+        (chain, key): (String, String),
+        steps: Vec<Step>,
+        renewals: Vec<Renew>,
+    ) -> (u16, Fake) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         let fake = Fake {
+            ca: ca.clone(),
+            renewals: Arc::new(Mutex::new(renewals.into())),
+            cut: Arc::default(),
             steps: Arc::new(Mutex::new(steps.into())),
             seen: Arc::default(),
         };
@@ -566,10 +798,27 @@ mod tests {
 
     /// An enrolled data directory; returns the DER of its client certificate.
     fn enrolled(data: &Path, ca: &Ca, port: u16, not_after_year: i32) -> Vec<u8> {
-        let key = p256();
         let mut params = CertificateParams::new(Vec::new()).unwrap();
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         params.not_after = rcgen::date_time_ymd(not_after_year, 1, 1);
+        store_identity(data, ca, port, params)
+    }
+
+    /// An identity that was issued `-from` seconds ago and ends in `to` seconds.
+    fn enrolled_for(data: &Path, ca: &Ca, port: u16, from: i64, to: i64) -> Vec<u8> {
+        let mut params = CertificateParams::new(Vec::new()).unwrap();
+        params.not_before = at_offset!(from);
+        params.not_after = at_offset!(to);
+        store_identity(data, ca, port, params)
+    }
+
+    /// Due for renewal, with a life that is over an hour: the next check is in an hour.
+    fn enrolled_due(data: &Path, ca: &Ca, port: u16) -> Vec<u8> {
+        enrolled_for(data, ca, port, -3_000, 1_000)
+    }
+
+    fn store_identity(data: &Path, ca: &Ca, port: u16, mut params: CertificateParams) -> Vec<u8> {
+        let key = p256();
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         let cert = params.signed_by(&key, &ca.issuer).unwrap();
         let url = identity::parse_url(&format!("https://127.0.0.1:{port}")).unwrap();
         let toml = identity::node_toml(Uuid::from_u128(1), &url);
@@ -595,14 +844,44 @@ mod tests {
         lines: Vec<String>,
     }
 
-    /// Runs `serve` until it ends by itself, or stops it once `done` holds.
+    thread_local! {
+        /// The lines of the daemon that `until` runs. Its runtime is the thread of the test.
+        static LINES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// How often the daemon has printed `line`.
+    fn said(line: &str) -> usize {
+        LINES.with_borrow(|lines| lines.iter().filter(|l| *l == line).count())
+    }
+
+    const CONNECTED: &str = "connected to the control plane";
+
+    /// Holds once `reached` has held and the daemon has then beaten twice more, so that it had the
+    /// time to do what it must not do.
+    fn two_beats_after(fake: &Fake, reached: impl Fn() -> bool) -> impl Fn() -> bool {
+        let since = std::cell::Cell::new(None);
+        move || {
+            if since.get().is_none() && reached() {
+                since.set(Some(beats(fake)));
+            }
+            since.get().is_some_and(|n| beats(fake) >= n + 2)
+        }
+    }
+
+    /// Runs `serve` until it ends by itself, or stops it once `done` holds. `done` must hold only
+    /// after the daemon has done what the test asserts: what the server has seen is not enough,
+    /// since the daemon may not have read the answer yet. Use `said`, `state_file` or a heartbeat.
     async fn until(data: &Path, done: impl Fn() -> bool) -> Ran {
-        let lines = Mutex::new(Vec::new());
-        let log = |line: &str| lines.lock().unwrap().push(line.to_owned());
+        until_with(data, &|_| None, done).await
+    }
+
+    async fn until_with(data: &Path, env: Env<'_>, done: impl Fn() -> bool) -> Ran {
+        LINES.take();
+        let log = |line: &str| LINES.with_borrow_mut(|lines| lines.push(line.to_owned()));
         let (stop, stopped) = oneshot::channel::<()>();
         let serving = serve(
             data,
-            &|_| None,
+            env,
             async {
                 let _ = stopped.await;
             },
@@ -625,7 +904,7 @@ mod tests {
         .expect("serve did not end");
         Ran {
             result,
-            lines: lines.into_inner().unwrap(),
+            lines: LINES.take(),
         }
     }
 
@@ -692,7 +971,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_session_says_hello_beats_and_ends_on_stop() {
-        let ca = Ca::new();
+        let ca = Arc::new(Ca::new());
         let (port, fake) = listen(
             &ca,
             ca.chain(),
@@ -776,7 +1055,7 @@ mod tests {
     /// The binary drops its runtime as soon as `serve` returns, and every connection task with it.
     #[tokio::test]
     async fn a_stop_ends_the_stream_before_the_runtime_goes() {
-        let ca = Ca::new();
+        let ca = Arc::new(Ca::new());
         let step = Step::Stream(vec![welcome(1_000, 1_000)], None);
         let (port, fake) = listen(&ca, ca.chain(), vec![step]);
         let tmp = TempDir::new();
@@ -815,7 +1094,7 @@ mod tests {
 
     #[tokio::test]
     async fn timings_of_welcome_outside_their_ranges_become_the_defaults() {
-        let ca = Ca::new();
+        let ca = Arc::new(Ca::new());
         let (port, _) = listen(
             &ca,
             ca.chain(),
@@ -840,7 +1119,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_refusal_that_ends_the_daemon_sets_its_state() {
-        let ca = Ca::new();
+        let ca = Arc::new(Ca::new());
         for (step, state) in [
             (
                 Step::Call(Code::PermissionDenied, "node_disabled"),
@@ -878,7 +1157,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unknown_status_or_message_is_a_lost_connection_and_is_never_printed() {
-        let ca = Ca::new();
+        let ca = Arc::new(Ca::new());
         let unknown = control_message::Body::EventAck(pb::EventAck {
             stream_id: "zz9".to_owned(),
             acked_seq: 1,
@@ -896,9 +1175,9 @@ mod tests {
         let tmp = TempDir::new();
         enrolled(tmp.path(), &ca, port, 2999);
         let seen = fake.seen.clone();
+        // The last of the three welcomed sessions stays.
         let ran = until(tmp.path(), || {
-            let seen = seen.lock().unwrap();
-            seen.calls.len() == 4 && seen.messages.len() >= 3
+            seen.lock().unwrap().calls.len() == 4 && said(CONNECTED) == 3
         })
         .await;
         assert!(ran.result.is_ok());
@@ -932,7 +1211,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_upgrade_required_state_stays_while_the_daemon_waits() {
-        let ca = Ca::new();
+        let ca = Arc::new(Ca::new());
         let step = Step::Call(Code::FailedPrecondition, "upgrade_required");
         let (port, fake) = listen(&ca, ca.chain(), vec![step]);
         let tmp = TempDir::new();
@@ -957,7 +1236,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_backoff_restarts_at_the_first_heartbeat_not_at_welcome() {
-        let ca = Ca::new();
+        let ca = Arc::new(Ca::new());
         let end = Some((Code::Unavailable, "unavailable"));
         for (end, want) in [(end, 5), (None, 0)] {
             let step = Step::Stream(vec![welcome(1_000, 1_000)], end);
@@ -973,17 +1252,23 @@ mod tests {
                 version: "0.1.0".to_owned(),
                 keepalive: failpoint::keepalive(&|_| None),
                 boot_id: Uuid::now_v7(),
+                renew_discard: None,
                 identity,
             };
             let mut report = Report {
                 data: tmp.path(),
-                pubkey_sha256: &node.identity.pubkey_sha256,
+                pubkey_sha256: node.identity.pubkey_sha256.clone(),
                 now: state::read(tmp.path(), &node.identity.pubkey_sha256),
                 written: None,
                 warned: false,
                 log: &|_| {},
             };
-            let mut failures = 5;
+            let mut pace = Pace {
+                failures: 5,
+                renewal_at: Instant::now() + Duration::from_secs(3600),
+                renewed: None,
+                said: None,
+            };
             let beaten = std::pin::pin!(async {
                 let beat =
                     |m: &daemon_message::Body| matches!(m, daemon_message::Body::Heartbeat(_));
@@ -994,9 +1279,9 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             });
-            let ended = node.session(&mut report, &mut failures, beaten).await;
+            let ended = node.session(&mut report, &mut pace, beaten).await;
             assert_eq!(ended.map(|e| e.next), end.map(|_| Next::Retry));
-            assert_eq!(failures, want);
+            assert_eq!(pace.failures, want);
         }
     }
 
@@ -1004,13 +1289,10 @@ mod tests {
     /// holds its lock and has not stored the new identity yet.
     #[tokio::test]
     async fn a_replaced_identity_asks_for_a_restart_not_for_an_enrollment() {
-        let ca = Ca::new();
+        let ca = Arc::new(Ca::new());
         let gate = Arc::new(tokio::sync::Notify::new());
-        let step = Step::Held(
-            gate.clone(),
-            Code::Unauthenticated,
-            "certificate_superseded",
-        );
+        let refusal = Step::Call(Code::Unauthenticated, "certificate_superseded");
+        let step = Step::Held(gate.clone(), Box::new(refusal));
         let (port, fake) = listen(&ca, ca.chain(), vec![step]);
         let tmp = TempDir::new();
         enrolled(tmp.path(), &ca, port, 2999);
@@ -1044,7 +1326,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_message_above_the_limit_is_a_lost_connection() {
-        let ca = Ca::new();
+        let ca = Arc::new(Ca::new());
         let huge = control_message::Body::Welcome(pb::Welcome {
             session_id: "x".repeat(MAX_MESSAGE),
             ..Default::default()
@@ -1064,7 +1346,7 @@ mod tests {
     /// Foreign leaf, wrong host and no `serverAuth`: the identity is never presented.
     #[tokio::test]
     async fn a_server_that_is_not_the_pinned_one_gets_no_hello() {
-        let ca = Ca::new();
+        let ca = Arc::new(Ca::new());
         let server_auth = Some(ExtendedKeyUsagePurpose::ServerAuth);
         for leaf in [
             Ca::new().leaf(1, server_auth.clone()),
@@ -1076,12 +1358,8 @@ mod tests {
             let (port, fake) = listen(&ca, chain, vec![step]);
             let tmp = TempDir::new();
             enrolled(tmp.path(), &ca, port, 2999);
-            // Long enough for a second attempt: the first wait is at most 1 s.
-            let start = std::time::Instant::now();
-            let ran = until(tmp.path(), || {
-                start.elapsed() > Duration::from_millis(1_500)
-            })
-            .await;
+            // A second attempt too.
+            let ran = until(tmp.path(), || LINES.with_borrow(|lines| lines.len() >= 2)).await;
             assert!(ran.result.is_ok());
             assert!(fake.seen.lock().unwrap().calls.is_empty());
             assert!(
@@ -1108,7 +1386,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_expired_certificate_makes_no_connection() {
-        let ca = Ca::new();
+        let ca = Arc::new(Ca::new());
         let (listener, port) = watched();
         let tmp = TempDir::new();
         enrolled(tmp.path(), &ca, port, 2001);
@@ -1124,7 +1402,7 @@ mod tests {
             Err(Failure::Failed(message)) => message,
             other => panic!("{other:?}"),
         };
-        let ca = Ca::new();
+        let ca = Arc::new(Ca::new());
         let (listener, port) = watched();
         let tmp = TempDir::new();
         let empty = message(until(tmp.path(), || false).await);
@@ -1141,7 +1419,7 @@ mod tests {
             ),
             (
                 identity::lock_enroll(tmp.path()).ok().unwrap(),
-                "an enroll is running on this data directory",
+                "an enroll or a renewal is running on this data directory, try again",
             ),
         ] {
             let text = message(until(tmp.path(), || false).await);
@@ -1153,7 +1431,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_state_file_that_cannot_be_written_is_one_warning() {
-        let ca = Ca::new();
+        let ca = Arc::new(Ca::new());
         let step = Step::Call(Code::Unavailable, "unavailable");
         let (port, fake) = listen(&ca, ca.chain(), vec![step]);
         let tmp = TempDir::new();
@@ -1168,5 +1446,567 @@ mod tests {
             .filter(|l| l.starts_with("warning:"))
             .count();
         assert_eq!(warnings, 1, "{:?}", ran.lines);
+    }
+
+    /// `identity/`, byte for byte.
+    fn identity_bytes(data: &Path) -> Vec<String> {
+        ["key.pem", "cert.pem", "ca.pem", "node.toml"]
+            .map(|f| std::fs::read_to_string(data.join("identity").join(f)).unwrap())
+            .to_vec()
+    }
+
+    fn stored_cert(data: &Path) -> Vec<u8> {
+        enroll::der_of(&identity_bytes(data)[1]).unwrap()
+    }
+
+    fn renewals(fake: &Fake) -> usize {
+        fake.seen.lock().unwrap().renewals.len()
+    }
+
+    fn connects(fake: &Fake) -> usize {
+        fake.seen.lock().unwrap().calls.len()
+    }
+
+    fn beats(fake: &Fake) -> usize {
+        let seen = fake.seen.lock().unwrap();
+        let beat = |m: &&daemon_message::Body| matches!(m, daemon_message::Body::Heartbeat(_));
+        seen.messages.iter().filter(beat).count()
+    }
+
+    fn boot_ids(fake: &Fake) -> Vec<String> {
+        let seen = fake.seen.lock().unwrap();
+        let id = |m: &daemon_message::Body| match m {
+            daemon_message::Body::Hello(h) => Some(h.boot_id.clone()),
+            _ => None,
+        };
+        seen.messages.iter().filter_map(id).collect()
+    }
+
+    /// Holds for `ms` once `start` holds; `check` runs then, one time.
+    fn after(start: impl Fn() -> bool, ms: u64, check: impl Fn()) -> impl Fn() -> bool {
+        let since = std::cell::Cell::new(None::<std::time::Instant>);
+        let checked = std::cell::Cell::new(false);
+        move || {
+            if since.get().is_none() && start() {
+                since.set(Some(std::time::Instant::now()));
+            }
+            let done = since
+                .get()
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(ms));
+            if done && !checked.replace(true) {
+                check();
+            }
+            done
+        }
+    }
+
+    fn welcoming() -> Step {
+        Step::Stream(vec![welcome(1_000, 1_000)], None)
+    }
+
+    fn server(ca: &Arc<Ca>, steps: Vec<Step>, renewals: Vec<Renew>) -> (u16, Fake) {
+        listen_renewing(ca, ca.chain(), steps, renewals)
+    }
+
+    #[tokio::test]
+    async fn a_renewal_switches_at_once_to_the_new_certificate_with_the_same_boot_id() {
+        let ca = Arc::new(Ca::new());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        // The second connection waits, so that the state between the two can be read.
+        let steps = vec![welcoming(), Step::Held(gate.clone(), Box::new(welcoming()))];
+        let (port, fake) = server(&ca, steps, vec![Renew::IssueThenCut]);
+        let tmp = TempDir::new();
+        let old = enrolled_due(tmp.path(), &ca, port);
+        let before = identity_bytes(tmp.path());
+        let between = std::cell::RefCell::new(None);
+        let held = after(
+            || connects(&fake) == 2,
+            600,
+            || {
+                let status = state::status(tmp.path()).ok().unwrap();
+                *between.borrow_mut() = Some((status, state_file(tmp.path())));
+                gate.notify_one();
+            },
+        );
+        let ran = until(tmp.path(), || held() && said(CONNECTED) == 2).await;
+        assert!(ran.result.is_ok(), "{:?}", ran.result);
+        // The fake ends the old stream after the swap, and nobody reads it: no wait, no other state,
+        // no line about an attempt. It does not show which of two ready branches `biased` takes.
+        assert_eq!(
+            ran.lines,
+            [
+                "connected to the control plane",
+                renew::RENEWED,
+                "connected to the control plane"
+            ]
+        );
+        let (status, file) = between.take().unwrap();
+        assert!(status.contains("\nstate: connected\n"), "{status}");
+        assert_eq!(file["state"], "connected");
+
+        let seen = fake.seen.lock().unwrap();
+        let new = seen.issued[0].clone();
+        assert_eq!(seen.calls, [old.clone(), new.clone()]);
+        assert_eq!(seen.renewals, [old]);
+        drop(seen);
+        assert_eq!(stored_cert(tmp.path()), new);
+        let now = identity_bytes(tmp.path());
+        assert_ne!(now[0], before[0], "a new key");
+        assert_eq!(now[2..], before[2..], "ca.pem and node.toml");
+        let ids = boot_ids(&fake);
+        assert_eq!(ids[0], ids[1]);
+        let hash = state::load(tmp.path(), &tmp.path().join("identity"))
+            .ok()
+            .unwrap()
+            .pubkey_sha256;
+        assert_eq!(file["pubkeySha256"], hash.as_str());
+        // The boot id is in `Hello` and nowhere else.
+        let public = format!("{:?}{status}{file}", ran.lines);
+        assert!(!public.contains(&ids[0]), "{public}");
+        assert!(identity::lock_enroll(tmp.path()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_renewal_is_skipped_while_enroll_holds_its_lock() {
+        let ca = Arc::new(Ca::new());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let steps = vec![Step::Held(gate.clone(), Box::new(welcoming())), welcoming()];
+        let (port, fake) = server(&ca, steps, vec![Renew::Issue]);
+        let tmp = TempDir::new();
+        // A life of 140 s: checked every second.
+        enrolled_for(tmp.path(), &ca, port, -100, 40);
+        let lock = std::cell::RefCell::new(None);
+        let released = std::cell::Cell::new(false);
+        let locked = after(
+            || {
+                if connects(&fake) == 1 && !released.get() && lock.borrow().is_none() {
+                    *lock.borrow_mut() = identity::lock_enroll(tmp.path()).ok();
+                    gate.notify_one();
+                }
+                beats(&fake) > 0
+            },
+            300,
+            || {
+                if !released.replace(true) {
+                    assert_eq!(renewals(&fake), 0);
+                    lock.borrow_mut().take();
+                }
+            },
+        );
+        let ran = until(tmp.path(), || locked() && connects(&fake) == 2).await;
+        assert!(ran.result.is_ok(), "{:?}", ran.result);
+        assert_eq!(renewals(&fake), 1);
+        let said = ran.lines.iter().filter(|l| *l == renew::LOCKED).count();
+        assert_eq!(said, 1, "{:?}", ran.lines);
+    }
+
+    #[tokio::test]
+    async fn an_identity_replaced_before_a_renewal_ends_the_daemon_and_stays_untouched() {
+        let ca = Arc::new(Ca::new());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let steps = vec![Step::Held(gate.clone(), Box::new(welcoming()))];
+        let (port, fake) = server(&ca, steps, vec![Renew::Issue]);
+        let tmp = TempDir::new();
+        enrolled_due(tmp.path(), &ca, port);
+        let replaced = std::cell::RefCell::new(None);
+        let ran = until(tmp.path(), || {
+            if connects(&fake) == 1 && replaced.borrow().is_none() {
+                enrolled(tmp.path(), &ca, port, 2999);
+                *replaced.borrow_mut() = Some(identity_bytes(tmp.path()));
+                gate.notify_one();
+            }
+            false
+        })
+        .await;
+        assert!(
+            matches!(&ran.result, Err(Failure::Failed(m)) if m == "identity changed, start again"),
+            "{:?}",
+            ran.result
+        );
+        assert_eq!(identity_bytes(tmp.path()), replaced.take().unwrap());
+        assert_eq!((renewals(&fake), connects(&fake)), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn an_unsettled_session_is_kept_and_the_renewal_tried_after_one_heartbeat() {
+        let ca = Arc::new(Ca::new());
+        let renewals_of = vec![
+            Renew::Refuse(Code::Unavailable, "session_unsettled"),
+            Renew::Issue,
+        ];
+        let (port, fake) = server(&ca, vec![welcoming()], renewals_of);
+        let tmp = TempDir::new();
+        // Checked hourly: only the retry after a heartbeat interval gets a second call in time.
+        enrolled_due(tmp.path(), &ca, port);
+        let ran = until(tmp.path(), || connects(&fake) == 2).await;
+        assert!(ran.result.is_ok(), "{:?}", ran.result);
+        assert_eq!(renewals(&fake), 2);
+        assert_eq!(
+            ran.lines[..3],
+            [
+                "connected to the control plane",
+                renew::NOT_NOW,
+                renew::RENEWED
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_renewal_waits_for_the_next_check_also_across_a_reconnect() {
+        let ca = Arc::new(Ca::new());
+        let refusal = Renew::Refuse(Code::InvalidArgument, "bad_request");
+        let (port, fake) = server(&ca, vec![welcoming()], vec![refusal]);
+        let tmp = TempDir::new();
+        enrolled_due(tmp.path(), &ca, port);
+        let cut = std::cell::Cell::new(false);
+        let again = two_beats_after(&fake, || said(CONNECTED) == 2);
+        let ran = until(tmp.path(), || {
+            if said(renew::REFUSED) == 1 && !cut.replace(true) {
+                fake.cut.notify_waiters();
+            }
+            again()
+        })
+        .await;
+        assert!(ran.result.is_ok(), "{:?}", ran.result);
+        assert_eq!(renewals(&fake), 1);
+        assert!(beats(&fake) >= 2);
+        assert!(
+            ran.lines.iter().any(|l| l == renew::REFUSED),
+            "{:?}",
+            ran.lines
+        );
+    }
+
+    #[tokio::test]
+    async fn a_renewal_refused_with_a_foreign_text_prints_only_the_fixed_line() {
+        let ca = Arc::new(Ca::new());
+        let refusal = Renew::Refuse(Code::Internal, "zz9 server text");
+        let (port, fake) = server(&ca, vec![welcoming()], vec![refusal]);
+        let tmp = TempDir::new();
+        enrolled_due(tmp.path(), &ca, port);
+        let ran = until(tmp.path(), || renewals(&fake) == 3).await;
+        assert!(ran.result.is_ok(), "{:?}", ran.result);
+        // Three refusals, one line.
+        assert_eq!(ran.lines[1..], [renew::NOT_NOW]);
+        assert!(
+            !format!("{:?}", ran.lines).contains("zz9"),
+            "{:?}",
+            ran.lines
+        );
+        assert_eq!(connects(&fake), 1);
+    }
+
+    #[tokio::test]
+    async fn a_certificate_that_a_renewal_must_not_take_changes_nothing() {
+        let ca = Arc::new(Ca::new());
+        let end = now() + 1_000;
+        for renewal in [Renew::OtherKey, Renew::OtherCa, Renew::EndsAt(end)] {
+            let (port, fake) = server(&ca, vec![welcoming()], vec![renewal]);
+            let tmp = TempDir::new();
+            enrolled_for(tmp.path(), &ca, port, -3_000, end - now());
+            let before = identity_bytes(tmp.path());
+            // The session goes on after the line, and no new one starts.
+            let settled = two_beats_after(&fake, || said(renew::BAD_ANSWER) == 1);
+            let ran = until(tmp.path(), settled).await;
+            assert!(ran.result.is_ok(), "{:?}", ran.result);
+            assert_eq!(identity_bytes(tmp.path()), before);
+            assert_eq!(ran.lines[1..], [renew::BAD_ANSWER]);
+            assert_eq!((renewals(&fake), connects(&fake)), (1, 1));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_renewal_that_cannot_be_stored_leaves_the_old_certificate_in_use() {
+        let ca = Arc::new(Ca::new());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let steps = vec![Step::Held(gate.clone(), Box::new(welcoming()))];
+        let (port, fake) = server(&ca, steps, vec![Renew::Issue]);
+        let tmp = TempDir::new();
+        enrolled_due(tmp.path(), &ca, port);
+        let before = identity_bytes(tmp.path());
+        let blocked = std::cell::Cell::new(false);
+        let settled = two_beats_after(&fake, || said(renew::NOT_STORED) == 1);
+        let ran = until(tmp.path(), || {
+            if connects(&fake) == 1 && !blocked.replace(true) {
+                // `store` cannot remove a file as if it were its directory.
+                std::fs::write(tmp.path().join("identity.new"), "").unwrap();
+                gate.notify_one();
+            }
+            settled()
+        })
+        .await;
+        assert!(ran.result.is_ok(), "{:?}", ran.result);
+        assert_eq!(identity_bytes(tmp.path()), before);
+        assert_eq!(ran.lines[1..], [renew::NOT_STORED]);
+        assert_eq!(connects(&fake), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_of_a_renewal_ends_the_daemon_as_on_the_stream() {
+        let ca = Arc::new(Ca::new());
+        for (code, reason, state) in [
+            (Code::PermissionDenied, "node_disabled", "disabled"),
+            (
+                Code::Unauthenticated,
+                "certificate_superseded",
+                "reenroll_required",
+            ),
+            (
+                Code::Unauthenticated,
+                "certificate_expired",
+                "reenroll_required",
+            ),
+        ] {
+            let refusal = Renew::Refuse(code, reason);
+            let (port, fake) = server(&ca, vec![welcoming()], vec![refusal]);
+            let tmp = TempDir::new();
+            enrolled_due(tmp.path(), &ca, port);
+            let ran = until(tmp.path(), || false).await;
+            match state {
+                "disabled" => assert!(matches!(ran.result, Err(Failure::NodeDisabled))),
+                _ => assert!(matches!(ran.result, Err(Failure::ReenrollRequired))),
+            }
+            assert_eq!(state_file(tmp.path())["state"], state);
+            assert_eq!(connects(&fake), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_renewal_that_hangs_stops_no_heartbeat_and_keeps_no_lock_after_the_stop() {
+        let ca = Arc::new(Ca::new());
+        let (port, fake) = server(&ca, vec![welcoming()], vec![Renew::Hang]);
+        let tmp = TempDir::new();
+        enrolled_due(tmp.path(), &ca, port);
+        let held = std::cell::Cell::new(false);
+        let ran = until(tmp.path(), || {
+            if renewals(&fake) == 1 {
+                held.set(identity::lock_enroll(tmp.path()).is_err());
+            }
+            held.get() && beats(&fake) >= 2
+        })
+        .await;
+        assert!(ran.result.is_ok(), "{:?}", ran.result);
+        assert!(held.get(), "enroll.lock is held during the call");
+        assert!(identity::lock_enroll(tmp.path()).is_ok());
+        assert_eq!(renewals(&fake), 1);
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_ends_during_a_renewal_call_backs_off_and_renews_again() {
+        let ca = Arc::new(Ca::new());
+        let (port, fake) = server(&ca, vec![welcoming()], vec![Renew::Hang]);
+        let tmp = TempDir::new();
+        let old = enrolled_due(tmp.path(), &ca, port);
+        let cut = std::cell::Cell::new(false);
+        let ran = until(tmp.path(), || {
+            if renewals(&fake) == 1 && !cut.replace(true) {
+                fake.cut.notify_waiters();
+            }
+            renewals(&fake) == 2
+        })
+        .await;
+        assert!(ran.result.is_ok(), "{:?}", ran.result);
+        assert_eq!(fake.seen.lock().unwrap().calls, [old.clone(), old]);
+        assert!(
+            ran.lines[1].starts_with("the control plane is not available; next attempt in "),
+            "{:?}",
+            ran.lines
+        );
+    }
+
+    #[tokio::test]
+    async fn a_renewal_answer_above_the_message_limit_is_not_taken() {
+        let ca = Arc::new(Ca::new());
+        let (port, fake) = server(&ca, vec![welcoming()], vec![Renew::IssueHuge]);
+        let tmp = TempDir::new();
+        enrolled_due(tmp.path(), &ca, port);
+        let before = identity_bytes(tmp.path());
+        let settled = two_beats_after(&fake, || said(renew::NOT_NOW) == 1);
+        let ran = until(tmp.path(), settled).await;
+        assert!(ran.result.is_ok(), "{:?}", ran.result);
+        assert_eq!(identity_bytes(tmp.path()), before);
+        assert_eq!(ran.lines[1..], [renew::NOT_NOW]);
+    }
+
+    /// The exit 4 text depends on the identity in use, which is the renewed one.
+    #[tokio::test]
+    async fn a_refusal_after_a_renewal_asks_for_an_enrollment() {
+        let ca = Arc::new(Ca::new());
+        let refusal = Step::Call(Code::Unauthenticated, "certificate_superseded");
+        let (port, _) = server(&ca, vec![welcoming(), refusal], vec![Renew::Issue]);
+        let tmp = TempDir::new();
+        enrolled_due(tmp.path(), &ca, port);
+        let ran = until(tmp.path(), || false).await;
+        assert!(
+            matches!(ran.result, Err(Failure::ReenrollRequired)),
+            "{:?}",
+            ran.result
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_renewal_goes_by_the_dates_and_the_certificate_of_the_first() {
+        let ca = Arc::new(Ca::new());
+        let steps = vec![welcoming()];
+        let (port, fake) = server(&ca, steps, vec![Renew::IssueDue, Renew::Issue]);
+        let tmp = TempDir::new();
+        // S is checked hourly: only the dates of N give a second renewal in time.
+        enrolled_due(tmp.path(), &ca, port);
+        // N2 is checked hourly again: with the dates of N it would be renewed once more.
+        let settled = two_beats_after(&fake, || said(CONNECTED) == 3);
+        let ran = until(tmp.path(), settled).await;
+        assert!(ran.result.is_ok(), "{:?}", ran.result);
+        assert_eq!((renewals(&fake), connects(&fake)), (2, 3));
+        let seen = fake.seen.lock().unwrap();
+        assert_eq!(seen.calls[1..], seen.issued[..]);
+        assert_eq!(seen.renewals[1], seen.issued[0]);
+    }
+
+    #[tokio::test]
+    async fn the_same_renewal_line_is_printed_again_only_after_a_success() {
+        let ca = Arc::new(Ca::new());
+        let unsettled = Renew::Refuse(Code::Unavailable, "session_unsettled");
+        let script = vec![unsettled, Renew::IssueDue, unsettled];
+        let (port, fake) = server(&ca, vec![welcoming()], script);
+        let tmp = TempDir::new();
+        enrolled_due(tmp.path(), &ca, port);
+        let ran = until(tmp.path(), || renewals(&fake) == 4).await;
+        assert!(ran.result.is_ok(), "{:?}", ran.result);
+        let renewal: Vec<&str> = ran
+            .lines
+            .iter()
+            .map(String::as_str)
+            .filter(|l| *l != "connected to the control plane")
+            .collect();
+        assert_eq!(renewal, [renew::NOT_NOW, renew::RENEWED, renew::NOT_NOW]);
+    }
+
+    #[tokio::test]
+    async fn a_renewal_call_ends_after_thirty_seconds_and_frees_the_lock() {
+        let ca = Arc::new(Ca::new());
+        let (port, fake) = server(&ca, vec![welcoming()], vec![Renew::Hang]);
+        let tmp = TempDir::new();
+        enrolled_due(tmp.path(), &ca, port);
+        let used = state::load(tmp.path(), &tmp.path().join("identity"))
+            .ok()
+            .unwrap();
+        let identity = Identity::from_pem(&used.cert_pem, &used.key_pem);
+        let channel = enroll::connect(&used.url, &ca.der, Some(identity), CONNECT_LIMIT, |e| e)
+            .await
+            .unwrap();
+        let mut call = std::pin::pin!(renew::renew(tmp.path(), &used, &ca.der, channel, None));
+        let before = Instant::now();
+        for _ in 0..500 {
+            tokio::select! {
+                _ = &mut call => panic!("the call ended"),
+                () = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+            if renewals(&fake) == 1 {
+                break;
+            }
+        }
+        assert_eq!(renewals(&fake), 1);
+        assert!(identity::lock_enroll(tmp.path()).is_err());
+        // A paused clock moves only as told, as long as nothing here waits.
+        let recorded = Instant::now();
+        tokio::time::pause();
+        tokio::time::advance((before + Duration::from_secs(29)) - Instant::now()).await;
+        let early = tokio::time::timeout(Duration::ZERO, &mut call).await;
+        assert!(early.is_err(), "ended before 30 s");
+        tokio::time::advance((recorded + Duration::from_millis(30_010)) - Instant::now()).await;
+        let ended = tokio::time::timeout(Duration::ZERO, &mut call).await;
+        assert!(matches!(ended, Ok(Answer::Soon(renew::NOT_NOW))));
+        assert!(identity::lock_enroll(tmp.path()).is_ok());
+    }
+
+    /// Busy, or a lock file that cannot be opened.
+    #[tokio::test]
+    async fn a_renewal_that_is_skipped_for_the_lock_says_so() {
+        let ca = Arc::new(Ca::new());
+        let tmp = TempDir::new();
+        enrolled_due(tmp.path(), &ca, 1);
+        let used = state::load(tmp.path(), &tmp.path().join("identity"))
+            .ok()
+            .unwrap();
+        // Never connected: the lock comes first.
+        let channel = Channel::from_static("https://127.0.0.1:1").connect_lazy();
+        let renewal = || renew::renew(tmp.path(), &used, &ca.der, channel.clone(), None);
+        let lock = identity::lock_enroll(tmp.path()).ok().unwrap();
+        assert!(matches!(renewal().await, Answer::Later(renew::LOCKED)));
+        drop(lock);
+        // A link to itself cannot be opened, also not by root.
+        std::fs::remove_file(tmp.path().join("enroll.lock")).unwrap();
+        std::os::unix::fs::symlink("enroll.lock", tmp.path().join("enroll.lock")).unwrap();
+        assert!(matches!(renewal().await, Answer::Later(renew::LOCKED)));
+    }
+
+    /// The three points at which `store` can be cut (2.11); S is the old set, N the new one.
+    #[tokio::test]
+    async fn a_swap_cut_at_any_point_starts_a_renewal_daemon_with_a_usable_identity() {
+        let ca = Arc::new(Ca::new());
+        for cut in [
+            "before identity/ moved",
+            "between the renames",
+            "after both",
+        ] {
+            let (port, fake) = server(&ca, vec![welcoming()], vec![Renew::Hang]);
+            let tmp = TempDir::new();
+            let other = TempDir::new();
+            let new = enrolled(other.path(), &ca, port, 2999);
+            let data = tmp.path();
+            let old = enrolled_due(data, &ca, port);
+            let path = |name: &str| data.join(name);
+            let other = other.path().join("identity");
+            let rename = |from: &Path, to: &Path| std::fs::rename(from, to).unwrap();
+            match cut {
+                "before identity/ moved" => rename(&other, &path("identity.new")),
+                "between the renames" => {
+                    rename(&path("identity"), &path("identity.old"));
+                    rename(&other, &path("identity.new"));
+                }
+                _ => {
+                    rename(&path("identity"), &path("identity.old"));
+                    rename(&other, &path("identity"));
+                }
+            }
+            let used = if cut == "before identity/ moved" {
+                &old
+            } else {
+                &new
+            };
+            let expected = usize::from(used == &old);
+            let ran = until(data, || {
+                connects(&fake) == 1 && beats(&fake) >= 1 && renewals(&fake) == expected
+            })
+            .await;
+            assert!(ran.result.is_ok(), "{cut}: {:?}", ran.result);
+            assert_eq!(&fake.seen.lock().unwrap().calls[0], used, "{cut}");
+            assert_eq!(&stored_cert(data), used, "{cut}");
+            assert!(!path("identity.old").exists(), "{cut}");
+            // S is due and renews again; N is not due.
+            assert_eq!(renewals(&fake), expected, "{cut}");
+        }
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[tokio::test]
+    async fn the_renewal_failpoint_drops_every_certificate_before_it_is_written() {
+        let ca = Arc::new(Ca::new());
+        let (port, fake) = server(&ca, vec![welcoming()], vec![Renew::Issue]);
+        let tmp = TempDir::new();
+        enrolled_due(tmp.path(), &ca, port);
+        let before = identity_bytes(tmp.path());
+        let names = |name: &str| {
+            name.ends_with("FAILPOINTS")
+                .then(|| "daemon.renew_discard".into())
+        };
+        let ran = until_with(tmp.path(), &names, || renewals(&fake) == 2).await;
+        assert!(ran.result.is_ok(), "{:?}", ran.result);
+        assert_eq!(identity_bytes(tmp.path()), before);
+        assert_eq!(
+            ran.lines[1],
+            "the new certificate was discarded (failpoint)"
+        );
+        assert_eq!(connects(&fake), 1);
     }
 }

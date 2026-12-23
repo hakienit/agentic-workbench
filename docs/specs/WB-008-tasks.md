@@ -1,6 +1,6 @@
 # WB-008 tasks: node channel (milestone M2)
 
-**Status:** design and task split by the solution-architect, 2026-12-22. Spec: `docs/specs/WB-008.md` (approved by the PM on 2026-12-22, "Duyệt lần 21"; PM-22 (a), the "Enable" control, "Duyệt lần 22"). Part A is accepted (2026-12-23). Part B was checked against the code of part A and corrected on 2026-12-23; four criteria were added ("Duyệt lần 27"). Part B accepted (2026-12-23, "Duyệt lần 29").
+**Status:** design and task split by the solution-architect, 2026-12-22. Spec: `docs/specs/WB-008.md` (approved by the PM on 2026-12-22, "Duyệt lần 21"; PM-22 (a), the "Enable" control, "Duyệt lần 22"). Part A is accepted (2026-12-23). Part B was checked against the code of part A and corrected on 2026-12-23; four criteria were added ("Duyệt lần 27"). Part B accepted (2026-12-23, "Duyệt lần 29"). Part C accepted (2026-12-23, "Duyệt lần 32"). Part C was checked against the code of parts A and B and corrected on 2026-12-23, before its build; the contract is 2.17.
 **Precedence:** ADRs, then `docs/p0`, then the spec, then this file. A task that finds a conflict stops and tells the EM.
 **Not built or run:** this file was written without a shell. Section 8 lists what must be checked first.
 
@@ -18,8 +18,9 @@ Parts are accepted one at a time in the order A, B, C, D, with E1 at any point a
 | E1.2 | E1 | E-02 qa | E-01 merged |
 | B1 | B | B-01 backend (store, server), B-02 backend (daemon), B-03 qa (step 1, then helpers and test bodies), B-04 devops | A accepted and the design review of section 5 done (both 2026-12-23) |
 | B2 | B | B-03 qa (step 2: all tests green) | B-01, B-02 and B-03 step 1 merged; B-04 needs the test of 8B-13 for its final run |
-| C1 | C | C-01 backend (store, server), C-02 backend (daemon) | B accepted |
-| C2 | C | C-03 qa | C1 merged |
+| C1 | C | C-01a backend (store, routes), C-02 backend (daemon), C-03 qa (step 1, then helpers and test bodies) | B accepted and the security-reviewer has read 2.17. C-03 step 1 merges first |
+| C2 | C | C-01b backend (node channel) | C-01a merged; it can be written against 2.17 before that |
+| C3 | C | C-03 qa (step 2: all tests green) | C-01b and C-02 merged |
 | E2.1 | E2 | E-03 frontend | C and E1 accepted |
 | E2.2 | E2 | E-04 qa | E-03 merged |
 | D1 | D | D-01 backend (store, server), D-02 backend (daemon) | C accepted |
@@ -28,6 +29,8 @@ Parts are accepted one at a time in the order A, B, C, D, with E1 at any point a
 Gate per wave: `scripts/check.sh`; `scripts/check-web.sh` for E, A2 and A3; `scripts/check-extra.sh deny` for A1 (new crates); `scripts/stack-check.sh` at the end of A. Two planned red windows, both from the regenerated `openapi.json`: the live freeze test for C5, until the architect copies the hash after the regeneration of A-08 (`change-procedure.md` entry 4); and the generated-types check of `check-web.sh`, until A-07 lands. No push to `main` while either is red.
 
 Gate inside B1: part B changes behavior that tests of part A rely on. B-03 step 1 makes those tests valid for both behaviors and is merged first; it must be green against the code of part A. B-01 and B-02 are then green on their own with fmt, clippy (with and without `failpoints`), the unit and store tests and the part A suites. `wb8_parts="a b"` in `check.sh` lands with step 2, so the ids of part B are expected only when their tests exist.
+
+Gate inside part C: five tests of parts A and B assert what part C changes (C-03, step 1). Step 1 makes them valid for both behaviors and is merged first, green against the code of part B. C-01a, C-01b and C-02 are then each green on their own with fmt, clippy (with and without `failpoints`), the unit and store tests and the suites of parts A and B. `wb8_parts="a b c"` lands with step 2.
 
 Why A-01 is one task: configuration, dependencies, the store functions and the API document are used by both A-04 and A-05 or by the gate, and only one task per wave may touch `Cargo.toml` and `Cargo.lock`.
 
@@ -117,7 +120,7 @@ Compiled only with the Cargo feature `failpoints` (which refuses a release profi
 `wb-server`, names for `WB_FAILPOINTS`: `node.ca_not_loaded`, `node.listener_down` (both only change `/readyz`), `node.auth_layer_off` (the layer lets every call through, control case of 8A-21).
 `wb-server`, variable: `WB_TEST_NODE_CERT_TTL_SECONDS` (10 to 604800). Without it a node certificate lives 7 days.
 
-`wb-daemon` cannot depend on `wb-store`, so it has its own `failpoints` feature and a small `failpoint.rs` with the same `compile_error!`. Variables: `WB_TEST_DAEMON_VERSION` (reported version; the server is 0.1.0, so 0.0.9 is one minor behind and 0.2.0 is outside), `WB_TEST_KEEPALIVE_MS` (interval and timeout of the HTTP/2 keepalive), `WB_TEST_SPOOL_CAP_BYTES` and `WB_TEST_EMIT_EVENTS` (part D). Name: `daemon.renew_discard` (part C: drop the new certificate after `RenewCertificate` answers, for 8C-22).
+`wb-daemon` cannot depend on `wb-store`, so it has its own `failpoints` feature and a small `failpoint.rs` with the same `compile_error!`. Variables: `WB_TEST_DAEMON_VERSION` (reported version; the server is 0.1.0, so 0.0.9 is one minor behind and 0.2.0 is outside), `WB_TEST_KEEPALIVE_MS` (interval and timeout of the HTTP/2 keepalive), `WB_TEST_SPOOL_CAP_BYTES` and `WB_TEST_EMIT_EVENTS` (part D). Name for `WB_FAILPOINTS` (comma-separated, as in `wb-server`): `daemon.renew_discard` (C-02, for 8C-22). While it is set, the daemon drops every certificate that `RenewCertificate` answers, before anything is written, and prints `the new certificate was discarded (failpoint)`. `failpoint.rs` stays the only file that reads a test variable; its unit test that scans the other files gets `renew.rs` and the name `WB_FAILPOINTS`.
 
 ### 2.3 Dependencies
 
@@ -181,26 +184,27 @@ Limits, as built: 10 s for the second connection (TCP, TLS and HTTP/2 together),
 | Layer: no certificate, no node SAN, no `clientAuth`, not valid yet | `UNAUTHENTICATED` | `certificate_required` | retry with backoff |
 | Layer, or any call or message: certificate expired | `UNAUTHENTICATED` | `certificate_expired` | state `reenroll_required`, exit 4 |
 | Any call or message: node `disabled` | `PERMISSION_DENIED` | `node_disabled` | write state, exit 3 |
-| Any call or message: serial not accepted (2.10) | `UNAUTHENTICATED` | `certificate_superseded` | state `reenroll_required`, exit 4 |
+| Any call or message: serial not accepted (2.10), except the `unavailable` cases of 2.17. For M4, `FetchSecret` and `UploadArtifact` also answer `unavailable` for a previous certificate after use, provided that nothing is served, `node.cert_refused` is written and the connection closes | `UNAUTHENTICATED` | `certificate_superseded` | state `reenroll_required`, exit 4 |
 | `Enroll`: token unknown, used, expired, or creator disabled | `PERMISSION_DENIED` | `token_refused` (one reason, no oracle) | print, exit 1 |
-| `Enroll`, `RenewCertificate`: bad CSR, over 4 KiB, not P-256, bad hostname | `INVALID_ARGUMENT` | `bad_request` | print, exit 1; renewal retries hourly |
+| `Enroll`, `RenewCertificate`: bad CSR, over 4 KiB, not P-256, bad hostname; `RenewCertificate` before half of the life of the calling certificate (2.10) | `INVALID_ARGUMENT` | `bad_request` | `enroll`: print, exit 1. Renewal: print, the session goes on, again at the next check (2.11) |
 | `Enroll`: address over the limit | `RESOURCE_EXHAUSTED` | `rate_limited` | print, exit 1 |
 | `Hello`: version not accepted | `FAILED_PRECONDITION` | `upgrade_required` | state, retry at the backoff ceiling |
 | Stream: `Hello` malformed or not first, a second `Hello`, a capability report over a limit, a message over the cap of 2.13 or one that does not decode, a message this part does not serve; second `Connect` on a connection; from part D a foreign boot id | `INVALID_ARGUMENT` | `protocol_violation` | log, retry |
 | No message for one lease, also when no `Hello` came | `UNAVAILABLE` | `unavailable` | retry |
-| Session replaced by a newer one (part B: any boot id; from C-01: the same boot id) | `ABORTED` | `session_replaced` | retry after the backoff ceiling, never at once |
+| Session replaced by a newer one (part B: any boot id; from C-01b: the same boot id at once, another boot id three heartbeat intervals after the first replacement) | `ABORTED` | `session_replaced` | retry after the backoff ceiling, never at once |
+| From C-01b: the call or message that makes the server disable the node (`node.cert_reuse`, `node.duplicate_session`), and every other open session of that node | `PERMISSION_DENIED` | `node_disabled` (the audit record holds the cause; the peer is not told) | write state, exit 3 |
 | `FetchSecret`, `UploadArtifact` at M2 | `PERMISSION_DENIED` | `not_dispatched` | not called at M2 |
-| Database lost, server draining; from part B: node id and certificate serial over their budget, or all places of the accept check taken (2.13) | `UNAVAILABLE` | `unavailable` | retry |
-| `RenewCertificate` while unsettled | `UNAVAILABLE` | `session_unsettled` | retry after one heartbeat interval |
+| Database lost, server draining; from part B: node id and certificate serial over their budget, or all places of the accept check taken (2.13). From C-01b on, calls and `Hello` count per node, certificate serial and client address (`address_key`), and messages per session. Also from C-01b: the previous certificate after the current one was used, in a heartbeat, a report or a `recheck` (2.17 point 7), and in the exception of 2.17 rule (d); and a `Hello` on an older connection (2.17 point 8) | `UNAVAILABLE` | `unavailable` | retry with backoff, state `connecting` |
+| `RenewCertificate` while the node is unsettled, while another task holds its node lock (2.17), on a connection without an open session, or with the previous certificate less than one heartbeat interval after the current one was issued (2.10) | `UNAVAILABLE` | `session_unsettled` | the session goes on; renewal tries again after one heartbeat interval |
 | Quotas of 2.14 | `RESOURCE_EXHAUSTED` | `quarantine_flood`, `stream_quota` | keep the spool, retry at the backoff ceiling |
 
-`Connect` is `UNIMPLEMENTED` behind the layer in part A, `RenewCertificate` until part C. The accepted version rule is that of `docs/p0/01` §10.
+`Connect` is `UNIMPLEMENTED` behind the layer in part A, `RenewCertificate` until C-01b. The accepted version rule is that of `docs/p0/01` §10.
 
 **Which refusals close the connection** (from B-01 on; the mechanism is in 2.13):
-- Closes: every refusal of the layer (`certificate_required`, `certificate_expired`), and every refusal of the accept check, in a call or in a session (`node_disabled`, `certificate_expired`, `certificate_superseded`). Also a session that ends because of one lease of silence, although its reason is `unavailable`: a silent peer must not keep its place.
-- Does not close: `not_dispatched`, `bad_request`, `rate_limited`, `token_refused`, `protocol_violation`, `upgrade_required`, `session_replaced`, and `unavailable` for any other cause. These end the call or the stream only. The daemon opens a new connection for every attempt anyway.
+- Closes: every refusal of the layer (`certificate_required`, `certificate_expired`), and every refusal of the accept check, in a call or in a session (`node_disabled`, `certificate_expired`, `certificate_superseded`). Also a session that ends because of one lease of silence, although its reason is `unavailable`: a silent peer must not keep its place. From C-01b also the two cases of `unavailable` for the previous certificate after use (2.17 point 7 and the exception of rule (d)), and the `unavailable` for a `Hello` on an older connection (2.17 point 8).
+- Does not close: `not_dispatched`, `bad_request`, `rate_limited`, `token_refused`, `protocol_violation`, `upgrade_required`, `session_replaced`, `session_unsettled`, and `unavailable` for any other cause. These end the call or the stream only. The daemon opens a new connection for every attempt anyway.
 
-With the failpoint `node.auth_layer_off`, a call without a certificate has no `NodeIdentity`. `Connect` then answers `INVALID_ARGUMENT` `protocol_violation` and opens no session; `FetchSecret` and `UploadArtifact` answer `not_dispatched` as in part A.
+With the failpoint `node.auth_layer_off`, a call without a certificate has no `NodeIdentity`. `Connect` then answers `INVALID_ARGUMENT` `protocol_violation` and opens no session; `RenewCertificate` answers `INVALID_ARGUMENT` `bad_request` and issues nothing; `FetchSecret` and `UploadArtifact` answer `not_dispatched` as in part A.
 
 Certificates that fail TLS (other CA, expired, server-only EKU) never reach a handler (8A-23).
 
@@ -223,7 +227,7 @@ Body CreateNodeEnrollmentRequest (no other field):
 201 NodeEnrollmentDto, Cache-Control: no-store:
   { "token": string, "kind": ..., "organizationId": uuid, "workspaceId": uuid|null,
     "reenrollNodeId": uuid|null, "expiresAt": timestamp }
-Errors: 403 permission.denied; 404 scope or node not visible (new status on this operation);
+Errors: 403 auth.forbidden; 404 scope or node not visible (new status on this operation);
         400 workspaceId together with reenrollNodeId, or kind/organizationId different from that node
 
 GET /api/v1/nodes?limit&cursor                      operation listNodes      Permission: node.read
@@ -251,18 +255,28 @@ NodeDto: { "id": uuid, "organizationId": uuid, "workspaceId": uuid|null, "name":
   "disabledAutomatically": bool }      status = 'disabled' AND disabled_by IS NULL
 ```
 
+**The three routes of part C, as C-01a builds them** (checked against `api/nodes.rs`, `guard.rs` and `policy.rs`):
+- `guard::check` is not used for them: it answers 404 to the owner of a personal node without a membership. The handler does what `create_enrollment` does: `get_node_visible` (else 404), then `scope_chain` of the stored scope, which may be `None`. `can_revoke = policy::decide(NodeRevoke, <admin flag>, roles) == Allow`. `is_owner` = the node is `personal` and `owner_user_id` is the caller.
+- `activate`: `policy::decide(NodeEnrollShared, <admin flag>, None)`. `disable`: `is_owner || can_revoke`. `enable`: the same test first, then the store function decides again on the row. `activate` and `enable` lock the node row and then read the rights of the caller again (active, admin flag, roles) in the same transaction; rights that are gone give `NotPermitted`, which is 403 as well.
+- Every 403 goes through `guard::append_denied_on` with the node id and `node.activated`, `node.disabled` or `node.enabled`. `metrics::WRITE_ACTIONS` already has the three names.
+- `activate` reads its body after the permission. A `pubkeySha256` that is not 64 lower-case hex characters is 400 with that field.
+- 409: two new constructors in `error.rs`, because the text of `conflict_changed` speaks of an account. `node_conflict()` has the code `conflict.concurrent_change`, `reenroll_required()` has `conflict.reenroll_required`.
+- "Enable" of a personal node writes `NODE_AVAILABLE` in its transaction: the node is `online` again after a `NODE_UNAVAILABLE` (06 §4), as a re-enrollment does. "Enable" of a shared node gives `pending` and writes no event. Its later activation writes none either, so its event history does not show the return; the node row does.
+
+**C5 does not change in part C.** The bodies, the statuses (200, 401, 403, 404, 409, 413, 415, 421, 500; 400 on `activate`), the permission texts and the 409 text of "Enable" are in `openapi.json` since A-01 (`change-procedure.md` entry 4, rules "Generic bodies" and "Error codes"). Mounting a route changes `planned-routes.txt` only, which is not part of the document. `routes.rs` and `openapi.rs` are therefore not edited, and in `dto.rs` only the `#[allow(dead_code)]` of `ActivateNodeRequest` goes: no doc comment, no attribute that reaches the schema. Gate: `cargo run -q -p wb-server -- openapi | diff -u crates/wb-server/openapi.json -` is empty and the freeze test is green. A difference stops the task. Once these routes are served, the rule "Generic bodies" no longer allows a change of their bodies other than an addition.
+
 The order of checks is: visible (else 404), permitted (else 403), state (else 409). The document test bans the word `tokenSecret`, so the field is `token`. `/readyz` gains the check names `node_ca` and `node_listener`.
 
 ### 2.9 Module layout and ownership
 
 - `crates/wb-store/src/nodes.rs`: SQL of `execution_node`, `node_capability`, `enrollment_token`, `pki_ca`. `crates/wb-store/src/events.rs`: SQL of `event_stream`, `platform_event`.
-- `crates/wb-server/src/node_gateway/`: `pki.rs` (seal, CA, issue), `layer.rs`, `enroll.rs`, `admin.rs` (functions called by the HTTP handlers), `service.rs` (tonic trait), then `session.rs` and `sweeper.rs` (part B), `ingest.rs` (part D). Only these call the writers of the two store modules (07 §4; CI-03 enforces it).
+- `crates/wb-server/src/node_gateway/`: `pki.rs` (seal, CA, issue), `layer.rs`, `enroll.rs`, `admin.rs` (functions called by the HTTP handlers), `service.rs` (tonic trait), then `session.rs` and `sweeper.rs` (part B), `renew.rs` (C-01b), `ingest.rs` (part D). Only these call the writers of the two store modules (07 §4; CI-03 enforces it).
 - `crates/wb-server/src/api/nodes.rs`: handlers; no SQL, no tonic.
 - `crates/wb-daemon/src/`: `main.rs`, `identity.rs`, `state.rs`, `enroll.rs`, `failpoint.rs`, then `session.rs` (B), `renew.rs` (C), `spool.rs` (D).
 
 ### 2.10 SQL that matters for races
 
-Lock order: `enrollment_token`, `app_user`, `execution_node`, `event_stream`, audit lock last. Every "exactly one" is a conditional write whose row count decides, in the transaction that also writes the event and the audit record. All times are database time.
+Lock order: the node lock of 2.17 (in memory), a database connection, then `enrollment_token`, `app_user`, `execution_node`, `event_stream`, audit lock last. Every "exactly one" is a conditional write whose row count decides, in the transaction that also writes the event and the audit record. All times are database time.
 
 ```sql
 -- Token use (8A-14, 15, 16). 0 rows: token_refused.
@@ -299,6 +313,9 @@ UPDATE execution_node SET status = 'unreachable'
    AND greatest(last_heartbeat_at, enrolled_at) < now() - $lease
    AND (now() >= $grace_until OR last_heartbeat_at >= $grace_from) RETURNING id;
 
+-- Activate, disable and enable lock the node row first (update_node_disabled does it itself). Without
+-- it, an "Enable" that commits between the two statements of a disable gives 409 and the node stays on.
+-- Activate and enable then read the rights of the caller again; gone is 403.
 -- Disable: 1 row writes NODE_UNAVAILABLE (disabled) and node.disabled.
 UPDATE execution_node SET status = 'disabled', disabled_by = $actor, disabled_at = now()
  WHERE id = $1 AND status <> 'disabled' RETURNING id;
@@ -329,7 +346,31 @@ The accept check is the store function `get_node_accept(node_id, serial, not_aft
 
 rustls does not check the dates again when it resumes a session, and an open connection outlives its certificate. So the layer also checks the dates of the client certificate on each request (part A), before it marks the connection as certified.
 
-`RenewCertificate` locks the node row (`FOR UPDATE`), then decides: disabled, refuse; expired, refuse; unsettled (2.12), `UNAVAILABLE` `session_unsettled`, and the daemon retries after one heartbeat interval; `S = cert_serial`, issue; `S = prev_cert_serial` and never first-used, issue again (8C-22); `S = prev_cert_serial` and first-used, set `disabled` with `disabled_by` NULL and audit `node.cert_reuse` (8C-21); else refuse. Issue sets `prev_cert_serial = S`, the new serial, expiry and `pubkey_sha256`, and clears `cert_first_used_at`. `RenewCertificate` and `Connect` pass the layer even with a superseded serial and do the serial check themselves, so that reuse is seen: a `Hello` with `S = prev_cert_serial` after first use is also `node.cert_reuse` (ADR-0027 point 6). Any other serial is `certificate_superseded` and audited as `node.cert_refused`, windowed.
+`RenewCertificate` locks the node row with `get_node_accept(.., lock = true)` (`FOR NO KEY UPDATE`: no key column changes, so `FOR UPDATE` is not needed), then decides by the verdict, in this order:
+1. `Disabled`, `Expired`, `OtherSerial`, `UnknownNode`: refuse (2.7).
+2. `SupersededAfterUse` (`S = prev_cert_serial` and the current one was used): automatic disable, audit `node.cert_reuse` (8C-21). Also while the node is unsettled. The one exception is in 2.17 rule (d).
+3. `Accepted`, and the node is unsettled (2.12), or this connection has no open session in the map: `session_unsettled`.
+   - `Accepted`, but less than half of the calling certificate's own life has passed (server clock): `bad_request`, nothing stored.
+   - `Accepted` with `S = prev_cert_serial`, and the current certificate was issued less than one heartbeat interval ago: `session_unsettled`.
+4. `Accepted`: read the CSR (`bad_request`, nothing stored), issue. `Accepted` covers `S = cert_serial` and `S = prev_cert_serial` never first-used, so one statement serves both, and 8C-22 needs no case of its own:
+
+```sql
+UPDATE execution_node SET prev_cert_serial = $S, cert_serial = $new, cert_expires_at = $end,
+  pubkey_sha256 = $hash, cert_first_used_at = NULL WHERE id = $1;
+```
+
+**Why step 3 has these rules** (security review of the part C design, 2026-12-23, HIGH). Without them the holder of a stolen current certificate S could take the node over and nothing would be disabled:
+- Attack A: renew S to T and T to T2 without a `Hello`. S is then neither current nor previous, the real daemon gets `certificate_superseded` and exits 4, T2 connects. Now T reaches half of its life only when S has expired, or later.
+- Attack B: renew with S between the renewal of the daemon to N and its first `Hello` with N, so that N is unknown. The daemon connects with N at once, so inside the interval.
+- Added by the architect, agreed by the security-reviewer on 2026-12-23: "no open session" in step 3. With the other two rules alone, the holder of S can renew S again after every interval from half-life on and never send `Hello`. The real daemon, which first asks at two thirds, then mostly gets `session_unsettled` until S expires, and the last T connects. With this rule the thief needs a session of its own. That marks the session of the running daemon, whose next late heartbeat disables the node. The daemon always renews inside a session (2.11), so it costs nothing.
+
+Where the times come from; no migration:
+- Life of the calling certificate: `notBefore` and `notAfter` of the certificate itself. `issue_node` sets `notBefore` to the time of issue, without backdating. `NodeIdentity` gets `not_before`, which `read_identity` already reads (`pki.rs`). Compared with the clock of the server process, which also set it.
+- Issue time of the current certificate: `cert_expires_at - gw.cert_ttl`, same clock. This holds because the life is one constant for all node certificates; whoever makes it configurable adds a column. Certificates hold whole seconds, so the interval can be up to 1 s short: nothing at 15 s, but it can be almost empty at a heartbeat of 1000 ms, so tests of this rule use 5000 ms.
+
+The layer does not read the serial. The first check of `Connect` (`admit`, without a lock) refuses a superseded certificate in part B; from C-01b it lets `SupersededAfterUse` go on to `Hello`, and only the transaction of `Hello`, under the row lock, disables the node (ADR-0027 point 6). Any other serial is `certificate_superseded` and audited as `node.cert_refused`, windowed.
+
+**Which calls can disable a node** (rule for C-01b): `Hello` and `RenewCertificate` with `SupersededAfterUse`, and a late message of a replaced session (2.12). Never `FetchSecret`, `UploadArtifact`, a `Connect` without `Hello`, a heartbeat or a report: these are only refused.
 
 `GET` lists filter by membership inside the query, as the WB-003 lists do.
 
@@ -367,7 +408,7 @@ SELECT status, count(*) FROM execution_node GROUP BY status;
 - `$grace_from` is `SELECT now()` of the first tick that succeeds, at the start, again after a failed tick, and again when a tick comes more than one lease after the last good tick (a laptop that slept, a database that hung). `$grace_until` is that time plus `startup_grace_ms()`.
 - An event is written in the same transaction: stream number, then `insert_platform_event`, as `enroll.rs` does for `NODE_REGISTERED`. `events.rs` already has all functions.
 - Re-enrollment (`node_gateway/enroll.rs`): when `update_node_reenrolled` turns an `unreachable` personal node `online`, `NODE_AVAILABLE` is written in the same transaction. The status before the update is read in that transaction; the token use has already locked the row. A shared node becomes `pending` and an `online` one stays `online`: no event.
-- `certificate_superseded` is audited as `node.cert_refused` (08 §12, `certSerial` in the details), once per node and window, with `note_refusal`: the answer does not depend on the record. The organization is that of the row, or none for an unknown node. `disabled` and `expired` are logged only.
+- `certificate_superseded` is audited as `node.cert_refused` (08 §12, `certSerial` in the details), once per node and window: the answer does not depend on the record. Part B uses `note_refusal`; from C-01b it is `record_refusal` with its error logged (`audit_failed`), so a write that fails or is cut by the time limit gives the slot back and the next refusal is recorded. The organization is that of the row, or none for an unknown node. `disabled` and `expired` are logged only.
 - No handler holds one database connection while it waits for a second. A refusal drops its transaction and its connection before it writes the audit record, as `enroll.rs` does.
 - `capacity_total` is `Capacity.max_workers` and `capacity_used` is `Capacity.running_workers`. Values above the range of `integer` are stored as its maximum. A heartbeat without `capacity` keeps both columns and only moves the time. The other fields of `Capacity` are not stored in M2.
 
@@ -382,14 +423,29 @@ Checks at the start of `enroll` and `run`: the effective user is not root; the d
 - Renewal writes key and certificate together into `identity.new/` and swaps by rename, so a crash leaves one complete pair. At start a complete `identity.new/` wins if `identity/` is missing.
 - As built in A-05 and accepted: `enroll --force` moves the old set to `identity.old/` during the swap and removes it at the end; the start checks cover `identity.old/` too and remove a leftover. A successful `enroll` removes `state.json`. A bad URL inside a token is a bad token (usage error, exit 2, no connection). On Linux the default directory is `$XDG_STATE_HOME/wb-daemon`, else `$HOME/.local/state/wb-daemon`, else (neither variable holds an absolute path) `/var/lib/wb-daemon`, which the operator creates for the daemon's user because root is refused. A hostname that is empty or not UTF-8 is sent as `unknown`.
 - **Two locks.** `lock` is held by `run` for its whole life and means "one daemon". `enroll.lock` guards every read-then-write of the identity directories: `enroll`, the crash recovery at start, and renewal. `enroll` never takes `lock`, so `enroll --force` beside a running daemon stays possible. A process that needs both takes `lock` first.
-- **Renewal under `enroll.lock`** (C-02). Take it without waiting, before the key is made and before `RenewCertificate` is called, and hold it to the end of the swap. If it is busy, skip and try at the next check. After taking it, read `identity/` again: when its certificate is not the one this process loaded, do not renew (else the renewal of the old node would overwrite the new identity); log it and exit 1 with "identity changed, start again".
+- **Renewal under `enroll.lock`** (C-02). Take it without waiting, before the key is made and before `RenewCertificate` is called, and hold it to the end of the swap. If it is busy or cannot be read, print one fixed line, skip and try at the next check. After taking it, read `identity/` again: when its certificate is not the one this process loaded, do not renew (else the renewal of the old node would overwrite the new identity); log it and exit 1 with "identity changed, start again" (`Failure::Failed`; `Failure::IdentityChanged` is exit 4 and stays for the refusal of the server).
+- **Renewal in the daemon, step by step** (C-02; `docs/p0/04` §6):
+  1. Only during a session, after `Welcome`, on the `Channel` of that session (`Node::open` returns it too). Heartbeats go on while the call runs.
+  2. When: `Loaded` gets `not_before` (`state.rs`). Due when the local clock is past `not_before + 2/3 * (not_after - not_before)`; the server sets `not_before` to the time of issue. The first check is right after the first `Welcome` of the process, then once an hour, or every second when the life of the certificate is under one hour. The timer belongs to the process, and a reconnect does not reset it: a daemon whose clock is days ahead asks once an hour, and the server answers `bad_request` until half of the life has passed on its own clock (2.10). Accepted limit: the timer can stand still while the machine sleeps, so a laptop that wakes in the last hour of its certificate may have to enroll again.
+  3. Take `enroll.lock` as above, check the identity, make a P-256 key and the CSR (the code of `enroll.rs`, shared), call `RenewCertificate` with a limit of 30 s.
+  4. Accept the answer only if the certificate is for the new key, as `enroll.rs` does, and it is signed by the stored CA (`ca.pem`) and ends later than the certificate in use. It must also have `clientAuth`, the node id of this node in its URI name, and a `not_before` that is not after the end of the certificate in use. Every line printed is a fixed text: no status message, no field of the answer. The signature check is `verify_signature(Some(<public key of the CA>))` of `x509-parser`, which needs its feature `verify`; `wb-daemon` gets it today only when it is built together with `wb-server`, so its own `Cargo.toml` names it (`ring` is already in the tree). The response has no CA field. `ca.pem` and `node.toml` are written again with the content that was read; a renewal never changes the CA or the node id.
+  5. `identity::store`, release the lock. Then drop the stream and the channel, read nothing more from them, and connect at once, without a backoff wait, with the new certificate and the same boot id. From here on the old certificate is not used again, also when this connect fails. The server can still answer `unavailable` on the old stream (2.17 point 7); nobody reads it, so it causes no wait and no change of state. For this the renewal is a branch of the session loop, not a task of its own: when `store` has returned, the session ends with "connect again at once", whatever the old stream holds. If the old stream ends first, while the call still runs, the call is dropped with the session and the normal backoff follows with S; N was never used, so that is the case of 8C-22.
+  6. `state.json` holds the hash of the key in use, so it is written again after the swap although `state` is unchanged (`Report` forgets what it wrote). Else `status` would ignore the file and show `connecting`.
+  - Refusals of the call: `node_disabled` exits 3, `certificate_expired` and `certificate_superseded` exit 4, as on the stream. `session_unsettled`, `unavailable`, a timeout or a lost call: again after one heartbeat interval, or at the next session. `bad_request`, a bad answer or a failed `store`: one line on stderr, the session goes on, again at the next check of step 2 (hourly, or every second for a short life). `bad_request` is never fatal here: it also means "too early" (2.10).
+- **A swap that is interrupted** (`identity::store` and `recover` as built; nothing new is needed). In every case the server has issued N and N was never used, so S is still accepted:
+  - before `identity/` is moved away: the daemon starts with S and renews again (8C-22). `identity.new/` stays as a closed leftover until the next `store`, which removes it.
+  - after `identity/` was moved to `identity.old/` and before the second rename: `recover` completes the swap, the daemon starts with N.
+  - after both renames: the daemon starts with N; `recover` removes `identity.old/`.
+  - `store` returns an error in a running daemon: it goes on with S. If the disk already holds N, the next check finds another certificate than the one in use and exits 1 with "identity changed, start again"; the restart uses N.
+  - The daemon uses N only after `store` has returned, so after the `fsync`. It can therefore never come back to S after N was used, which would be `node.cert_reuse`. Only a restored backup can do that (ADR-0027, consequences).
+- Not built in part C: the report `degraded` / `cert_expiring` of `docs/p0/04` §6. No criterion names it and the server does not store `health` in M2. It comes with the ticket that reads `health`.
 - `state.json` also holds `pubkeySha256` of the key in use. `status` and the next start ignore the file when it is not the hash of the current key, so a daemon that still runs with a replaced identity cannot mark the new one as disabled.
 - `state.json`: `{"state": "connected"|"connecting"|"pending"|"disabled"|"upgrade_required"|"reenroll_required", "heartbeatIntervalMs": n, "reconnectBackoffMaxMs": n, "updatedAt": "..."}`. It serves `status` and the next start. A missing or bad file means defaults. It never blocks a start (T-22).
 - As built in part A: `state.rs` reads `state` only, ignores `pubkeySha256`, and nothing writes the file. B-02 adds the writer and the check of `pubkeySha256`; a file without that field is ignored.
 
 **`run` (B-02), in this order:**
 1. The start checks (root first). They also finish an interrupted swap under `enroll.lock`, and release that lock again; if it is busy, they skip this. Then `lock`: if it is busy, `run` tries again for a short time, because `status` holds it for a moment when it tests it. Still busy: exit 1, `another wb-daemon runs on this data directory`.
-2. Take `enroll.lock` without waiting; busy: exit 1, `an enroll is running on this data directory` (`enroll` itself prints the same). Finish an interrupted swap, read the identity, release the lock. None: exit 1, `not enrolled: run wb-daemon enroll first`, and no connection.
+2. Take `enroll.lock` without waiting; busy: exit 1, `an enroll or a renewal is running on this data directory, try again` (`enroll` itself prints the same). Finish an interrupted swap, read the identity, release the lock. None: exit 1, `not enrolled: run wb-daemon enroll first`, and no connection.
 3. Before every attempt, compare the end of `cert.pem` with the local clock. Expired: state `reenroll_required`, exit 4, no connection.
 4. Connect, `Hello`, session (2.12). Every attempt is a new connection.
 5. SIGTERM or SIGINT ends the stream, writes the state `connecting`, exit 0.
@@ -438,7 +494,7 @@ CLI: `enroll [--token-file <f>] [--force] [--data-dir <d>]`, `run [--data-dir <d
 - The session leaves the map only if the entry is still its own (compare the session id).
 - Known gap until C-01: two running copies of one identity replace each other and are not detected. The wait of `session_replaced` (2.7) keeps this slow, and `node_session_replaced` shows it. Accepted by the security-reviewer and the EM on 2026-12-23 with two conditions: no release and no hosted use before part C is accepted, and M4 needs C-01 (ADR-0027, note).
 
-Log lines, JSON as the others, no certificate, key, or text of the peer: `node_session_started` (info: `node_id`, `session_id`, `daemon_version`), `node_session_ended` (info: `node_id`, `session_id`, `reason` = `closed`, `silent`, `server_stopping`, `session_replaced`, `protocol_violation`, `upgrade_required`, `node_disabled`, `certificate_expired`, `certificate_superseded` or `unavailable`), `node_session_refused` (warn, once per node and 60 s: `node_id`, `reason`; for an `unavailable` also `cause` = `budget`, `busy` or `database`), `node_session_replaced` (warn, once per node and 60 s, only when the new session has another boot id: `node_id`, both session ids; one line after a restart of the daemon is normal, a repeated one is not), `node_available` and `node_unreachable` (info and warn: `node_id`), `node_sweep_failed` (error, database error text), `node_connection_refused` (warn, once per 60 s and limit: `limit` = `all` or `address`, address). The daemon writes plain lines to stderr, without `tracing`.
+Log lines, JSON as the others, no certificate, key, or text of the peer: `node_session_started` (info: `node_id`, `session_id`, `daemon_version`), `node_session_ended` (info: `node_id`, `session_id`, `reason` = `closed`, `silent`, `server_stopping`, `session_replaced`, `protocol_violation`, `upgrade_required`, `node_disabled`, `certificate_expired`, `certificate_superseded` or `unavailable`), `node_session_refused` (warn, once per node and 60 s: `node_id`, `reason`; for an `unavailable` also `cause` = `budget`, `busy` or `database`, from C-01b also `time_limit`, `superseded` and `older_connection`; the last is written outside the window, 2.17 point 8), `node_session_replaced` (warn, once per node and 60 s, only when the new session has another boot id: `node_id`, both session ids; one line after a restart of the daemon is normal, a repeated one is not), `node_available` and `node_unreachable` (info and warn: `node_id`), `node_sweep_failed` (error, database error text), `node_connection_refused` (warn, once per 60 s and limit: `limit` = `all` or `address`, address). The daemon writes plain lines to stderr, without `tracing`.
 
 Metrics: gauge `wb_grpc_streams_active` (sessions after `Welcome`; lowered by a drop guard), gauge `wb_nodes{status}` with the four statuses always present, set by the sweeper. After a failed tick the last values stay. `wb_node_heartbeat_age_seconds{node_id}` of 09 is not built in M2: no criterion needs it, and the nodes page shows the last heartbeat.
 
@@ -447,8 +503,8 @@ Metrics: gauge `wb_grpc_streams_active` (sessions after `Welcome`; lowered by a 
 - `CapabilityReport` and the capabilities of `Hello` replace the whole set in one transaction (delete, insert). At M2 the daemon reports only OS, architecture and version, no isolation profile and no adapter (8B-03).
 - A `pending` node connects, reports and stays `pending`. The sweeper reads only `online` rows, so `pending` is never `unreachable` (T-4).
 - The sweeper ticks once per heartbeat interval, one transaction per node. It runs from the start (05 §10 step 4), but until `$grace_until` it skips a node that has not sent a heartbeat since `$grace_from` (ADR-0018 point 2). `$grace_from` is the start, or the moment the database came back after a failed tick, or a tick that comes more than one lease after the last good one; `$grace_until` is `startup_grace` later. ponytail: grace is per process; P0 runs one control plane.
-- Sessions live in one in-process map by node id. `disable` signals the session after commit.
-- A new `Hello` with the same boot id closes the old session at once (`session_replaced`). With another boot id, ADR-0027 applies: the old session is kept for three heartbeat intervals but its messages are not processed. A message read later than one interval after the new `Hello` disables the node (`node.duplicate_session`). Messages inside the first interval are dropped: they can be data a killed daemon left in the socket (8C-24). Both deadlines are fixed when a session is first replaced; later `Hello`s do not move them. The duplicate check runs before the serial check. While a replaced session is open the node is unsettled and gets no renewal; M4 adds no dispatch and no `FetchSecret`.
+- Sessions live in one in-process map by node id: one session in part B, all open sessions of the node from C-01b. `disable` signals them after commit (2.17).
+- A new `Hello` with the same boot id closes the old session at once (`session_replaced`). With another boot id, ADR-0027 applies: the old session is kept for three heartbeat intervals but its messages are not processed. A message read later than one interval after the new `Hello` disables the node (`node.duplicate_session`). Messages inside the first interval are dropped: they can be data a killed daemon left in the socket (8C-24). Both deadlines are fixed when a session is first replaced; later `Hello`s do not move them. The duplicate check runs before the serial check. While a replaced session is open the node is unsettled and gets no renewal; M4 adds no dispatch and no `FetchSecret`. The details are in 2.17.
 - Every message, also `EventBatch`, runs the accept check of 2.10 in the transaction that stores its effect.
 - Capabilities: at most 64 per report, key at most 128 bytes, value at most 4 KiB. More is `protocol_violation`, and the stored set stays.
 - HTTP/2 keepalive on both sides: every 60 s (ADR-0002), timeout 20 s. The silent-relay case of 8B-09 shortens the daemon side with `WB_TEST_KEEPALIVE_MS`. The server also closes a session with no message for one lease; the clock starts when the stream opens, so it also ends a stream that never sends `Hello`.
@@ -461,6 +517,8 @@ Rules of 08 §12 apply. No token, key or CSR in `details`. The table is in 08 §
 
 `node.token_created`, `node.enrolled`, `node.reenrolled`, `node.activated`, `node.disabled`, `node.enabled`, `node.cert_renewed`, `node.cert_reuse`, `node.duplicate_session`; refusals `node.enroll_refused`, `node.enroll_throttled`, `node.cert_refused`, `node.quarantine_flood`, `secret.denied`, `event.quarantined`, `event.stream_owner`. Refusals write the first of each 60 s window per (address or node, action), with the window type of WB-003; the rest is counted in metrics.
 
+An automatic disable writes one record, `node.cert_reuse` or `node.duplicate_session` (actor `node`, outcome `success`, `certSerial` of the caller), and the event `NODE_UNAVAILABLE` `disabled`. It writes no `node.disabled`, which is the record of the route, and no `node.cert_refused`. It is never windowed: the row can change only once.
+
 `Enroll` limit: 10 per minute per address (/64 for IPv6), checked before the token (8A-20). Reuse `Throttle::new(u32::MAX, 10)` with a constant key. Known limit: daemons behind one NAT or edge proxy share the limit. The counter `wb_node_enroll_throttled_total` shows it.
 
 Limits of the node listener: TLS handshake 10 s; 256 open connections, more are closed at accept and counted in `wb_node_connections_refused_total`; a connection is closed when no request with a valid node certificate has arrived within 30 s, also when the TLS client has a certificate; request body at most 16 KiB for every unary RPC (`Enroll`, `RenewCertificate`, `FetchSecret`; limited body in the layer), message at most 4 MiB for the streaming ones (`Connect`, `UploadArtifact`) in part A, 64 KiB from B-01 on.
@@ -470,9 +528,13 @@ From B-01 on:
 - One `Connect` per connection, for its whole life. The flag is taken before the accept check and never given back, also when the call is refused or the stream has ended. A second call is `protocol_violation`; the first goes on. The daemon opens a new connection for every attempt, so it never meets this.
 - **Message cap: 64 KiB** (`MAX_STREAM_MESSAGE`). `tonic` has one value for the whole service, so it also holds for `UploadArtifact`, which reads nothing before M4. D-01 may raise it for `EventBatch` only after it counts the events in the encoded bytes, before they are decoded. The gRPC clients of the daemon also accept messages of at most 64 KiB; a later part that needs more raises it there.
 - **Budget per node and certificate serial: `2 * ceil(60000 / WB_HEARTBEAT_MS) + 20` per minute**, which is 28 at the default, 140 in the test harness (1000 ms) and 22 at 60000 ms. In memory, keyed by node id and serial of the certificate of the connection, so that the holder of a copied, superseded certificate cannot use up the budget of the real node. A fixed window of one minute from the first count; an entry whose window is over is removed when a new one is added. `Connect`, every message of a stream, `FetchSecret` and `UploadArtifact` count one each, before any database access. Over the budget: `unavailable`, and an open session ends. ponytail: a fixed window allows twice the budget across its border.
+  - **From C-01b on** (security review, 2026-12-23): calls and `Hello` count per node, certificate serial and client address (`address_key`). The worst case holds per serial, address and minute. By address, so that a thief elsewhere cannot keep the daemon out and so escape the `Hello` that disables the node. Messages after an accepted `Hello` count in a budget of that session, same size and same window. A late message of a marked session is judged even over the budget. A marked session therefore never ends because of its budget; the messages it drops touch no database, and the first late one ends it. Reason: otherwise the holder of a copy of S uses up the shared budget and the real daemon never sends the late message that disables the node.
+  - Size of the map: one entry per (node, serial, address) that made a counted call in its current window. A new entry needs a TLS handshake with an unexpired certificate of our CA from that address, so there are at most as many entries as such handshakes in about the last minute. There is no fixed cap: a cap would let one certificate holder with many addresses (IPv6 /64s) lock out other nodes. An entry is about 200 bytes; at 1,000 handshakes per second that is 60,000 entries, about 12 MB (calculated, not measured). Entries whose window is over are removed when a new one is added, but the map is scanned at most once per second, so that many entries do not make each insert slow; an entry thus stays at most until the first insert after 61 s.
+  - Worst case for one serial, address and minute. A session costs 2 counts (`Connect`, `Hello`), so at most 14 sessions, each with 28 messages: 14 `Connect`, 14 `Hello` and 392 messages, 420 in all, against 28 in part B. At 1000 ms: 70 sessions of 140, 9,940. At 60000 ms: 11 sessions of 22, 264. Twice that across a window border, and twice again while two serials are accepted (S and an unused N). This partly reopens the finding of part B, with a bound: sessions are still limited per node, serial and address, the first checks share 4 places whatever the number of addresses, only the newest session of a node does database work, one message at a time, so one node uses at most one connection of the pool for it. Audit records do not grow: refusals stay windowed per node and action, and a disable happens once.
   - A normal reconnect does not meet it. A restart of the server empties it, and one attempt costs 2 (`Connect`, `Hello`) beside 4 heartbeats per minute. If the database is down, the backoff gives about 8 attempts in the first minute (average waits 0.5, 1, 2, 4, 8, 16, 30 s), so about 20 of 28. A daemon that does exceed it goes on with its backoff and gets in with the next window.
-  - `RenewCertificate` and unknown paths touch no database in part B and do not count.
-- **Places of the accept check: 4**, one semaphore for `FetchSecret`, `UploadArtifact` and the first check of `Connect`, held for the check and, for `FetchSecret`, its audit record. Taken without waiting; none free: `unavailable`. The pool has 16 connections, so these calls can never use up the pool. When many daemons return at once after a restart, some are refused and come back with their backoff.
+  - Unknown paths touch no database and do not count. `RenewCertificate` counts one from C-01b on; until then it touches no database.
+- **When a connection counts as certified** (from C-01b): when `admit` or `RenewCertificate` has seen the verdict `Accepted`, no longer when the layer has read a certificate. A connection that only calls unknown paths, or whose node is disabled or superseded, therefore ends after 30 s.
+- **Places of the accept check: 4**, one semaphore for `FetchSecret`, `UploadArtifact`, the first check of `Connect` and, from C-01b, the whole work of `RenewCertificate`; held for the check and, for `FetchSecret`, its audit record. Taken without waiting; none free: `unavailable`. The pool has 16 connections, so these calls can never use up the pool. When many daemons return at once after a restart, some are refused and come back with their backoff.
 - A connection with a cause that closes (2.7) ends 1 s after the first such cause, so the answer still reaches the client. Mechanism: a `Notify` in `NodeConnInfo`, and in `NodeStream` one boxed future "notified, then sleep 1 s" that `poll_read` and `poll_write` poll beside the deadline. An idle connection always has a pending read, so it wakes. Calls inside that second are checked and refused like any other.
 
 ### 2.14 Spool (part D)
@@ -499,6 +561,7 @@ Quotas per node in a one-hour window (06 §5.1), counted from stored rows so tha
 - `support/daemon.rs`: `Daemon::{enroll, status, data_dir, ...}` as built in part A; binary `WB_DAEMON_BIN`, else `target/wb-acceptance/debug/wb-daemon`. B-03 adds `run` (a child process, with extra variables for the switches of 2.2; stderr is kept for `assert_clean_logs`), `kill` (SIGKILL) and `wait` (exit code). No criterion needs SIGTERM; a test that wants it runs `kill -TERM <pid>`, without a new dependency.
 - Marker of a run as root, printed by `t8a35_...` and `t8b13_...` after their checks passed, exactly: `RAN AS ROOT: 8A-35` and `RAN AS ROOT: 8B-13`. B-04 looks for these lines only.
 - `support/relay.rs` (new in B-03): TCP relay with `cut`, `silence`, `half_close(direction)`, `restore`. It counts the connections and the time of each. The gateway URL of the token must name the relay's port on 127.0.0.1.
+- Part C: `Session::open` of `node_client.rs` already sends any `Hello`, so a test chooses the boot id. C-03 adds `renew(channel, csr_der)`, which returns the certificate or the status, on a channel where the test holds an open session (2.10 step 3), and a `ClientId` made from the answer and its key. `Daemon::run` takes `("WB_FAILPOINTS", "daemon.renew_discard")` as any other variable. Tests of time rules use a heartbeat of 5000 ms, so that one interval is far above the delays of a slow runner; the budget is then 44 per minute.
 - `support/node_client.rs`: a tonic client with a chosen identity; certificates from any CA with `rcgen`. B-03 adds a `Connect` session helper that sends any message and reads the answers and the final status, and a TLS client that finishes the handshake and then sends nothing.
 - Test names `t8aNN_`, `t8bNN_`, `t8cNN_`, `t8dNN_`; e2e titles start with the id.
 - `scripts/check.sh` builds both failpoints binaries into `target/wb-acceptance` and expects ids only for accepted or running parts.
@@ -511,6 +574,127 @@ Quotas per node in a one-hour window (06 §5.1), counted from stored rows so tha
 - Command shown: `wb-daemon enroll`, then "paste the token when asked".
 - Names: a helper escapes bidirectional and control characters as `\u{XXXX}`. React escapes markup.
 - Actions update from the returned `NodeDto`, then invalidate the list. A dialog holds the hash it showed and compares it with each refresh (8E-35).
+
+### 2.17 Part C: disabling, duplicates and renewal on the server
+
+Written 2026-12-23 against the code of parts A and B. "C-01" elsewhere in this file means C-01a and C-01b together; where a rule needs the node channel it is C-01b.
+
+**Interface between the tasks.** C-01a owns the store functions; C-01b and nobody else calls them from the channel.
+
+```rust
+// wb-store/src/nodes.rs (C-01a). All take the row lock by their UPDATE.
+pub async fn update_node_activated(tx: &Tx<'_>, node_id: Uuid, actor: Uuid, pubkey_sha256: &str)
+    -> Result<Option<NodeRow>, StoreError>;                       // None: 409
+pub enum DisableOutcome {
+    Disabled { node: Box<NodeRow>, at: OffsetDateTime },          // writes the event and the audit record
+    TakenOver(Box<NodeRow>),                                      // T-15: audit record, no event
+    NotChanged,                                                   // 409
+}
+/// actor None: automatic, `disabled_by` stays NULL; `can_revoke` is then false.
+pub async fn update_node_disabled(tx: &Tx<'_>, node_id: Uuid, actor: Option<Uuid>, can_revoke: bool)
+    -> Result<DisableOutcome, StoreError>;
+/// `NodeAccept` gets three fields, all `None` or false for an unknown node:
+///   cert_expires_at: Option<OffsetDateTime>, last_boot_id: Option<Uuid>,
+///   previous: bool   // the calling serial is `prev_cert_serial`
+pub struct RenewedCert<'a> { pub serial: &'a str, pub expires_at: OffsetDateTime, pub pubkey_sha256: &'a str }
+/// `used`: the serial of the calling certificate. Only after `get_node_accept(.., true)` said Accepted.
+pub async fn update_node_renewed(tx: &Tx<'_>, node_id: Uuid, used: &str, new: &RenewedCert<'_>)
+    -> Result<(), StoreError>;
+
+// wb-server/src/node_gateway/admin.rs (C-01a). Each is one transaction with its audit record, and with
+// an event where 2.8 names one: `activate` writes none, nor does `enable` of a shared node or a T-15
+// take-over. `activate` and `enable` read the rights of the caller again after the row lock.
+pub enum ActivateOutcome { Activated(Box<NodeRow>), Conflict /* 409 */, NotPermitted /* 403 */ }
+pub async fn activate(gw: &Gateway, caller: &Caller, node_id: Uuid, pubkey_sha256: &str) -> Result<ActivateOutcome, StoreError>;
+pub async fn disable(gw: Arc<Gateway>, caller: Caller, node_id: Uuid, can_revoke: bool) -> Result<Option<NodeRow>, StoreError>;
+pub async fn enable(gw: &Gateway, caller: &Caller, node_id: Uuid) -> Result<EnableOutcome, StoreError>;
+
+// wb-server/src/node_gateway/session.rs (C-01b). Starts a task and returns at once.
+pub(super) fn recheck(self: &Arc<Gateway>, node_id: Uuid);
+```
+
+C-01a merges without `recheck`: until then a disabled node loses its stream at its next message (the accept check of B-01). C-01b adds the one call in `admin::disable`. The daemon (C-02) depends only on the statuses of 2.7 and the proto, and tests against its own fake server.
+
+**The node lock.** One `tokio::sync::Mutex` per node id, in `Live`. An entry is made at the first `Hello` or `RenewCertificate` of a node id that our CA named in an unexpired certificate, whatever the verdict; it is not removed. `ponytail:` one small entry per known node and process.
+
+| Who | Takes the node lock | Holds under it |
+|---|---|---|
+| `Hello` | waits | its transaction and the map entry together |
+| `RenewCertificate` | `try_lock`; busy is `session_unsettled` | the unsettled check and its transaction |
+| `recheck` | waits | nothing but the signal to the sessions of the map |
+| heartbeat, report, late message of a replaced session, `Enroll`, activate, disable, enable, sweeper | never | |
+
+Rule (a), lock order: **the node lock is taken before a database connection, and nobody waits for the node lock while holding a connection, a row lock or a place.** `RenewCertificate` holds a place, and that is why it never waits. Whoever disables a node commits, gives the connection back and only then calls `recheck`. So there is no cycle: a holder of the node lock waits for the database, and nobody in the database waits for a node lock.
+
+Rule (a), limit: everything done under the node lock, with the wait for it, runs inside `Live::within_limit` (20 s). `within_limit` goes around the whole handling of every message of a session, not only `Hello`, because it is the same call. Past it the session ends with `unavailable`, cause `time_limit`. A limit that cuts a `COMMIT` leaves an unknown result, and each is safe: `Hello` committed without a session (the daemon comes again); renewal committed without an answer (8C-22); an automatic disable committed without `recheck` (the next message is refused).
+
+**What a session does from C-01b on:**
+1. The map holds all open sessions of a node: session id, boot id, and whether and when it was replaced. A `Hello` that is accepted, under the node lock: ends every session with the same boot id, marks every other session that is not yet marked with the time of now, adds itself. A mark is never changed. The guard of a session removes its own entry only.
+2. A node is unsettled while its map entry holds a marked session.
+3. A session that is told of its mark drops the message it is working on (its transaction rolls back) and from then on only reads. So what a dead daemon left behind is read at once and not after a slow database call; without this rule a slow database could make a leftover look late.
+4. A message read by a marked session, before its content is looked at: less than one heartbeat interval after the mark, dropped; later, a duplicate, also when the session is over its budget (2.13). The session ends with `session_replaced` three intervals after the mark.
+5. A duplicate: one transaction, `get_node_accept(.., true)` with the serial of that session. `Accepted` or `SupersededAfterUse`: automatic disable, `node.duplicate_session`. Any other verdict: refused as in 2.7 and nothing is disabled.
+6. `recheck(node)` tells every open session, marked or not, to run the accept check without a lock at its next free moment. It ends as the verdict says, or goes on when it is `Accepted`. If the check fails or passes its limit, the session ends with `unavailable`. If `recheck` cannot get the node lock in 20 s, it signals the sessions anyway. The signal carries no claim, so a needless one does no harm.
+7. A heartbeat or report on a session that is not marked and gets `SupersededAfterUse` does not disable. It is audited as `node.cert_refused`, answered with `unavailable`, and the connection closes. A live daemon then comes back with a new `Hello`, which decides. The check of point 6 answers `SupersededAfterUse` in the same way, on a marked session too: `certificate_superseded` would stop the real daemon (exit 4) before it can trip the rule. The audit details keep the reason `certificate_superseded`; the log line `node_session_refused` has the cause `superseded`.
+8. **A `Hello` on an older connection** (code review of C-01b; agreed by the security-reviewer on 2026-12-23; accepted by the PM, "Duyệt lần 32", because the PM approved ADR-0027). A `Hello` whose verdict is `Accepted` is refused when an open, unmarked session with another boot id has a connection that was accepted later than the connection of this `Hello`. This is decided under the node lock and the row lock, after the verdict and before anything is stored: no `last_boot_id`, first use, capabilities, event or mark. Every other verdict is handled as before, so reuse still disables. The answer is `unavailable` and the connection closes.
+   - The rule does not apply to the first use of the current certificate. It refuses at most one `Hello` per node within the longer of 60 s and twice the reconnect backoff ceiling; a further one is accepted and marks as today.
+   - Each refusal writes `node_session_refused` with the cause `older_connection`, outside the log window.
+   - Reason: the network drops while daemon A sends `Hello`, A is killed, B starts and connects, then the kernel sends the `Hello` of A again. Without the rule B is marked and its second heartbeat disables the node.
+9. **A check that spans the interval** (code review of C-01b; agreed by the security-reviewer on 2026-12-23). If the check of a marked session began less than one interval after the mark, ends one interval or more after it, and says `Accepted`, the session ends with `session_replaced` and no further message of it is judged. Any other result of the check is answered as before.
+
+Rule (b), a committed disable closes the open stream within one heartbeat:
+- `admin::disable` runs in a task of its own (as `Enroll`), so a client that hangs up cannot separate the commit from `recheck`. The answer does not wait for `recheck`.
+- A `Hello` in progress either locks the row after the disable and is refused, or before it; then it holds the node lock until it is in the map, `recheck` waits for that lock, and finds it there. There is no third order.
+- An automatic disable calls `recheck` too, so the other copy is closed as well.
+- The heartbeat check stays as the second line. With a database that does not answer, the bound is the 20 s of `within_limit`, not one heartbeat.
+- The test of 8C-06 must hold a session that sends nothing after the disable. With heartbeats it would only prove the check of B-01.
+
+Rule (c), which rule can disable an honest node, and what proves that it does not:
+
+| Honest case | Why it is not disabled | Proof |
+|---|---|---|
+| Daemon killed and started again (8C-24) | leftovers are read inside the first interval (points 3 and 4) | 8C-24; unit test `messages_of_a_replaced_session_inside_the_first_interval_are_dropped`, with a second case where the database is locked when the new `Hello` comes; control: the same message after the interval disables |
+| Renewal whose answer was lost (8C-22) | N was never used, so S is still accepted and is issued again | 8C-22, with `daemon.renew_discard` and with the client of the tests |
+| Network flap, a late message on the old session | same boot id: the old session is ended, never marked | unit test `a_second_hello_of_the_same_boot_ends_the_old_session_and_disables_nothing` |
+| Reconnect right after renewal, a heartbeat of the old session arrives between the commit of `Hello` and the end of the old session | point 7: `unavailable`, on the old connection only, which the daemon has already dropped (2.11 step 5) | unit test `a_heartbeat_with_the_previous_certificate_is_refused_and_does_not_disable`; 8C-17 for the whole path |
+| `enroll --force` on another machine while the old daemon still runs | the serial of the old session is neither the current nor the previous one, so point 5 refuses it | unit test `a_session_of_a_node_enrolled_again_is_refused_and_does_not_disable` |
+| The `Hello` of a killed daemon A arrives after its successor B has connected | point 8: refused before anything is stored, B is not marked | unit test `a_late_hello_of_an_older_connection_changes_nothing_and_only_once`: the row and the map are unchanged, the connection closes, B's later heartbeats are accepted. Controls: a second such `Hello` within the period is accepted and marks; the first use of the current certificate is accepted; the previous certificate after use still disables |
+| A slow check of a marked session holds up the reading of leftovers until the interval is over | point 9: the session ends, nothing more is judged | unit test `a_leftover_behind_a_slow_check_disables_nothing`. Controls: a check that ends inside the interval leaves the session open, and a late message then disables; another verdict is answered as before |
+| Attempt 1 with S was given up by the daemon and is still being handled when N is used | the client is gone, so the session ends before it reads `Hello`; the work of the server is limited to 20 s | none; residual below |
+
+Residual false alarms, which ADR-0027 accepts ("a network that holds packets longer than one interval"):
+- The most likely real case: the network is cut, the daemon is killed and started again during the cut, and the kernel of the machine sends the last heartbeats of the dead process again more than one interval after the new `Hello`. It needs a cut shorter than the lease (else the server has closed the old session) and a heartbeat written during it.
+- A restored backup of the identity directory.
+- Two late `Hello`s of dead processes inside one window of point 8, for example after two kills during one network cut: the second one marks the live session. Point 8 allows it on purpose, so that a thief cannot keep the daemon out.
+- The cost is a new enrollment and "Enable" by an admin. Requiring two late messages at some distance would remove the first case and would delay detection by one more interval. Not chosen: it changes ADR-0027 for a rare case. The metric to look at is the number of `node.duplicate_session` records after network cuts.
+
+Rule (d), no stranger can cause an automatic disable. All of these hold at the moment of the disable: TLS has proven the private key of the certificate; the certificate is of our CA, for this node, not expired (`accept` answers `Expired` before it looks at the serial); its serial is the current or the directly previous one of the row, read under the row lock. A client without a certificate, with one of another CA, an expired one, one from before a re-enrollment (`prev_cert_serial` is NULL then) or one that is two renewals old changes nothing. Unit test `only_the_current_or_the_previous_certificate_can_disable_the_node`, one case each. Not covered: whoever holds the current or previous key can switch the node off. That is the purpose of the rule. A party on the network path can delay packets of a daemon that was really killed until they look late; it can also do this at any ordinary restart of the daemon, by holding back its last message.
+
+**Rule (d), exception for held-back bytes. Decided**: approved by the PM on 2026-12-23 (`docs/p0/00-gaps.md`, "Duyệt lần 30"; amendment under 8C-33 in the spec), because it narrows 8C-20, 8C-21 and 8C-29. The case (security review, MEDIUM): somebody on the network path holds back the bytes of a connection with `Hello` or `RenewCertificate` under S, resets the side of the daemon, lets it renew and use N, then releases the old bytes. The server would see reuse and disable an honest node.
+- `SupersededAfterUse` in `Hello` or `RenewCertificate` does not disable when both conditions below hold; it is then answered with `unavailable`, never `certificate_superseded`, audited as `node.cert_refused`, and the connection closes. A live daemon comes back on a newer connection, where condition 2 fails and the node is disabled.
+  1. the boot id of this `Hello`, or of the accepted `Hello` on the same connection, equals `last_boot_id`: it is the same process;
+  2. the connection was accepted before the connection on which the current certificate was first used.
+- Any doubt disables: a `RenewCertificate` on a connection without an accepted `Hello`, or a first use that this process has not seen (after a restart of the server no old connection exists).
+- Condition 2 is an addition of the architect, agreed by the security-reviewer on 2026-12-23. With condition 1 alone, a thief who knows the boot id renews S to T and sends `Hello` with T and that boot id. The session of the real daemon then ends unmarked, and when the daemon comes back with S it would be refused and not disable anything: the thief keeps the node. With condition 2 the daemon comes on a new connection and the node is disabled. Held-back bytes always meet condition 2, because the daemon finished that TLS handshake before it opened the connection for N.
+- Built with: `NodeConnInfo` keeps the time of accept (`Instant`) and, after an accepted `Hello`, the boot id and session id; the node entry in `Live` keeps the time of accept of the connection that first used the current certificate, written under the node lock. No column, no message field.
+- **Where the boot id can be read.** Parts A to C: memory of the daemon, the TLS stream, `execution_node.last_boot_id`. Not in `state.json`, `identity/`, logs of either side, `status`, API, events or audit; C-01b and C-02 keep it so. Part D writes it to the disk: the stream of a daemon is its boot id (06 §3), so it names `spool/<stream_id>/`; `docs/p0/04` also puts it into `workers/*.json` and the container label `wb.boot_id` (M3). A copy of the data directory then has S and the boot id. Because of condition 2 this does not switch the exception on for a thief on a new connection, so part D needs no other stream id. It does make the known gap PH-04 easier to reach (a copy with the boot id replaces a session without a mark): the security review of D-01 and D-02 decides on that.
+- Tests: 8C-20 and 8C-29 use another boot id, 8C-21 a fresh connection without `Hello`; the three stay as strict as they are for every copy that is not the same process.
+
+Rule (e), an interrupted swap on the daemon: 2.11.
+
+**`RenewCertificate`** (`renew.rs`), in a task of its own as `admit`: budget, a place (`try_acquire`), the node lock (`try_lock`), then the transaction of 2.10 and the audit record `node.cert_renewed`. The answer has the certificate, serial and end; no CA certificate, because the message has no such field. A refusal by the verdict closes the connection (2.7); `bad_request` and `session_unsettled` do not.
+
+**`admit` from C-01b:** sets `certified` on `Accepted` and `layer.rs` no longer does; lets `Connect` go on with `SupersededAfterUse`, without `certified`, so that such a connection ends after 30 s when no `Hello` comes. A stream let in with `SupersededAfterUse` that ends without a `Hello` is audited as `node.cert_refused`. `admit` also logs its own `time_limit` line without the log window. That line needs no window: at most four calls run at once and each takes 20 s to write it.
+
+**Database limits.** Part C does not make the open items at the end of this file worse. It closes a part of the first: the work of a session gets the 20 s limit. The sweeper and the checkout of the pool stay as they are.
+
+**What part C does not limit:** from half-life on, the holder of S can renew once, then again once per heartbeat interval as long as the new certificate is not used: at most about 4 `node.cert_renewed` records per minute at the default. Accepted for P0: it is an enrolled, named node, and the record says so.
+
+**Residual: a thief that is not detected.**
+- While the real daemon stays off until S expires, a thief is not detected. If the daemon comes back earlier with S, the reuse disables the node.
+- Attack B is narrowed, not closed: if the first `Hello` of the daemon with N comes later than one interval after the issue (an outage, a crash, or somebody on the network path who delays it), the holder of S can open a session and renew. N is then unknown, the daemon exits 4 and nothing is disabled. The trace is a second `node.cert_renewed` and a daemon that asks for a new enrollment; that enrollment locks the thief out.
+- The holder of S can use up the budget of calls of S, so that the daemon cannot renew and must enroll again after S expires. A thief behind the same address as the daemon (same machine, NAT, or a proxy before the listener) can still use up the budget of S, keep a disconnected daemon out, renew and hold the node undetected. Trace: the log cause `budget` and a `node.cert_renewed` the daemon did not ask for. To be solved before hosted use behind a proxy.
+- A certificate holder with very many addresses can keep the 4 places busy, so that other daemons get `unavailable`. Trace: the log cause `busy`. To be solved before hosted use.
 
 ## 3. Tasks
 
@@ -681,26 +865,67 @@ Quotas per node in a one-hour window (06 §5.1), counted from stored rows so tha
 - Depends on B-03 for `t8b13_...`: the work starts in B1, but the script and its CI step are merged with or after B-03 step 2, because a missing test is a failure.
 - Covers: the setting of 8B-16 in the stack; 8A-35 and 8B-13 as real root.
 
-**C-01 Activate, disable, enable, renew, reuse detection**
+C-01 is cut in two (2026-12-23). The reason: two critical changes of different kinds, permissions and SQL on one side, locks and time rules on the other, each with its own security review; and the tests of 11 criteria can turn green after the first. C-02 and C-03 step 1 wait for neither. The cost is one line of `admin.rs` that C-01b adds later. `enroll.rs`, `guard.rs` and `policy.rs`, named here before, need no change; `pki.rs` needs one field (C-01b).
+
+**C-01a Activate, disable, enable; store functions of part C**
 - Owner: backend-engineer. Tier: critical. securityReview: true.
-- Files: `crates/wb-server/src/node_gateway/{admin,enroll,layer,service,session,pki}.rs`, `crates/wb-server/src/api/{nodes,mounts,guard,error}.rs` (`error.rs`: the constructor for `conflict.reenroll_required`; "Enable" is its first caller, and unused code fails clippy in A-04), `crates/wb-server/src/policy.rs`, `crates/wb-server/src/api/planned-routes.txt`, `crates/wb-store/src/nodes.rs`, `crates/wb-store/tests/store_nodes.rs`.
-- Do: routes of 2.8 with the enable condition, automatic disables that leave `disabled_by` NULL (so `disabledAutomatically` is true), renewal of 2.10, duplicate rules of 2.12 in the given order. T-15: a disable by a holder of `node.revoke` on a node its owner disabled replaces `disabled_by` and is audited, without a second event.
-- From the design review of part B (2026-12-23): `RenewCertificate` gets the budget and a place of the accept check (2.13) when it starts to use the database. ADR-0027 takes effect with this task; M4 needs it.
-- Condition from the code review of B-01: one async lock per node, held around the transaction of `Hello` and the map entry together. As built in B-01, two `Hello`s at the same time can commit in one order and enter the map in the other; `last_boot_id` then names the session that was replaced. Duplicate detection relies on this order, so the lock is built before it.
-- Condition from the security review of the code of B-01 (2026-12-23): `certified` is set in `admit` after the accept check, no longer in `layer.rs`, which joins the files of this task. Until then a disabled or superseded node can hold connections with an unknown path or `RenewCertificate`. The tests 8A-36 and 8A-23 certify a connection through an unknown path; the qa-engineer changes them in `n_gateway.rs` (C-03), merged together with this change so that the gate stays green. 8A-36 then needs accepted calls for 255 connections within the budget: for example two nodes at heartbeat 1000 (140 calls each).
-- Covers: 8C-01 to 07, 09 to 14, 16, 18 to 24, 27 to 31.
+- Files: `crates/wb-store/src/nodes.rs`, `crates/wb-store/tests/store_nodes.rs`, `crates/wb-server/src/node_gateway/admin.rs`, `crates/wb-server/src/api/{nodes,mounts,error}.rs`, `crates/wb-server/src/api/dto.rs` (only the `#[allow(dead_code)]` of `ActivateNodeRequest` goes), `crates/wb-server/src/api/planned-routes.txt` (three rows go, `MAX_PLANNED` 32 in `mounts.rs`).
+- Do: the store functions (with the three new fields of `NodeAccept`) and the three functions of `admin.rs` of 2.17, the routes of 2.8. `update_node_enabled` exists since A-01. T-15: a disable by a holder of `node.revoke` on a node its owner disabled replaces `disabled_by` and is audited, without a second event. `admin::disable` is one task with `within_limit`. Store tests with two connections: disable against heartbeat, disable against re-enrollment, two disables at once (one event). No change of C5 (2.8).
+- Covers: 8C-01 to 05, 07, 10, 11, 13, 14, 27, 28.
+
+**C-01b Node channel: node lock, duplicates, reuse, renewal**
+- Owner: backend-engineer. Tier: critical. securityReview: true.
+- Files: `crates/wb-server/src/node_gateway/{session,service,layer,mod,pki,renew}.rs` (`renew.rs` is new; `pki.rs` only for `not_before` in `NodeIdentity`; the unit test in `mod.rs` that expects `UNIMPLEMENTED` changes), and one call of `recheck` in `admin.rs`.
+- Do: 2.17 whole, 2.10 and the lines "from C-01b" of 2.7 and 2.13. Build the node lock first; duplicate detection relies on it (condition from the code review of B-01: today two `Hello`s at once can commit in one order and enter the map in the other).
+- ADR-0027 takes effect with this task; M4 needs it.
+- Conditions of the reviews of part B, all in 2.10, 2.13 and 2.17: budget, place and accept check for `RenewCertificate`; `certified` after the accept check; `node.cert_refused` gives its slot back; the `time_limit` line without the log window.
+- Unit tests: the five named in the tables of 2.17; two `Hello`s at once end with the map and `last_boot_id` naming the same session; a disable committed while a `Hello` waits for the row closes that session; a node lock that is held past the limit gives `unavailable` and is free again; `RenewCertificate` over the budget and without a place takes no connection.
+- Unit tests from the security review of the design (heartbeat 5000):
+  - attack A: S past half of its life renews to T; T then gets `bad_request` and the row is unchanged;
+  - attack B: after S renewed to N, S gets `session_unsettled` inside the interval and the row still names N; after the interval it gets a certificate;
+  - a renewal without an open session on its connection gets `session_unsettled`, and one with the previous certificate after use still disables;
+  - calls that use up the budget of S do not end the open session of the daemon, and its late message disables the node also over the session budget;
+  - `recheck` with a node lock that stays held signals after the limit; a failed check ends the session with `unavailable`;
+  - a stream with `SupersededAfterUse` that ends without `Hello` leaves one `node.cert_refused`;
+  - with the budget of S used up from address A, `Connect` and `Hello` with S from address B are still judged, and disable the node if T was used;
+  - a heartbeat with S on an unmarked session after T was used gets `unavailable`, the connection closes, one `node.cert_refused` exists and the node is enabled; the next `Hello` with S disables it;
+  - the exception of rule (d): bytes held back on the older connection with the same boot id get `unavailable`, the connection closes and the node stays enabled; after this refusal, the same boot id with S on a new connection disables the node; another boot id on the older connection disables too.
+- The boot id appears in no log line, event or audit record.
+- Covers: 8C-06, 09, 12, 16, 18 to 24, 29 to 31.
 
 **C-02 Daemon: renew, stop, re-enroll**
 - Owner: backend-engineer. Tier: critical. securityReview: true.
-- Files: `crates/wb-daemon/src/{main,renew,session,enroll,identity,failpoint}.rs`.
-- Do: renew at start and hourly after two thirds of the life, counted from the time of issue; check every second when the life is under one hour (test build). Swap, then reconnect with the same boot id. Exit codes of 2.7. Renewal follows "Renewal under `enroll.lock`" of 2.11 (condition of the security-reviewer), with a unit test for a busy lock and for an identity replaced meanwhile. `enroll --force` replaces the identity whatever `state.json` says, and removes that file (built in A-05); with an ordinary token the machine becomes a new node (8C-32).
+- Files: `crates/wb-daemon/Cargo.toml` (feature `verify` of `x509-parser`; `Cargo.lock` if it changes), `crates/wb-daemon/src/{main,renew,session,enroll,state,failpoint}.rs`. `renew.rs` is new. `identity.rs` needs no change: `store`, `recover` and `lock_enroll` are used as built.
+- Do: "Renewal in the daemon, step by step" and "A swap that is interrupted" of 2.11, and `session_unsettled` of 2.7. In `session.rs`: `Node::open` also returns the `Channel`, the identity of `Node` can change, the hash in `Report` is owned, and one new `Next` that connects again at once. `replaced()` keeps comparing with the identity in use, so after a renewal with the new one. In `enroll.rs`: the code that makes key and CSR and that checks a certificate against a key is shared with `renew.rs`.
+- Unit tests with the fake server, which gets a `RenewCertificate`: a busy lock skips; an identity replaced meanwhile exits 1 and is unchanged (8C-33); the second `Connect` has the new certificate and the same boot id, and no call after it has the old one; `session_unsettled` keeps the session and is tried again; `status` shows `connected` after a swap; a certificate for another key, one signed by another CA and one that ends no later than the one in use (one case each) change nothing on the disk; `bad_request` keeps the session and is tried again at the next check, not at once; an old stream that ends with `unavailable` right after the renewal answer causes no wait, no `connecting` in `state.json` and no line about a next attempt; a refusal with a foreign text prints only our fixed text; a swap cut at each point of 2.11.
+- `enroll --force` replaces the identity whatever `state.json` says, and removes that file (built in A-05); with an ordinary token the machine becomes a new node (8C-32).
+- The boot id stays in memory and in `Hello`: no file, log line or `status` line shows it (2.17 rule (d)).
 - Security condition (security-reviewer, 2026-12-22): the renewal call and the reconnect after it use `pinned_verifier` over the stored `ca.pem` and `.identity()`, never `.ca_certificate()` (2.6).
 - Covers: 8C-08, 12, 15, 17, 22, 24, 25, 32, 33.
 
 **C-03 Acceptance tests of part C**
 - Owner: qa-engineer. Tier: standard. securityReview: false.
-- Files: `crates/wb-acceptance/tests/n_lifecycle.rs`, `crates/wb-acceptance/tests/n_gateway.rs` (8A-36 and 8A-23, together with C-01), `crates/wb-acceptance/tests/support/{daemon,node_client}.rs`.
-- Do: one test per id except 8C-26. 8C-08 checks a marker file under `spool/` is untouched, since the spool arrives in part D. 8C-11 reads the state from the answer of `enable`: a personal node with no daemon turns `unreachable` at the next sweep, which is correct. 8C-24 kills the daemon while it is sending.
+- Files: `crates/wb-acceptance/tests/n_lifecycle.rs` (new), `crates/wb-acceptance/tests/{n_gateway,n_channel,b_routes,w_static}.rs`, `crates/wb-acceptance/tests/support/{daemon,node_client}.rs`, `scripts/check.sh` (step 2).
+- **Step 1, merged before C-01a.** Five tests assert what part C changes. Make them true for both behaviors:
+  - `b_routes.rs` `t3b24_...`: exactly 32 mounted rows, now "at least 32". `w_static.rs` `t5a16_...`: exactly 35 planned rows, now "at most 35". The comparison of the served rows with `planned-routes.txt` stays exact, so nothing is lost meanwhile.
+  - `n_gateway.rs` 8A-36: the 255 connections are certified by accepted calls (`FetchSecret`) and not by an unknown path. One node has 140 calls per minute at heartbeat 1000, so use two nodes.
+  - `n_gateway.rs` `node_a_connection_without_a_certified_request_...`: take out the part that says an unknown path certifies.
+  - `n_channel.rs` `certified()` (8B-16): use `FetchSecret` too.
+  - 8A-23 needs no change, against what this file said before: its connections are certified by `FetchSecret`. The 16 KiB test needs none either: its body of zeros does not decode, so `RenewCertificate` never reaches the CSR.
+- **Before C-01b lands, qa can write** the bodies of all 32 tests and the helpers of 2.15 against 2.7, 2.8 and 2.17. 8C-01 to 05, 07, 10, 11, 13, 27 (with a row disabled by SQL) and 28 can turn green after C-01a.
+- **Step 2:** all green; `b_routes.rs` and `w_static.rs` exact again (35 mounted, `MAX_PLANNED` 32); a connection that only calls an unknown path is closed after 30 s; `wb8_parts="a b c"` with id 26 of part C left out by name until part D, as 8A-28 is.
+- Do: one test per id except 8C-26. How the harder ones are proven:
+  - 8C-06: a session of `node_client` at heartbeat 10000 that sends nothing after the disable; closed in under 10 s with `node_disabled`.
+  - 8C-08 checks a marker file under `spool/` is untouched, since the spool arrives in part D.
+  - 8C-11 reads the state from the answer of `enable`: a personal node with no daemon turns `unreachable` at the next sweep, which is correct.
+  - Every client that renews (8C-16, 18, 19, 20, 21, 22, 29) holds an open session on that channel and waits half of the test life first: a life of 30 s, so renew after 15 s and up to 15 s are left for the use of S. The life must be the same at the enrollment and at the renewal. 8C-30 and 8C-09 need no wait, because their refusal comes before the rule of half-life; 8C-30 asserts `session_unsettled`.
+  - 8C-21: the renewal with the previous certificate comes on a new connection without `Hello`. 8C-20 and 8C-29 use another boot id than the session that used the new certificate.
+  - 8C-20, 8C-29: `Connect` with the `Hello` in the request stream. 8C-20 reads the refusal and the status, 8C-29 the audit record. A call without `Hello` is refused and disables nothing.
+  - 8C-22: with `daemon.renew_discard` the node gets at least two `node.cert_renewed` records and stays `online`; started again without it, the daemon renews and connects. S still ends at its own end, so use a life of 60 s: due at 40 s, a new certificate about once per heartbeat interval, and time left for the restart. Between two of them the daemon can get `session_unsettled`, also for three intervals after the restart; both are correct.
+  - 8C-23, 8C-30, 8C-31: `node_client`, two or three boot ids, heartbeat 5000. Open each connection right before its `Hello`: a `Hello` on a connection older than that of the open session is refused (2.17 point 8). In 8C-31 the third `Hello` comes at about 4 s and the message of the first session at about 6.5 s, so it is late only when counted from the first replacement.
+  - 8C-24 kills the daemon while it is sending, five times. What the kernel still holds is chance; the unit test of C-01b is the exact proof.
+  - 8C-15 to 8C-17: `WB_TEST_NODE_CERT_TTL_SECONDS=30`, so a renewal after about 20 s. 8C-25: a life of 10 s, waited out before the start.
+  - 8C-33: an ordinary token, not a re-enrollment token. With the second the server refuses the old certificate first and the daemon ends with exit 4, so the renewal never falls due.
 - Covers: 8C-01 to 25, 27 to 33.
 
 **E-03 Activate, disable and enable on the page**
@@ -757,12 +982,14 @@ The test of an id carries the id in its name. A row with several ids has one tes
 | 8B-16 | B-01, B-04 | B-03 `n_channel.rs` (second address on Linux only), B-01 unit test |
 | 8B-17 | B-01 | B-03 `n_channel.rs` |
 | 8B-18 | B-01, B-02 | B-03 `n_channel.rs` |
-| 8C-01, 8C-02, 8C-03, 8C-04, 8C-05 | C-01 | C-03 `n_lifecycle.rs` |
-| 8C-06, 8C-07, 8C-09, 8C-10, 8C-11 | C-01 | C-03 `n_lifecycle.rs` |
+| 8C-01, 8C-02, 8C-03, 8C-04, 8C-05 | C-01a | C-03 `n_lifecycle.rs` |
+| 8C-07, 8C-10, 8C-11 | C-01a | C-03 `n_lifecycle.rs` |
+| 8C-06, 8C-09 | C-01b (8C-06 also C-01a) | C-03 `n_lifecycle.rs` |
 | 8C-08, 8C-15, 8C-17, 8C-25 | C-02 | C-03 `n_lifecycle.rs` |
-| 8C-12, 8C-22, 8C-24 | C-01, C-02 | C-03 `n_lifecycle.rs` |
-| 8C-13, 8C-14, 8C-16, 8C-18, 8C-19 | C-01 | C-03 `n_lifecycle.rs` |
-| 8C-20, 8C-21, 8C-23 | C-01 | C-03 `n_lifecycle.rs` |
+| 8C-12, 8C-22, 8C-24 | C-01b, C-02 | C-03 `n_lifecycle.rs`; 8C-24 also a unit test of C-01b |
+| 8C-13, 8C-14 | A-04, C-01a | C-03 `n_lifecycle.rs` |
+| 8C-16, 8C-18, 8C-19 | C-01b (re-enrollment of 8C-19: A-04) | C-03 `n_lifecycle.rs` |
+| 8C-20, 8C-21, 8C-23 | C-01b | C-03 `n_lifecycle.rs` |
 | 8C-26 | D-01, D-02 | D-03 `n_spool.rs`; accepted with part D |
 | 8A-31, 8A-35 | A-05 | A-06 `n_enroll.rs`, A-05 unit tests |
 | 8A-32 | A-01, A-04 | A-06 `n_enroll.rs` |
@@ -771,7 +998,8 @@ The test of an id carries the id in its name. A row with several ids has one tes
 | 8A-37 | A-08, A-09 | A-06 `n_gateway.rs` (variable and file cases); `scripts/stack-check.sh` (environment case) |
 | 8A-38 | A-08 | A-06 `n_gateway.rs`, A-08 store test |
 | 8B-15 | B-01 | B-03 `n_channel.rs` |
-| 8C-27, 8C-28, 8C-29, 8C-30, 8C-31 | C-01 (8C-27, 8C-28 also A-01) | C-03 `n_lifecycle.rs` |
+| 8C-27, 8C-28 | A-01, C-01a; the cause comes from C-01b | C-03 `n_lifecycle.rs` |
+| 8C-29, 8C-30, 8C-31 | C-01b | C-03 `n_lifecycle.rs` |
 | 8C-32, 8C-33 | C-02 | C-03 `n_lifecycle.rs` |
 | 8D-10, 8D-11 | D-01 (8D-11 also D-02) | D-03 `n_spool.rs` |
 | 8E-53, 8E-54 | A-01, C-01, E-03 | E-04 `nodes-actions.spec.ts` |
@@ -796,7 +1024,10 @@ Total: 38 + 18 + 33 + 11 + 54 = 154 ids.
 | The probe of 2.6 must never complete a handshake or send data; no accept-all verifier may be reachable elsewhere | security-reviewer, 8A-17 |
 | CA key: only encrypted at rest, never logged; loss of the master key means every node re-enrolls (ADR-0026) | security-reviewer, 8A-02, 8A-27 |
 | The layer is fail closed; the off switch exists only in a failpoints build | security-reviewer, 8A-21, CI-11 |
-| `RenewCertificate` skips the serial check of the layer: it must do its own | security-reviewer, 8C-21, 22 |
+| The layer does not check the serial of any call: `RenewCertificate` must run the accept check under the row lock before it issues | security-reviewer, 8C-09, 21, 22 |
+| An automatic disable by somebody without the current or previous key, or of a node enrolled again elsewhere | security-reviewer, 2.17 rule (d) and its unit test |
+| A disable that misses a `Hello` in progress, or a node lock that is never given back | code-reviewer and security-reviewer, 2.17 rules (a) and (b), unit tests of C-01b |
+| A swap on the daemon that ends with the old certificate after the new one was used | code-reviewer, 2.11, unit tests of C-02 |
 | False `node.duplicate_session` after a kill (buffered messages, a relay that releases late). The settling interval of 2.12 reduces it and does not remove it. The cost is an admin "Enable" | code-reviewer, 8C-23, 24 |
 | Lock order and one event per transition | code-reviewer, store tests with two connections |
 | An enrolled node floods placeholders or streams: capped at 1,000 and 20 per hour in D-01 | security-reviewer, 8D-10, 11 |
@@ -810,7 +1041,13 @@ Total: 38 + 18 + 33 + 11 + 54 = 154 ids.
 
 **Security review of the code of B-02: accepted by the security-reviewer on 2026-12-23** (reported by the EM), with four low findings that are being fixed. The reviewer agrees that a TLS alert never stops the daemon (2.7).
 
-The design review looked at:
+**Security review of the part C design: accepted with conditions by the security-reviewer on 2026-12-23; the EM accepts all five.** One HIGH (renewal with a stolen certificate, 2.10), two MEDIUM (held-back bytes, 2.17 rule (d); budget of a session, 2.13), two LOW (2.17; 2.11 step 4). They are conditions of C-01a, C-01b, C-02 and C-03. Second review on the same day: the security-reviewer agrees with the two additions of the architect ("no open session" in 2.10 step 3, condition 2 of the exception), with the answer `unavailable` (2.17 point 7 and rule (d)) and the budget per address (2.13, MEDIUM); the EM accepts. The PM approved the exception of rule (d) on 2026-12-23 ("Duyệt lần 30"). The design of C-01b is closed, with nothing open.
+
+**Reviews of the code of C-01a and of C-02 (2026-12-23, reported by the EM):** the security-reviewer and the code-reviewer accept both. Their findings were fixed by the backend engineers, and both reviewers accept the fixes (2026-12-23). `enable` and `activate` read the rights of the caller again without `FOR KEY SHARE` on the user: accepted by the security-reviewer, because of the lock order of 2.10 (`app_user` before `execution_node`). What the reviews changed in this file: 2.7 (`certificate_superseded`, for M4), 2.8, 2.10, 2.11, 2.17 and the open items before hosted use.
+
+**Reviews of the code of C-01b (2026-12-23, reported by the EM):** the security-reviewer and the code-reviewer accept it. Two rules against disabling an honest node came out of the code review (2.17 points 8 and 9). The security-reviewer agreed to their text; they are being built and are not reviewed yet as code. The PM is told of point 8 with the acceptance request.
+
+The design review of part B looked at:
 1. The accept check: present in every handler and first in every transaction that stores; the order disabled, expired, serial; an expired or replaced certificate on a session that stays open (2.7, 2.10).
 2. Closing: the list of 2.7, the 1 s after the first refusal, the wake of an idle connection.
 3. The places per address: given back on every path, no growth of the map, the /64 rule, and what a shared address means (2.1, 2.13).
@@ -901,8 +1138,13 @@ To check first, because no shell was available: `rcgen` features and licences of
 **Time limits of database work, as built (2026-12-23, after the security review of the spawned tasks).** The accept check, the token work of `Enroll` and the throttled record each have a limit of 20 s inside their task. `admit` and `Enroll` then answer `unavailable`, and the place is free again. The pool checks a connection before it hands it out (`Verified`, limit 5 s), so a connection with an unanswered query is discarded; the cost is one round trip per checkout for the whole server. The 5 s apply to each connection, not to the whole checkout. The 20 s of `Enroll` start when it has a place, so a caller can wait longer than the 30 s of the daemon, and its task can still commit and use up the token. When the limit cuts a `COMMIT`, the enrollment may hold although the client got `unavailable`; a retry with the same token gets `token_refused`.
 
 Open, before hosted use or before a database on another host, whichever comes first (accepted until then by the security-reviewer, 2026-12-23):
-- A time limit for the writes of a session and for the sweeper. Session writes share the pool of 16 connections with the HTTP API, so when the network to the database goes silent, 16 waiting heartbeats can block the whole server. A sweeper that hangs marks no node `unreachable`.
+- A time limit for the writes of a session and for the sweeper. The session part is built by C-01b (2.17); the sweeper stays open. Session writes share the pool of 16 connections with the HTTP API, so when the network to the database goes silent, 16 waiting heartbeats can block the whole server. A sweeper that hangs marks no node `unreachable`.
 - A `statement_timeout` for the role of `serve`, so that discarded connections do not pile up in Postgres. It ends lock waits, but it does not help when the network is silent. For that case `tcp_user_timeout` in `db.rs` works on Linux only, so a limit in the server is needed as well.
 - One limit for the whole checkout around `pool.get()` in `Db::client`, and all idle connections discarded when a check times out. Today 16 silent connections are tried one after another, about 80 s.
+- Before hosted use behind a proxy (security review of the part C design, 2026-12-23): a thief behind the same address as the daemon (same machine, NAT, or a proxy before the listener) can still use up the budget of S, keep a disconnected daemon out, renew and hold the node undetected (2.17, residual). Trace: the log cause `budget` and a `node.cert_renewed` the daemon did not ask for.
+- Before hosted use (security review of C-01a, 2026-12-23): a certificate holder with very many addresses can keep the 4 places busy, so that other daemons get `unavailable` (2.17, residual). Trace: the log cause `busy`.
+- Measure the size of the budget map before hosted use (2.13; the bound there is calculated).
 
-Conditions of C-01 (LOW, both reviewers): `node.cert_refused` gives its slot back when the limit cuts the write (`session.rs`, call `record_refusal` and log its error), so that the next refusal is recorded. The `time_limit` line at the end of `admit` is written without the log window, so that a lost record always leaves a trace.
+Condition of M4 (security review of the part C design, 2026-12-23): before anything is dispatched, `Enroll` calls `recheck` after its commit, so that a session with the replaced certificate ends at once and not at its next message. For the same ticket, agreed in the security review of C-01a: once the daemon calls `FetchSecret` or `UploadArtifact`, `SupersededAfterUse` there is answered with `unavailable`, nothing is served, `node.cert_refused` is written and the connection closes (2.7), else the real daemon would exit 4 before its `Hello` can disable the node.
+
+Conditions of C-01b (LOW, both reviewers; written into 2.10 and 2.17 on 2026-12-23): `node.cert_refused` gives its slot back when the limit cuts the write (`session.rs`, call `record_refusal` and log its error), so that the next refusal is recorded. The `time_limit` line at the end of `admit` is written without the log window, so that a lost record always leaves a trace.

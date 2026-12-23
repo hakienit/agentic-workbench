@@ -1,29 +1,33 @@
-//! The `Connect` sessions (docs/specs/WB-008-tasks.md 2.10, 2.12, 2.13): the budget per node and
-//! certificate, the places of the accept check, the order on the stream, and one transaction per message, each with
-//! the accept check first.
+//! The `Connect` sessions (docs/specs/WB-008-tasks.md 2.10, 2.12, 2.13, 2.17): the budgets, the
+//! places of the accept check, the order on the stream, one transaction per message, each with the
+//! accept check first, and the duplicate or reused certificate that disables a node (ADR-0027).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tokio::sync::{Notify, Semaphore, mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::{Code, Status, Streaming};
 use uuid::Uuid;
 use wb_domain::entity::{ActorType, AuditOutcome};
-use wb_domain::event::{EventPayload, NodeAvailablePayload};
+use wb_domain::event::{
+    EventPayload, NodeAvailablePayload, NodeUnavailablePayload, NodeUnavailableReason,
+};
 use wb_proto::pb;
 use wb_proto::pb::control_message::Body as Control;
 use wb_proto::pb::daemon_message::Body as Daemon;
+use wb_store::StoreError;
 use wb_store::audit::NewAudit;
+use wb_store::db::Tx;
 
 use crate::node_gateway::pki::{CERTIFICATE_EXPIRED, NodeIdentity};
-use crate::node_gateway::{Gateway, NodeConnInfo, append_node_event};
+use crate::node_gateway::{Gateway, NodeConnInfo, address_key, append_node_event};
 
-/// Calls of `FetchSecret`, `UploadArtifact` and the first check of `Connect` that may be in the
-/// database at once. The pool has 16 connections, so these can never use it up.
+/// Calls of `FetchSecret`, `UploadArtifact`, `RenewCertificate` and the first check of `Connect`
+/// that may be in the database at once. The pool has 16 connections, so these can never use it up.
 const PLACES: usize = 4;
 /// The same for `Enroll`, apart from them: its callers have no certificate.
 const ENROLL_PLACES: usize = 4;
@@ -48,17 +52,54 @@ fn violation_status() -> Status {
     Status::invalid_argument("protocol_violation")
 }
 
-// ---- the budget per node and certificate ----
+// ---- the budgets ----
 
-/// A fixed window of one minute per node and certificate serial, from its first count. By serial,
-/// so that the holder of a replaced certificate cannot use up the budget of the current one.
-/// Bounded: only unexpired certificates of our CA pass the layer, each issued for an enrollment
-/// token or a renewal, and a window that is over leaves when a new one is added.
+/// A fixed window of one minute from its first count.
 // ponytail: a fixed window allows twice the budget across its border; a sliding one costs a queue
 // per key.
+#[derive(Debug, Clone, Copy)]
+struct Window {
+    start: Instant,
+    count: u32,
+}
+
+impl Window {
+    fn new(now: Instant) -> Window {
+        Window {
+            start: now,
+            count: 0,
+        }
+    }
+
+    fn open(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.start) < BUDGET_WINDOW
+    }
+
+    /// Counts one; `false` when the window is full. A window that is over starts again.
+    fn take(&mut self, limit: u32, now: Instant) -> bool {
+        if !self.open(now) {
+            *self = Window::new(now);
+        }
+        let within = self.count < limit;
+        self.count += u32::from(within);
+        within
+    }
+}
+
+type NodeLocks = HashMap<Uuid, Arc<tokio::sync::Mutex<NodeState>>>;
+
+/// Per node, certificate serial and client address.
+type Windows = HashMap<(Uuid, String, Uuid), Window>;
+
+/// The calls and `Hello` per node, certificate serial and client address. By serial, so that the
+/// holder of a replaced certificate cannot use up the budget of the current one; by address, so
+/// that a copy elsewhere cannot keep the daemon out. The messages after an accepted `Hello` count
+/// in a window of their session instead.
+/// Bounded by the handshakes of about a minute: only unexpired certificates of our CA pass.
 pub struct Budget {
     limit: u32,
-    windows: Mutex<HashMap<(Uuid, String), (Instant, u32)>>,
+    /// The windows, and when those that are over were last removed.
+    windows: Mutex<(Windows, Option<Instant>)>,
 }
 
 impl Budget {
@@ -71,34 +112,59 @@ impl Budget {
         }
     }
 
-    /// Counts one call of the certificate `serial` of `node` at `now`; `false` when its window is
-    /// full.
-    pub fn take(&self, node: Uuid, serial: &str, now: Instant) -> bool {
-        let mut windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
-        let open = |start: Instant| now.saturating_duration_since(start) < BUDGET_WINDOW;
-        let key = (node, serial.to_owned());
-        match windows.get_mut(&key) {
-            Some((start, count)) if open(*start) => {
-                let within = *count < self.limit;
-                *count += u32::from(within);
-                within
-            }
-            _ => {
-                windows.retain(|_, (start, _)| open(*start));
-                windows.insert(key, (now, 1));
-                true
-            }
+    /// Counts one call at `now`; `false` when its window is full.
+    pub fn take(&self, node: Uuid, serial: &str, address: Uuid, now: Instant) -> bool {
+        let mut guard = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
+        let (windows, swept) = &mut *guard;
+        let key = (node, serial.to_owned(), address);
+        // Removed when a new one is added, but the whole map is read at most once a second.
+        if !windows.contains_key(&key)
+            && swept.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(1))
+        {
+            windows.retain(|_, window| window.open(now));
+            *swept = Some(now);
         }
+        windows
+            .entry(key)
+            .or_insert_with(|| Window::new(now))
+            .take(self.limit, now)
     }
 }
 
 // ---- the sessions of this process ----
 
+/// What a session is told about itself. A state, not an event, so that nothing can be lost.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Told {
+    /// When a session of another daemon process came; never changed after that.
+    marked: Option<Instant>,
+    /// A session of the same daemon process came: this one is over.
+    ended: bool,
+    /// The calls of `recheck`.
+    rechecks: u64,
+}
+
+/// What the node lock guards.
+#[derive(Default)]
+pub(super) struct NodeState {
+    /// When the connection that first used the current certificate was accepted; `None`: this
+    /// process has not seen that use.
+    pub(super) first_used_on: Option<Instant>,
+    /// When a `Hello` was last refused as one of an older connection.
+    refused_older_at: Option<Instant>,
+}
+
+/// A `Hello` of an older connection is refused at most once per node in this time (2.17).
+fn older_window(backoff_max_ms: u64) -> Duration {
+    Duration::from_millis(backoff_max_ms.saturating_mul(2)).max(Duration::from_secs(60))
+}
+
 struct Entry {
     session_id: Uuid,
     boot_id: Uuid,
-    /// Told when a newer session of the node takes the entry.
-    replaced: Arc<Notify>,
+    /// When the connection of the session was accepted.
+    accepted: Instant,
+    tell: watch::Sender<Told>,
 }
 
 /// What the gateway keeps in memory about connected nodes.
@@ -109,7 +175,12 @@ pub struct Live {
     pub enroll_places: Arc<Semaphore>,
     /// `TASK_LIMIT_MS`; only the tests change it.
     pub task_limit_ms: AtomicU64,
-    sessions: Mutex<HashMap<Uuid, Entry>>,
+    /// All open sessions, per node.
+    sessions: Mutex<HashMap<Uuid, Vec<Entry>>>,
+    /// The node locks (2.17). Taken before a database connection; nobody waits for one while
+    /// holding a connection, a row lock or a place.
+    // ponytail: never removed, one small entry per node that this process has seen.
+    locks: Mutex<NodeLocks>,
     stopping: watch::Sender<bool>,
 }
 
@@ -121,6 +192,7 @@ impl Live {
             enroll_places: Arc::new(Semaphore::new(ENROLL_PLACES)),
             task_limit_ms: AtomicU64::new(TASK_LIMIT_MS),
             sessions: Mutex::default(),
+            locks: Mutex::default(),
             stopping: watch::Sender::new(false),
         }
     }
@@ -141,13 +213,50 @@ impl Live {
         let _ = self.stopping.subscribe().wait_for(|s| *s).await;
     }
 
-    fn sessions(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, Entry>> {
+    pub(super) fn node_lock(&self, node: Uuid) -> Arc<tokio::sync::Mutex<NodeState>> {
+        self.locks().entry(node).or_default().clone()
+    }
+
+    fn locks(&self) -> MutexGuard<'_, NodeLocks> {
+        self.locks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn sessions(&self) -> MutexGuard<'_, HashMap<Uuid, Vec<Entry>>> {
         self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// A node is unsettled while it holds a marked session.
+    pub(super) fn unsettled(&self, node: Uuid) -> bool {
+        let sessions = self.sessions();
+        let mut of_node = sessions.get(&node).into_iter().flatten();
+        of_node.any(|e| e.tell.borrow().marked.is_some())
+    }
+
+    /// The session is open: in the map.
+    pub(super) fn holds(&self, node: Uuid, session_id: Uuid) -> bool {
+        let sessions = self.sessions();
+        let mut of_node = sessions.get(&node).into_iter().flatten();
+        of_node.any(|e| e.session_id == session_id)
+    }
+
+    /// An open, unmarked session of another daemon process has a connection accepted later than
+    /// `accepted`.
+    fn newer_process(&self, node: Uuid, boot_id: Uuid, accepted: Instant) -> bool {
+        let sessions = self.sessions();
+        let mut of_node = sessions.get(&node).into_iter().flatten();
+        of_node.any(|e| {
+            e.boot_id != boot_id && e.accepted > accepted && e.tell.borrow().marked.is_none()
+        })
+    }
+
+    /// The newest session of the node that is not marked.
     #[cfg(test)]
     pub fn session_of(&self, node: Uuid) -> Option<Uuid> {
-        self.sessions().get(&node).map(|e| e.session_id)
+        let sessions = self.sessions();
+        let mut of_node = sessions.get(&node)?.iter().rev();
+        of_node
+            .find(|e| e.tell.borrow().marked.is_none())
+            .map(|e| e.session_id)
     }
 }
 
@@ -159,60 +268,164 @@ struct Registered {
 }
 
 impl Registered {
-    fn new(gw: &Arc<Gateway>, node_id: Uuid, boot_id: Uuid, replaced: Arc<Notify>) -> Registered {
+    /// Puts an accepted `Hello` into the map: ends every session of the same daemon process and
+    /// marks every other one (2.17 point 1). The caller holds the node lock.
+    fn new(
+        gw: &Arc<Gateway>,
+        node_id: Uuid,
+        boot_id: Uuid,
+        accepted: Instant,
+    ) -> (Registered, watch::Receiver<Told>) {
         let session_id = Uuid::now_v7();
-        let old = gw.live.sessions().insert(
-            node_id,
-            Entry {
+        let (tell, told) = watch::channel(Told::default());
+        let mut replaced = None;
+        {
+            let mut sessions = gw.live.sessions();
+            let of_node = sessions.entry(node_id).or_default();
+            of_node.retain(|e| {
+                let same = e.boot_id == boot_id;
+                if same {
+                    e.tell.send_modify(|t| t.ended = true);
+                }
+                !same
+            });
+            let now = Instant::now();
+            for e in of_node.iter() {
+                e.tell.send_if_modified(|t| {
+                    let first = t.marked.is_none();
+                    if first {
+                        t.marked = Some(now);
+                        replaced = Some(e.session_id);
+                    }
+                    first
+                });
+            }
+            of_node.push(Entry {
                 session_id,
                 boot_id,
-                replaced,
-            },
-        );
-        if let Some(old) = old {
-            old.replaced.notify_one();
-            // One line after a restart of the daemon is normal, a repeated one is not.
-            if old.boot_id != boot_id
-                && gw
-                    .refusals
-                    .reserve(node_id, "node_session_replaced", Instant::now())
-            {
-                tracing::warn!(
-                    kind = "node_session_replaced",
-                    node_id = %node_id,
-                    old_session_id = %old.session_id,
-                    session_id = %session_id,
-                    "a session of another daemon process replaced this one"
-                );
-            }
+                accepted,
+                tell,
+            });
+        }
+        // Once per node and window: a second process of one node is not normal.
+        if let Some(old_session_id) = replaced
+            && gw
+                .refusals
+                .reserve(node_id, "node_session_replaced", Instant::now())
+        {
+            tracing::warn!(
+                kind = "node_session_replaced",
+                node_id = %node_id,
+                old_session_id = %old_session_id,
+                session_id = %session_id,
+                "a session of another daemon process replaced this one"
+            );
         }
         gw.metrics.stream_opened();
-        Registered {
+        let registered = Registered {
             gw: gw.clone(),
             node_id,
             session_id,
-        }
+        };
+        (registered, told)
     }
 }
 
 impl Drop for Registered {
     fn drop(&mut self) {
         let mut sessions = self.gw.live.sessions();
-        if sessions
-            .get(&self.node_id)
-            .is_some_and(|e| e.session_id == self.session_id)
-        {
-            sessions.remove(&self.node_id);
+        if let Some(of_node) = sessions.get_mut(&self.node_id) {
+            of_node.retain(|e| e.session_id != self.session_id);
+            if of_node.is_empty() {
+                sessions.remove(&self.node_id);
+            }
         }
         self.gw.metrics.stream_closed();
     }
 }
 
+// ---- the automatic disable ----
+
+/// The exception of rule (d) of 2.17: a `Hello` or a renewal that was held back on the network
+/// path and released late. Both must hold: it is from the daemon process that the row names (its
+/// boot id, or that of the accepted `Hello` of the connection), and its connection was accepted
+/// before the one that first used the current certificate. Any doubt: `false`.
+pub(super) fn held_back(
+    boot_id: Option<Uuid>,
+    last_boot_id: Option<Uuid>,
+    accepted: Instant,
+    first_used_on: Option<Instant>,
+) -> bool {
+    boot_id.is_some()
+        && boot_id == last_boot_id
+        && first_used_on.is_some_and(|first| accepted < first)
+}
+
+/// Which automatic disable the verdict on the calling serial calls for: the one place of rule (d)
+/// of 2.17. `late`: a late message of a marked session; else `Hello` or `RenewCertificate`, for
+/// which `held_back` is the exception.
+pub(super) fn disables(
+    verdict: wb_store::nodes::AcceptVerdict,
+    late: bool,
+    held_back: bool,
+) -> Option<&'static str> {
+    match verdict {
+        wb_store::nodes::AcceptVerdict::SupersededAfterUse if held_back && !late => None,
+        wb_store::nodes::AcceptVerdict::Accepted
+        | wb_store::nodes::AcceptVerdict::SupersededAfterUse
+            if late =>
+        {
+            Some("node.duplicate_session")
+        }
+        wb_store::nodes::AcceptVerdict::SupersededAfterUse => Some("node.cert_reuse"),
+        _ => None,
+    }
+}
+
+/// The automatic disable in `tx`, whose accept check holds the row lock: the row, `NODE_UNAVAILABLE`
+/// and one record (2.13). Commits.
+pub(super) async fn commit_disable(
+    tx: Tx<'_>,
+    node: &NodeIdentity,
+    conn: &NodeConnInfo,
+    action: &'static str,
+) -> Result<(), StoreError> {
+    let outcome = wb_store::nodes::update_node_disabled(&tx, node.node_id, None, false).await?;
+    if let wb_store::nodes::DisableOutcome::Disabled { node: row, at } = outcome {
+        let payload = EventPayload::NodeUnavailable(NodeUnavailablePayload {
+            reason: NodeUnavailableReason::Disabled,
+        });
+        append_node_event(&tx, node.node_id, row.organization_id, &payload, at).await?;
+        let rec = NewAudit {
+            organization_id: Some(row.organization_id),
+            actor_type: ActorType::Node,
+            actor_id: Some(node.node_id),
+            action,
+            target_type: "execution_node",
+            target_id: Some(node.node_id.to_string()),
+            outcome: AuditOutcome::Success,
+            correlation_id: None,
+            details: json!({ "certSerial": node.serial }),
+            client_ip: conn.peer.map(|a| a.ip()),
+        };
+        wb_store::audit::append(&tx, &rec).await?;
+    }
+    wb_store::db::commit(tx).await
+}
+
 // ---- admission and refusal ----
+
+/// What the first accept check, without a lock, is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Call {
+    Connect,
+    Upload,
+    Secret,
+}
 
 impl Gateway {
     /// One `warn` per node and window for a refused call or stream.
-    fn log_refused(&self, node: Uuid, reason: &str, cause: &str, error: &str) {
+    pub(super) fn log_refused(&self, node: Uuid, reason: &str, cause: &str, error: &str) {
         if self
             .refusals
             .reserve(node, "node_session_refused", Instant::now())
@@ -233,12 +446,30 @@ impl Gateway {
         unavailable_status()
     }
 
-    /// Counts one call or message of the certificate, before any database access.
-    fn within_budget(&self, node: &NodeIdentity) -> Result<(), Status> {
+    /// The limit of a task or of a message has passed. Its line has no log window: each one took
+    /// 20 s to write.
+    pub(super) fn past_limit(&self, node: Uuid) -> Status {
+        tracing::warn!(
+            kind = "node_session_refused",
+            node_id = %node,
+            reason = "unavailable",
+            cause = "time_limit",
+            "node call refused"
+        );
+        unavailable_status()
+    }
+
+    /// Counts one call of the certificate from this address, before any database access.
+    pub(super) fn within_budget(
+        &self,
+        node: &NodeIdentity,
+        conn: &NodeConnInfo,
+    ) -> Result<(), Status> {
+        let address = address_key(conn.peer.map(|a| a.ip()));
         if self
             .live
             .budget
-            .take(node.node_id, &node.serial, Instant::now())
+            .take(node.node_id, &node.serial, address, Instant::now())
         {
             Ok(())
         } else {
@@ -246,10 +477,37 @@ impl Gateway {
         }
     }
 
+    /// `node.cert_refused`, once per node and window. The answer does not depend on it; a write
+    /// that fails or is cut gives the slot back.
+    async fn record_cert_refused(
+        &self,
+        node: &NodeIdentity,
+        organization_id: Option<Uuid>,
+        conn: &NodeConnInfo,
+    ) {
+        let rec = NewAudit {
+            organization_id,
+            actor_type: ActorType::Node,
+            actor_id: Some(node.node_id),
+            action: "node.cert_refused",
+            target_type: "execution_node",
+            target_id: Some(node.node_id.to_string()),
+            outcome: AuditOutcome::Denied,
+            correlation_id: None,
+            details: json!({ "reason": "certificate_superseded", "certSerial": node.serial }),
+            client_ip: conn.peer.map(|a| a.ip()),
+        };
+        if let Err(e) = self
+            .record_refusal(node.node_id, "node.cert_refused", &rec)
+            .await
+        {
+            tracing::error!(kind = "audit_failed", error = %e, "node.cert_refused not recorded");
+        }
+    }
+
     /// The answer to a failed accept check: the connection closes after it. A superseded certificate
-    /// is audited; the answer does not depend on the record. The caller has given its database
-    /// connection back.
-    async fn refuse(
+    /// is audited. The caller has given its database connection back.
+    pub(super) async fn refuse(
         &self,
         node: &NodeIdentity,
         accept: wb_store::nodes::NodeAccept,
@@ -263,35 +521,76 @@ impl Gateway {
         };
         self.log_refused(node.node_id, status.message(), "", "");
         if status.message() == "certificate_superseded" {
-            let rec = NewAudit {
-                organization_id: accept.organization_id,
-                actor_type: ActorType::Node,
-                actor_id: Some(node.node_id),
-                action: "node.cert_refused",
-                target_type: "execution_node",
-                target_id: Some(node.node_id.to_string()),
-                outcome: AuditOutcome::Denied,
-                correlation_id: None,
-                details: json!({ "reason": "certificate_superseded", "certSerial": node.serial }),
-                client_ip: conn.peer.map(|a| a.ip()),
-            };
-            self.note_refusal(node.node_id, "node.cert_refused", &rec)
+            self.record_cert_refused(node, accept.organization_id, conn)
                 .await;
         }
         status
     }
 
+    /// The previous certificate after use where it disables nothing: a heartbeat, a report, a
+    /// recheck (2.17 point 7), or what was held back (rule (d)). `unavailable`, not
+    /// `certificate_superseded`, which would stop a real daemon before its next `Hello` decides.
+    pub(super) async fn refuse_previous(
+        &self,
+        node: &NodeIdentity,
+        organization_id: Option<Uuid>,
+        conn: &NodeConnInfo,
+    ) -> Status {
+        conn.close_soon();
+        self.record_cert_refused(node, organization_id, conn).await;
+        self.refuse_unavailable(node.node_id, "superseded", "")
+    }
+
+    /// The answer to the call or message that made the server disable the node. The disable is
+    /// committed and its database connection given back; the other sessions of the node end too.
+    pub(super) fn disabled_by_server(
+        self: &Arc<Self>,
+        node: Uuid,
+        conn: &NodeConnInfo,
+        action: &str,
+    ) -> Status {
+        conn.close_soon();
+        tracing::warn!(
+            kind = "node_session_refused",
+            node_id = %node,
+            reason = "node_disabled",
+            cause = action,
+            "the node is disabled"
+        );
+        self.recheck(node);
+        Status::permission_denied("node_disabled")
+    }
+
+    /// Tells every open session of the node to run the accept check at its next free moment. Starts
+    /// a task and returns at once. The signal carries no claim, so a needless one does no harm.
+    pub(super) fn recheck(self: &Arc<Self>, node_id: Uuid) {
+        // No lock: no `Hello` of this node got as far as the map.
+        let Some(lock) = self.live.locks().get(&node_id).cloned() else {
+            return;
+        };
+        let gw = self.clone();
+        tokio::spawn(async move {
+            // Behind a `Hello` in progress, so that its session is in the map. Past the limit the
+            // sessions are told anyway.
+            let _held = gw.live.within_limit(lock.lock()).await;
+            for e in gw.live.sessions().get(&node_id).into_iter().flatten() {
+                e.tell.send_modify(|t| t.rechecks += 1);
+            }
+        });
+    }
+
     /// Budget and a place, then, in a task of its own, the accept check without a lock (`Connect`,
-    /// `FetchSecret`, `UploadArtifact`) and for `FetchSecret` (`secret`) the `secret.denied` record.
-    /// A client that cancels drops only the wait: the record is still written, or its window slot
-    /// given back. The place goes with the task, so cancelled calls cannot pile up.
+    /// `FetchSecret`, `UploadArtifact`) and for `FetchSecret` the `secret.denied` record. A client
+    /// that cancels drops only the wait: the record is still written, or its window slot given
+    /// back. The place goes with the task, so cancelled calls cannot pile up. `Connect` goes on
+    /// with the previous certificate after use: only its `Hello` decides.
     pub(super) async fn admit(
         self: Arc<Self>,
         node: NodeIdentity,
         conn: NodeConnInfo,
-        secret: bool,
-    ) -> Result<(), Status> {
-        self.within_budget(&node)?;
+        call: Call,
+    ) -> Result<wb_store::nodes::NodeAccept, Status> {
+        self.within_budget(&node, &conn)?;
         // Never waits: none free is a refusal.
         let Ok(place) = self.live.places.clone().try_acquire_owned() else {
             return Err(self.refuse_unavailable(node.node_id, "busy", ""));
@@ -313,19 +612,25 @@ impl Gateway {
                 }
                 .await
                 .map_err(|e| gw.refuse_unavailable(node.node_id, "database", &e.to_string()))?;
-                if accept.verdict != wb_store::nodes::AcceptVerdict::Accepted {
-                    return Err(gw.refuse(&node, accept, &conn).await);
+                match accept.verdict {
+                    wb_store::nodes::AcceptVerdict::Accepted => {
+                        conn.certified.store(true, Ordering::Relaxed)
+                    }
+                    // Not certified: the connection ends when no `Hello` comes (2.13).
+                    wb_store::nodes::AcceptVerdict::SupersededAfterUse if call == Call::Connect => {
+                    }
+                    _ => return Err(gw.refuse(&node, accept, &conn).await),
                 }
-                if secret {
+                if call == Call::Secret {
                     gw.record_secret_denied(&node, accept.organization_id, &conn)
                         .await?;
                 }
-                Ok(())
+                Ok(accept)
             };
             gw.live
                 .within_limit(work)
                 .await
-                .unwrap_or_else(|| Err(gw.refuse_unavailable(node.node_id, "time_limit", "")))
+                .unwrap_or_else(|| Err(gw.past_limit(node.node_id)))
         })
         .await
         // Only a panic of the task.
@@ -518,7 +823,10 @@ pub async fn connect(
         gw.log_refused(node.node_id, "protocol_violation", "", "");
         return Err(violation_status());
     }
-    gw.clone().admit(node.clone(), conn.clone(), false).await?;
+    let accept = gw
+        .clone()
+        .admit(node.clone(), conn.clone(), Call::Connect)
+        .await?;
     // Room for `Welcome` and the last status, so that the session never waits for the client.
     let (tx, rx) = mpsc::channel(2);
     tokio::spawn(async move {
@@ -538,6 +846,15 @@ pub async fn connect(
                 if let Some(status) = &end.status {
                     gw.log_refused(node.node_id, status.message(), "", "");
                 }
+                // Let in with the previous certificate and gone without a `Hello`: refused. A
+                // `Hello` that disabled the node has its own record.
+                let disabled = end.reason == "node_disabled";
+                if accept.verdict == wb_store::nodes::AcceptVerdict::SupersededAfterUse && !disabled
+                {
+                    gw.live
+                        .within_limit(gw.record_cert_refused(&node, accept.organization_id, &conn))
+                        .await;
+                }
             }
         }
         // Out of the map before the client hears of the end.
@@ -547,6 +864,17 @@ pub async fn connect(
         }
     });
     Ok(ReceiverStream::new(rx))
+}
+
+/// Resolves once the map tells this session something that `holds`; never for one that is not in
+/// the map.
+async fn wait_told(told: &mut Option<watch::Receiver<Told>>, holds: impl Fn(&Told) -> bool) {
+    if let Some(told) = told
+        && told.wait_for(|t| holds(t)).await.is_ok()
+    {
+        return;
+    }
+    std::future::pending().await
 }
 
 /// Reads until the session ends. One message at a time, so a session uses at most one database
@@ -561,36 +889,87 @@ async fn drive(
 ) -> End {
     let server = version(env!("CARGO_PKG_VERSION")).unwrap_or_default();
     let lease = Duration::from_millis(gw.config.lease_ms());
-    let replaced = Arc::new(Notify::new());
+    let interval = Duration::from_millis(gw.config.heartbeat_ms);
+    let replaced = || End::with(Status::aborted("session_replaced"), "session_replaced");
     let stopped = gw.live.stopped();
     tokio::pin!(stopped);
+    // What the map tells this session, and its own message budget, once it is in the map.
+    let mut told: Option<watch::Receiver<Told>> = None;
+    let mut window: Option<Window> = None;
+    let mut rechecked = 0;
+    let mut heard = Instant::now();
     loop {
-        let first = session.is_none();
-        let op = tokio::select! {
-            biased;
-            () = replaced.notified() => {
-                return End::with(Status::aborted("session_replaced"), "session_replaced");
+        let state = told.as_ref().map(|t| *t.borrow()).unwrap_or_default();
+        if state.ended {
+            return replaced();
+        }
+        if state.rechecks != rechecked {
+            let began = Instant::now();
+            // A new mark or end drops this work too (2.17 point 3); the check then runs again.
+            tokio::select! {
+                biased;
+                () = wait_told(&mut told, |t| t.ended || t.marked != state.marked) => {}
+                end = recheck_session(gw, node, conn) => match end {
+                    Some(end) => return end,
+                    // A check that hid the end of the first interval of a mark: what waits
+                    // unread may be what a dead daemon left, so none of it is judged.
+                    None if state.marked.is_some_and(|at| {
+                        began.saturating_duration_since(at) < interval && at.elapsed() >= interval
+                    }) => return replaced(),
+                    None => rechecked = state.rechecks,
+                },
             }
+            continue;
+        }
+        // A marked session ends three intervals after its mark; its silence means nothing.
+        let deadline = match state.marked {
+            Some(at) => at + interval * 3,
+            None => heard + lease,
+        };
+        let next = tokio::select! {
+            biased;
+            () = wait_told(&mut told, |t| *t != state) => continue,
             () = &mut stopped => return End::with(unavailable_status(), "server_stopping"),
             () = tx.closed() => return End { reason: "closed", status: None },
-            // The message is read and dropped here, before anything waits again.
-            next = tokio::time::timeout(lease, inbound.message()) => match next {
-                Err(_) => {
-                    // A silent peer must not keep its place (2.7).
-                    conn.close_soon();
-                    return End::with(unavailable_status(), "silent");
-                }
-                Ok(Ok(Some(message))) => read(message, first, server),
-                Ok(Ok(None)) => return End { reason: "closed", status: None },
-                // Over the cap (`OUT_OF_RANGE`) or not decodable (`INTERNAL`); the text of `tonic`
-                // is never passed on. Anything else is a lost client.
-                Ok(Err(e)) if matches!(e.code(), Code::OutOfRange | Code::Internal) => {
-                    return End::violation();
-                }
-                Ok(Err(_)) => return End { reason: "closed", status: None },
-            },
+            next = tokio::time::timeout_at(deadline.into(), inbound.message()) => next,
         };
-        let op = match op {
+        let message = match next {
+            Err(_) if state.marked.is_some() => return replaced(),
+            Err(_) => {
+                // A silent peer must not keep its place (2.7).
+                conn.close_soon();
+                return End::with(unavailable_status(), "silent");
+            }
+            Ok(Ok(Some(message))) => message,
+            Ok(Ok(None)) => {
+                return End {
+                    reason: "closed",
+                    status: None,
+                };
+            }
+            // Over the cap (`OUT_OF_RANGE`) or not decodable (`INTERNAL`); the text of `tonic`
+            // is never passed on. Anything else is a lost client.
+            Ok(Err(e)) if matches!(e.code(), Code::OutOfRange | Code::Internal) => {
+                return End::violation();
+            }
+            Ok(Err(_)) => {
+                return End {
+                    reason: "closed",
+                    status: None,
+                };
+            }
+        };
+        heard = Instant::now();
+        // A marked session: before the content is looked at, and whatever its budget says. Inside
+        // one interval it is what a dead daemon left behind; later two processes are alive.
+        if let Some(at) = told.as_ref().and_then(|t| t.borrow().marked) {
+            if at.elapsed() < interval {
+                continue;
+            }
+            return duplicate(gw, node, conn).await;
+        }
+        // The message is taken apart here, before anything waits again.
+        let op = match read(message, session.is_none(), server) {
             Ok(op) => op,
             Err(Bad::Violation) => return End::violation(),
             Err(Bad::Upgrade) => {
@@ -600,38 +979,144 @@ async fn drive(
                 );
             }
         };
-        if let Err(status) = gw.within_budget(node) {
+        let within = match &mut window {
+            Some(window) => window
+                .take(gw.live.budget.limit, heard)
+                .then_some(())
+                .ok_or_else(|| gw.refuse_unavailable(node.node_id, "budget", "")),
+            None => gw.within_budget(node, conn),
+        };
+        if let Err(status) = within {
             return End::refused(status);
         }
-        let hello = match &op {
-            Op::Hello {
-                boot_id,
-                daemon_version,
-                ..
-            } => Some((*boot_id, daemon_version.clone())),
-            _ => None,
+        // The limit is around the whole message, with the wait for the node lock (2.17).
+        let handled = tokio::select! {
+            biased;
+            // Its transaction rolls back.
+            () = wait_told(&mut told, |t| t.ended || t.marked.is_some()) => continue,
+            handled = gw.live.within_limit(handle(gw, node, conn, op)) => handled,
         };
-        let now = match apply(gw, node, conn, op).await {
-            Ok(now) => now,
-            Err(status) => return End::refused(status),
+        let accepted = match handled {
+            None => return End::with(gw.past_limit(node.node_id), "time_limit"),
+            Some(Err(status)) => return End::refused(status),
+            Some(Ok(accepted)) => accepted,
         };
-        if let Some((boot_id, daemon_version)) = hello {
-            let registered = Registered::new(gw, node.node_id, boot_id, replaced.clone());
-            let session_id = registered.session_id;
-            *session = Some(registered);
+        // Its own work is not silence of the peer.
+        heard = Instant::now();
+        if let Some(hello) = accepted {
+            let session_id = hello.registered.session_id;
+            told = Some(hello.told);
+            window = Some(Window::new(Instant::now()));
+            *session = Some(hello.registered);
             tracing::info!(
                 kind = "node_session_started",
                 node_id = %node.node_id,
                 session_id = %session_id,
-                daemon_version,
+                daemon_version = hello.daemon_version,
                 "node session started"
             );
-            if tx.try_send(Ok(welcome(gw, session_id, now))).is_err() {
+            if tx.try_send(Ok(welcome(gw, session_id, hello.now))).is_err() {
                 return End {
                     reason: "closed",
                     status: None,
                 };
             }
+        }
+    }
+}
+
+/// An accepted `Hello`: its session is in the map.
+struct Accepted {
+    registered: Registered,
+    told: watch::Receiver<Told>,
+    now: time::OffsetDateTime,
+    daemon_version: String,
+}
+
+/// One message. A `Hello` holds the node lock over its transaction and the map entry together, so
+/// that two of them end in the map and in the row in the same order.
+async fn handle(
+    gw: &Arc<Gateway>,
+    node: &NodeIdentity,
+    conn: &NodeConnInfo,
+    op: Op,
+) -> Result<Option<Accepted>, Status> {
+    let Op::Hello {
+        boot_id,
+        ref daemon_version,
+        ..
+    } = op
+    else {
+        apply(gw, node, conn, op, None).await?;
+        return Ok(None);
+    };
+    let daemon_version = daemon_version.clone();
+    let lock = gw.live.node_lock(node.node_id);
+    let mut held = lock.lock().await;
+    let (now, first_use) = apply(gw, node, conn, op, Some(&mut held)).await?;
+    // No `await` from the commit to here, so neither a limit nor a signal can part the two.
+    if first_use {
+        held.first_used_on = Some(conn.accepted);
+    }
+    let (registered, told) = Registered::new(gw, node.node_id, boot_id, conn.accepted);
+    conn.opened(registered.session_id, boot_id);
+    Ok(Some(Accepted {
+        registered,
+        told,
+        now,
+        daemon_version,
+    }))
+}
+
+/// The accept check of `recheck`, without a lock. `None`: the session goes on.
+async fn recheck_session(gw: &Gateway, node: &NodeIdentity, conn: &NodeConnInfo) -> Option<End> {
+    let work = async {
+        let accept = async {
+            let db = gw.db.client().await?;
+            wb_store::nodes::get_node_accept(&db, node.node_id, &node.serial, node.not_after, false)
+                .await
+        }
+        .await;
+        match accept {
+            Err(e) => Some(gw.refuse_unavailable(node.node_id, "database", &e.to_string())),
+            Ok(accept) => match accept.verdict {
+                wb_store::nodes::AcceptVerdict::Accepted => None,
+                wb_store::nodes::AcceptVerdict::SupersededAfterUse => {
+                    Some(gw.refuse_previous(node, accept.organization_id, conn).await)
+                }
+                _ => Some(gw.refuse(node, accept, conn).await),
+            },
+        }
+    };
+    match gw.live.within_limit(work).await {
+        None => Some(End::with(gw.past_limit(node.node_id), "time_limit")),
+        Some(status) => status.map(End::refused),
+    }
+}
+
+/// A message of a marked session, one heartbeat interval or more after the mark: two processes hold
+/// the certificate (2.17 points 4 and 5). Ends the session.
+async fn duplicate(gw: &Arc<Gateway>, node: &NodeIdentity, conn: &NodeConnInfo) -> End {
+    let work = async {
+        let mut db = gw.db.client().await?;
+        let tx = wb_store::db::begin(&mut db).await?;
+        let accept =
+            wb_store::nodes::get_node_accept(&tx, node.node_id, &node.serial, node.not_after, true)
+                .await?;
+        if let Some(action) = disables(accept.verdict, true, false) {
+            commit_disable(tx, node, conn, action).await?;
+            drop(db);
+            return Ok(gw.disabled_by_server(node.node_id, conn, action));
+        }
+        drop(tx);
+        drop(db);
+        Ok::<_, StoreError>(gw.refuse(node, accept, conn).await)
+    };
+    match gw.live.within_limit(work).await {
+        None => End::with(gw.past_limit(node.node_id), "time_limit"),
+        Some(Ok(status)) => End::refused(status),
+        Some(Err(e)) => {
+            End::refused(gw.refuse_unavailable(node.node_id, "database", &e.to_string()))
         }
     }
 }
@@ -659,13 +1144,15 @@ fn welcome(gw: &Gateway, session_id: Uuid, now: time::OffsetDateTime) -> pb::Con
 }
 
 /// One message in one transaction: the accept check with the row lock first, then its effect.
-/// Returns database time (of use for `Hello`), or the status that ends the session.
+/// Returns database time and whether a `Hello` was the first use of its certificate, or the status
+/// that ends the session. `held`: what the node lock guards, for a `Hello`.
 async fn apply(
-    gw: &Gateway,
+    gw: &Arc<Gateway>,
     node: &NodeIdentity,
     conn: &NodeConnInfo,
     op: Op,
-) -> Result<time::OffsetDateTime, Status> {
+    held: Option<&mut NodeState>,
+) -> Result<(time::OffsetDateTime, bool), Status> {
     let failed =
         |e: wb_store::StoreError| gw.refuse_unavailable(node.node_id, "database", &e.to_string());
     let mut db = gw.db.client().await.map_err(failed)?;
@@ -675,12 +1162,59 @@ async fn apply(
             .await
             .map_err(failed)?;
     if accept.verdict != wb_store::nodes::AcceptVerdict::Accepted {
+        // A heartbeat or a report never disables (2.10).
+        if let Op::Hello { boot_id, .. } = &op
+            && let Some(action) = disables(
+                accept.verdict,
+                false,
+                held_back(
+                    Some(*boot_id),
+                    accept.last_boot_id,
+                    conn.accepted,
+                    held.and_then(|h| h.first_used_on),
+                ),
+            )
+        {
+            commit_disable(tx, node, conn, action)
+                .await
+                .map_err(failed)?;
+            drop(db);
+            return Err(gw.disabled_by_server(node.node_id, conn, action));
+        }
         drop(tx);
         drop(db);
-        return Err(gw.refuse(node, accept, conn).await);
+        return Err(match accept.verdict {
+            wb_store::nodes::AcceptVerdict::SupersededAfterUse => {
+                gw.refuse_previous(node, accept.organization_id, conn).await
+            }
+            _ => gw.refuse(node, accept, conn).await,
+        });
+    }
+    // A late `Hello` of a dead process: a live one of another process is on a newer connection.
+    // Before anything is stored. Not for the first use of the current certificate.
+    if let Op::Hello { boot_id, .. } = &op
+        && let Some(held) = held
+        && !(accept.current_unused && !accept.previous)
+        && gw.live.newer_process(node.node_id, *boot_id, conn.accepted)
+        && held
+            .refused_older_at
+            .is_none_or(|at| at.elapsed() >= older_window(gw.config.reconnect_backoff_max_ms))
+    {
+        held.refused_older_at = Some(Instant::now());
+        conn.close_soon();
+        // No log window: at most one per node and minute.
+        tracing::warn!(
+            kind = "node_session_refused",
+            node_id = %node.node_id,
+            reason = "unavailable",
+            cause = "older_connection",
+            "node call refused"
+        );
+        return Err(unavailable_status());
     }
     let mut now = time::OffsetDateTime::UNIX_EPOCH;
     let mut back = false;
+    let mut first_use = false;
     match op {
         Op::Hello {
             boot_id,
@@ -701,7 +1235,7 @@ async fn apply(
             )
             .await
             .map_err(failed)?;
-            wb_store::nodes::update_node_first_use(&tx, node.node_id, &node.serial)
+            first_use = wb_store::nodes::update_node_first_use(&tx, node.node_id, &node.serial)
                 .await
                 .map_err(failed)?;
             back = back_online(&tx, node.node_id).await.map_err(failed)?;
@@ -725,7 +1259,7 @@ async fn apply(
     if back {
         tracing::info!(kind = "node_available", node_id = %node.node_id, "node is back online");
     }
-    Ok(now)
+    Ok((now, first_use))
 }
 
 /// `unreachable` to `online` with its one event, in the transaction of the accepted message.
@@ -758,6 +1292,7 @@ mod tests {
     use wb_proto::pb::node_gateway_client::NodeGatewayClient;
 
     use super::*;
+    use crate::api::state::testing::Capture;
     use crate::node_gateway::Limits;
     use crate::node_gateway::sweeper::{self, Grace};
     use crate::node_gateway::tests::{Node, enroll, request, start_with};
@@ -902,6 +1437,20 @@ mod tests {
         stream
     }
 
+    /// A session of the daemon process `boot`.
+    async fn session_as(channel: &Channel, boot: Uuid) -> Peer {
+        let mut stream = open(channel).await.expect("connect");
+        stream.send(hello_of(boot)).await;
+        stream.welcome().await;
+        stream
+    }
+
+    fn hello_of(boot: Uuid) -> pb::DaemonMessage {
+        let mut hello = hello_with("0.1.0", Vec::new());
+        hello.boot_id = boot.to_string();
+        message(Daemon::Hello(hello))
+    }
+
     fn is(got: (Code, String), code: Code, reason: &str) {
         assert_eq!((got.0, got.1.as_str()), (code, reason));
     }
@@ -955,20 +1504,113 @@ mod tests {
         }
         let budget = Budget::new(60_000);
         let (one, two) = (Uuid::now_v7(), Uuid::now_v7());
+        let here = address_key(Some("192.0.2.1".parse().unwrap()));
+        let there = address_key(Some("192.0.2.2".parse().unwrap()));
         let start = Instant::now();
-        let at = |seconds| start + Duration::from_secs(seconds);
+        let at = |ms| start + Duration::from_millis(ms);
         for i in 0..22 {
-            assert!(budget.take(one, "01", at(i)), "{i}");
+            assert!(budget.take(one, "01", here, at(i * 1000)), "{i}");
         }
-        assert!(!budget.take(one, "01", at(59)), "full");
-        assert!(budget.take(two, "01", at(59)), "per node");
-        assert!(budget.take(one, "02", at(59)), "per serial");
-        assert!(budget.take(one, "01", at(60)), "the next window");
-        // Those of 59 s are over at 119 s and leave when a new one is added.
-        assert!(budget.take(Uuid::now_v7(), "01", at(119)));
-        let windows = budget.windows.lock().unwrap();
-        let has = |node, serial: &str| windows.contains_key(&(node, serial.to_owned()));
-        assert!(!has(two, "01") && !has(one, "02") && has(one, "01"));
+        assert!(!budget.take(one, "01", here, at(59_000)), "full");
+        assert!(budget.take(two, "01", here, at(59_000)), "per node");
+        assert!(budget.take(one, "02", here, at(59_000)), "per serial");
+        assert!(budget.take(one, "01", there, at(59_000)), "per address");
+        assert!(budget.take(one, "01", here, at(60_000)), "the next window");
+    }
+
+    #[test]
+    fn a_window_that_is_over_leaves_at_the_next_new_one_at_most_once_a_second() {
+        let budget = Budget::new(60_000);
+        let start = Instant::now();
+        let nodes = [(); 4].map(|()| Uuid::now_v7());
+        let take = |node: usize, ms| {
+            budget.take(
+                nodes[node],
+                "01",
+                Uuid::nil(),
+                start + Duration::from_millis(ms),
+            );
+            let windows = budget.windows.lock().unwrap();
+            windows
+                .0
+                .contains_key(&(nodes[0], "01".to_owned(), Uuid::nil()))
+        };
+        assert!(take(0, 0));
+        assert!(take(1, 59_500), "still open");
+        assert!(take(2, 60_200), "over, but the map was read 0.7 s ago");
+        assert!(!take(3, 60_600), "read again, and removed");
+    }
+
+    #[test]
+    fn only_these_verdicts_disable() {
+        let (reuse, duplicate) = (Some("node.cert_reuse"), Some("node.duplicate_session"));
+        assert_eq!(
+            disables(wb_store::nodes::AcceptVerdict::Accepted, false, false),
+            None
+        );
+        assert_eq!(
+            disables(wb_store::nodes::AcceptVerdict::Accepted, true, false),
+            duplicate
+        );
+        assert_eq!(
+            disables(
+                wb_store::nodes::AcceptVerdict::SupersededAfterUse,
+                false,
+                false
+            ),
+            reuse
+        );
+        assert_eq!(
+            disables(
+                wb_store::nodes::AcceptVerdict::SupersededAfterUse,
+                false,
+                true
+            ),
+            None
+        );
+        // The exception is for `Hello` and renewal only.
+        assert_eq!(
+            disables(
+                wb_store::nodes::AcceptVerdict::SupersededAfterUse,
+                true,
+                true
+            ),
+            duplicate
+        );
+        for verdict in [
+            wb_store::nodes::AcceptVerdict::Disabled,
+            wb_store::nodes::AcceptVerdict::Expired,
+            wb_store::nodes::AcceptVerdict::OtherSerial,
+            wb_store::nodes::AcceptVerdict::UnknownNode,
+        ] {
+            assert_eq!(disables(verdict, false, false), None);
+            assert_eq!(disables(verdict, true, false), None);
+        }
+    }
+
+    #[test]
+    fn held_back_needs_the_same_process_and_an_older_connection() {
+        let (boot, other) = (Uuid::now_v7(), Uuid::now_v7());
+        let old = Instant::now();
+        let new = old + Duration::from_secs(1);
+        assert!(held_back(Some(boot), Some(boot), old, Some(new)));
+        assert!(
+            !held_back(Some(other), Some(boot), old, Some(new)),
+            "another process"
+        );
+        assert!(!held_back(None, None, old, Some(new)), "no accepted Hello");
+        assert!(
+            !held_back(Some(boot), Some(boot), new, Some(old)),
+            "after the first use"
+        );
+        assert!(
+            !held_back(Some(boot), Some(boot), new, Some(new)),
+            "the first use itself"
+        );
+        assert!(
+            !held_back(Some(boot), Some(boot), old, None),
+            "first use not seen"
+        );
     }
 
     #[test]
@@ -1495,13 +2137,13 @@ mod tests {
         let node = start_with(Limits::default(), &SLOW).await;
         let d = enrolled(&node).await;
         let mut stream = session(&channel(&node, &d).await).await;
-        // `Connect` and `Hello` took two of 22.
-        for i in 1..=21 {
+        // The messages after `Hello` have 22 of their own.
+        for i in 1..=23 {
             stream.send(heartbeat(Some(capacity_of(i, 0)))).await;
         }
         is(stream.refused().await, Code::Unavailable, "unavailable");
         let last = "SELECT capacity_total::bigint FROM execution_node";
-        assert_eq!(node.db.count(last).await, 20);
+        assert_eq!(node.db.count(last).await, 22);
         node.stop().await;
     }
 
@@ -1509,14 +2151,16 @@ mod tests {
     async fn a_new_session_replaces_the_old_one_and_each_end_gives_back() {
         let node = start_with(Limits::default(), &SLOW).await;
         let d = enrolled(&node).await;
-        let mut old = session(&channel(&node, &d).await).await;
+        let boot = Uuid::now_v7();
+        let mut old = session_as(&channel(&node, &d).await, boot).await;
         let first = node.gw.live.session_of(d.id).expect("first");
         // The second daemon runs on a runtime of its own, so that it can vanish.
         let (runtime, new) = std::thread::scope(|scope| {
             scope
                 .spawn(|| {
                     let runtime = tokio::runtime::Runtime::new().expect("runtime");
-                    let new = runtime.block_on(async { session(&channel(&node, &d).await).await });
+                    let new = runtime
+                        .block_on(async { session_as(&channel(&node, &d).await, boot).await });
                     (runtime, new)
                 })
                 .join()
@@ -2039,6 +2683,1024 @@ mod tests {
                 "{kind:?} {status}"
             );
         }
+        node.stop().await;
+    }
+
+    // ---- part C: disabling, duplicates, renewal ----
+
+    /// Time rules run on an interval of 5 s; 44 calls a minute.
+    const TIMED: [(&str, &str); 1] = [("WB_HEARTBEAT_MS", "5000")];
+    const INTERVAL: Duration = Duration::from_secs(5);
+    const DISABLED: &str = "SELECT count(*) FROM execution_node WHERE status = 'disabled'";
+    /// Statements of this database that wait for a lock; a row lock does not name its database.
+    const WAITING: &str = "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+        WHERE NOT l.granted AND a.datname = current_database()";
+    const LOCK_ROW: &str = "BEGIN; SELECT 1 FROM execution_node FOR UPDATE";
+
+    /// The row as if the certificate of `d` had been renewed and the new one used.
+    async fn used_after(node: &Node) {
+        node.db
+            .run(
+                "UPDATE execution_node SET prev_cert_serial = cert_serial, cert_serial = '0102',
+                   cert_first_used_at = now()",
+            )
+            .await;
+    }
+
+    fn with_certificate(d: &Node_, cert: String, key: String, serial: String) -> Node_ {
+        Node_ {
+            id: d.id,
+            org: d.org,
+            cert,
+            key,
+            serial,
+        }
+    }
+
+    /// `d` with a current certificate that is past half of its life: issued two hours ago, with one
+    /// left.
+    async fn aged(node: &Node, d: &Node_) -> Node_ {
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
+        let csr = rcgen::CertificateParams::default()
+            .serialize_request(&key)
+            .expect("csr");
+        let public = crate::node_gateway::pki::node_key(csr.der()).expect("P-256");
+        let now = time::OffsetDateTime::now_utc()
+            .replace_nanosecond(0)
+            .expect("whole seconds");
+        let cert = node
+            .gw
+            .ca
+            .sign_node(
+                d.id,
+                &public,
+                now - time::Duration::hours(2),
+                now + time::Duration::hours(1),
+            )
+            .expect("signed");
+        node.db
+            .run(&format!(
+                "UPDATE execution_node SET cert_serial = '{}',
+                   cert_expires_at = now() + interval '1 hour'",
+                cert.serial
+            ))
+            .await;
+        with_certificate(d, cert.pem, key.serialize_pem(), cert.serial)
+    }
+
+    async fn renew_with(channel: &Channel, csr_der: Vec<u8>) -> (Code, String) {
+        let mut client = NodeGatewayClient::new(channel.clone());
+        let call = client.renew_certificate(pb::RenewCertificateRequest { csr_der });
+        status_of(call.await.expect_err("refused"))
+    }
+
+    async fn renew_refused(channel: &Channel) -> (Code, String) {
+        renew_with(channel, request("", "").1.csr_der).await
+    }
+
+    async fn renewed(channel: &Channel, d: &Node_) -> Node_ {
+        let (key, request) = request("", "");
+        let answer = NodeGatewayClient::new(channel.clone())
+            .renew_certificate(pb::RenewCertificateRequest {
+                csr_der: request.csr_der,
+            })
+            .await
+            .expect("renewed")
+            .into_inner();
+        with_certificate(
+            d,
+            answer.client_certificate_pem,
+            key.serialize_pem(),
+            answer.cert_serial,
+        )
+    }
+
+    async fn row_names(node: &Node, current: &str, previous: &str) -> bool {
+        let sql = format!(
+            "SELECT count(*) FROM execution_node
+               WHERE cert_serial = '{current}' AND prev_cert_serial = '{previous}'"
+        );
+        node.db.count(&sql).await == 1
+    }
+
+    async fn disabled_by(node: &Node, d: &Node_, action: &str) {
+        count_is(node, DISABLED, 1).await;
+        let record = format!(
+            "{} AND organization_id = '{}' AND actor_type = 'node' AND outcome = 'success'
+               AND details->>'certSerial' = '{}'",
+            audits(action),
+            d.org,
+            d.serial
+        );
+        assert_eq!(node.db.count(&record).await, 1, "{action}");
+        assert_eq!(node.db.count(&events("NODE_UNAVAILABLE")).await, 1);
+        assert_eq!(node.db.count(&audits("node.disabled")).await, 0);
+        assert_eq!(node.db.count(&audits("node.cert_refused")).await, 0);
+    }
+
+    async fn not_disabled(node: &Node) {
+        assert_eq!(node.db.count(DISABLED).await, 0);
+        assert_eq!(node.db.count(&audits("node.cert_reuse")).await, 0);
+        assert_eq!(node.db.count(&audits("node.duplicate_session")).await, 0);
+    }
+
+    async fn stored(node: &Node, capacity: u32) {
+        let sql = format!("SELECT count(*) FROM execution_node WHERE capacity_total = {capacity}");
+        count_is(node, &sql, 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn messages_of_a_replaced_session_inside_the_first_interval_are_dropped() {
+        let node = start_with(Limits::default(), &TIMED).await;
+        let d = enrolled(&node).await;
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut old = session_as(&channel(&node, &d).await, a).await;
+        let mut new = session_as(&channel(&node, &d).await, b).await;
+        old.send(heartbeat(Some(capacity_of(9, 9)))).await;
+        new.send(heartbeat(Some(capacity_of(3, 0)))).await;
+        stored(&node, 3).await;
+        tokio::time::sleep(INTERVAL + Duration::from_millis(500)).await;
+        not_disabled(&node).await;
+        let leftover = "SELECT count(*) FROM execution_node WHERE capacity_total = 9";
+        assert_eq!(node.db.count(leftover).await, 0, "dropped");
+
+        // The control: the same message after the interval.
+        old.send(heartbeat(Some(capacity_of(9, 9)))).await;
+        is(old.refused().await, Code::PermissionDenied, "node_disabled");
+        is(new.refused().await, Code::PermissionDenied, "node_disabled");
+        disabled_by(&node, &d, "node.duplicate_session").await;
+        for boot in [a, b] {
+            for table in ["audit_record", "platform_event"] {
+                let sql = format!("SELECT count(*) FROM {table} t WHERE t::text LIKE '%{boot}%'");
+                assert_eq!(node.db.count(&sql).await, 0, "no boot id in {table}");
+            }
+        }
+        node.stop().await;
+    }
+
+    /// A slow database call of the dead process must not make the message behind it look late.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_leftover_behind_a_slow_database_call_is_read_at_once_and_dropped() {
+        let node = start_with(Limits::default(), &TIMED).await;
+        let d = enrolled(&node).await;
+        let mut old = session(&channel(&node, &d).await).await;
+        // The row locks queue: the new `Hello`, then a second holder, then the old heartbeat.
+        // Holders from the app pool: the pool of `sql` has two, and `count` needs one.
+        let first = node.db.app.client().await.expect("pool");
+        first.batch_execute(LOCK_ROW).await.expect("lock");
+        let other = channel(&node, &d).await;
+        let new = tokio::spawn(async move { session(&other).await });
+        count_is(&node, WAITING, 1).await;
+        let second = node.db.app.client().await.expect("pool");
+        let second = tokio::spawn(async move {
+            second.batch_execute(LOCK_ROW).await.expect("lock");
+            second
+        });
+        count_is(&node, WAITING, 2).await;
+        old.send(heartbeat(Some(capacity_of(5, 0)))).await;
+        old.send(heartbeat(Some(capacity_of(6, 0)))).await;
+        count_is(&node, WAITING, 3).await;
+        first.batch_execute("COMMIT").await.expect("unlock");
+        let _new = new.await.expect("the new session");
+        let second = second.await.expect("the second holder");
+        tokio::time::sleep(INTERVAL + Duration::from_secs(1)).await;
+        second.batch_execute("COMMIT").await.expect("unlock");
+        is(old.refused().await, Code::Aborted, "session_replaced");
+        not_disabled(&node).await;
+        let leftovers = "SELECT count(*) FROM execution_node WHERE capacity_total IN (5, 6)";
+        assert_eq!(node.db.count(leftovers).await, 0);
+        node.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_second_hello_of_the_same_boot_ends_the_old_session_and_disables_nothing() {
+        let node = start_with(Limits::default(), &TIMED).await;
+        let d = enrolled(&node).await;
+        let boot = Uuid::now_v7();
+        let mut old = session_as(&channel(&node, &d).await, boot).await;
+        let new = session_as(&channel(&node, &d).await, boot).await;
+        is(old.refused().await, Code::Aborted, "session_replaced");
+        assert!(!node.gw.live.unsettled(d.id), "ended, never marked");
+        new.send(heartbeat(Some(capacity_of(3, 0)))).await;
+        stored(&node, 3).await;
+        not_disabled(&node).await;
+        node.stop().await;
+    }
+
+    /// 2.17 point 7, and the next `Hello` with that certificate decides.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_heartbeat_with_the_previous_certificate_is_refused_and_does_not_disable() {
+        let node = start_with(Limits::default(), &TIMED).await;
+        let d = enrolled(&node).await;
+        let channel = channel(&node, &d).await;
+        let mut stream = session(&channel).await;
+        used_after(&node).await;
+        stream.send(heartbeat(Some(capacity_of(9, 9)))).await;
+        is(stream.refused().await, Code::Unavailable, "unavailable");
+        not_disabled(&node).await;
+        assert_eq!(node.db.count(&audits("node.cert_refused")).await, 1);
+        // The connection is gone: the same channel gets a second `Connect`.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let mut again = open(&channel).await.expect("let in until its Hello");
+        again.send(hello()).await;
+        is(
+            again.refused().await,
+            Code::PermissionDenied,
+            "node_disabled",
+        );
+        count_is(&node, DISABLED, 1).await;
+        assert_eq!(node.db.count(&audits("node.cert_reuse")).await, 1);
+        assert_eq!(node.db.count(&audits("node.cert_refused")).await, 1);
+        node.stop().await;
+    }
+
+    /// `enroll --force` on another machine while the old daemon still runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_session_of_a_node_enrolled_again_is_refused_and_does_not_disable() {
+        let node = start_with(Limits::default(), &TIMED).await;
+        let (org, caller) = node.db.org_and_user("viewer", false).await;
+        let secret = node.token(&caller, org, NodeKind::Personal, None).await;
+        let (key, first) = enroll(&node, &secret).await.expect("enrolled");
+        let id: Uuid = first.node_id.parse().expect("node id");
+        let pem = (first.client_certificate_pem, key.serialize_pem());
+        let mut old = session(&node.channel(Some((&pem.0, &pem.1))).await).await;
+        let secret = node.token(&caller, org, NodeKind::Personal, Some(id)).await;
+        let (key, again) = enroll(&node, &secret).await.expect("enrolled again");
+        let pem = (again.client_certificate_pem, key.serialize_pem());
+        let new = session(&node.channel(Some((&pem.0, &pem.1))).await).await;
+        tokio::time::sleep(INTERVAL + Duration::from_millis(500)).await;
+        old.send(heartbeat(None)).await;
+        is(
+            old.refused().await,
+            Code::Unauthenticated,
+            "certificate_superseded",
+        );
+        not_disabled(&node).await;
+        new.send(heartbeat(Some(capacity_of(3, 0)))).await;
+        stored(&node, 3).await;
+        node.stop().await;
+    }
+
+    /// Rule (d) of 2.17, one case each; `Connect` is open before the row changes, so that the
+    /// transaction of `Hello` decides.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn only_the_current_or_the_previous_certificate_can_disable_the_node() {
+        let node = start_with(Limits::default(), &TIMED).await;
+        let d = enrolled(&node).await;
+
+        // No certificate.
+        let none = open(&node.channel(None).await)
+            .await
+            .err()
+            .expect("refused");
+        is(
+            status_of(none),
+            Code::Unauthenticated,
+            "certificate_required",
+        );
+        // A certificate of another CA, and an expired one of ours: the handshake fails.
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
+        let mut params = rcgen::CertificateParams::default();
+        params.subject_alt_names = vec![rcgen::SanType::URI(
+            format!("urn:wb:node:{}", d.id).try_into().expect("uri"),
+        )];
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let foreign = params.self_signed(&key).expect("self signed").pem();
+        let csr = rcgen::CertificateParams::default()
+            .serialize_request(&key)
+            .expect("csr");
+        let public = crate::node_gateway::pki::node_key(csr.der()).expect("P-256");
+        let now = time::OffsetDateTime::now_utc();
+        let expired = node
+            .gw
+            .ca
+            .sign_node(
+                d.id,
+                &public,
+                now - time::Duration::hours(2),
+                now - time::Duration::hours(1),
+            )
+            .expect("signed")
+            .pem;
+        used_after(&node).await;
+        for cert in [foreign, expired] {
+            match node.try_channel(Some((&cert, &key.serialize_pem()))).await {
+                None => {}
+                Some(channel) => assert!(open(&channel).await.is_err()),
+            }
+        }
+        not_disabled(&node).await;
+
+        let reset = format!(
+            "UPDATE execution_node SET cert_serial = '{}', prev_cert_serial = NULL,
+               cert_expires_at = now() + interval '1 day', cert_first_used_at = NULL",
+            d.serial
+        );
+        for (change, reason) in [
+            // Enrolled again: no previous serial.
+            (
+                "UPDATE execution_node SET cert_serial = '0102', prev_cert_serial = NULL",
+                "certificate_superseded",
+            ),
+            // Two renewals old.
+            (
+                "UPDATE execution_node SET cert_serial = '0102', prev_cert_serial = '0304',
+                   cert_first_used_at = now()",
+                "certificate_superseded",
+            ),
+            (
+                "UPDATE execution_node SET cert_expires_at = now() - interval '1 second'",
+                "certificate_expired",
+            ),
+        ] {
+            node.db.run(&reset).await;
+            let mut stream = open(&channel(&node, &d).await).await.expect("connect");
+            node.db.run(change).await;
+            stream.send(hello()).await;
+            is(stream.refused().await, Code::Unauthenticated, reason);
+            not_disabled(&node).await;
+        }
+
+        // The control: the previous one after use.
+        node.db.run(&reset).await;
+        let mut stream = open(&channel(&node, &d).await).await.expect("connect");
+        used_after(&node).await;
+        stream.send(hello()).await;
+        is(
+            stream.refused().await,
+            Code::PermissionDenied,
+            "node_disabled",
+        );
+        count_is(&node, DISABLED, 1).await;
+        node.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_hellos_at_once_end_with_the_map_and_the_row_naming_the_same_session() {
+        let node = start_with(Limits::default(), &SLOW).await;
+        let d = enrolled(&node).await;
+        let held = node.db.sql().await;
+        held.batch_execute(LOCK_ROW).await.expect("lock");
+        let start = |boot| {
+            let daemon = channel(&node, &d);
+            async move {
+                let stream = open(&daemon.await).await.expect("connect");
+                stream.send(hello_of(boot)).await;
+                stream
+            }
+        };
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut one = start(a).await;
+        count_is(&node, WAITING, 1).await;
+        let mut two = start(b).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(
+            node.db.count(WAITING).await,
+            1,
+            "the second waits for the node lock, not in the database"
+        );
+        held.batch_execute("COMMIT").await.expect("unlock");
+        one.welcome().await;
+        let second = two.welcome().await.session_id;
+        let named = format!("SELECT count(*) FROM execution_node WHERE last_boot_id = '{b}'");
+        assert_eq!(node.db.count(&named).await, 1);
+        let newest = node.gw.live.session_of(d.id).expect("a session");
+        assert_eq!(newest.to_string(), second);
+        node.stop().await;
+    }
+
+    /// 8C-06: the session sends nothing after the disable.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_disable_committed_while_a_hello_waits_for_the_row_closes_that_session() {
+        let node = start_with(Limits::default(), &SLOW).await;
+        let (org, caller) = node.db.org_and_user("viewer", false).await;
+        let secret = node.token(&caller, org, NodeKind::Personal, None).await;
+        let (key, answer) = enroll(&node, &secret).await.expect("enrolled");
+        let id: Uuid = answer.node_id.parse().expect("node id");
+        let held = node.db.sql().await;
+        held.batch_execute(LOCK_ROW).await.expect("lock");
+        let daemon = node
+            .channel(Some((&answer.client_certificate_pem, &key.serialize_pem())))
+            .await;
+        let mut stream = open(&daemon).await.expect("connect");
+        stream.send(hello()).await;
+        count_is(&node, WAITING, 1).await;
+        let disable = tokio::spawn(crate::node_gateway::admin::disable(
+            node.gw.clone(),
+            caller,
+            id,
+            true,
+        ));
+        count_is(&node, WAITING, 2).await;
+        held.batch_execute("COMMIT").await.expect("unlock");
+        stream.welcome().await;
+        disable.await.expect("task").expect("disabled");
+        is(
+            stream.refused().await,
+            Code::PermissionDenied,
+            "node_disabled",
+        );
+        node.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_message_past_the_limit_ends_the_session_and_frees_the_node_lock() {
+        let node = start_with(Limits::default(), &SLOW).await;
+        let d = enrolled(&node).await;
+        node.gw.live.task_limit_ms.store(1500, Ordering::Relaxed);
+        let lock = node.gw.live.node_lock(d.id);
+        let held = lock.clone().lock_owned().await;
+        let mut stream = open(&channel(&node, &d).await).await.expect("connect");
+        stream.send(hello()).await;
+        is(stream.refused().await, Code::Unavailable, "unavailable");
+        drop(held);
+        assert!(lock.try_lock().is_ok(), "nobody is left holding it");
+        let named = "SELECT count(*) FROM execution_node WHERE last_boot_id IS NOT NULL";
+        assert_eq!(node.db.count(named).await, 0);
+
+        // Every message, not only `Hello`.
+        let mut stream = session(&channel(&node, &d).await).await;
+        let row = node.db.sql().await;
+        row.batch_execute(LOCK_ROW).await.expect("lock");
+        stream.send(heartbeat(None)).await;
+        is(stream.refused().await, Code::Unavailable, "unavailable");
+        row.batch_execute("ROLLBACK").await.expect("unlock");
+        node.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_recheck_signals_past_a_held_node_lock_and_a_failed_check_ends_the_session() {
+        let node = start_with(Limits::default(), &SLOW).await;
+        let d = enrolled(&node).await;
+        node.gw.live.task_limit_ms.store(1000, Ordering::Relaxed);
+        let mut stream = session(&channel(&node, &d).await).await;
+        let lock = node.gw.live.node_lock(d.id);
+        let held = lock.lock().await;
+        node.db
+            .run("UPDATE execution_node SET status = 'disabled'")
+            .await;
+        node.gw.recheck(d.id);
+        is(
+            stream.refused().await,
+            Code::PermissionDenied,
+            "node_disabled",
+        );
+        drop(held);
+
+        node.db
+            .run("UPDATE execution_node SET status = 'online'")
+            .await;
+        let mut stream = session(&channel(&node, &d).await).await;
+        // An accepted check: the session goes on.
+        node.gw.recheck(d.id);
+        stream.send(heartbeat(Some(capacity_of(3, 0)))).await;
+        stored(&node, 3).await;
+        let table = node.db.sql().await;
+        table
+            .batch_execute("BEGIN; LOCK TABLE execution_node IN ACCESS EXCLUSIVE MODE")
+            .await
+            .expect("lock");
+        node.gw.recheck(d.id);
+        is(stream.refused().await, Code::Unavailable, "unavailable");
+        table.batch_execute("ROLLBACK").await.expect("unlock");
+        node.stop().await;
+    }
+
+    /// `certificate_superseded` here would stop a real daemon before its `Hello` decides.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_recheck_of_the_previous_certificate_is_unavailable_and_disables_nothing() {
+        let node = start_with(Limits::default(), &SLOW).await;
+        let d = enrolled(&node).await;
+        let mut stream = session(&channel(&node, &d).await).await;
+        used_after(&node).await;
+        node.gw.recheck(d.id);
+        is(stream.refused().await, Code::Unavailable, "unavailable");
+        not_disabled(&node).await;
+        assert_eq!(node.db.count(&audits("node.cert_refused")).await, 1);
+        node.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_connection_is_certified_only_by_an_accepted_check() {
+        let node = start_with(Limits::default(), &SLOW).await;
+        let d = enrolled(&node).await;
+        let now = time::OffsetDateTime::now_utc();
+        let identity = NodeIdentity {
+            node_id: d.id,
+            serial: d.serial.clone(),
+            not_after: now + time::Duration::hours(1),
+            not_before: now - time::Duration::hours(1),
+        };
+        let check = async |call| {
+            let conn = NodeConnInfo::new(None);
+            let answer = node
+                .gw
+                .clone()
+                .admit(identity.clone(), conn.clone(), call)
+                .await;
+            (answer.is_ok(), conn.certified.load(Ordering::Relaxed))
+        };
+        assert_eq!(check(Call::Connect).await, (true, true));
+        used_after(&node).await;
+        assert_eq!(check(Call::Connect).await, (true, false));
+        assert_eq!(check(Call::Upload).await, (false, false));
+        node.db
+            .run("UPDATE execution_node SET status = 'disabled'")
+            .await;
+        assert_eq!(check(Call::Connect).await, (false, false));
+        node.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stream_let_in_with_the_previous_certificate_that_ends_without_hello_is_recorded() {
+        let node = start_with(Limits::default(), &SLOW).await;
+        let d = enrolled(&node).await;
+        used_after(&node).await;
+        let stream = open(&channel(&node, &d).await).await.expect("let in");
+        drop(stream);
+        count_is(&node, &audits("node.cert_refused"), 1).await;
+        not_disabled(&node).await;
+        node.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cert_refused_record_that_is_cut_gives_its_slot_back() {
+        let node = start_with(Limits::default(), &SLOW).await;
+        let d = enrolled(&node).await;
+        node.db
+            .run("UPDATE execution_node SET cert_serial = '0102'")
+            .await;
+        // Below the second after which the refused connection closes.
+        node.gw.live.task_limit_ms.store(700, Ordering::Relaxed);
+        let daemon = channel(&node, &d).await;
+        let call = || {
+            let daemon = daemon.clone();
+            async move { fetch(&daemon).await }
+        };
+        let answers = past_the_limit(&node, &node.gw.live.places, LOCK_AUDIT, 1, call).await;
+        is(answers[0].clone(), Code::Unavailable, "unavailable");
+        is(
+            fetch(&channel(&node, &d).await).await,
+            Code::Unauthenticated,
+            "certificate_superseded",
+        );
+        assert_eq!(node.db.count(&audits("node.cert_refused")).await, 1);
+        node.stop().await;
+    }
+
+    /// 8C-22 and attack B: a lost answer is repeated, but not while the daemon may be about to use
+    /// the certificate it did get.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_previous_certificate_renews_again_only_after_an_interval() {
+        let node = start_with(Limits::default(), &TIMED).await;
+        let first = enrolled(&node).await;
+        let s = aged(&node, &first).await;
+        let daemon = channel(&node, &s).await;
+        let stream = session(&daemon).await;
+        let n = renewed(&daemon, &s).await;
+        assert!(row_names(&node, &n.serial, &s.serial).await);
+        let record = format!(
+            "{} AND actor_type = 'node' AND details->>'certSerial' = '{}'
+               AND details->>'prevCertSerial' = '{}'",
+            audits("node.cert_renewed"),
+            n.serial,
+            s.serial
+        );
+        assert_eq!(node.db.count(&record).await, 1);
+        is(
+            renew_refused(&daemon).await,
+            Code::Unavailable,
+            "session_unsettled",
+        );
+        assert!(row_names(&node, &n.serial, &s.serial).await);
+        stream.send(heartbeat(None)).await;
+        tokio::time::sleep(INTERVAL + Duration::from_millis(500)).await;
+        stream.send(heartbeat(Some(capacity_of(3, 0)))).await;
+        let again = renewed(&daemon, &s).await;
+        assert!(row_names(&node, &again.serial, &s.serial).await);
+
+        // The daemon takes the new one into use: the same process, a new connection.
+        let mut next = open(&channel(&node, &again).await).await.expect("connect");
+        next.send(hello()).await;
+        next.welcome().await;
+        let used = "SELECT count(*) FROM execution_node WHERE cert_first_used_at IS NOT NULL";
+        assert_eq!(node.db.count(used).await, 1);
+        not_disabled(&node).await;
+        node.stop().await;
+    }
+
+    /// Attack A: a renewed certificate cannot renew at once; neither can a bad CSR.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_certificate_younger_than_half_its_life_gets_bad_request() {
+        let node = start_with(Limits::default(), &TIMED).await;
+        let first = enrolled(&node).await;
+        let s = aged(&node, &first).await;
+        let daemon = channel(&node, &s).await;
+        let stream = session(&daemon).await;
+        is(
+            renew_with(&daemon, vec![1, 2, 3]).await,
+            Code::InvalidArgument,
+            "bad_request",
+        );
+        let t = renewed(&daemon, &s).await;
+        drop(stream);
+        until("gone", || async { node.gw.live.session_of(s.id).is_none() }).await;
+        let thief = channel(&node, &t).await;
+        let _stream = session(&thief).await;
+        // Twice on the same connection: the refusal does not close it.
+        for _ in 0..2 {
+            is(
+                renew_refused(&thief).await,
+                Code::InvalidArgument,
+                "bad_request",
+            );
+        }
+        assert!(row_names(&node, &t.serial, &s.serial).await);
+        assert_eq!(node.db.count(&audits("node.cert_renewed")).await, 1);
+        node.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_renewal_needs_an_open_session_on_its_own_connection() {
+        let node = start_with(Limits::default(), &TIMED).await;
+        let first = enrolled(&node).await;
+        let s = aged(&node, &first).await;
+        let without = channel(&node, &s).await;
+        is(
+            renew_refused(&without).await,
+            Code::Unavailable,
+            "session_unsettled",
+        );
+        // A session of the node on another connection is not enough.
+        let mut stream = session(&channel(&node, &s).await).await;
+        is(
+            renew_refused(&without).await,
+            Code::Unavailable,
+            "session_unsettled",
+        );
+        assert_eq!(node.db.count(&audits("node.cert_renewed")).await, 0);
+
+        // The previous certificate after use disables, with or without a session.
+        used_after(&node).await;
+        is(
+            renew_refused(&without).await,
+            Code::PermissionDenied,
+            "node_disabled",
+        );
+        disabled_by(&node, &s, "node.cert_reuse").await;
+        is(
+            stream.refused().await,
+            Code::PermissionDenied,
+            "node_disabled",
+        );
+        node.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_renewal_while_unsettled_or_while_the_node_lock_is_taken_gets_session_unsettled() {
+        let node = start_with(Limits::default(), &TIMED).await;
+        let first = enrolled(&node).await;
+        let s = aged(&node, &first).await;
+        let daemon = channel(&node, &s).await;
+        let boot = Uuid::now_v7();
+        let _stream = session_as(&daemon, boot).await;
+        let lock = node.gw.live.node_lock(s.id);
+        let held = lock.lock().await;
+        is(
+            renew_refused(&daemon).await,
+            Code::Unavailable,
+            "session_unsettled",
+        );
+        drop(held);
+        let _other = session(&channel(&node, &s).await).await;
+        is(
+            renew_refused(&daemon).await,
+            Code::Unavailable,
+            "session_unsettled",
+        );
+        assert_eq!(node.db.count(&audits("node.cert_renewed")).await, 0);
+        node.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_renewal_over_the_budget_or_without_a_place_takes_no_database_connection() {
+        let node = start_with(Limits::default(), &SLOW).await;
+        let (d, other) = (enrolled(&node).await, enrolled(&node).await);
+        let channel_of_d = channel(&node, &d).await;
+        for _ in 0..22 {
+            is(
+                renew_refused(&channel_of_d).await,
+                Code::Unavailable,
+                "session_unsettled",
+            );
+        }
+        let mut held = Vec::new();
+        for _ in 0..8 {
+            held.push(node.db.app.client().await.expect("pool"));
+        }
+        is(
+            renew_refused(&channel_of_d).await,
+            Code::Unavailable,
+            "unavailable",
+        );
+        let places = node.gw.live.places.acquire_many(4).await.expect("places");
+        let second = channel(&node, &other).await;
+        is(
+            renew_refused(&second).await,
+            Code::Unavailable,
+            "unavailable",
+        );
+        drop((places, held));
+        is(
+            renew_refused(&second).await,
+            Code::Unavailable,
+            "session_unsettled",
+        );
+        assert_eq!(node.gw.live.places.available_permits(), 4);
+        node.stop().await;
+    }
+
+    /// 2.13: a copy that uses up the shared budget neither ends the open sessions nor saves itself
+    /// from the late message, also one over the budget of its session.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_used_up_budget_does_not_hide_the_late_message() {
+        let node = start_with(Limits::default(), &TIMED).await;
+        let d = enrolled(&node).await;
+        let mut old = session(&channel(&node, &d).await).await;
+        for i in 1..=44 {
+            old.send(heartbeat(Some(capacity_of(i, 0)))).await;
+        }
+        stored(&node, 44).await;
+        let new = session(&channel(&node, &d).await).await;
+        let spent = channel(&node, &d).await;
+        while fetch(&spent).await.0 != Code::Unavailable {}
+        new.send(heartbeat(Some(capacity_of(3, 0)))).await;
+        stored(&node, 3).await;
+        for _ in 0..3 {
+            old.send(heartbeat(None)).await;
+        }
+        tokio::time::sleep(INTERVAL + Duration::from_millis(500)).await;
+        not_disabled(&node).await;
+        old.send(heartbeat(None)).await;
+        is(old.refused().await, Code::PermissionDenied, "node_disabled");
+        disabled_by(&node, &d, "node.duplicate_session").await;
+        node.stop().await;
+    }
+
+    /// A daemon of the process `boot` renews and takes the new certificate into use: the previous
+    /// one, `s`, is now refused to everything that is not held back.
+    async fn renewed_and_used(node: &Node, s: &Node_, boot: Uuid) -> (Peer, Node_) {
+        let daemon = channel(node, s).await;
+        let _old = session_as(&daemon, boot).await;
+        let n = renewed(&daemon, s).await;
+        let next = session_as(&channel(node, &n).await, boot).await;
+        (next, n)
+    }
+
+    async fn refused_as_held_back(node: &Node) {
+        not_disabled(node).await;
+        assert_eq!(node.db.count(&audits("node.cert_refused")).await, 1);
+    }
+
+    /// 2.17 rule (d): a `Hello` held back on the network path and released after the renewal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_held_back_hello_is_refused_and_a_newer_connection_disables() {
+        let node = start_with(Limits::default(), &TIMED).await;
+        let first = enrolled(&node).await;
+        let s = aged(&node, &first).await;
+        let boot = Uuid::now_v7();
+        let old = channel(&node, &s).await;
+        let mut held = open(&old).await.expect("connect");
+        let (_next, n) = renewed_and_used(&node, &s, boot).await;
+        held.send(hello_of(boot)).await;
+        is(held.refused().await, Code::Unavailable, "unavailable");
+        refused_as_held_back(&node).await;
+        // The connection closes: the same channel gets a new one, and there the same process with
+        // the previous certificate disables.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let mut again = open(&old).await.expect("a new connection");
+        // Only the first use counts, not a later `Hello` with the current certificate.
+        let _later = session_as(&channel(&node, &n).await, boot).await;
+        again.send(hello_of(boot)).await;
+        is(
+            again.refused().await,
+            Code::PermissionDenied,
+            "node_disabled",
+        );
+        count_is(&node, DISABLED, 1).await;
+        assert_eq!(node.db.count(&audits("node.cert_reuse")).await, 1);
+        node.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn another_boot_id_on_an_old_connection_disables() {
+        let node = start_with(Limits::default(), &TIMED).await;
+        let first = enrolled(&node).await;
+        let s = aged(&node, &first).await;
+        let mut held = open(&channel(&node, &s).await).await.expect("connect");
+        let (_next, _n) = renewed_and_used(&node, &s, Uuid::now_v7()).await;
+        held.send(hello_of(Uuid::now_v7())).await;
+        is(
+            held.refused().await,
+            Code::PermissionDenied,
+            "node_disabled",
+        );
+        count_is(&node, DISABLED, 1).await;
+        node.stop().await;
+    }
+
+    /// The same for `RenewCertificate`, which takes the boot id of the `Hello` of its connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_held_back_renewal_is_refused_and_one_without_a_hello_disables() {
+        let node = start_with(Limits::default(), &TIMED).await;
+        let first = enrolled(&node).await;
+        let s = aged(&node, &first).await;
+        let boot = Uuid::now_v7();
+        let old = channel(&node, &s).await;
+        let mut old_stream = session_as(&old, boot).await;
+        let (_next, _n) = renewed_and_used(&node, &s, boot).await;
+        is(
+            old_stream.refused().await,
+            Code::Aborted,
+            "session_replaced",
+        );
+        is(renew_refused(&old).await, Code::Unavailable, "unavailable");
+        refused_as_held_back(&node).await;
+        // Any doubt disables: a new connection has no accepted `Hello`.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        is(
+            renew_refused(&old).await,
+            Code::PermissionDenied,
+            "node_disabled",
+        );
+        count_is(&node, DISABLED, 1).await;
+        node.stop().await;
+    }
+
+    #[test]
+    fn an_older_connection_is_refused_again_after_the_longer_of_a_minute_and_two_ceilings() {
+        assert_eq!(older_window(1_000), Duration::from_secs(60));
+        assert_eq!(older_window(30_000), Duration::from_secs(60));
+        assert_eq!(older_window(45_000), Duration::from_secs(90));
+    }
+
+    /// A `Hello` of a dead process that arrives late: a live one is on a newer connection.
+    // One thread, so that the capture sees what the listener logs.
+    #[tokio::test]
+    async fn a_late_hello_of_an_older_connection_changes_nothing_and_only_once() {
+        let logs = Capture::default();
+        let _guard = tracing::subscriber::set_default(logs.clone());
+        let older_lines = || {
+            let refused = logs.of_kind("node_session_refused");
+            let older = refused.iter().filter(|e| {
+                e.iter()
+                    .any(|(k, v)| k == "cause" && v == "older_connection")
+            });
+            older.count()
+        };
+        let node = start_with(Limits::default(), &TIMED).await;
+        let d = enrolled(&node).await;
+        // Accepted in this order.
+        let again = channel(&node, &d).await;
+        let late = channel(&node, &d).await;
+        let next = channel(&node, &d).await;
+        let same = channel(&node, &d).await;
+        let live = channel(&node, &d).await;
+        let boot = Uuid::now_v7();
+        let _first = session_as(&live, boot).await;
+        // The same daemon process is never refused.
+        let live = session_as(&same, boot).await;
+        live.send(heartbeat(Some(capacity_of(3, 0)))).await;
+        stored(&node, 3).await;
+
+        let mut stream = open(&late).await.expect("connect");
+        stream.send(hello()).await;
+        is(stream.refused().await, Code::Unavailable, "unavailable");
+        assert_eq!(older_lines(), 1);
+        // The connection is closed: a second `Connect` on the channel is the first of a new one.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        drop(open(&late).await.expect("a new connection"));
+        let named = format!("SELECT count(*) FROM execution_node WHERE last_boot_id = '{boot}'");
+        assert_eq!(node.db.count(&named).await, 1);
+        assert_eq!(
+            node.db.count("SELECT count(*) FROM node_capability").await,
+            0
+        );
+        assert!(!node.gw.live.unsettled(d.id), "no mark");
+        live.send(heartbeat(Some(capacity_of(4, 0)))).await;
+        stored(&node, 4).await;
+        not_disabled(&node).await;
+
+        // A further one inside the window is accepted and marks.
+        let _next = session(&next).await;
+        assert!(node.gw.live.unsettled(d.id));
+        // And after the window it is refused again.
+        let past = older_window(node.gw.config.reconnect_backoff_max_ms) + Duration::from_secs(1);
+        node.gw.live.node_lock(d.id).lock().await.refused_older_at =
+            Instant::now().checked_sub(past);
+        let mut stream = open(&again).await.expect("connect");
+        stream.send(hello()).await;
+        is(stream.refused().await, Code::Unavailable, "unavailable");
+        assert_eq!(older_lines(), 2, "one for each refusal");
+        node.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_previous_certificate_is_refused_on_an_older_connection_too() {
+        let node = start_with(Limits::default(), &TIMED).await;
+        let first = enrolled(&node).await;
+        let s = aged(&node, &first).await;
+        let daemon = channel(&node, &s).await;
+        let _daemon = session(&daemon).await;
+        renewed(&daemon, &s).await;
+        let older = channel(&node, &s).await;
+        let _newer = session(&channel(&node, &s).await).await;
+        let mut stream = open(&older).await.expect("connect");
+        stream.send(hello()).await;
+        is(stream.refused().await, Code::Unavailable, "unavailable");
+        not_disabled(&node).await;
+        node.stop().await;
+    }
+
+    /// Neither the first use of the current certificate nor a marked session counts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_first_use_and_a_connection_behind_a_marked_session_are_accepted() {
+        let node = start_with(Limits::default(), &TIMED).await;
+        let first = enrolled(&node).await;
+        let s = aged(&node, &first).await;
+        let daemon = channel(&node, &s).await;
+        let _daemon = session(&daemon).await;
+        let n = renewed(&daemon, &s).await;
+        let used_first = channel(&node, &n).await;
+        let between = channel(&node, &n).await;
+        let _marked_later = session(&channel(&node, &s).await).await;
+        let _first_use = session(&used_first).await;
+        // The only newer connection is that of a marked session.
+        let _between = session(&between).await;
+        not_disabled(&node).await;
+        node.stop().await;
+    }
+
+    /// The check hides the end of the first interval: nothing behind it is judged.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_leftover_behind_a_slow_check_disables_nothing() {
+        let node = start_with(Limits::default(), &TIMED).await;
+        let d = enrolled(&node).await;
+        let mut old = session(&channel(&node, &d).await).await;
+        let new = session(&channel(&node, &d).await).await;
+        let table = node.db.sql().await;
+        table
+            .batch_execute("BEGIN; LOCK TABLE execution_node IN ACCESS EXCLUSIVE MODE")
+            .await
+            .expect("lock");
+        node.gw.recheck(d.id);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        old.send(heartbeat(Some(capacity_of(9, 9)))).await;
+        tokio::time::sleep(INTERVAL + Duration::from_secs(1)).await;
+        table.batch_execute("ROLLBACK").await.expect("unlock");
+        is(old.refused().await, Code::Aborted, "session_replaced");
+        not_disabled(&node).await;
+        let leftover = "SELECT count(*) FROM execution_node WHERE capacity_total = 9";
+        assert_eq!(node.db.count(leftover).await, 0);
+        new.send(heartbeat(Some(capacity_of(3, 0)))).await;
+        stored(&node, 3).await;
+        node.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn after_a_quick_check_a_late_message_still_disables() {
+        let node = start_with(Limits::default(), &TIMED).await;
+        let d = enrolled(&node).await;
+        let mut old = session(&channel(&node, &d).await).await;
+        let _new = session(&channel(&node, &d).await).await;
+        // One inside the first interval, one that starts after it.
+        node.gw.recheck(d.id);
+        tokio::time::sleep(INTERVAL + Duration::from_millis(500)).await;
+        node.gw.recheck(d.id);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        old.send(heartbeat(None)).await;
+        is(old.refused().await, Code::PermissionDenied, "node_disabled");
+        disabled_by(&node, &d, "node.duplicate_session").await;
+        node.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_budget_used_up_from_another_address_keeps_nobody_out() {
+        let node = start_with(Limits::default(), &TIMED).await;
+        let d = enrolled(&node).await;
+        let elsewhere = address_key(Some("192.0.2.9".parse().unwrap()));
+        let budget = &node.gw.live.budget;
+        while budget.take(d.id, &d.serial, elsewhere, Instant::now()) {}
+        let _stream = session(&channel(&node, &d).await).await;
+        used_after(&node).await;
+        let mut stream = open(&channel(&node, &d).await).await.expect("connect");
+        stream.send(hello()).await;
+        is(
+            stream.refused().await,
+            Code::PermissionDenied,
+            "node_disabled",
+        );
+        count_is(&node, DISABLED, 1).await;
         node.stop().await;
     }
 }

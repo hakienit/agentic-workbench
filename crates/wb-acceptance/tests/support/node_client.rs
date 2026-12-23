@@ -114,12 +114,13 @@ impl TestCa {
         }
     }
 
-    /// A certificate of this CA for a key that was made elsewhere (the fake control plane).
-    pub fn certify(&self, key: &impl rcgen::PublicKeyData) -> String {
-        CertificateParams::default()
-            .signed_by(key, &self.issuer)
-            .expect("a certificate")
-            .pem()
+    /// A node certificate of this CA for a key that was made elsewhere (the fake control plane):
+    /// the URI name of the node and `clientAuth`, which `enroll` requires.
+    pub fn certify(&self, key: &impl rcgen::PublicKeyData, node_id: &str) -> String {
+        let mut p = CertificateParams::default();
+        p.subject_alt_names = vec![uri(&format!("urn:wb:node:{node_id}"))];
+        p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        p.signed_by(key, &self.issuer).expect("a certificate").pem()
     }
 
     pub fn sign(&self, leaf: Leaf) -> ClientId {
@@ -389,6 +390,20 @@ impl Session {
             .await
             .expect("an answer or an end in time")
     }
+}
+
+/// `RenewCertificate` on `channel` with a request for a fresh key (2.15): the new identity, or the
+/// refusal. The server issues only on a connection with an open `Session` (2.10 step 3).
+pub async fn renew(channel: &Channel) -> Result<ClientId, Status> {
+    let (key, csr_der) = csr();
+    let answer = NodeGatewayClient::new(channel.clone())
+        .renew_certificate(pb::RenewCertificateRequest { csr_der })
+        .await?
+        .into_inner();
+    Ok(ClientId {
+        cert_pem: answer.client_certificate_pem,
+        key_pem: key.serialize_pem(),
+    })
 }
 
 // ---- raw TLS ----

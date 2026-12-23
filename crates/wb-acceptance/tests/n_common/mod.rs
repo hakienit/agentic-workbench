@@ -383,7 +383,7 @@ impl NodeGateway for Fake {
             .to_vec();
         Ok(TonicResponse::new(pb::EnrollResponse {
             node_id: self.node_id.clone(),
-            client_certificate_pem: self.ca.certify(&CsrKey(point)),
+            client_certificate_pem: self.ca.certify(&CsrKey(point), &self.node_id),
             ca_certificate_pem: self.ca.pem.clone(),
             ..Default::default()
         }))

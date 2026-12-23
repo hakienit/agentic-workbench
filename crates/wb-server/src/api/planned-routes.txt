@@ -20,9 +20,6 @@ GET /api/v1/workflow-runs/{runId}/stream
 GET /api/v1/workspaces/{id}/execution-policy
 POST /api/v1/approvals/{id}/grant
 POST /api/v1/approvals/{id}/reject
-POST /api/v1/nodes/{nodeId}/activate
-POST /api/v1/nodes/{nodeId}/disable
-POST /api/v1/nodes/{nodeId}/enable
 POST /api/v1/projects/{projectId}/agent-definitions
 POST /api/v1/projects/{projectId}/workflow-definitions
 POST /api/v1/projects/{projectId}/workflow-runs

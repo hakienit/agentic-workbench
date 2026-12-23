@@ -11,7 +11,8 @@ wb-proto = { workspace = true, features = ["grpc"] }
 tonic.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time", "macros", "signal", "sync"] }
 rcgen.workspace = true
-x509-parser.workspace = true
+# `verify`: the signature of a renewed certificate (`renew.rs`).
+x509-parser = { workspace = true, features = ["verify"] }
 rustls.workspace = true
 tokio-rustls.workspace = true
 rustix = { workspace = true, features = ["fs", "process", "system"] }
@@ -20,6 +21,10 @@ base64.workspace = true
 serde_json.workspace = true
 uuid = { workspace = true, features = ["v7"] }
 rpassword.workspace = true
+
+[dev-dependencies]
+# `test-util`: the clock of the test of the renewal call limit.
+tokio = { workspace = true, features = ["test-util"] }
 
 [features]
 # Test-only switches (docs/specs/WB-008-tasks.md 2.2). `failpoint.rs` (A-05) refuses a release profile.

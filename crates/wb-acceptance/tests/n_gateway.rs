@@ -1316,9 +1316,12 @@ async fn t8a36_the_limits_of_the_listener_spare_the_connected_node() {
     use tokio::io::AsyncWriteExt;
     // From part B on one address has a cap of its own (2.1): raised to the global 256, so that this
     // test still measures the global one. Part A does not know the variable.
+    // Heartbeat 1 s: a node may make 140 calls per minute (2.13), so two nodes certify 255
+    // connections.
     let w = world_with(|o| {
         o.metrics_token(METRICS_TOKEN)
             .env("WB_NODE_CONNECTIONS_PER_ADDRESS", "256")
+            .env("WB_HEARTBEAT_MS", "1000")
     })
     .await;
     let org = org(&w, "a36").await;
@@ -1351,18 +1354,20 @@ async fn t8a36_the_limits_of_the_listener_spare_the_connected_node() {
         "after the handshake limit"
     );
 
-    // The cap: the connected node and 255 more, each certified so that none ends by itself.
-    let filler = TlsClient::new(&ca, Some(&identity));
+    // The cap: the connected node and 255 more, each certified by an accepted `FetchSecret` so that
+    // none ends by itself. A second node takes every other one.
+    let token = mint(&w, &w.admin, "personal", &org).await;
+    let (_, second) = enroll_raw(&w, &token, "host").await;
+    let fillers = [
+        TlsClient::new(&ca, Some(&second)),
+        TlsClient::new(&ca, Some(&identity)),
+    ];
     let mut others = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(120);
     while others.len() < 255 {
         // A place of a closed connection may be freed a moment late: then try again.
-        let answered = match filler.channel(port).await {
-            Ok(channel) => {
-                let answer = nc::raw_call(&channel, GONE).await;
-                matches!(&answer, Ok((code, _)) if *code == Code::Unimplemented as i32)
-                    .then_some(channel)
-            }
+        let answered = match fillers[others.len() % 2].channel(port).await {
+            Ok(channel) => (fetch_secret(&channel).await == not_dispatched()).then_some(channel),
             Err(_) => None,
         };
         match answered {
@@ -1460,12 +1465,6 @@ async fn node_a_connection_without_a_certified_request_is_closed_after_30_second
     let node = TlsClient::new(&ca, Some(&id));
     let served = node.channel(port).await.expect("the node connects");
     assert_eq!(fetch_secret(&served).await, not_dispatched());
-    // A call of an unknown path certifies a connection too: 8A-36 and 8A-23 rest on that.
-    let gone = TlsClient::new(&ca, Some(&id));
-    let unknown = gone.channel(port).await.expect("a second connection");
-    let answered = Ok(Code::Unimplemented as i32);
-    let call = nc::raw_call(&unknown, GONE).await;
-    assert_eq!(call.map(|(code, _)| code), answered);
 
     // The clock starts before the connects, so before the clocks of the server.
     let since = Instant::now();
@@ -1484,9 +1483,38 @@ async fn node_a_connection_without_a_certified_request_is_closed_after_30_second
     }
     assert_eq!(fetch_secret(&served).await, not_dispatched(), "after 30 s");
     assert_eq!(node.connects(), 1, "served on its first connection");
+    w.server.finish().await;
+}
+
+/// WB-008 2.13 from C-01b on: a connection counts as certified when the accept check passed, so
+/// one that only calls an unknown path is closed after 30 s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn node_a_connection_that_only_calls_an_unknown_path_is_closed_after_30_seconds() {
+    let w = world().await;
+    let org = org(&w, "a30u").await;
+    let token = mint(&w, &w.admin, "personal", &org).await;
+    let (_, id) = enroll_raw(&w, &token, "host").await;
+    let gone = TlsClient::new(&ca_pem(&w).await, Some(&id));
+    // The clock starts before the connect, so before the clock of the server.
+    let since = Instant::now();
+    let unknown = gone
+        .channel(w.server.node_port())
+        .await
+        .expect("the node connects");
     let call = nc::raw_call(&unknown, GONE).await;
-    assert_eq!(call.map(|(code, _)| code), answered, "after 30 s");
-    assert_eq!(gone.connects(), 1, "served on its first connection");
+    assert_eq!(call.map(|(code, _)| code), Ok(Code::Unimplemented as i32));
+    // Calls go on until the client has had to connect again: they certify nothing.
+    poll(
+        "the server to close it",
+        Duration::from_secs(45),
+        || async {
+            let _ = nc::raw_call(&unknown, GONE).await;
+            gone.connects() > 1
+        },
+    )
+    .await;
+    let after = since.elapsed();
+    assert!(after >= Duration::from_secs(29), "closed after {after:?}");
     w.server.finish().await;
 }
 

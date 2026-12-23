@@ -461,6 +461,7 @@ Theo ADR-0002 và Q-11.
 - **Gia hạn**: ở 2/3 thời hạn, daemon sinh khoá mới, gửi CSR qua kênh đang mở. Hàng `ExecutionNode` giữ serial hiện tại và serial trước (chồng lấn tới khi chứng chỉ cũ hết hạn). Node offline quá hạn chứng chỉ phải đăng ký lại bằng token mới.
 - **Kiểm mỗi kết nối và mỗi command**: chuỗi tới CA, EKU `clientAuth`, `node_id` lấy từ SAN, trạng thái node khác `disabled` (cột `execution_node.status`, mục 07), serial khớp `cert_serial` hoặc `prev_cert_serial`. Không CRL, không OCSP: chứng chỉ ngắn hạn cộng kiểm DB. Chứng chỉ gắn với kết nối, không với request: mọi request và stream trên một kết nối thấy cùng chứng chỉ của lần bắt tay (SP-03). Vì vậy vô hiệu node hay đổi serial chỉ có tác dụng trên kết nối đang mở nhờ kiểm DB theo từng command và đóng stream, không nhờ TLS.
 - **Phát hiện chứng chỉ bị dùng lại** (ADR-0017 điểm 4): kết nối đầu tiên bằng `cert_serial` ghi `cert_first_used_at`. `RenewCertificate` xác thực bằng `prev_cert_serial` sau thời điểm đó thì vô hiệu node, audit `node.cert_reuse`; trước thời điểm đó là thử lại hợp lệ (daemon mất chứng chỉ mới trước khi ghi xong). Phiên mới luôn thay phiên cũ; nếu phiên cũ vẫn gửi message sau khi `Hello` của phiên mới khác `bootId` đã được nhận, hai tiến trình đang dùng cùng danh tính: vô hiệu node, audit `node.duplicate_session`. Daemon bị kill rồi khởi động lại không chạm luật này. Sau `RenewCertificate`, daemon nối lại ngay bằng chứng chỉ mới; khi `cert_first_used_at` đã có, kết nối mới bằng `prev_cert_serial` bị từ chối và phiên còn mở bằng serial đó bị đóng. Giới hạn đã biết: bản sao danh tính chép cả `bootId` thì luật hai phiên không phân biệt được với một lần nối lại (ticket PH-04 của mục 10 §13).
+  - Ngoại lệ (security-reviewer và PM, 2026-12-23, `00-gaps.md` "Duyệt lần 30"; ghi chú của ADR-0027): `Hello` hay `RenewCertificate` bằng `prev_cert_serial` đến từ chính lần chạy đó của daemon (cùng `bootId`), trên kết nối mở trước kết nối đầu tiên dùng `cert_serial`, thì không vô hiệu node: trả `unavailable`, audit `node.cert_refused`, đóng kết nối. Đó là gói tin cũ bị giữ lại trên đường mạng.
 - **Thu hồi** (UI gọi là "vô hiệu"): đặt trạng thái `disabled`; stream đang mở đóng ngay; lease của node đó xử lý như lease hết hạn (ADR-0005 quyết định 7). Audit `node.disabled`. Lộ khoá node = thu hồi + đăng ký lại.
 - **Ràng buộc triển khai**: mTLS phải đi thẳng tới control plane. Edge kết thúc TLS (ví dụ proxy HTTP/2 của CDN) làm mất chứng chỉ client; listener gRPC cần edge chuyển tiếp TCP (L4) hoặc không có edge. Mục 01 ghi vào cấu hình triển khai.
 
@@ -536,14 +537,14 @@ Bảng `AuditRecord` (G-08, mục 07 sở hữu cột), tách khỏi event log: 
 |---|---|---|---|
 | `node.token_created` | `POST /node-enrollments`; đích `enrollment_token` / id | `user` | `{"kind": k, "workspaceId": id hoặc null, "reenrollNodeId": id hoặc null}` |
 | `node.enrolled`, `node.reenrolled` | `Enroll` lần đầu, enroll lại | `node` | `{"kind": k, "certSerial": s}` |
-| `node.activated`, `node.disabled`, `node.enabled` | ba route tương ứng | `user` | `{"kind": k}` |
+| `node.activated`, `node.disabled`, `node.enabled` | ba route tương ứng | `user` | `{"kind": k}`; `node.activated` thêm `"pubkeySha256": h`, khoá mà admin đã đối chiếu |
 | `node.cert_renewed` | `RenewCertificate` thành công | `node` | `{"certSerial": s, "prevCertSerial": s}` |
 | `node.cert_reuse`, `node.duplicate_session` | phát hiện dùng lại (§10); node bị vô hiệu, `disabled_by` rỗng | `node` | `{"certSerial": s}` |
 | `node.enroll_refused`, `node.enroll_throttled` | `Enroll` bị từ chối, bị giới hạn tần suất; đích rỗng, `denied` | `system` | `{"reason": r}` |
 | `secret.denied` | `FetchSecret` bị từ chối, `denied` | `node` | `{"reason": r}` |
 | `event.quarantined`, `event.stream_owner` | ingest từ chối (06 §5), `denied` | `node` | `{"count": n, "reason": r}` |
 | `node.quarantine_flood` | node vượt quota placeholder (06 §5.1), `denied` | `node` | `{"count": n}` |
-| `node.cert_refused` | serial không khớp serial hiện tại hay serial trước, `denied` | `node` | `{"certSerial": s}` |
+| `node.cert_refused` | serial không khớp serial hiện tại hay serial trước, hoặc là serial trước sau khi serial mới đã dùng mà không làm node bị vô hiệu (§10), `denied` | `node` | `{"certSerial": s}` |
 
 Các bản ghi `denied` phía gRPC chỉ ghi lần đầu của mỗi cửa sổ 60 giây theo (địa chỉ hoặc node, hành động); các lần sau chỉ đếm bằng metric.
 

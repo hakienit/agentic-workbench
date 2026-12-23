@@ -315,11 +315,22 @@ impl Ca {
         key: &NodeKey,
         ttl: Duration,
     ) -> Result<NodeCert, PkiError> {
+        let not_before = now_seconds()?;
+        self.sign_node(node_id, key, not_before, not_before + ttl)
+    }
+
+    /// The tests sign certificates of another age with this.
+    pub(super) fn sign_node(
+        &self,
+        node_id: Uuid,
+        key: &NodeKey,
+        not_before: OffsetDateTime,
+        not_after: OffsetDateTime,
+    ) -> Result<NodeCert, PkiError> {
         const FAIL: PkiError = PkiError("cannot sign the node certificate");
         let mut serial = random::<16>()?;
         serial[0] = serial[0] % 0x7f + 1;
-        let not_before = now_seconds()?;
-        let mut p = params(not_before, not_before + ttl);
+        let mut p = params(not_before, not_after);
         p.serial_number = Some(SerialNumber::from_slice(&serial));
         p.subject_alt_names = vec![SanType::URI(
             format!("{NODE_URN}{node_id}")
@@ -334,7 +345,7 @@ impl Ca {
         Ok(NodeCert {
             pem: cert.pem(),
             serial: hex(&serial),
-            not_after: not_before + ttl,
+            not_after,
         })
     }
 }
@@ -385,26 +396,28 @@ pub struct NodeIdentity {
     pub serial: String,
     /// End of this certificate; the accept check reads it on a connection that stays open.
     pub not_after: OffsetDateTime,
+    /// Its start, the time of issue: `RenewCertificate` needs the life of the certificate.
+    pub not_before: OffsetDateTime,
 }
 
 /// Exactly one node SAN URI and `clientAuth` named in the extended key usage. TLS lets a
 /// certificate without that extension through (08 section 10), so its presence is checked here.
 pub fn node_identity(cert_der: &[u8]) -> Result<NodeIdentity, &'static str> {
-    let (identity, not_before) = read_identity(cert_der).ok_or(CERTIFICATE_REQUIRED)?;
+    let identity = read_identity(cert_der).ok_or(CERTIFICATE_REQUIRED)?;
     // TLS checks the dates only at a full handshake: a resumed session and an open connection keep
     // a certificate past its end.
     let now = OffsetDateTime::now_utc();
     if now > identity.not_after {
         Err(CERTIFICATE_EXPIRED)
-    } else if now < not_before {
+    } else if now < identity.not_before {
         Err(CERTIFICATE_REQUIRED)
     } else {
         Ok(identity)
     }
 }
 
-/// The identity a certificate names, and its `notBefore`.
-fn read_identity(cert_der: &[u8]) -> Option<(NodeIdentity, OffsetDateTime)> {
+/// The identity a certificate names.
+fn read_identity(cert_der: &[u8]) -> Option<NodeIdentity> {
     let (_, cert) = X509Certificate::from_der(cert_der).ok()?;
     if !cert.extended_key_usage().ok()??.value.client_auth {
         return None;
@@ -422,8 +435,9 @@ fn read_identity(cert_der: &[u8]) -> Option<(NodeIdentity, OffsetDateTime)> {
         node_id: Uuid::parse_str(id).ok()?,
         serial: hex(cert.raw_serial()),
         not_after: validity.not_after.to_datetime(),
+        not_before: validity.not_before.to_datetime(),
     };
-    Some((identity, validity.not_before.to_datetime()))
+    Some(identity)
 }
 
 #[cfg(test)]
@@ -629,6 +643,7 @@ pub(crate) mod tests {
                 node_id: node,
                 serial: issued.serial.clone(),
                 not_after: issued.not_after,
+                not_before: validity.not_before.to_datetime(),
             })
         );
         let ca_der = der_of(ca.pem());

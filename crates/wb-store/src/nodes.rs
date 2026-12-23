@@ -495,6 +495,13 @@ pub struct NodeAccept {
     /// Of the node row; `None` for an unknown node.
     pub organization_id: Option<Uuid>,
     pub verdict: AcceptVerdict,
+    /// The end of the current certificate, also when the calling one is the previous one.
+    pub cert_expires_at: Option<OffsetDateTime>,
+    pub last_boot_id: Option<Uuid>,
+    /// The calling serial is `prev_cert_serial`.
+    pub previous: bool,
+    /// Nobody has used the current certificate yet.
+    pub current_unused: bool,
 }
 
 /// The decision on one node row. A `None` (a NULL column) never accepts. `live` is `None` without
@@ -540,13 +547,18 @@ pub async fn get_node_accept(
     let sql = format!(
         "SELECT organization_id, status, cert_serial, prev_cert_serial, cert_first_used_at IS NOT NULL,
                 CASE WHEN cert_expires_at IS NOT NULL
-                     THEN cert_expires_at > now() AND $2 > now() END
+                     THEN cert_expires_at > now() AND $2 > now() END,
+                cert_expires_at, last_boot_id
            FROM execution_node WHERE id = $1{lock}"
     );
     let Some(row) = c.query_opt(sql.as_str(), &[&node_id, &not_after]).await? else {
         return Ok(NodeAccept {
             organization_id: None,
             verdict: AcceptVerdict::UnknownNode,
+            cert_expires_at: None,
+            last_boot_id: None,
+            previous: false,
+            current_unused: false,
         });
     };
     let status: String = row.try_get(1)?;
@@ -562,6 +574,10 @@ pub async fn get_node_accept(
             row.try_get(5)?,
             serial,
         ),
+        cert_expires_at: row.try_get(6)?,
+        last_boot_id: row.try_get(7)?,
+        previous: previous == Some(serial),
+        current_unused: !row.try_get::<_, bool>(4)?,
     })
 }
 
@@ -620,18 +636,20 @@ pub async fn update_node_heartbeat(
 }
 
 /// The first accepted `Hello` of the current certificate ends the grace of the previous one.
+/// `true`: this was that first use.
 pub async fn update_node_first_use(
     tx: &Tx<'_>,
     node_id: Uuid,
     serial: &str,
-) -> Result<(), StoreError> {
-    tx.execute(
-        "UPDATE execution_node SET cert_first_used_at = now()
+) -> Result<bool, StoreError> {
+    let rows = tx
+        .execute(
+            "UPDATE execution_node SET cert_first_used_at = now()
          WHERE id = $1 AND cert_serial = $2 AND cert_first_used_at IS NULL",
-        &[&node_id, &serial],
-    )
-    .await?;
-    Ok(())
+            &[&node_id, &serial],
+        )
+        .await?;
+    Ok(rows == 1)
 }
 
 /// A status change: the organization of the node and database time, for the event.
@@ -750,6 +768,133 @@ pub async fn update_node_capabilities(
     )
     .await?;
     Ok(())
+}
+
+// ---- activate, disable and renewal (WB-008 2.10, part C) ----
+
+/// "Activate": a shared node that is `pending`, enrolled, not activated, and still has the key the
+/// administrator compared. `None`: 409.
+pub async fn update_node_activated(
+    tx: &Tx<'_>,
+    node_id: Uuid,
+    actor: Uuid,
+    pubkey_sha256: &str,
+) -> Result<Option<NodeRow>, StoreError> {
+    let sql = format!(
+        "UPDATE execution_node SET status = 'online', activated_at = now(), activated_by = $2
+         WHERE id = $1 AND kind = 'shared' AND status = 'pending' AND enrolled_at IS NOT NULL
+           AND activated_at IS NULL AND pubkey_sha256 = $3
+         RETURNING {NODE_COLUMNS_RETURNED}"
+    );
+    tx.query_opt(sql.as_str(), &[&node_id, &actor, &pubkey_sha256])
+        .await?
+        .map(|r| node_from(&r))
+        .transpose()
+}
+
+pub struct RenewedCert<'a> {
+    pub serial: &'a str,
+    pub expires_at: OffsetDateTime,
+    pub pubkey_sha256: &'a str,
+}
+
+/// Stores a renewed certificate. `used`, the serial of the calling one, becomes the previous one:
+/// it stays usable until the new one is first used. Only after `get_node_accept(.., true)` said
+/// `Accepted` in this transaction.
+pub async fn update_node_renewed(
+    tx: &Tx<'_>,
+    node_id: Uuid,
+    used: &str,
+    new: &RenewedCert<'_>,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE execution_node SET prev_cert_serial = $2, cert_serial = $3, cert_expires_at = $4,
+           pubkey_sha256 = $5, cert_first_used_at = NULL WHERE id = $1",
+        &[
+            &node_id,
+            &used,
+            &new.serial,
+            &new.expires_at,
+            &new.pubkey_sha256,
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisableOutcome {
+    /// The node is `disabled` now, since `at` (database time). The caller writes the event and the
+    /// audit record.
+    Disabled {
+        node: Box<NodeRow>,
+        at: OffsetDateTime,
+    },
+    /// T-15: the disable of the owner is now one of a holder of `node.revoke`. Audit record, no
+    /// event.
+    TakenOver(Box<NodeRow>),
+    /// Already disabled (or no such node, or the actor may not): 409.
+    NotChanged,
+}
+
+/// `FOR NO KEY UPDATE` on the node row, first in a transaction whose later statements must see one
+/// committed state of it: a conditional UPDATE alone does not wait for a row that does not match in
+/// its snapshot. Returns its organization and workspace; `None`: no such node.
+pub async fn lock_node(
+    tx: &Tx<'_>,
+    node_id: Uuid,
+) -> Result<Option<(Uuid, Option<Uuid>)>, StoreError> {
+    tx.query_opt(
+        "SELECT organization_id, workspace_id FROM execution_node
+         WHERE id = $1 FOR NO KEY UPDATE",
+        &[&node_id],
+    )
+    .await?
+    .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+    .transpose()
+}
+
+/// "Disable". `actor` `None` is the system: `disabled_by` stays NULL, which no person can lift or
+/// take over; `can_revoke` is then false. A person needs `can_revoke` or to own the personal node,
+/// checked on the locked row.
+pub async fn update_node_disabled(
+    tx: &Tx<'_>,
+    node_id: Uuid,
+    actor: Option<Uuid>,
+    can_revoke: bool,
+) -> Result<DisableOutcome, StoreError> {
+    // Else an "Enable" that commits between the two statements answers 409 and the node stays on.
+    lock_node(tx, node_id).await?;
+    let sql = format!(
+        "UPDATE execution_node SET status = 'disabled', disabled_by = $2, disabled_at = now()
+         WHERE id = $1 AND status <> 'disabled'
+           AND ($2::uuid IS NULL OR $3 OR (kind = 'personal' AND owner_user_id = $2))
+         RETURNING {NODE_COLUMNS_RETURNED}, disabled_at"
+    );
+    if let Some(row) = tx
+        .query_opt(sql.as_str(), &[&node_id, &actor, &can_revoke])
+        .await?
+    {
+        return Ok(DisableOutcome::Disabled {
+            node: Box::new(node_from(&row)?),
+            at: row.try_get("disabled_at")?,
+        });
+    }
+    let Some(actor) = actor.filter(|_| can_revoke) else {
+        return Ok(DisableOutcome::NotChanged);
+    };
+    let sql = format!(
+        "UPDATE execution_node SET disabled_by = $2
+         WHERE id = $1 AND status = 'disabled' AND disabled_by = owner_user_id
+           AND owner_user_id <> $2
+         RETURNING {NODE_COLUMNS_RETURNED}"
+    );
+    Ok(
+        match tx.query_opt(sql.as_str(), &[&node_id, &actor]).await? {
+            Some(row) => DisableOutcome::TakenOver(Box::new(node_from(&row)?)),
+            None => DisableOutcome::NotChanged,
+        },
+    )
 }
 
 // ---- enable ----

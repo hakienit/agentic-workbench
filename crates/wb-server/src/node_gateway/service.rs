@@ -1,6 +1,6 @@
-//! The `NodeGateway` service. `Enroll`, `Connect` (`session.rs`); `FetchSecret` and
-//! `UploadArtifact` run the accept check and then refuse (nothing is dispatched before M4);
-//! `RenewCertificate` is part C.
+//! The `NodeGateway` service. `Enroll`, `RenewCertificate` (`renew.rs`), `Connect`
+//! (`session.rs`); `FetchSecret` and `UploadArtifact` run the accept check and then refuse (nothing
+//! is dispatched before M4).
 
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -12,8 +12,8 @@ use wb_proto::pb;
 use wb_proto::pb::node_gateway_server::NodeGateway;
 
 use crate::node_gateway::pki::NodeIdentity;
-use crate::node_gateway::session::{self, ControlStream};
-use crate::node_gateway::{Gateway, NodeConnInfo, enroll};
+use crate::node_gateway::session::{self, Call, ControlStream};
+use crate::node_gateway::{Gateway, NodeConnInfo, enroll, renew};
 
 pub struct Service(pub Arc<Gateway>);
 
@@ -53,9 +53,15 @@ impl NodeGateway for Service {
 
     async fn renew_certificate(
         &self,
-        _: Request<pb::RenewCertificateRequest>,
+        request: Request<pb::RenewCertificateRequest>,
     ) -> Result<Response<pb::RenewCertificateResponse>, Status> {
-        Err(Status::unimplemented("unimplemented"))
+        // No identity, nothing issued (only with the check of the layer switched off).
+        let Some((node, conn)) = caller(&request) else {
+            return Err(Status::invalid_argument("bad_request"));
+        };
+        renew::renew(self.0.clone(), node, conn, request.into_inner().csr_der)
+            .await
+            .map(Response::new)
     }
 
     async fn connect(
@@ -78,7 +84,7 @@ impl NodeGateway for Service {
         let node = match caller(&request) {
             Some((node, conn)) => {
                 let id = node.node_id;
-                self.0.clone().admit(node, conn, false).await?;
+                self.0.clone().admit(node, conn, Call::Upload).await?;
                 Some(id)
             }
             None => None,
@@ -101,7 +107,7 @@ impl NodeGateway for Service {
     ) -> Result<Response<pb::FetchSecretResponse>, Status> {
         // The layer put the identity there; it is absent only with the check switched off.
         if let Some((node, conn)) = caller(&request) {
-            self.0.clone().admit(node, conn, true).await?;
+            self.0.clone().admit(node, conn, Call::Secret).await?;
         }
         Err(not_dispatched())
     }

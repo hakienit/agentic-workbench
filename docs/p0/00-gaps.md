@@ -214,6 +214,22 @@ Câu trả lời này KHÔNG duyệt:
 - Hệ quả: bắt đầu phần C.
 - KHÔNG duyệt: nghiệm thu hay push mã của phần C trở đi; phát hành; đóng M0 hay M2.
 
+**Duyệt lần 30 (2026-12-23): ngoại lệ hẹp cho ba tiêu chí của phần C, WB-008.** EM nêu hai lựa chọn và khuyên chọn ngoại lệ; PM trả lời nguyên văn: "đồng ý ngoại lệ".
+- DUYỆT: 8C-20, 8C-21 và 8C-29 có một ngoại lệ. Chứng chỉ cũ đến từ chính lần chạy đó của daemon (cùng boot id), trên kết nối mở trước khi chứng chỉ mới được dùng lần đầu, thì bị từ chối và node không bị vô hiệu. Lý do: kẻ ở trên đường mạng có thể giữ lại gói tin cũ của một máy lành rồi thả ra sau khi máy gia hạn.
+- Điều kiện của security-reviewer: trả lời `unavailable`, ghi audit và đóng kết nối, để lần kết nối sau của kẻ trộm thật vẫn làm node bị vô hiệu.
+- KHÔNG duyệt: nghiệm thu hay push mã của phần C; phát hành; đóng M0 hay M2.
+
+**Duyệt lần 31 (2026-12-23): nhánh thử cho phần C của WB-008.** EM xin phép trước; PM trả lời nguyên văn: "cho phép nhánh thử phần C".
+- DUYỆT: đẩy phần C lên một nhánh thử trong kho riêng và mở pull request nháp, để CI chạy trên Linux và macOS.
+- EM đã báo trong cùng tin: ADR-0027 có thêm một quy tắc (lời chào đến muộn trên kết nối cũ hơn thì bị từ chối, không đánh dấu phiên đang sống), và PM có thể bảo bỏ.
+- KHÔNG duyệt: nghiệm thu phần C; gộp vào `main`; phát hành; đóng M0 hay M2.
+
+**Duyệt lần 32 (2026-12-23): nghiệm thu phần C của WB-008.** EM gửi kết quả và các giới hạn; PM trả lời nguyên văn: "chấp nhận phần C".
+- DUYỆT: nghiệm thu phần C của WB-008 (8C-01 đến 8C-33, trừ 8C-26 nghiệm thu cùng phần D); commit và push lên `main`; đóng pull request nháp số 4 và xoá nhánh thử.
+- EM đã nêu rõ trước khi PM trả lời: quy tắc thêm vào ADR-0027 (điểm thứ năm) nằm trong bản này; chưa thử với chứng chỉ dài 7 ngày; vẫn có thể vô hiệu nhầm khi daemon khởi động lại đúng lúc mạng đứt; kẻ trộm có thể chưa bị phát hiện nếu daemon thật tắt tới khi chứng chỉ hết hạn hoặc nối lại chậm ngay sau khi gia hạn; chưa chạy hosted trước khi xong ba việc đã ghi.
+- Hệ quả: bắt đầu phần D.
+- KHÔNG duyệt: nghiệm thu hay push mã của phần D trở đi; phát hành; đóng M0 hay M2.
+
 ## Khoảng trống
 
 **G-01. "12 component" nhưng digest liệt kê 16.** Đã giải quyết bằng văn bản gốc (source-details.md §1): 12 là bảng trách nhiệm (API Gateway, Project Service, Workflow Orchestrator, Task Dispatcher, Agent Registry, Policy Engine, Workflow Backend, Event Store, Message Transport, Node Daemon, Worker Runtime, Framework Adapter). Artifact Storage và 3 nhóm adapter còn lại (LLM Provider, Tool, Testing) không được đếm. Cách đọc trước đây của kiến trúc sư (4 nhóm Extensibility là extension point) bị thay. P0 vẫn cần Artifact Storage cho AC-13: là module `artifacts` của `wb-server`, không phải component thứ 13.

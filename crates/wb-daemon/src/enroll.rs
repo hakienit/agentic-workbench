@@ -23,10 +23,12 @@ use tonic::{Code, Status};
 use uuid::Uuid;
 use wb_proto::pb::node_gateway_client::NodeGatewayClient;
 use wb_proto::pb::{EnrollRequest, NodeInfo};
+use x509_parser::certificate::X509Certificate;
+use x509_parser::extensions::GeneralName;
 use x509_parser::pem::parse_x509_pem;
 
 use crate::identity::Url;
-use crate::state::sha256_hex;
+use crate::state::{FILE_LIMIT, sha256_hex};
 use crate::{Failure, identity};
 
 /// TCP connect and TLS handshake of the probe, together.
@@ -308,7 +310,7 @@ fn too_large(chain: &[Vec<u8>]) -> bool {
     chain.len() > MAX_CHAIN_CERTS || chain.iter().map(Vec::len).sum::<usize>() > MAX_CHAIN_BYTES
 }
 
-fn pem(der: &[u8]) -> String {
+pub fn pem(der: &[u8]) -> String {
     let body = STANDARD.encode(der);
     let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
     for (i, c) in body.chars().enumerate() {
@@ -390,11 +392,7 @@ async fn send_and_store(
     if der_of(&answer.ca_certificate_pem).as_deref() != Some(ca) {
         return Err(bad("CA certificate differs from the pinned one"));
     }
-    let cert = der_of(&answer.client_certificate_pem)
-        .filter(|der| {
-            x509_parser::parse_x509_certificate(der)
-                .is_ok_and(|(_, c)| c.public_key().raw == key.subject_public_key_info())
-        })
+    let cert = cert_for(&answer.client_certificate_pem, key, node_id)
         .ok_or_else(|| bad("client certificate is not for the key of this node"))?;
 
     identity::store(
@@ -432,6 +430,45 @@ fn bounded_hostname(raw: &[u8]) -> String {
 
 fn hostname() -> String {
     bounded_hostname(rustix::system::uname().nodename().to_bytes())
+}
+
+/// A new P-256 key and its CSR in DER.
+pub fn new_key() -> Result<(KeyPair, Vec<u8>), rcgen::Error> {
+    // Not `KeyPair::generate`: in rcgen 0.14.12 that is P-384, and the control plane takes P-256.
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
+    let csr = CertificateParams::new(Vec::new())?.serialize_request(&key)?;
+    Ok((key, csr.der().to_vec()))
+}
+
+/// The DER of the certificate in `text`, if it is one that the node `node_id` can use with `key`:
+/// for that key, extended key usage `clientAuth`, exactly one URI name `urn:wb:node:<id>` with that
+/// id, and small enough for `cert.pem` to be read back. Of `enroll` and of the renewal.
+pub fn cert_for(text: &str, key: &KeyPair, node_id: Uuid) -> Option<Vec<u8>> {
+    der_of(text).filter(|der| {
+        x509_parser::parse_x509_certificate(der).is_ok_and(|(rest, c)| {
+            rest.is_empty()
+                && c.public_key().raw == key.subject_public_key_info()
+                && c.extended_key_usage()
+                    .is_ok_and(|eku| eku.is_some_and(|eku| eku.value.client_auth))
+                && names_node(&c, node_id)
+        }) && pem(der).len() <= FILE_LIMIT
+    })
+}
+
+fn names_node(cert: &X509Certificate, node_id: Uuid) -> bool {
+    let Ok(Some(names)) = cert.subject_alternative_name() else {
+        return false;
+    };
+    let mut uris = names
+        .value
+        .general_names
+        .iter()
+        .filter_map(|name| match name {
+            GeneralName::URI(uri) => Some(*uri),
+            _ => None,
+        });
+    let urn = format!("urn:wb:node:{node_id}");
+    uris.next() == Some(urn.as_str()) && uris.next().is_none()
 }
 
 /// The DER of the first PEM block.
@@ -476,14 +513,10 @@ async fn enroll_checked(
     let ca = probe(&token.url, &token.ca_sha256, PROBE_LIMIT).await?;
 
     let key_failed = |e: rcgen::Error| Failure::Failed(format!("cannot make a key: {e}"));
-    // Not `KeyPair::generate`: in rcgen 0.14.12 that is P-384, and the control plane takes P-256.
-    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(key_failed)?;
-    let csr = CertificateParams::new(Vec::new())
-        .and_then(|p| p.serialize_request(&key))
-        .map_err(key_failed)?;
+    let (key, csr_der) = new_key().map_err(key_failed)?;
     let request = EnrollRequest {
         token_secret: token.secret,
-        csr_der: csr.der().to_vec(),
+        csr_der,
         node_info: Some(NodeInfo {
             hostname: hostname(),
             os: std::env::consts::OS.to_owned(),
@@ -528,7 +561,7 @@ pub mod testing {
 
     use rcgen::{
         BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-        KeyUsagePurpose, SanType,
+        KeyUsagePurpose, PublicKeyData, SanType, SignatureAlgorithm,
     };
 
     pub fn p256() -> KeyPair {
@@ -576,32 +609,9 @@ pub mod testing {
             (format!("{leaf}{}", self.pem), key)
         }
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::io::ErrorKind;
-    use std::net::TcpListener;
-    use std::os::unix::fs::{PermissionsExt, symlink};
-    use std::path::PathBuf;
-
-    use rcgen::{ExtendedKeyUsagePurpose, SignatureAlgorithm};
-    use tonic::transport::server::TcpIncoming;
-    use tonic::transport::{Identity, Server, ServerTlsConfig};
-    use tonic::{Request, Response};
-    use wb_proto::pb;
-    use wb_proto::pb::EnrollResponse;
-    use wb_proto::pb::node_gateway_server::{NodeGateway, NodeGatewayServer};
-    use x509_parser::prelude::FromDer;
-
-    use super::testing::{Ca, p256};
-    use super::*;
-    use crate::identity::testing::TempDir;
-
-    const NODE_ID: &str = "0195c3a0-0000-7000-8000-000000000001";
 
     /// The public key bits of a CSR.
-    struct CsrKey(Vec<u8>);
+    pub struct CsrKey(pub Vec<u8>);
 
     impl PublicKeyData for CsrKey {
         fn der_bytes(&self) -> &[u8] {
@@ -612,6 +622,38 @@ mod tests {
             &rcgen::PKCS_ECDSA_P256_SHA256
         }
     }
+
+    /// What the control plane puts into a certificate of the node `node_id`.
+    pub fn node_params(node_id: &str) -> CertificateParams {
+        let mut params = CertificateParams::new(Vec::new()).unwrap();
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let urn = format!("urn:wb:node:{node_id}");
+        params.subject_alt_names = vec![SanType::URI(urn.try_into().unwrap())];
+        params
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::ErrorKind;
+    use std::net::TcpListener;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::PathBuf;
+
+    use rcgen::ExtendedKeyUsagePurpose;
+    use tonic::transport::server::TcpIncoming;
+    use tonic::transport::{Identity, Server, ServerTlsConfig};
+    use tonic::{Request, Response};
+    use wb_proto::pb;
+    use wb_proto::pb::EnrollResponse;
+    use wb_proto::pb::node_gateway_server::{NodeGateway, NodeGatewayServer};
+    use x509_parser::prelude::FromDer;
+
+    use super::testing::{Ca, CsrKey, node_params, p256};
+    use super::*;
+    use crate::identity::testing::TempDir;
+
+    const NODE_ID: &str = "0195c3a0-0000-7000-8000-000000000001";
 
     #[derive(Clone, Copy, PartialEq)]
     enum Answer {
@@ -668,8 +710,7 @@ mod tests {
             } else {
                 spki.subject_public_key.data.to_vec()
             };
-            let cert = CertificateParams::new(Vec::new())
-                .unwrap()
+            let cert = node_params(NODE_ID)
                 .signed_by(&CsrKey(key), &self.ca.issuer)
                 .unwrap();
             Ok(Response::new(EnrollResponse {
@@ -1147,7 +1188,7 @@ mod tests {
         let _held = identity::lock_enroll(tmp.path()).unwrap();
         let error = refused_before_anything(tmp.path()).await;
         assert!(
-            error.contains("an enroll is running on this data directory"),
+            error.contains("an enroll or a renewal is running on this data directory, try again"),
             "{error}"
         );
     }
