@@ -8,7 +8,8 @@ mod support;
 use a_common::*;
 use support::db::TestDb;
 use support::server::{
-    check_bin, finish_commands, resolve_bin, serve_env, serve_once, wait_or_kill, workspace_root,
+    admin_env, check_bin, finish_commands, master_key_file, master_key_hex, migrate_env,
+    resolve_bin, serve_env, serve_env_for, serve_once, wait_or_kill, workspace_root,
 };
 use support::{Server, ServerOpts};
 
@@ -363,4 +364,148 @@ async fn c2_3_default_http_addr_is_loopback_8080() {
         exit.success(),
         "SIGTERM must end the server with exit 0, got {exit}"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// WB-008 part A, harness for the node channel configuration (tasks 2.1 and 2.15)
+// ---------------------------------------------------------------------------------------------
+
+const NODE_VARS: [&str; 6] = [
+    "WB_NODE_GATEWAY_URL",
+    "WB_MASTER_KEY_FILE",
+    "WB_GRPC_ADDR",
+    "WB_HEARTBEAT_MS",
+    "WB_LEASE_HEARTBEATS",
+    "WB_RECONNECT_BACKOFF_MAX_MS",
+];
+
+/// 2.15: `serve` gets the gateway URL and the gRPC address on the node port, the master key file,
+/// and the timings 1000, 3 and 4000. `migrate` and `admin create` get none of them (2.1: they
+/// neither read nor require them, and the owner role never sees the key). A test's own variable
+/// wins, and `unset` removes one, a harness default included.
+#[test]
+fn t8a_harness_gives_only_serve_the_node_configuration() {
+    let opts = ServerOpts::from_urls(
+        "postgres://o:ownerpw@127.0.0.1:1/d",
+        "postgres://a:apppw@127.0.0.1:1/d",
+        "t8a_env",
+    );
+    let key = std::path::Path::new("/k/t8a_env.key");
+    let env = serve_env_for(&opts, 4000, 4001, key, "http://127.0.0.1:4000");
+    assert_eq!(env["WB_NODE_GATEWAY_URL"], "https://127.0.0.1:4001");
+    assert_eq!(env["WB_GRPC_ADDR"], "127.0.0.1:4001");
+    assert_eq!(env["WB_MASTER_KEY_FILE"], "/k/t8a_env.key");
+    assert_eq!(env["WB_HEARTBEAT_MS"], "1000");
+    assert_eq!(env["WB_LEASE_HEARTBEATS"], "3");
+    assert_eq!(env["WB_RECONNECT_BACKOFF_MAX_MS"], "4000");
+    assert_eq!(
+        env["WB_HTTP_ADDR"], "127.0.0.1:4000",
+        "the HTTP side is as before"
+    );
+
+    for name in NODE_VARS {
+        assert!(
+            !migrate_env(&opts).contains_key(name) && !admin_env(&opts).contains_key(name),
+            "{name} must not reach `migrate` or `admin create`"
+        );
+    }
+
+    let tweaked = ServerOpts::from_urls("o", "a", "t8a_env")
+        .env("WB_HEARTBEAT_MS", "2000")
+        .unset("WB_MASTER_KEY_FILE")
+        .unset("WB_NODE_GATEWAY_URL");
+    let env = serve_env_for(&tweaked, 4000, 4001, key, "http://127.0.0.1:4000");
+    assert_eq!(env["WB_HEARTBEAT_MS"], "2000", "a test's variable wins");
+    assert!(!env.contains_key("WB_MASTER_KEY_FILE") && !env.contains_key("WB_NODE_GATEWAY_URL"));
+    assert_eq!(
+        env["WB_GRPC_ADDR"], "127.0.0.1:4001",
+        "only the named ones go"
+    );
+
+    // The wrapper picks a second port of its own: never the HTTP port.
+    for _ in 0..20 {
+        let env = serve_env(&opts, 4000, "http://127.0.0.1:4000");
+        let node: u16 = env["WB_GRPC_ADDR"]
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_ne!(node, 4000);
+        assert_eq!(
+            env["WB_NODE_GATEWAY_URL"],
+            format!("https://127.0.0.1:{node}")
+        );
+    }
+}
+
+/// 2.1: the key file holds exactly 64 lower-case hex characters (at most one final LF), is a
+/// regular file and is not writable by group or others. The same database always gets the same
+/// key (a restart, or a second server, must unseal the CA the first one made, ADR-0026), and two
+/// databases get two keys.
+#[test]
+fn t8a_master_key_file_is_valid_stable_and_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let (a, b) = ("t8a_key_one", "t8a_key_two");
+    let path = master_key_file(a);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let hex = text.strip_suffix('\n').unwrap_or(&text);
+    assert_eq!(hex.len(), 64, "32 bytes as hex");
+    assert!(
+        hex.bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
+        "lower-case hex only"
+    );
+    assert!(
+        std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_file()
+    );
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        mode & 0o077,
+        0,
+        "no access for group or others, got {mode:o}"
+    );
+    assert_eq!(hex, master_key_hex(a));
+
+    assert_eq!(master_key_file(a), path, "same file");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "same key");
+    assert_ne!(master_key_hex(a), master_key_hex(b));
+    assert!(
+        !path.starts_with(repo_file("target/wb-acceptance/logs"))
+            && !path.starts_with(repo_file("target/wb-acceptance/artifacts")),
+        "the key file lies outside the directories the seed scan reads"
+    );
+}
+
+/// 2.15: a server on a database gets a node port that is not its HTTP port and stays the same over
+/// a restart; the master key is a seed of the run, so `finish` fails if a log, a dump or an
+/// artifact holds it (3C-06). The same database is used twice: the second start must accept the
+/// CA of the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t8a_server_starts_on_two_ports_and_keeps_the_master_key_out_of_the_run() {
+    let db = TestDb::create().await;
+    let mut server = Server::start(ServerOpts::for_db(&db)).await;
+    let (http, node) = (server.port(), server.node_port());
+    assert!(node != 0 && node != http, "http {http}, node {node}");
+    assert_eq!(
+        server.client().get("/healthz").send().await.status.as_u16(),
+        200
+    );
+    server.restart().await;
+    assert_eq!((server.port(), server.node_port()), (http, node));
+    assert_eq!(
+        server.client().get("/healthz").send().await.status.as_u16(),
+        200
+    );
+    server.finish().await;
+
+    let again = Server::start(ServerOpts::for_db(&db)).await;
+    assert_eq!(
+        again.client().get("/healthz").send().await.status.as_u16(),
+        200
+    );
+    again.finish().await;
 }

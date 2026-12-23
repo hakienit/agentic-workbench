@@ -4,7 +4,7 @@
 #
 #   scripts/stack-check.sh preflight   engine and disk report and gate (no criterion)
 #   scripts/stack-check.sh image       4B-01, 4B-03 (per binary), 4B-04, 7B-07 to 7B-09 (WB-007 part B)
-#   scripts/stack-check.sh stack       4B-02, 4B-05 to 4B-19, 4B-21 to 4B-26, 7B-10 to 7B-16 (WB-007 part B)
+#   scripts/stack-check.sh stack       4B-02, 4B-05 to 4B-19, 4B-21 to 4B-26, 7B-10 to 7B-16 (WB-007 part B), 8A-28, 8A-37 (WB-008)
 #   scripts/stack-check.sh linux       4B-20
 #
 # One line per criterion (per case where it has cases): "PASS 4B-nn" or "FAIL 4B-nn: <reason>", then
@@ -16,7 +16,8 @@
 #   - every container, compose project and image it creates is named wb-check-<pid> (project),
 #     wb-check-<pid>-* or wb-check-linux-<pid> (containers) or wb-server:check-<pid> (image); it removes them
 #     by exact name or by the compose project, and nothing else;
-#   - the only host port it publishes is 127.0.0.1:<18080..18999> (never 5432);
+#   - the only host ports it publishes are two, 127.0.0.1:<18080..18999> for HTTP and another for the node channel
+#     (never 5432);
 #   - where the colima command exists, the docker context must be colima.
 # Seeds (the secrets, the admin password, the session cookie) live in files under the scratch directory and
 # are given to grep with -f and to curl with --data @file; they never appear in an argument or a message.
@@ -43,7 +44,7 @@ rust_image="rust:1.99.0-slim-trixie@sha256:2752b332db73fdbb7dc576f06c82ed1f31200
 linux_check_cmd='runuser -u wb -- env HOME=/home/wb WB_PG_BIN=/usr/lib/postgresql/17/bin bash -c '\''scripts/pg-test-cluster.sh start && eval "$(scripts/pg-test-cluster.sh env)" && scripts/check.sh'\'''
 admin_email="admin@example.test"
 admin_name="WB Check"
-secret_names="wb_pg_superuser_password wb_owner_password wb_app_password"
+secret_names="wb_pg_superuser_password wb_owner_password wb_app_password wb_master_key wb_database_url"
 
 # ---------------------------------------------------------------- output
 
@@ -199,6 +200,7 @@ linux_ctr=""
 scratch=""
 home_base=""
 port=""
+node_port=""
 compose_kind=""
 project_started=0
 image_made=0
@@ -265,10 +267,10 @@ compose_detect() {
 
 compose_p() {  # compose of the check project, with a clean environment (no shell value may override .env)
   if [ "$compose_kind" = plugin ]; then
-    env -u WB_PUBLIC_URL -u WB_HOST_PORT -u WB_IMAGE_TAG -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES \
+    env -u WB_PUBLIC_URL -u WB_HOST_PORT -u WB_NODE_GATEWAY_URL -u WB_HOST_NODE_PORT -u WB_IMAGE_TAG -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES \
       docker compose -p "$project" --project-directory "$scratch" -f "$scratch/compose.yaml" "$@"
   else
-    env -u WB_PUBLIC_URL -u WB_HOST_PORT -u WB_IMAGE_TAG -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES \
+    env -u WB_PUBLIC_URL -u WB_HOST_PORT -u WB_NODE_GATEWAY_URL -u WB_HOST_NODE_PORT -u WB_IMAGE_TAG -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES \
       docker-compose -p "$project" --project-directory "$scratch" -f "$scratch/compose.yaml" "$@"
   fi
 }
@@ -341,10 +343,10 @@ set_env() {  # set_env <KEY> <VALUE>: set one variable of the scratch .env
 
 hexval() { od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'; }
 
-free_port() {  # first free host port in 18080..18999 (a port is free if connecting to it fails)
+free_port() {  # free_port [skip]: first free host port in 18080..18999 other than skip (a port is free if connecting to it fails)
   local p=18080
   while [ "$p" -le 18999 ]; do
-    if ! bash -c 'exec 3<>/dev/tcp/127.0.0.1/$1' _ "$p" 2>/dev/null; then
+    if [ "$p" != "${1:-}" ] && ! bash -c 'exec 3<>/dev/tcp/127.0.0.1/$1' _ "$p" 2>/dev/null; then
       echo "$p"
       return 0
     fi
@@ -571,7 +573,7 @@ web_image_checks() {
   fi
 }
 
-# ---------------------------------------------------------------- stack: 4B-02, 4B-05 to 4B-19, 4B-21 to 4B-26
+# ---------------------------------------------------------------- stack: 4B-02, 4B-05 to 4B-19, 4B-21 to 4B-26, 8A-28, 8A-37
 
 wait_healthy() {  # wait_healthy <service> <seconds>: 0 when the container reports healthy
   local cid st t=0
@@ -758,7 +760,7 @@ stack_web_checks() {  # stack_web_checks <exit status of the 4B-14 admin create>
 cap=""
 login_code=""
 cmd_stack() {
-  local out up_ok=0 cookie1_ok=0 cookie2_ok=0 req cid role n adm_rc old_migrate new_migrate code body s seed_hits seed_name
+  local out up_ok=0 cookie1_ok=0 cookie2_ok=0 req cid role n adm_rc old_migrate new_migrate code body s seed_hits seed_name c keyed bound inspect_names inspect_urls pid1_names pid1_urls
   engine_check
   gate_disk "$gate_image_gb" "$gate_image_gb"
   have curl || die "curl not found"
@@ -766,11 +768,14 @@ cmd_stack() {
   compose_detect
   scratch_make
   port=$(free_port) || die "no free host port in 18080..18999"
+  node_port=$(free_port "$port") || die "no second free host port in 18080..18999"
   cap="$work/capture"  # seeds, captures and logins live in $work, never in the build context ($scratch)
   mkdir -m 700 "$cap"
   cp "$scratch/.env.example" "$scratch/.env"
   set_env WB_HOST_PORT "$port"
   set_env WB_PUBLIC_URL "http://127.0.0.1:$port"
+  set_env WB_HOST_NODE_PORT "$node_port"
+  set_env WB_NODE_GATEWAY_URL "https://127.0.0.1:$node_port"
   set_env WB_IMAGE_TAG "check-$pid"
   image_made=1
   out=$(wfile)
@@ -781,7 +786,7 @@ cmd_stack() {
 
   # 4B-05: up, then poll health of postgres and wb-server (no reliance on up --wait)
   project_started=1
-  note "$project: up -d --build (host port $port)"
+  note "$project: up -d --build (host ports $port and $node_port)"
   out=$(wfile)
   run_cap "$out" compose_p up -d --build
   if [ "$rc" -ne 0 ]; then
@@ -796,9 +801,9 @@ cmd_stack() {
     show_tail "$cap/failed-up.logs"
   fi
   if [ "$up_ok" -ne 1 ]; then
-    bad_all "the stack is not up (4B-05)" 4B-02 4B-06 4B-07 4B-08 4B-09 4B-10 4B-11:wb_owner 4B-11:wb_app 4B-12 4B-13 4B-14 4B-15 4B-16:healthz 4B-16:readyz 4B-17 4B-18 4B-21 4B-22 4B-23 4B-24 4B-25 4B-26 7B-10 7B-11 7B-12 7B-13 7B-14 7B-15 7B-16
+    bad_all "the stack is not up (4B-05)" 4B-02 4B-06 4B-07 4B-08 4B-09 4B-10 4B-11:wb_owner 4B-11:wb_app 4B-12 4B-13 4B-14 4B-15 4B-16:healthz 4B-16:readyz 4B-17 4B-18 4B-21 4B-22 4B-23 4B-24 4B-25 4B-26 7B-10 7B-11 7B-12 7B-13 7B-14 7B-15 7B-16 8A-28 8A-37
     stack_teardown_19 4B-19 0
-    finish 31
+    finish 33
     return
   fi
 
@@ -880,20 +885,70 @@ cmd_stack() {
   out=$(wfile)
   run_cap "$out" psql_pg postgres wb -tA -c "select max(version) from schema_migration"
   if [ "$rc" -eq 0 ] && [ "$(tr -d '\r ' <"$out" | tail -n 1)" = 1 ]; then ok 4B-21; else bad 4B-21 "max(version) is '$(oneline "$(cat "$out")")', expected 1"; fi
-  # 4B-23: the owner secret is not in wb-server (control: the app secret is)
+  # 4B-23: the owner secret and the app password are not in wb-server (control: the database URL file is readable;
+  # since WB-008 8A-37 it replaces the app password in this container)
   out=$(wfile)
-  run_cap "$out" compose_p exec -T wb-server bash -c 'test -r /run/secrets/wb_app_password && test ! -e /run/secrets/wb_owner_password'
-  if [ "$rc" -eq 0 ]; then ok 4B-23; else bad 4B-23 "inside wb-server the app secret is not readable or /run/secrets/wb_owner_password exists (exit $rc)"; fi
-  # 4B-24: WB_MIGRATION_DATABASE_URL is in none of: exec env, the environment of PID 1, docker inspect (control: PID 1 has WB_DATABASE_URL)
+  run_cap "$out" compose_p exec -T wb-server bash -c 'test -r /run/secrets/wb_database_url && test ! -e /run/secrets/wb_owner_password && test ! -e /run/secrets/wb_app_password'
+  if [ "$rc" -eq 0 ]; then ok 4B-23; else bad 4B-23 "inside wb-server /run/secrets/wb_database_url is not readable, or /run/secrets/wb_owner_password or /run/secrets/wb_app_password exists (exit $rc)"; fi
+  # 8A-28 (WB-008): the master key is mounted in wb-server only (control: readable there, 64 bytes), and the project
+  # publishes exactly two ports, 8080 and 8443 of wb-server, both on 127.0.0.1, on the ports this run chose (so the
+  # node port is in 18080..18999). Read from docker inspect, never from a connection; the key value is never read.
+  cid=$(service_cid wb-server)
+  s=$(compose_p exec -T wb-server bash -c 'test -r /run/secrets/wb_master_key && wc -c </run/secrets/wb_master_key' 2>/dev/null | tr -d '\r ' || true)
+  if [ -z "$cid" ]; then
+    bad 8A-28 "no wb-server container"
+  elif [ "$s" != 64 ]; then
+    bad 8A-28 "control failed: /run/secrets/wb_master_key is missing, unreadable or not 64 bytes inside wb-server"
+  else
+    keyed=""
+    bound=""
+    for c in $(compose_p ps -a -q 2>/dev/null || true); do
+      if [[ "$(docker inspect -f '{{range .Mounts}}{{.Destination}} {{end}}' "$c" 2>/dev/null)" == *wb_master_key* ]]; then
+        keyed="$keyed $(docker inspect -f '{{.Name}}' "$c" 2>/dev/null)"
+      fi
+      bound="$bound$(docker inspect -f '{{json .NetworkSettings.Ports}}' "$c" 2>/dev/null | jq -r 'to_entries[] | select(.value != null) | .key as $k | .value[] | "\($k) \(.HostIp):\(.HostPort)"' 2>/dev/null || true)"$'\n'
+    done
+    bound=$(printf '%s' "$bound" | sed '/^$/d' | sort | tr '\n' ',')
+    if [[ "$keyed" != *wb-server* ]] || [ "$(wc -w <<<"$keyed" | tr -d ' ')" != 1 ]; then
+      bad 8A-28 "the master key is mounted in:${keyed:- no container}; expected wb-server only"
+    elif [ "$bound" != "8080/tcp 127.0.0.1:$port,8443/tcp 127.0.0.1:$node_port," ]; then
+      bad 8A-28 "published ports are '${bound:-none}', expected exactly 8080/tcp on 127.0.0.1:$port and 8443/tcp on 127.0.0.1:$node_port"
+    else
+      ok 8A-28
+    fi
+  fi
+  # 4B-24: WB_MIGRATION_DATABASE_URL is in none of: exec env, the environment of PID 1, docker inspect (control: PID 1 has WB_DATABASE_URL_FILE, since WB-008 8A-37)
   out=$(wfile)
   run_cap "$out" compose_p exec -T wb-server bash -c 'env | cut -d= -f1; echo ---; tr "\0" "\n" </proc/1/environ | cut -d= -f1'
   cid=$(service_cid wb-server)
   if [ "$rc" -ne 0 ]; then bad 4B-24 "cannot list the environment (exit $rc)"
-  elif ! grep -qx 'WB_DATABASE_URL' <(sed -n '/^---$/,$p' "$out"); then bad 4B-24 "control failed: PID 1 has no WB_DATABASE_URL, so its environment was not read"
+  elif ! grep -qx 'WB_DATABASE_URL_FILE' <(sed -n '/^---$/,$p' "$out"); then bad 4B-24 "control failed: PID 1 has no WB_DATABASE_URL_FILE, so its environment was not read"
   elif grep -qx 'WB_MIGRATION_DATABASE_URL' "$out"; then bad 4B-24 "WB_MIGRATION_DATABASE_URL is in the environment of wb-server"
   elif [ -z "$cid" ] || grep -q 'WB_MIGRATION_DATABASE_URL' <<<"$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$cid" 2>/dev/null)"; then
     bad 4B-24 "WB_MIGRATION_DATABASE_URL is in docker inspect Config.Env (or the container is gone)"
   else ok 4B-24; fi
+  # 8A-37 (WB-008, closes WB-004 R-3): the database URL is in no environment of wb-server. Read the variable names and the
+  # count of values that look like a database URL, from PID 1 and from Config.Env of docker inspect. Whole names are compared
+  # (grep -qx), because WB_DATABASE_URL is a prefix of WB_DATABASE_URL_FILE. Control: PID 1 has WB_DATABASE_URL_FILE. On
+  # failure only names and counts are printed, never a value.
+  out=$(wfile)
+  run_cap "$out" compose_p exec -T wb-server bash -c 'tr "\0" "\n" </proc/1/environ | cut -d= -f1; echo ---; tr "\0" "\n" </proc/1/environ | grep -cE "postgres(ql)?://" || true'
+  cid=$(service_cid wb-server)
+  inspect_names=""
+  inspect_urls=1
+  if [ -n "$cid" ]; then
+    inspect_names=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$cid" 2>/dev/null | cut -d= -f1)
+    inspect_urls=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$cid" 2>/dev/null | grep -cE 'postgres(ql)?://' || true)
+  fi
+  pid1_names=$(sed -n '1,/^---$/p' "$out" | sed '/^---$/d')
+  pid1_urls=$(sed -n '/^---$/,$p' "$out" | sed '/^---$/d' | tail -n 1 | tr -d '\r ')
+  if [ "$rc" -ne 0 ] || [ -z "$cid" ] || [ -z "$inspect_names" ]; then bad 8A-37 "cannot read the environment of PID 1 or Config.Env of wb-server (exit $rc)"
+  elif ! grep -qx 'WB_DATABASE_URL_FILE' <<<"$pid1_names"; then bad 8A-37 "control failed: PID 1 has no WB_DATABASE_URL_FILE, so its environment was not read"
+  elif grep -qx 'WB_DATABASE_URL' <<<"$pid1_names"; then bad 8A-37 "the variable WB_DATABASE_URL is in the environment of PID 1 of wb-server"
+  elif grep -qx 'WB_DATABASE_URL' <<<"$inspect_names"; then bad 8A-37 "the variable WB_DATABASE_URL is in Config.Env of wb-server (docker inspect)"
+  elif [ "$pid1_urls" != 0 ]; then bad 8A-37 "$pid1_urls value(s) in the environment of PID 1 of wb-server contain postgres:// or postgresql:// (names not shown, values never printed)"
+  elif [ "$inspect_urls" != 0 ]; then bad 8A-37 "$inspect_urls value(s) in Config.Env of wb-server contain postgres:// or postgresql:// (values never printed)"
+  else ok 8A-37; fi
   # 4B-25: no setuid or setgid regular file in the image (SEC M-1). Run as root over the image, with the entrypoint
   # replaced, so that find can read every directory; the control is that the same find reaches wb-server. The
   # directories are left out (-type f): Debian makes /usr/local/* setgid on purpose.
@@ -1014,7 +1069,7 @@ cmd_stack() {
   elif ! grep -qF "WB_HTTP_ADDR=0.0.0.0:8080" "$work/cap-all"; then
     bad 4B-18 "control failed: the captured inspect output holds no container environment"
   else
-    req="wb_pg_superuser_password wb_owner_password wb_app_password admin"
+    req="wb_pg_superuser_password wb_owner_password wb_app_password wb_master_key wb_database_url admin"
     [ "$cookie1_ok" -eq 0 ] || req="$req cookie1"
     [ "$cookie2_ok" -eq 0 ] || req="$req cookie2"
     [ "$cookie3_ok" -eq 0 ] || req="$req cookie3"
@@ -1032,7 +1087,7 @@ cmd_stack() {
     esac
   fi
   stack_teardown_19 4B-19 1
-  finish 31
+  finish 33
 }
 
 # 4B-19: down -v leaves no container, network or volume of the project. Strict mode (the stack came up): the three

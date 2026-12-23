@@ -70,13 +70,18 @@ Each entry names the contract, why it is additive, the hash it changes, and who 
    - `apps/web/src/api/schema.d.ts` is generated from this document and must be regenerated in the same commit.
    - Reviewed by: the solution-architect against 08 §11 and 02 (no text change needed there); the security-reviewer for the rule; the code-reviewer for the diff.
    - Not changed: C1, C2, C3, C4, C6. Independent of entry 4.
-4. **C5, WB-008 part A (spec approved by the PM on 2026-12-22).** Status: recorded, not yet built. Built by A-01 of `docs/specs/WB-008-tasks.md`, contract 2.8. Content:
+4. **C5, WB-008 part A (spec approved by the PM on 2026-12-22).** Status: built on 2026-12-22 by A-01 and A-08 of `docs/specs/WB-008-tasks.md`, contract 2.8; hash copied the same day. Content:
    - Named schemas `CreateNodeEnrollmentRequest`, `NodeEnrollmentDto`, `NodeDto`, `NodePage` and `ActivateNodeRequest` replace the generic bodies of `createNodeEnrollment`, `listNodes`, `getNode`, `activateNode`, `disableNode` and `enableNode`. No server has served these routes. Additive under "Generic bodies". The last three are served from part C on and are typed now, so C5 is regenerated once.
    - New error status 404 on `createNodeEnrollment`: the organization, workspace or node is not visible to the caller (08 §2). Additive under "Statuses".
    - `NodeDto` holds `disabledAutomatically` (boolean, required): the system, not a person, disabled the node (WB-008 Q-2 (a), PM, 2026-12-22). Part of the new schema, so additive.
    - New error code `conflict.reenroll_required` on the existing 409 of `enableNode` (08 §10). Additive under "Error codes".
-   - Unchanged: the number of operations, every `x-permission` and `x-permission-condition`.
-   - Hash it changes: C5 only. Planned red window of the live freeze test: from the regenerated `openapi.json` until the solution-architect copies the C5 hash into `freeze.json`, at the end of wave A1.
+   - Two new condition texts (decided by the PM on 2026-12-22; built by A-08, a second regeneration). The owner of a personal node sees it without a membership (08 §2). `x-permission` stays `node.read` on both. Exact `x-permission-condition`:
+     - `listNodes`: `filtered by membership, or the owner of a personal node`
+     - `getNode`: `or the owner of a personal node`
+     Additive: no released server has served these routes, and the text is free text, not a machine-read rule. Operations with a condition: 5 before, 7 after.
+   - Unchanged: the number of operations, every `x-permission`, and the other five `x-permission-condition` texts.
+   - Hash it changes: C5 only. Planned red window of the live freeze test: from the regenerated `openapi.json` of A-01 until the solution-architect copies the C5 hash into `freeze.json`. Copy it only after the regeneration of A-08; a hash taken earlier is not the final one. Closed on 2026-12-22: the freeze test in the EM's run on the final file differed for C5 only, and the solution-architect copied that value without recomputing it.
+   - As built (read by the solution-architect in `crates/wb-server/openapi.json`, 2026-12-22): the five schemas, the bodies of the six node operations, the 404, the 409 text of `enableNode`, both condition texts and the count of 67 operations match this entry. `NodeDto` and `NodePage` hold no certificate or token; only `NodeEnrollmentDto` holds a token. The solution-architect had no shell to diff the file, so the EM compared it with `98c95aa`, operation by operation, on 2026-12-22: 67 operations before and after, none added or removed; every `x-permission` is the same; only the six node operations of this entry changed; five schemas added, none removed or changed; 5 conditions before, 7 after; nothing else changed at the top level. The freeze test passes with the new record (EM's run, 2026-12-22: 21 passed, 0 failed).
    - Reviewed by: the solution-architect against 02 and 08; the security-reviewer for the 404 rule and for the absence of certificate and token material in `NodeDto`; the code-reviewer for the diff.
    - Not changed: C1 (refusals use the gRPC status), C2, C3, C4, C6.
 

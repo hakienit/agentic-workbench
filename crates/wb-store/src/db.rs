@@ -125,6 +125,50 @@ impl From<deadpool_postgres::PoolError> for StoreError {
     }
 }
 
+/// Why `serve` does not take the role of this session (8A-38), or `None`: it, or a role it is a
+/// member of (`SET ROLE` reaches that one), could rewrite the audit trail. The first rule that holds
+/// is named; a superuser is a member of every role, so it is named first. A failed query, no row or
+/// a NULL is an `Err`: refuse.
+pub async fn role_refusal(client: &impl GenericClient) -> Result<Option<&'static str>, StoreError> {
+    // `public.`: the table of the migrations, whatever the `search_path` of the role says.
+    let row = client
+        .query_one(
+            "SELECT bool_or(r.rolsuper),
+                    bool_or(r.rolname IN ('pg_execute_server_program', 'pg_write_server_files')),
+                    bool_or(r.rolcreaterole),
+                    bool_or(r.oid = d.datdba),
+                    bool_or(r.oid = n.nspowner),
+                    bool_or(r.oid = c.relowner),
+                    bool_or(has_table_privilege(r.oid, c.oid, 'UPDATE, DELETE, TRUNCATE')
+                            OR has_any_column_privilege(r.oid, c.oid, 'UPDATE'))
+               FROM pg_roles r, pg_database d,
+                    pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE pg_has_role(session_user, r.oid, 'MEMBER')
+                AND d.datname = current_database()
+                AND c.oid = 'public.audit_record'::regclass",
+            &[],
+        )
+        .await?;
+    // In the order of the columns (WB-008 2.1).
+    const RULES: [&str; 7] = [
+        "is a superuser",
+        "can become a superuser",
+        "can create roles",
+        "owns the database",
+        "owns the schema of audit_record",
+        "owns audit_record",
+        "can change audit_record",
+    ];
+    for (column, rule) in RULES.iter().enumerate() {
+        match row.try_get::<_, Option<bool>>(column)? {
+            Some(false) => {}
+            Some(true) => return Ok(Some(rule)),
+            None => return Err(StoreError::Other("the role check gave no answer".into())),
+        }
+    }
+    Ok(None)
+}
+
 /// The connection pool of the control plane.
 pub struct Db {
     pool: Pool,

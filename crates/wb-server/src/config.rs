@@ -1,13 +1,16 @@
 //! Configuration from the environment (docs/specs/WB-003-tasks.md 2.3).
 //!
-//! `Config::from_env` is pure: the caller passes the lookup (`std::env::var` in `main`, a map in tests).
+//! The caller of `Config::from_env` passes the lookup (the process environment in `main`, a map in
+//! tests). The one file it reads is `WB_DATABASE_URL_FILE`.
 //! A `ConfigError` names the variable and a fixed reason; it never carries a value.
 
 use std::fmt;
+use std::io::Read;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tracing::Level;
+use zeroize::{Zeroize, Zeroizing};
 
 type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
 
@@ -91,6 +94,9 @@ impl PublicUrl {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub database_url: Secret,
+    /// The variable the URL came from, `WB_DATABASE_URL` or `WB_DATABASE_URL_FILE`: every later
+    /// database error names it.
+    pub database_url_var: &'static str,
     pub public_url: PublicUrl,
     pub http_addr: SocketAddr,
     pub session_absolute_ttl_seconds: u64,
@@ -107,10 +113,15 @@ pub struct Config {
     /// `WB_WEB_DIR`: the web build `serve` loads into memory at start. `None`: no UI, an unknown
     /// path answers the JSON 404. Only the shape is checked here (no file access, ADR-0024).
     pub web_dir: Option<PathBuf>,
+    /// The node channel (docs/specs/WB-008-tasks.md 2.1). `Some` after `from_env_for_serve`;
+    /// `None` after `from_env` (`admin create`, which neither reads nor requires it).
+    pub node: Option<NodeConfig>,
 }
 
 impl Config {
-    /// Configuration of `serve` (and `admin create`). `migrate` reads its own variable in `main`.
+    /// Configuration of every command but `serve`'s node channel: `admin create`, and the unit
+    /// tests of the HTTP layer. It neither reads nor requires the node variables (WB-008 2.1), so
+    /// `node` is `None`. `migrate` reads its own variable in `main`.
     pub fn from_env(lookup: Lookup<'_>) -> Result<Config, ConfigError> {
         if lookup("WB_MIGRATION_DATABASE_URL").is_some() {
             return Err(err(
@@ -118,7 +129,7 @@ impl Config {
                 "must not be set for this command (owner role is for `migrate` only)",
             ));
         }
-        let database_url = required(lookup, "WB_DATABASE_URL")?;
+        let (database_url, database_url_var) = database_url(lookup)?;
         let public_url = parse_public_url(&required(lookup, "WB_PUBLIC_URL")?)?;
         let http_addr = match lookup("WB_HTTP_ADDR") {
             // Loopback by default: a bare start does not listen on the network. A container sets
@@ -148,7 +159,8 @@ impl Config {
         }
         let (log_format, log_level) = log_settings(lookup)?;
         Ok(Config {
-            database_url: Secret(database_url),
+            database_url,
+            database_url_var,
             public_url,
             http_addr,
             session_absolute_ttl_seconds,
@@ -162,8 +174,278 @@ impl Config {
             api_key_to_personal_nodes: boolean(lookup, "WB_API_KEY_TO_PERSONAL_NODES", false)?,
             api_key_relay_verified: boolean(lookup, "WB_API_KEY_RELAY_VERIFIED", false)?,
             web_dir: web_dir(lookup)?,
+            node: None,
         })
     }
+
+    /// Configuration of `serve`: `from_env`, plus the node channel (docs/specs/WB-008-tasks.md 2.1).
+    /// The node variables are checked after the others, and before any bind.
+    pub fn from_env_for_serve(lookup: Lookup<'_>) -> Result<Config, ConfigError> {
+        let mut config = Config::from_env(lookup)?;
+        config.node = Some(NodeConfig::from_env(lookup)?);
+        Ok(config)
+    }
+}
+
+/// `WB_NODE_GATEWAY_URL`, parsed: `https://host[:port]` and nothing else. The host is lower-cased;
+/// `url` is the text the enrollment token carries (docs/specs/WB-008-tasks.md 2.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatewayUrl {
+    pub url: String,
+    pub host: String,
+    pub port: Option<u16>,
+}
+
+impl GatewayUrl {
+    /// The host is an IP address, so the listener certificate carries it as an IP SAN, not a DNS SAN.
+    pub fn host_is_ip(&self) -> bool {
+        self.host.parse::<std::net::Ipv4Addr>().is_ok()
+    }
+}
+
+/// The 32 bytes of `WB_MASTER_KEY_FILE`. It never prints (`Debug` hides it) and is wiped on drop.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MasterKey([u8; 32]);
+
+impl MasterKey {
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl Drop for MasterKey {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl fmt::Debug for MasterKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MasterKey(<redacted>)")
+    }
+}
+
+/// What `load_master_key` found besides the key.
+#[derive(Debug)]
+pub struct LoadedMasterKey {
+    pub key: MasterKey,
+    /// The file is readable by others: `serve` logs one warning (8A-33).
+    pub readable_by_others: bool,
+}
+
+/// The node channel (docs/specs/WB-008-tasks.md 2.1). `serve` only. The last five fields are read
+/// from part B on; they are parsed now so that a bad value stops the start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeConfig {
+    pub gateway_url: GatewayUrl,
+    /// The path only. The file is read by `load_master_key` (the check of the mode rule).
+    pub master_key_file: PathBuf,
+    /// Set by `serve` after `load_master_key` succeeds; `None` before.
+    pub master_key: Option<MasterKey>,
+    pub grpc_addr: SocketAddr,
+    pub heartbeat_ms: u64,
+    pub lease_heartbeats: u64,
+    pub reconnect_backoff_max_ms: u64,
+    pub event_ack_timeout_ms: u64,
+    pub max_inflight_events: u64,
+}
+
+impl NodeConfig {
+    pub fn from_env(lookup: Lookup<'_>) -> Result<NodeConfig, ConfigError> {
+        let gateway_url = parse_gateway_url(&required(lookup, "WB_NODE_GATEWAY_URL")?)?;
+        let master_key_file = {
+            let v = required(lookup, "WB_MASTER_KEY_FILE")?;
+            if !Path::new(&v).is_absolute() {
+                return Err(err("WB_MASTER_KEY_FILE", "must be an absolute path"));
+            }
+            PathBuf::from(v)
+        };
+        let grpc_addr = match lookup("WB_GRPC_ADDR") {
+            // Loopback by default, as `WB_HTTP_ADDR`: a bare start does not listen on the network.
+            None => SocketAddr::from(([127, 0, 0, 1], 8443)),
+            Some(v) => v.parse().map_err(|_| {
+                err(
+                    "WB_GRPC_ADDR",
+                    "must be a socket address such as 127.0.0.1:8443",
+                )
+            })?,
+        };
+        Ok(NodeConfig {
+            gateway_url,
+            master_key_file,
+            master_key: None,
+            grpc_addr,
+            heartbeat_ms: integer(lookup, "WB_HEARTBEAT_MS", 15_000, 1_000, 60_000)?,
+            lease_heartbeats: integer(lookup, "WB_LEASE_HEARTBEATS", 3, 2, 10)?,
+            reconnect_backoff_max_ms: integer(
+                lookup,
+                "WB_RECONNECT_BACKOFF_MAX_MS",
+                60_000,
+                1_000,
+                300_000,
+            )?,
+            event_ack_timeout_ms: integer(
+                lookup,
+                "WB_EVENT_ACK_TIMEOUT_MS",
+                30_000,
+                1_000,
+                300_000,
+            )?,
+            max_inflight_events: integer(lookup, "WB_MAX_INFLIGHT_EVENTS", 5_000, 500, 50_000)?,
+        })
+    }
+
+    /// `heartbeat_ms * lease_heartbeats`.
+    #[allow(dead_code, reason = "read by the node gateway from WB-008 part B on")]
+    pub fn lease_ms(&self) -> u64 {
+        self.heartbeat_ms * self.lease_heartbeats
+    }
+
+    /// `reconnect_backoff_max_ms + lease_ms` (ADR-0018 point 2).
+    #[allow(dead_code, reason = "read by the node gateway from WB-008 part B on")]
+    pub fn startup_grace_ms(&self) -> u64 {
+        self.reconnect_backoff_max_ms + self.lease_ms()
+    }
+
+    /// Reads and checks `master_key_file` and keeps the key. Returns whether the file is readable by
+    /// others, for the one warning. Called once by `serve`, before any listener binds.
+    pub fn load_master_key(&mut self) -> Result<bool, ConfigError> {
+        let loaded = load_master_key(&self.master_key_file)?;
+        self.master_key = Some(loaded.key);
+        Ok(loaded.readable_by_others)
+    }
+}
+
+/// `https://host[:port]`: no path (not even `/`), query, fragment or user info. The host is a DNS
+/// name or an IPv4 address. Hand-written like `parse_public_url`.
+fn parse_gateway_url(value: &str) -> Result<GatewayUrl, ConfigError> {
+    const VAR: &str = "WB_NODE_GATEWAY_URL";
+    let bad = |reason| err(VAR, reason);
+    let rest = match value.split_once("://") {
+        Some((s, r)) if s.eq_ignore_ascii_case("https") => r,
+        _ => return Err(bad("must start with https://")),
+    };
+    if rest.contains(['/', '?', '#', '@']) {
+        return Err(bad("must have no path, query, fragment or user info"));
+    }
+    let (host, port) = host_and_port(VAR, rest)?;
+    let host = host.to_ascii_lowercase();
+    let mut url = format!("https://{host}");
+    if let Some(p) = port {
+        url.push_str(&format!(":{p}"));
+    }
+    Ok(GatewayUrl { url, host, port })
+}
+
+/// Exactly 64 lower-case hex characters and at most one final LF, in a regular file that group and
+/// others cannot write. A reason names the variable and the rule, never the path or the content.
+pub fn load_master_key(path: &Path) -> Result<LoadedMasterKey, ConfigError> {
+    const VAR: &str = "WB_MASTER_KEY_FILE";
+    // 64 characters and one LF.
+    let (text, mode) = read_secret_file(VAR, path, 65)?;
+    let hex = match text.as_slice() {
+        [h @ .., b'\n'] if h.len() == 64 => h,
+        h if h.len() == 64 => h,
+        _ => return Err(err(VAR, "must hold exactly 64 lower-case hex characters")),
+    };
+    // The bytes live in the wiping type from the first write: `Drop` covers every path, the error
+    // returns included. No plain `[u8; 32]` copy exists.
+    let mut key = MasterKey([0u8; 32]);
+    let (pairs, _) = hex.as_chunks::<2>();
+    for (byte, pair) in key.0.iter_mut().zip(pairs) {
+        let digit = |c: u8| match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            _ => None,
+        };
+        match (digit(pair[0]), digit(pair[1])) {
+            (Some(hi), Some(lo)) => *byte = hi << 4 | lo,
+            _ => {
+                return Err(err(VAR, "must hold exactly 64 lower-case hex characters"));
+            }
+        }
+    }
+    Ok(LoadedMasterKey {
+        key,
+        readable_by_others: mode & 0o004 != 0,
+    })
+}
+
+/// The rules of a file that holds a secret: a regular file that group and others cannot write, read
+/// up to one byte over `max` so that the caller sees that there is too much. Returns the bytes, which
+/// are wiped on drop, and the mode. A reason names the variable and the rule, never the path.
+fn read_secret_file(
+    var: &'static str,
+    path: &Path,
+    max: usize,
+) -> Result<(Zeroizing<Vec<u8>>, u32), ConfigError> {
+    use std::os::unix::fs::MetadataExt;
+    let unusable = || err(var, "must be a readable regular file");
+    // `metadata` first: opening a FIFO or a device for reading can block.
+    if !std::fs::metadata(path).map_err(|_| unusable())?.is_file() {
+        return Err(unusable());
+    }
+    let file = std::fs::File::open(path).map_err(|_| unusable())?;
+    // The checks use the opened handle, so the file that is read is the file that was checked.
+    let meta = file.metadata().map_err(|_| unusable())?;
+    if !meta.is_file() {
+        return Err(unusable());
+    }
+    let mode = meta.mode();
+    if mode & 0o022 != 0 {
+        return Err(err(var, "must not be writable by group or others"));
+    }
+    // Sized once: a reallocation would leave a copy of the secret behind.
+    let mut text = Zeroizing::new(Vec::with_capacity(max + 1));
+    file.take(max as u64 + 1)
+        .read_to_end(&mut text)
+        .map_err(|_| unusable())?;
+    Ok((text, mode))
+}
+
+/// Largest `WB_DATABASE_URL_FILE`.
+const MAX_URL_FILE_BYTES: usize = 4096;
+
+/// The database URL and the variable it came from: exactly one of `WB_DATABASE_URL` and
+/// `WB_DATABASE_URL_FILE` (WB-008 2.1). A variable that is present counts as set, also when empty.
+/// The URL itself is checked by `Db::connect`, the same for both.
+fn database_url(lookup: Lookup<'_>) -> Result<(Secret, &'static str), ConfigError> {
+    const URL: &str = "WB_DATABASE_URL";
+    const FILE: &str = "WB_DATABASE_URL_FILE";
+    match (lookup(URL), lookup(FILE)) {
+        (None, None) => Err(err(URL, "is required (or WB_DATABASE_URL_FILE)")),
+        (Some(_), Some(_)) => Err(err(FILE, "must not be set together with WB_DATABASE_URL")),
+        (Some(url), None) if !url.is_empty() => Ok((Secret(url), URL)),
+        (Some(_), None) => Err(err(URL, "is required")),
+        (None, Some(path)) if !path.is_empty() => Ok((read_url_file(FILE, &path)?, FILE)),
+        (None, Some(_)) => Err(err(FILE, "is required")),
+    }
+}
+
+/// One line of UTF-8 with at most one final LF, not empty, in a file of at most 4096 bytes.
+fn read_url_file(var: &'static str, path: &str) -> Result<Secret, ConfigError> {
+    let path = Path::new(path);
+    if !path.is_absolute() {
+        return Err(err(var, "must be an absolute path"));
+    }
+    let (bytes, _) = read_secret_file(var, path, MAX_URL_FILE_BYTES)?;
+    if bytes.len() > MAX_URL_FILE_BYTES {
+        return Err(err(var, "must be at most 4096 bytes"));
+    }
+    let line = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    let url = std::str::from_utf8(line)
+        .ok()
+        .filter(|url| !url.contains(['\n', '\r']))
+        .ok_or_else(|| {
+            err(
+                var,
+                "must hold one line of UTF-8 text, with at most one final LF",
+            )
+        })?;
+    if url.is_empty() {
+        return Err(err(var, "must not be an empty file"));
+    }
+    Ok(Secret(url.to_owned()))
 }
 
 /// Unset: `None`. Set: an absolute path (empty or relative is refused, with a fixed text).
@@ -271,6 +553,32 @@ fn parse_public_url(value: &str) -> Result<PublicUrl, ConfigError> {
     if !path.is_empty() && path != "/" {
         return Err(bad("must not have a path, query or fragment"));
     }
+    let (host, port) = host_and_port(VAR, authority)?;
+    let host = host.to_ascii_lowercase();
+    let default_port = match scheme {
+        Scheme::Http => 80,
+        Scheme::Https => 443,
+    };
+    let url = PublicUrl {
+        scheme,
+        host,
+        port: port.filter(|p| *p != default_port),
+    };
+    if scheme == Scheme::Http && !url.is_loopback() {
+        return Err(bad(
+            "http:// is allowed only for host 127.0.0.1 or localhost; use https://",
+        ));
+    }
+    Ok(url)
+}
+
+/// `host[:port]` of an authority: a DNS name or IPv4 address, and an optional port of 1 to 65535.
+/// The host is returned as written.
+fn host_and_port<'a>(
+    var: &'static str,
+    authority: &'a str,
+) -> Result<(&'a str, Option<u16>), ConfigError> {
+    let bad = |reason| err(var, reason);
     let (host, port) = match authority.split_once(':') {
         Some((h, p)) => (h, Some(p)),
         None => (authority, None),
@@ -299,22 +607,7 @@ fn parse_public_url(value: &str) -> Result<PublicUrl, ConfigError> {
         }
         Some(_) => return Err(bad("port must be 1 to 65535")),
     };
-    let host = host.to_ascii_lowercase();
-    let default_port = match scheme {
-        Scheme::Http => 80,
-        Scheme::Https => 443,
-    };
-    let url = PublicUrl {
-        scheme,
-        host,
-        port: port.filter(|p| *p != default_port),
-    };
-    if scheme == Scheme::Http && !url.is_loopback() {
-        return Err(bad(
-            "http:// is allowed only for host 127.0.0.1 or localhost; use https://",
-        ));
-    }
-    Ok(url)
+    Ok((host, port))
 }
 
 #[cfg(test)]
@@ -334,8 +627,14 @@ mod tests {
         ])
     }
 
+    /// The `admin create` path: no node variables are read.
     fn load(map: &HashMap<&'static str, String>) -> Result<Config, ConfigError> {
         Config::from_env(&|k| map.get(k).cloned())
+    }
+
+    /// The `serve` path.
+    fn load_serve(map: &HashMap<&'static str, String>) -> Result<Config, ConfigError> {
+        Config::from_env_for_serve(&|k| map.get(k).cloned())
     }
 
     fn with(var: &'static str, value: &str) -> Result<Config, ConfigError> {
@@ -368,6 +667,7 @@ mod tests {
         assert!(!c.api_key_to_personal_nodes);
         assert!(!c.api_key_relay_verified);
         assert_eq!(c.web_dir, None);
+        assert_eq!(c.node, None);
     }
 
     #[test]
@@ -689,6 +989,483 @@ mod tests {
             for s in secrets.iter().copied().chain(["bad-", "bad-public-host"]) {
                 assert!(!text.contains(s), "{var}: {text}");
             }
+        }
+    }
+    // ---- the node channel (docs/specs/WB-008-tasks.md 2.1) ----
+
+    const GATEWAY: &str = "https://wb.example.com:8443";
+    const KEY_HEX: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    fn node_base() -> HashMap<&'static str, String> {
+        let mut m = base();
+        m.insert("WB_NODE_GATEWAY_URL", GATEWAY.to_owned());
+        m.insert(
+            "WB_MASTER_KEY_FILE",
+            "/run/secrets/wb_master_key".to_owned(),
+        );
+        m
+    }
+
+    fn node_with(var: &'static str, value: &str) -> Result<NodeConfig, ConfigError> {
+        let mut m = node_base();
+        m.insert(var, value.to_owned());
+        load_serve(&m).map(|c| c.node.clone().unwrap())
+    }
+
+    /// A scratch directory under the system temp dir, removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Scratch {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static N: AtomicU32 = AtomicU32::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "wb-config-test-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+
+        /// Writes `content` to a new file of the given mode (set after the write, so the umask of
+        /// the test runner does not matter).
+        fn file(&self, name: &str, content: &[u8], mode: u32) -> PathBuf {
+            use std::os::unix::fs::PermissionsExt;
+            let path = self.0.join(name);
+            std::fs::write(&path, content).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn node_defaults_apply_when_only_the_two_required_variables_are_set() {
+        let n = load_serve(&node_base()).unwrap().node.clone().unwrap();
+        assert_eq!(n.gateway_url.url, GATEWAY);
+        assert_eq!(n.gateway_url.host, "wb.example.com");
+        assert_eq!(n.gateway_url.port, Some(8443));
+        assert_eq!(
+            n.master_key_file,
+            PathBuf::from("/run/secrets/wb_master_key")
+        );
+        assert_eq!(n.master_key, None);
+        assert_eq!(n.grpc_addr, "127.0.0.1:8443".parse().unwrap());
+        assert_eq!(n.heartbeat_ms, 15_000);
+        assert_eq!(n.lease_heartbeats, 3);
+        assert_eq!(n.reconnect_backoff_max_ms, 60_000);
+        assert_eq!(n.event_ack_timeout_ms, 30_000);
+        assert_eq!(n.max_inflight_events, 5_000);
+        assert_eq!(n.lease_ms(), 45_000);
+        assert_eq!(n.startup_grace_ms(), 105_000);
+    }
+
+    #[test]
+    fn every_node_variable_is_read() {
+        let mut m = node_base();
+        for (k, v) in [
+            ("WB_GRPC_ADDR", "0.0.0.0:9443"),
+            ("WB_HEARTBEAT_MS", "1000"),
+            ("WB_LEASE_HEARTBEATS", "4"),
+            ("WB_RECONNECT_BACKOFF_MAX_MS", "4000"),
+            ("WB_EVENT_ACK_TIMEOUT_MS", "2000"),
+            ("WB_MAX_INFLIGHT_EVENTS", "500"),
+        ] {
+            m.insert(k, v.to_owned());
+        }
+        let n = load_serve(&m).unwrap().node.clone().unwrap();
+        assert_eq!(n.grpc_addr, "0.0.0.0:9443".parse().unwrap());
+        assert_eq!(
+            (
+                n.heartbeat_ms,
+                n.lease_heartbeats,
+                n.reconnect_backoff_max_ms
+            ),
+            (1_000, 4, 4_000)
+        );
+        assert_eq!(
+            (n.event_ack_timeout_ms, n.max_inflight_events),
+            (2_000, 500)
+        );
+        assert_eq!((n.lease_ms(), n.startup_grace_ms()), (4_000, 8_000));
+    }
+
+    /// 8A-01 (configuration half) and the serve-only rule of 2.1.
+    #[test]
+    fn the_two_node_variables_are_required_by_serve_and_by_nothing_else() {
+        for var in ["WB_NODE_GATEWAY_URL", "WB_MASTER_KEY_FILE"] {
+            let mut m = node_base();
+            m.remove(var);
+            assert_eq!(load_serve(&m).unwrap_err().var, var);
+            assert!(load(&m).is_ok(), "{var}: admin create does not need it");
+            m.insert(var, String::new());
+            assert_eq!(load_serve(&m).unwrap_err().var, var);
+            assert!(load(&m).is_ok());
+        }
+        // Not read at all: a bad value of every node variable passes the other path.
+        let mut m = base();
+        for var in [
+            "WB_NODE_GATEWAY_URL",
+            "WB_MASTER_KEY_FILE",
+            "WB_GRPC_ADDR",
+            "WB_HEARTBEAT_MS",
+            "WB_LEASE_HEARTBEATS",
+            "WB_RECONNECT_BACKOFF_MAX_MS",
+            "WB_EVENT_ACK_TIMEOUT_MS",
+            "WB_MAX_INFLIGHT_EVENTS",
+        ] {
+            m.insert(var, "bad value".to_owned());
+        }
+        assert_eq!(load(&m).unwrap().node, None);
+        assert_eq!(load_serve(&m).unwrap_err().var, "WB_NODE_GATEWAY_URL");
+    }
+
+    #[test]
+    fn gateway_url_accepts_https_host_and_optional_port_only() {
+        for (input, url, host, port) in [
+            (
+                "https://wb.example.com",
+                "https://wb.example.com",
+                "wb.example.com",
+                None,
+            ),
+            (
+                "HTTPS://WB.Example.COM:8443",
+                "https://wb.example.com:8443",
+                "wb.example.com",
+                Some(8443),
+            ),
+            (
+                "https://127.0.0.1:18443",
+                "https://127.0.0.1:18443",
+                "127.0.0.1",
+                Some(18443),
+            ),
+            (
+                "https://localhost:8443",
+                "https://localhost:8443",
+                "localhost",
+                Some(8443),
+            ),
+            ("https://10.0.0.5", "https://10.0.0.5", "10.0.0.5", None),
+        ] {
+            let g = parse_gateway_url(input).unwrap_or_else(|e| panic!("{input}: {e}"));
+            assert_eq!(
+                (g.url.as_str(), g.host.as_str(), g.port),
+                (url, host, port),
+                "{input}"
+            );
+        }
+        assert!(parse_gateway_url("https://10.0.0.5").unwrap().host_is_ip());
+        assert!(
+            !parse_gateway_url("https://wb.example.com")
+                .unwrap()
+                .host_is_ip()
+        );
+    }
+
+    #[test]
+    fn gateway_url_refuses_everything_else_and_names_only_the_variable() {
+        for input in [
+            "http://wb.example.com",
+            "http://127.0.0.1:8443",
+            "wb.example.com:8443",
+            "ftp://wb.example.com",
+            "https://",
+            "https://:8443",
+            "https://wb.example.com/",
+            "https://wb.example.com/app",
+            "https://wb.example.com?x=1",
+            "https://wb.example.com#zz9fr",
+            "https://user:pw@wb.example.com",
+            "https://user@wb.example.com",
+            "https://wb.example.com:",
+            "https://wb.example.com:0",
+            "https://wb.example.com:65536",
+            "https://wb.example.com:+443",
+            "https://[::1]:8443",
+            "https://wb example.com",
+            "https://wb..example.com",
+            "https://-wb.example.com",
+            "https://wb.example.com\n",
+            "https://wb.example.com\\app",
+            "https://wb.example.com\"",
+        ] {
+            let e = node_with("WB_NODE_GATEWAY_URL", input).unwrap_err();
+            assert_eq!(e.var, "WB_NODE_GATEWAY_URL", "{input:?}");
+            for part in ["pw", "user:", "@", "wb.example.com", "zz9fr"] {
+                assert!(!e.to_string().contains(part), "{input:?}: {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn grpc_addr_defaults_to_loopback_and_must_parse() {
+        assert_eq!(
+            node_with("WB_GRPC_ADDR", "[::1]:8443").unwrap().grpc_addr,
+            "[::1]:8443".parse().unwrap()
+        );
+        for bad in ["", "8443", "localhost:8443", "0.0.0.0", "0.0.0.0:99999"] {
+            assert_eq!(
+                node_with("WB_GRPC_ADDR", bad).unwrap_err().var,
+                "WB_GRPC_ADDR",
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn master_key_file_must_be_an_absolute_path() {
+        for bad in ["wb_master_key", "./key", "../key", "~/key"] {
+            let e = node_with("WB_MASTER_KEY_FILE", bad).unwrap_err();
+            assert_eq!(e.var, "WB_MASTER_KEY_FILE", "{bad}");
+            assert!(!e.to_string().contains(bad), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn node_integer_ranges() {
+        for (var, min, max) in [
+            ("WB_HEARTBEAT_MS", 1_000u64, 60_000u64),
+            ("WB_LEASE_HEARTBEATS", 2, 10),
+            ("WB_RECONNECT_BACKOFF_MAX_MS", 1_000, 300_000),
+            ("WB_EVENT_ACK_TIMEOUT_MS", 1_000, 300_000),
+            ("WB_MAX_INFLIGHT_EVENTS", 500, 50_000),
+        ] {
+            let ok = |n: u64| node_with(var, &n.to_string());
+            assert!(ok(min).is_ok(), "{var} min");
+            assert!(ok(max).is_ok(), "{var} max");
+            assert_eq!(ok(min - 1).unwrap_err().var, var, "{var} below");
+            assert_eq!(ok(max + 1).unwrap_err().var, var, "{var} above");
+            for bad in ["", "-1", "+5", " 5", "5 ", "5.0", "abc"] {
+                assert_eq!(node_with(var, bad).unwrap_err().var, var, "{var} {bad:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_node_error_text_contains_a_value() {
+        for (var, bad) in [
+            ("WB_NODE_GATEWAY_URL", "http://bad-gateway-value.example"),
+            ("WB_MASTER_KEY_FILE", "bad-key-path-value"),
+            ("WB_GRPC_ADDR", "bad-grpc-value"),
+            ("WB_HEARTBEAT_MS", "bad-heartbeat-value"),
+        ] {
+            let text = node_with(var, bad).unwrap_err().to_string();
+            assert!(text.starts_with(var), "{text}");
+            assert!(!text.contains("bad-"), "{var}: {text}");
+        }
+    }
+
+    fn url_env(url: Option<&str>, file: Option<&str>) -> Result<Config, ConfigError> {
+        let mut m = base();
+        m.remove("WB_DATABASE_URL");
+        if let Some(v) = url {
+            m.insert("WB_DATABASE_URL", v.to_owned());
+        }
+        if let Some(v) = file {
+            m.insert("WB_DATABASE_URL_FILE", v.to_owned());
+        }
+        load(&m)
+    }
+
+    /// 8A-37: exactly one of the two variables; a present one counts, also empty.
+    #[test]
+    fn the_database_url_comes_from_exactly_one_variable() {
+        let dir = Scratch::new();
+        let path = dir.file("url", format!("{DB}\n").as_bytes(), 0o644);
+        let path = path.to_str().unwrap();
+        let from_file = url_env(None, Some(path)).unwrap();
+        assert_eq!(from_file.database_url.expose(), DB);
+        assert_eq!(from_file.database_url_var, "WB_DATABASE_URL_FILE");
+        let from_env = url_env(Some(DB), None).unwrap();
+        assert_eq!(from_env.database_url_var, "WB_DATABASE_URL");
+        for (url, file, want) in [
+            (
+                None,
+                None,
+                "WB_DATABASE_URL: is required (or WB_DATABASE_URL_FILE)",
+            ),
+            (
+                Some(DB),
+                Some(path),
+                "WB_DATABASE_URL_FILE: must not be set together with WB_DATABASE_URL",
+            ),
+            (
+                Some(""),
+                Some(""),
+                "WB_DATABASE_URL_FILE: must not be set together with WB_DATABASE_URL",
+            ),
+            (Some(""), None, "WB_DATABASE_URL: is required"),
+            (None, Some(""), "WB_DATABASE_URL_FILE: is required"),
+        ] {
+            let why = url_env(url, file).unwrap_err().to_string();
+            assert_eq!(why, want, "{url:?} {}", file.is_some());
+        }
+    }
+
+    /// 8A-37: each file rule, and no path or content in the error.
+    #[test]
+    fn a_database_url_file_that_breaks_a_rule_is_refused_without_its_path_or_content() {
+        let dir = Scratch::new();
+        let refused = |path: &Path, rule: &str| {
+            let why = url_env(None, path.to_str()).unwrap_err().to_string();
+            assert_eq!(why, format!("WB_DATABASE_URL_FILE: {rule}"));
+            assert!(!why.contains("zz9") && !why.contains("s3cret"), "{why}");
+        };
+        const NOT_A_FILE: &str = "must be a readable regular file";
+        const ONE_LINE: &str = "must hold one line of UTF-8 text, with at most one final LF";
+        refused(&dir.0.join("no-such-file-zz9"), NOT_A_FILE);
+        refused(&dir.0, NOT_A_FILE);
+        refused(Path::new("relative-zz9"), "must be an absolute path");
+        for mode in [0o620, 0o602, 0o666] {
+            refused(
+                &dir.file(&format!("zz9-{mode:o}"), DB.as_bytes(), mode),
+                "must not be writable by group or others",
+            );
+        }
+        for (name, content, rule) in [
+            ("zz9-empty", &b""[..], "must not be an empty file"),
+            ("zz9-lf", b"\n", "must not be an empty file"),
+            ("zz9-2lf", b"postgres://s3cret\n\n", ONE_LINE),
+            ("zz9-crlf", b"postgres://s3cret\r\n", ONE_LINE),
+            ("zz9-lines", b"postgres://s3cret\nx", ONE_LINE),
+            ("zz9-utf8", b"postgres://s3cret\xff", ONE_LINE),
+        ] {
+            refused(&dir.file(name, content, 0o600), rule);
+        }
+        let at_most = "p".repeat(4096);
+        let path = dir.file("max", at_most.as_bytes(), 0o400);
+        assert_eq!(
+            url_env(None, path.to_str()).unwrap().database_url.expose(),
+            at_most
+        );
+        let over = "p".repeat(4097);
+        refused(
+            &dir.file("zz9-over", over.as_bytes(), 0o600),
+            "must be at most 4096 bytes",
+        );
+    }
+
+    /// 8A-33: the mode rule, case by case.
+    #[test]
+    fn master_key_file_writable_by_group_or_others_is_refused() {
+        let dir = Scratch::new();
+        for mode in [0o620, 0o602, 0o660, 0o666, 0o772] {
+            let path = dir.file(&format!("k{mode:o}"), KEY_HEX.as_bytes(), mode);
+            let e = load_master_key(&path).unwrap_err();
+            assert_eq!(e.var, "WB_MASTER_KEY_FILE", "{mode:o}");
+            assert_eq!(
+                e.to_string(),
+                "WB_MASTER_KEY_FILE: must not be writable by group or others",
+                "{mode:o}"
+            );
+            let text = e.to_string();
+            assert!(!text.contains(KEY_HEX) && !text.contains(&*path.to_string_lossy()));
+        }
+    }
+
+    #[test]
+    fn master_key_file_readable_by_others_loads_and_reports_it_once() {
+        let dir = Scratch::new();
+        for (mode, others) in [
+            (0o644, true),
+            (0o664 & !0o020, true),
+            (0o604, true),
+            (0o600, false),
+            (0o400, false),
+            (0o640, false),
+            (0o440, false),
+        ] {
+            let path = dir.file(&format!("k{mode:o}"), KEY_HEX.as_bytes(), mode);
+            let loaded = load_master_key(&path).unwrap_or_else(|e| panic!("{mode:o}: {e}"));
+            assert_eq!(loaded.readable_by_others, others, "{mode:o}");
+            assert_eq!(loaded.key.as_bytes()[0], 0x00);
+            assert_eq!(loaded.key.as_bytes()[31], 0xff);
+        }
+    }
+
+    #[test]
+    fn master_key_file_holds_64_lower_case_hex_characters_and_at_most_one_final_lf() {
+        let dir = Scratch::new();
+        let load = |name: &str, content: &[u8]| load_master_key(&dir.file(name, content, 0o600));
+        let with_lf = format!("{KEY_HEX}\n");
+        let a = load("a", KEY_HEX.as_bytes()).unwrap();
+        let b = load("b", with_lf.as_bytes()).unwrap();
+        assert_eq!(a.key, b.key);
+        assert_eq!(
+            a.key.as_bytes()[..4],
+            [0x00, 0x11, 0x22, 0x33],
+            "big-endian hex"
+        );
+        let upper = KEY_HEX.to_uppercase();
+        let non_hex = format!("{}g", &KEY_HEX[..63]);
+        let crlf = format!("{KEY_HEX}\r\n");
+        let two_lf = format!("{KEY_HEX}\n\n");
+        let leading_lf = format!("\n{KEY_HEX}");
+        let spaced = format!("{KEY_HEX} ");
+        let long = format!("{KEY_HEX}00");
+        let tail = "x".repeat(10_000);
+        let long_file = format!("{KEY_HEX}{tail}");
+        for (name, content) in [
+            ("empty", String::new()),
+            ("short", KEY_HEX[..63].to_owned()),
+            ("long", long),
+            ("upper", upper),
+            ("nonhex", non_hex),
+            ("crlf", crlf),
+            ("twolf", two_lf),
+            ("leadlf", leading_lf),
+            ("space", spaced),
+            ("huge", long_file),
+        ] {
+            let e = load(name, content.as_bytes()).unwrap_err();
+            assert_eq!(
+                e.to_string(),
+                "WB_MASTER_KEY_FILE: must hold exactly 64 lower-case hex characters",
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn master_key_file_that_is_missing_or_not_a_regular_file_is_refused_without_its_path() {
+        let dir = Scratch::new();
+        let missing = dir.0.join("no-such-file-zz9");
+        for path in [missing, dir.0.clone()] {
+            let e = load_master_key(&path).unwrap_err();
+            assert_eq!(
+                e.to_string(),
+                "WB_MASTER_KEY_FILE: must be a readable regular file"
+            );
+            assert!(!e.to_string().contains("zz9"));
+        }
+    }
+
+    #[test]
+    fn the_master_key_never_prints() {
+        let dir = Scratch::new();
+        let path = dir.file("k", KEY_HEX.as_bytes(), 0o600);
+        let mut n = load_serve(&node_base()).unwrap().node.clone().unwrap();
+        n.master_key_file = path;
+        assert_eq!(n.load_master_key(), Ok(false));
+        for shown in [
+            format!("{n:?}"),
+            format!("{n:#?}"),
+            format!("{:?}", n.master_key),
+        ] {
+            assert!(shown.contains("redacted"), "{shown}");
+            assert!(!shown.contains(KEY_HEX), "{shown}");
+            assert!(
+                !shown.contains("0x00") && !shown.contains("[0, 17, 34"),
+                "{shown}"
+            );
         }
     }
 }

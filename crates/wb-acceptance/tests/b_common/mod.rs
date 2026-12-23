@@ -266,7 +266,7 @@ pub async fn authz_denied_series(server: &Server) -> Vec<(String, u64)> {
 }
 
 /// `wb_authz_denied_total{action="<action>"}`; panics when the series is absent (every one of the
-/// eight is rendered at 0 when unused).
+/// twelve is rendered at 0 when unused).
 pub async fn authz_denied(server: &Server, action: &str) -> u64 {
     authz_denied_series(server)
         .await

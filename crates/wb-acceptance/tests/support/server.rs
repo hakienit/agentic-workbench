@@ -5,12 +5,17 @@
 //! by `WB_SERVER_BIN`, else `<workspace>/target/wb-acceptance/debug/wb-server`. The child gets an
 //! empty environment plus the `WB_*` variables set here, so a variable of the developer's shell
 //! (for example a `WB_DATABASE_URL`) can never reach it. The database URLs come from `ServerOpts`.
+//!
+//! WB-008 contract 2.15: `serve` also gets the node channel configuration (2.1): the gateway URL
+//! and the gRPC address on a second free port (`Server::node_port`), a master key file, and the
+//! timings heartbeat 1000, lease 3, backoff 4000. A binary without the node channel ignores them.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Write;
 use std::net::SocketAddr;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::Mutex;
@@ -30,6 +35,11 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 /// The limits of 2.17: high enough that no test trips them unless it sets them.
 const NO_LIMIT: &str = "1000000";
+/// Timings of 2.15: the shortest heartbeat the server accepts, three of them to a lease, and a
+/// reconnect ceiling of 4 s, so a test of part B sees a lease end in 3 s.
+pub const HEARTBEAT_MS: &str = "1000";
+pub const LEASE_HEARTBEATS: &str = "3";
+pub const BACKOFF_MAX_MS: &str = "4000";
 
 pub fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -84,6 +94,12 @@ pub struct ServerOpts {
     pub bin: Option<PathBuf>,
     /// Name for the log directory; `None` is the name of the test thread.
     pub test_name: Option<String>,
+    /// Variables removed from the environment of `serve` after every default and `env` entry:
+    /// the "missing" cases of 8A-01.
+    pub unset: Vec<String>,
+    /// Starts of `serve` before `Server::start` gives up: 2, so a lost port race is retried. A test
+    /// about whether a start works sets 1 (`one_attempt`), or the retry hides the failure.
+    pub attempts: u32,
 }
 
 impl ServerOpts {
@@ -104,6 +120,8 @@ impl ServerOpts {
             migrate: true,
             bin: None,
             test_name: None,
+            unset: Vec::new(),
+            attempts: 2,
         }
     }
 
@@ -133,11 +151,92 @@ impl ServerOpts {
         self.migrate = false;
         self
     }
+
+    /// `serve` is started once: a start that fails fails the test (see `attempts`).
+    pub fn one_attempt(mut self) -> ServerOpts {
+        self.attempts = 1;
+        self
+    }
+
+    /// `serve` and `admin create` run without this variable, a default of the harness included.
+    pub fn unset(mut self, name: &str) -> ServerOpts {
+        self.unset.push(name.to_string());
+        self
+    }
+}
+
+/// The master key of the tests of one database: 64 lower-case hex characters, derived from the
+/// seed key, so every start on the same database unseals the same CA (2.1, ADR-0026) and a test
+/// holds no random state. It protects nothing real: the database is a throwaway one.
+pub fn master_key_hex(seed_key: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(format!("wb-acceptance-master-key:{seed_key}").as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Where the key files of the tests live: outside the log and artifact directories the seed scan
+/// reads, since the key is a seed of every test.
+pub fn key_dir() -> PathBuf {
+    workspace_root()
+        .join("target")
+        .join("wb-acceptance")
+        .join("keys")
+}
+
+/// Writes `content` to `path` with `mode` (the umask does not apply to a later `chmod`, so the
+/// mode is set on the open and again after the write) through a temporary file and a rename, so a
+/// server never reads half a key.
+pub fn write_key_file(path: &Path, content: &str, mode: u32) {
+    let dir = path.parent().expect("a key file has a directory");
+    std::fs::create_dir_all(dir).unwrap_or_else(|e| panic!("cannot create {}: {e}", dir.display()));
+    let tmp = dir.join(format!(".tmp-{}-{}", std::process::id(), next_id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&tmp)
+        .unwrap_or_else(|e| panic!("cannot create {}: {e}", tmp.display()));
+    file.write_all(content.as_bytes())
+        .unwrap_or_else(|e| panic!("cannot write {}: {e}", tmp.display()));
+    drop(file);
+    std::fs::set_permissions(&tmp, std::os::unix::fs::PermissionsExt::from_mode(mode))
+        .unwrap_or_else(|e| panic!("cannot chmod {}: {e}", tmp.display()));
+    std::fs::rename(&tmp, path).unwrap_or_else(|e| panic!("cannot write {}: {e}", path.display()));
+}
+
+/// The master key file of a database (mode 0600, no final LF needed: 2.1 allows at most one).
+pub fn master_key_file(seed_key: &str) -> PathBuf {
+    let path = key_dir().join(format!("{}.key", sanitize(seed_key)));
+    write_key_file(&path, &master_key_hex(seed_key), 0o600);
+    path
+}
+
+/// The environment of `serve` for a given HTTP port. The node port is a second free port and the
+/// master key file is the one of the database (`master_key_file`), both made here; use
+/// `serve_env_for` to choose them.
+pub fn serve_env(opts: &ServerOpts, port: u16, public_url: &str) -> BTreeMap<String, String> {
+    let node_port = free_port_not(port);
+    serve_env_for(
+        opts,
+        port,
+        node_port,
+        &master_key_file(&opts.seed_key),
+        public_url,
+    )
 }
 
 /// Pure: the environment of `serve`. No `WB_MIGRATION_DATABASE_URL` (the server refuses to start
-/// when it is set, 3A-01) and no process environment.
-pub fn serve_env(opts: &ServerOpts, port: u16, public_url: &str) -> BTreeMap<String, String> {
+/// when it is set, 3A-01) and no process environment. The node variables of 2.1 and 2.15 come
+/// first, then the options, then `unset`.
+pub fn serve_env_for(
+    opts: &ServerOpts,
+    port: u16,
+    node_port: u16,
+    key_file: &Path,
+    public_url: &str,
+) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     env.insert("WB_DATABASE_URL".to_string(), opts.app_url.clone());
     env.insert("WB_PUBLIC_URL".to_string(), public_url.to_string());
@@ -145,6 +244,24 @@ pub fn serve_env(opts: &ServerOpts, port: u16, public_url: &str) -> BTreeMap<Str
     env.insert("WB_LOGIN_FAIL_LIMIT".to_string(), NO_LIMIT.to_string());
     env.insert("WB_LOGIN_ADDR_PER_MINUTE".to_string(), NO_LIMIT.to_string());
     env.insert("WB_LOG_FORMAT".to_string(), "json".to_string());
+    env.insert(
+        "WB_NODE_GATEWAY_URL".to_string(),
+        format!("https://127.0.0.1:{node_port}"),
+    );
+    env.insert("WB_GRPC_ADDR".to_string(), format!("127.0.0.1:{node_port}"));
+    env.insert(
+        "WB_MASTER_KEY_FILE".to_string(),
+        key_file.display().to_string(),
+    );
+    env.insert("WB_HEARTBEAT_MS".to_string(), HEARTBEAT_MS.to_string());
+    env.insert(
+        "WB_LEASE_HEARTBEATS".to_string(),
+        LEASE_HEARTBEATS.to_string(),
+    );
+    env.insert(
+        "WB_RECONNECT_BACKOFF_MAX_MS".to_string(),
+        BACKOFF_MAX_MS.to_string(),
+    );
     if let Some(token) = &opts.metrics_token {
         env.insert("WB_METRICS_TOKEN".to_string(), token.clone());
     }
@@ -152,6 +269,9 @@ pub fn serve_env(opts: &ServerOpts, port: u16, public_url: &str) -> BTreeMap<Str
         env.insert("WB_FAILPOINTS".to_string(), names.clone());
     }
     env.extend(opts.env.iter().cloned());
+    for name in &opts.unset {
+        env.remove(name);
+    }
     env
 }
 
@@ -173,6 +293,9 @@ pub fn admin_env(opts: &ServerOpts) -> BTreeMap<String, String> {
     env.insert("WB_DATABASE_URL".to_string(), opts.app_url.clone());
     env.insert("WB_LOG_FORMAT".to_string(), "json".to_string());
     env.extend(opts.env.iter().cloned());
+    for name in &opts.unset {
+        env.remove(name);
+    }
     env
 }
 
@@ -229,6 +352,16 @@ fn free_port() -> u16 {
     listener.local_addr().expect("local address").port()
 }
 
+/// A free loopback port other than `taken` (two calls of `free_port` may answer the same port).
+fn free_port_not(taken: u16) -> u16 {
+    loop {
+        let port = free_port();
+        if port != taken {
+            return port;
+        }
+    }
+}
+
 fn require_bin(opts: &ServerOpts) -> PathBuf {
     let path = opts
         .bin
@@ -257,6 +390,8 @@ fn seeds_of(opts: &ServerOpts) -> Seeds {
     if let Some(token) = &opts.metrics_token {
         seeds.add("metrics token", token);
     }
+    // The key of the database: it must never reach a log, a dump or an artifact.
+    seeds.add("master key", &master_key_hex(&opts.seed_key));
     seeds
 }
 
@@ -319,6 +454,7 @@ pub struct Server {
     bin: PathBuf,
     env: BTreeMap<String, String>,
     port: u16,
+    node_port: u16,
     public_url: String,
     owner_url: String,
     child: Option<Child>,
@@ -345,16 +481,24 @@ impl Server {
             migrate_once(&bin, &opts, &log_dir).await;
         }
         let mut last = String::new();
-        for _ in 0..2 {
+        for _ in 0..opts.attempts {
             let port = free_port();
+            let node_port = free_port_not(port);
             let public_url = opts
                 .public_url
                 .clone()
                 .unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
             let mut server = Server {
                 bin: bin.clone(),
-                env: serve_env(&opts, port, &public_url),
+                env: serve_env_for(
+                    &opts,
+                    port,
+                    node_port,
+                    &master_key_file(&opts.seed_key),
+                    &public_url,
+                ),
                 port,
+                node_port,
                 public_url,
                 owner_url: opts.owner_url.clone(),
                 child: None,
@@ -491,6 +635,12 @@ impl Server {
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// The port of `WB_GRPC_ADDR` and of `WB_NODE_GATEWAY_URL` (2.15): the node channel listens
+    /// here from part A on. It stays the same over `restart`.
+    pub fn node_port(&self) -> u16 {
+        self.node_port
     }
 
     pub fn public_url(&self) -> &str {

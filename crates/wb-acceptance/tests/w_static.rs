@@ -389,7 +389,7 @@ async fn t5a15_api_paths_and_missing_assets_answer_the_json_404_and_never_the_in
         "/api",
         "/api/",
         "/api/v1",
-        "/api/v1/nodes",
+        "/api/v1/approvals",
         "/assets/missing.js",
         "/assets/",
         "/assets/sub/app.js",
@@ -519,7 +519,7 @@ async fn t5a16_the_route_table_sweeps_hold_with_the_web_dir_set() {
     let rows = routes();
     assert_eq!(rows.len(), 67, "rows in the committed table");
     let planned = planned_keys();
-    assert_eq!(planned.len(), 38, "planned rows after part B");
+    assert_eq!(planned.len(), 35, "planned rows");
     for key in &planned {
         assert!(
             rows.iter().any(|r| &r.key() == key),
@@ -593,7 +593,7 @@ async fn t5a16_the_route_table_sweeps_hold_with_the_web_dir_set() {
         answered_404, planned,
         "rows that answer 404 vs the planned list"
     );
-    assert_eq!(rows.len() - planned.len(), 29, "mounted rows after part B");
+    assert_eq!(rows.len() - planned.len(), 32, "mounted rows");
     assert!(swept.len() >= 25, "only {} session rows swept", swept.len());
     let r = nobody.get("/metrics").send().await;
     assert_eq!(

@@ -65,6 +65,8 @@ Mọi người dùng có `node.enroll_personal` và quản lý node của chính
 
 Luật scope cho route chỉ có id đối tượng (`/approvals/{id}/*`, `/evidence/{id}*`, `/workflow-tasks/{id}/resolve`, `/workflow-runs/{runId}*`, `/agent-definitions/{id}`, `/nodes/{id}*`, `/projects/{id}`): scope luôn lấy từ hàng đã lưu của đối tượng (organization, workspace, project của nó), không bao giờ từ tham số của request. Người gọi không có `scope.read` ở scope đó nhận 404, không phải 403, để không lộ sự tồn tại của đối tượng. Route danh sách (`GET /approvals`, `GET /nodes`, `GET .../workflow-runs`) lọc theo membership của người gọi trong truy vấn.
 
+Ngoại lệ duy nhất của luật 404 (PM duyệt 2026-12-22, WB-008): chủ của node `personal` thấy node đó dù không có membership, để tự vô hiệu máy của mình (`GET /nodes`, `GET /nodes/{nodeId}`, `disable`, và `enable` theo điều kiện của bảng trên). Ngoại lệ không cho `scope.read`: họ xin token đăng ký lại vẫn nhận 404. Node `shared` không có ngoại lệ.
+
 | Route | Luật |
 |---|---|
 | `POST /auth/login` | công khai, giới hạn tần suất (mục 11) |
@@ -81,7 +83,8 @@ Luật scope cho route chỉ có id đối tượng (`/approvals/{id}/*`, `/evid
 | `GET .../members` | `scope.read`; `PUT, DELETE`: `member.manage` |
 | `POST /node-enrollments` | `node.enroll_personal` (loại `personal`, chủ = người gọi) hoặc `node.enroll_shared`. Token đăng ký lại (`reenrollNodeId`): chỉ chủ của node `personal` đó, hoặc `node.enroll_shared` cho node `shared` (ADR-0017 điểm 1). Người gọi, kể cả admin cài đặt, phải có `scope.read` ở organization hoặc workspace của token; không thấy scope hoặc node thì 404 (thêm 2026-12-22, WB-008 T-9) |
 | `POST /nodes/{nodeId}/activate` | `node.enroll_shared`; chỉ node `shared` ở `pending` có `enrolled_at`; body mang `pubkeySha256` admin đã đối chiếu với `wb-daemon status`, khác `pubkey_sha256` hiện tại thì 409 (ADR-0017 điểm 5, 7); audit `node.activated` |
-| `GET /nodes`, `GET /nodes/{nodeId}` | `node.read` |
+| `GET /nodes` | `node.read`, lọc theo membership; cộng node `personal` mà người gọi là chủ, kể cả khi họ không có membership (PM duyệt 2026-12-22). Node `shared`: không có quyền chủ. Node của organization hoặc workspace đã lưu trữ không hiện với ai |
+| `GET /nodes/{nodeId}` | `node.read` ở scope của node, hoặc là chủ của node `personal` đó; còn lại 404 (PM duyệt 2026-12-22) |
 | `POST /nodes/{nodeId}/disable` | chủ node hoặc `node.revoke`; ghi `disabled_by` |
 | `POST /nodes/{nodeId}/enable` | `node.revoke`; hoặc chủ node khi `disabled_by` là chủ node (chủ node không gỡ được việc vô hiệu của admin). Đưa node về `pending` (shared) hoặc `online` (personal); enroll lại không bao giờ gỡ `disabled` (ADR-0017 điểm 7). Node bị vô hiệu tự động phải đăng ký lại trước, nếu không thì 409 (§10); audit `node.enabled` |
 | `GET /nodes/{nodeId}/trust-grants` | chỉ chủ node. Không có route ghi: xác nhận chỉ được tạo và thu hồi tại máy node (mục 04 §16) |
@@ -106,12 +109,14 @@ Luật scope cho route chỉ có id đối tượng (`/approvals/{id}/*`, `/evid
 - `node.owner`: "chỉ chủ node" (`GET /nodes/{nodeId}/trust-grants`).
 - `metrics.bearer`: bearer token `WB_METRICS_TOKEN` của `GET /metrics`.
 
-Hàng có hai luật mang một nhãn, cộng extension `x-permission-condition`: văn bản tự do chép điều kiện thêm của bảng route. Văn bản này không phải luật máy đọc; router của M1 cài điều kiện theo bảng route. Năm điều kiện hiện có, chép đúng từ `openapi.json`:
+Hàng có hai luật mang một nhãn, cộng extension `x-permission-condition`: văn bản tự do chép điều kiện thêm của bảng route. Văn bản này không phải luật máy đọc; router của M1 cài điều kiện theo bảng route. Bảy điều kiện, chép đúng từng chữ như trong `openapi.json` (hai dòng `GET /nodes*` thêm ngày 2026-12-22, WB-008 A-08):
 
 | Route | `x-permission` | `x-permission-condition` |
 |---|---|---|
 | `GET /organizations` | `authenticated` | `filtered by membership` |
 | `POST /node-enrollments` | `node.enroll_personal` | ``kind `shared`, or re-enrolling a shared node, needs node.enroll_shared; re-enrolling a personal node only by its owner`` |
+| `GET /nodes` | `node.read` | `filtered by membership, or the owner of a personal node` |
+| `GET /nodes/{nodeId}` | `node.read` | `or the owner of a personal node` |
 | `POST /nodes/{nodeId}/disable` | `node.revoke` | `or the node owner; writes disabled_by` |
 | `POST /nodes/{nodeId}/enable` | `node.revoke` | `or the node owner when disabled_by is the owner` |
 | `PUT /organizations/{id}/execution-policy` | `policy.edit` | `organization scope admin only` (WB-001 §10, D40). PM duyệt P-3 (b) ngày 2026-12-15: người gọi giữ `policy.edit` và là admin cài đặt (`is_installation_admin`). Văn bản đã đóng băng trong C5 vẫn đúng và không đổi, vì nó là văn bản tự do và không nói admin nào; router của M1 cài luật theo bảng route |
@@ -633,7 +638,7 @@ Thêm sau review lần 1:
 - SEC-39 duyệt: quyết định mang `commandSha256` khác hash của lệnh đang chờ: bị từ chối; adapter không chạy argv khác hash đã duyệt; người submit tự duyệt khi scope có hai người giữ `approval.decide`: bị từ chối (theo mặc định ĐX-11); lệnh có ký tự điều khiển và bidi hiển thị đã escape.
 - SEC-40 tắt `WB_CLI_LOGIN_ENABLED`, vô hiệu người submit, hay xoá membership sau khi snapshot đã đóng băng: attempt mới (E3) và T9(b) không được giao, execution Failed `policy.revoked`.
 - SEC-41 evidence HTML, SVG, `text/javascript` do agent tạo: tải về với `attachment`, `nosniff`, CSP `sandbox`, kiểu `application/octet-stream`; trang nạp `<script src=".../evidence/{id}/content">` không chạy script.
-- SEC-42 người không có `scope.read` gọi route chỉ có id đối tượng của scope khác: 404; route danh sách không trả đối tượng ngoài membership.
+- SEC-42 người không có `scope.read` gọi route chỉ có id đối tượng của scope khác: 404; route danh sách không trả đối tượng ngoài membership (trừ node `personal` của chính người gọi, §2).
 - SEC-43 quota phía control plane (06 §5.1): stream worker vượt `maxEventBytes` hay `maxEvents` của attempt: `Rejected`, execution E9 `limit.output`; node mở `Hello` với `bootId` mới quá quota mỗi giờ: `Hello` bị từ chối `RESOURCE_EXHAUSTED` kèm `retryAfterMs`, không hàng nào được tạo; vượt số upload đồng thời: `RESOURCE_EXHAUSTED`; node gửi vượt `maxInFlightEvents` chưa ack: phiên bị đóng, audit `node.flow_violation`, không gì của phần vượt được lưu; node gửi event rác trên stream daemon quá trần placeholder mỗi giờ: phiên bị đóng, `Hello` bị từ chối tới hết cửa sổ, audit `node.quarantine_flood`, số hàng placeholder không vượt trần; node gửi nhanh hơn `node_event_rate`: không event nào bị cách ly, chỉ ack chậm (FI-25). Stream daemon không kẹt trong mọi ca.
 - SEC-44 request API local có header `Host` lạ (DNS rebinding): 421; người dùng bị vô hiệu: mọi session bị thu hồi ngay.
 - SEC-45 (sau DoD, cùng chuỗi hash) sửa trực tiếp một hàng `audit_record` bằng role chủ sở hữu rồi tính lại `SHA-256`: kiểm chuỗi phát hiện vì thiếu khoá HMAC.

@@ -3,8 +3,10 @@
 pub mod audit;
 pub mod auth;
 pub mod db;
+pub mod events;
 pub mod failpoint;
 pub mod migrate;
+pub mod nodes;
 pub mod projects;
 
 pub use db::{Db, StoreError};

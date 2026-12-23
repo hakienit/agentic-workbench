@@ -819,6 +819,10 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** @description Body of `activateNode`: the key hash the administrator compared with `wb-daemon status`. */
+        ActivateNodeRequest: {
+            pubkeySha256: string;
+        };
         /** @description An execution row without its prompt `input`, its policy snapshot and its lease bookkeeping. */
         AgentExecutionDto: {
             /** Format: int64 */
@@ -885,6 +889,20 @@ export interface components {
             currentPassword: string;
             /** Format: password */
             newPassword: string;
+        };
+        /**
+         * @description Body of `createNodeEnrollment`. `kind` is a `String`, checked by the handler, so a wrong value
+         *     answers 400 with `field` `kind`; the schema lists the two values.
+         */
+        CreateNodeEnrollmentRequest: {
+            /** @enum {string} */
+            kind: "personal" | "shared";
+            /** Format: uuid */
+            organizationId: string;
+            /** Format: uuid */
+            reenrollNodeId?: string;
+            /** Format: uuid */
+            workspaceId?: string;
         };
         CreateOrganizationRequest: {
             name: string;
@@ -1045,6 +1063,67 @@ export interface components {
         };
         MembershipPage: {
             items: components["schemas"]["MembershipDto"][];
+            /** @description Absent on the last page. */
+            nextCursor?: string;
+        };
+        /** @description A node as the API shows it. Every nullable field is present, with `null` when unknown. */
+        NodeDto: {
+            arch: string | null;
+            /** Format: int32 */
+            capacityTotal: number;
+            /** Format: int32 */
+            capacityUsed: number;
+            daemonVersion: string | null;
+            /**
+             * @description `status` is `disabled` and the system, not a person, disabled it (`disabled_by` is empty).
+             *     "Enable" answers 409 `conflict.reenroll_required` until the node is enrolled again.
+             */
+            disabledAutomatically: boolean;
+            /** Format: date-time */
+            enrolledAt: string | null;
+            /** Format: uuid */
+            id: string;
+            /** @enum {string} */
+            kind: "personal" | "shared";
+            /** Format: date-time */
+            lastHeartbeatAt: string | null;
+            name: string;
+            /** Format: uuid */
+            organizationId: string;
+            os: string | null;
+            /** Format: uuid */
+            ownerUserId: string | null;
+            /** @description Lower-case hex SHA-256 of the DER public key; `wb-daemon status` prints the same value. */
+            pubkeySha256: string | null;
+            /** @enum {string} */
+            status: "pending" | "online" | "unreachable" | "disabled";
+            /** Format: uuid */
+            workspaceId: string | null;
+        };
+        /**
+         * @description The one answer that carries an enrollment token: shown once, never stored in clear, never logged
+         *     (the hand-written `Debug` hides it). `Cache-Control: no-store`.
+         */
+        NodeEnrollmentDto: {
+            /** Format: date-time */
+            expiresAt: string;
+            /** @enum {string} */
+            kind: "personal" | "shared";
+            /** Format: uuid */
+            organizationId: string;
+            /** Format: uuid */
+            reenrollNodeId: string | null;
+            /**
+             * Format: password
+             * @description `wbenroll1.<P>.<S>` (WB-008 2.4). A credential for one hour.
+             */
+            token: string;
+            /** Format: uuid */
+            workspaceId: string | null;
+        };
+        /** @description Id ascending, keyset (the cursor is the id of the last item); only nodes the caller can see. */
+        NodePage: {
+            items: components["schemas"]["NodeDto"][];
             /** @description Absent on the last page. */
             nextCursor?: string;
         };
@@ -2174,7 +2253,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": Record<string, never>;
+                "application/json": components["schemas"]["CreateNodeEnrollmentRequest"];
             };
         };
         responses: {
@@ -2184,7 +2263,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["NodeEnrollmentDto"];
                 };
             };
             /** @description Invalid request */
@@ -2207,6 +2286,15 @@ export interface operations {
             };
             /** @description The caller lacks the permission, or the Origin of the request is not allowed */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not found, or not visible to the caller */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2281,7 +2369,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["NodePage"];
                 };
             };
             /** @description Invalid request */
@@ -2348,7 +2436,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["NodeDto"];
                 };
             };
             /** @description Not signed in, or the credentials were refused */
@@ -2409,7 +2497,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": Record<string, never>;
+                "application/json": components["schemas"]["ActivateNodeRequest"];
             };
         };
         responses: {
@@ -2419,7 +2507,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["NodeDto"];
                 };
             };
             /** @description Invalid request */
@@ -2522,7 +2610,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["NodeDto"];
                 };
             };
             /** @description Not signed in, or the credentials were refused */
@@ -2616,7 +2704,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["NodeDto"];
                 };
             };
             /** @description Not signed in, or the credentials were refused */
@@ -2646,7 +2734,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description State conflict: duplicate, last organization admin, invalid state transition, or Idempotency-Key reused with another body */
+            /** @description State conflict: `conflict.concurrent_change` (the node is not disabled) or `conflict.reenroll_required` (the system disabled the node and it has not been enrolled again since; its key may have been copied) */
             409: {
                 headers: {
                     [name: string]: unknown;

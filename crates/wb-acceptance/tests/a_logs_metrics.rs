@@ -241,8 +241,8 @@ async fn t3a33_metrics_need_the_bearer_token() {
         body.lines()
             .filter(|l| l.starts_with("wb_authz_denied_total{action=\""))
             .count(),
-        8,
-        "eight wb_authz_denied_total series"
+        12,
+        "twelve wb_authz_denied_total series"
     );
     assert!(
         body.lines()

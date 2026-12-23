@@ -5,8 +5,6 @@ GET /api/v1/agent-frameworks
 GET /api/v1/approvals
 GET /api/v1/evidence/{evidenceId}
 GET /api/v1/evidence/{evidenceId}/content
-GET /api/v1/nodes
-GET /api/v1/nodes/{nodeId}
 GET /api/v1/nodes/{nodeId}/trust-grants
 GET /api/v1/organizations/{id}/execution-policy
 GET /api/v1/projects/{id}/execution-policy
@@ -22,7 +20,6 @@ GET /api/v1/workflow-runs/{runId}/stream
 GET /api/v1/workspaces/{id}/execution-policy
 POST /api/v1/approvals/{id}/grant
 POST /api/v1/approvals/{id}/reject
-POST /api/v1/node-enrollments
 POST /api/v1/nodes/{nodeId}/activate
 POST /api/v1/nodes/{nodeId}/disable
 POST /api/v1/nodes/{nodeId}/enable

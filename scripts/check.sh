@@ -40,14 +40,16 @@ step "cargo clippy --workspace --all-targets -- -D warnings"
 cargo clippy --workspace --all-targets -- -D warnings
 step "cargo check --workspace --all-targets"
 cargo check --workspace --all-targets
-# The acceptance harness runs this binary. Own target dir: the failpoints build never shares the
-# default one (3C-04), so the default build never gets the feature (CI-11).
+# The acceptance harness runs these binaries (wb-server, and wb-daemon since WB-008). Own target dir: the
+# failpoints build never shares the default one (3C-04), so the default build never gets the feature (CI-11).
+# One cargo call builds both, so the shared dependencies are built once.
 acceptance_target="$PWD/target/wb-acceptance"
-step "cargo clippy -p wb-server --features failpoints -- -D warnings"
-cargo clippy -p wb-server --features failpoints --target-dir "$acceptance_target" -- -D warnings
-step "cargo build -p wb-server --features failpoints"
-cargo build -q -p wb-server --features failpoints --target-dir "$acceptance_target"
+step "cargo clippy -p wb-server -p wb-daemon --features failpoints -- -D warnings"
+cargo clippy -p wb-server -p wb-daemon --features failpoints --target-dir "$acceptance_target" -- -D warnings
+step "cargo build -p wb-server -p wb-daemon --features failpoints"
+cargo build -q -p wb-server -p wb-daemon --features failpoints --target-dir "$acceptance_target"
 export WB_SERVER_BIN="$acceptance_target/debug/wb-server"
+export WB_DAEMON_BIN="$acceptance_target/debug/wb-daemon"
 step "cargo test --workspace"
 mkdir -p target
 test_out="$PWD/target/check-cargo-test.out"  # cargo test output only: no secrets (tests never print them)
@@ -84,6 +86,23 @@ i=9; while [ "$i" -le 19 ]; do
   i=$((i + 1))
 done
 expected+=("5A=t5a69")
+# 8A to 8D (WB-008, tests t8aNN_ to t8dNN_ of crates/wb-acceptance): ids are expected only for a part that is
+# accepted or running, so a part that is not built yet is never a failure here. A-06 (wave A3) sets wb8_parts to
+# "a" when part A has its tests; each later part adds its letter. One id has one test: 8A has 38 ids, 8B 15,
+# 8C 32, 8D 11 (docs/specs/WB-008-tasks.md section 4). The set is fixed here, never taken from the environment.
+# 8A-28 has no Rust test and is left out by name: scripts/stack-check.sh proves it (WB-008 task A-02).
+# The test of 8A-37 is its server half; the compose half is in stack-check.sh too.
+wb8_parts="a"
+for part in $wb8_parts; do
+  case "$part" in a) last=38 ;; b) last=15 ;; c) last=32 ;; d) last=11 ;; *) echo "check.sh: unknown WB-008 part '$part'" >&2; exit 1 ;; esac
+  i=1; while [ "$i" -le "$last" ]; do
+    case "$part$i" in
+      a28) ;;  # 8A-28: stack-check.sh
+      *) expected+=("8$(echo "$part" | tr a-d A-D)=t8$part$(printf %02d "$i")") ;;
+    esac
+    i=$((i + 1))
+  done
+done
 expected+=("CI-01=ci01" "CI-02=ci02" "CI-03=ci03" "CI-06=ci06" "CI-07=ci07" "CI-11=ci11" "CI-05=ci05")
 expected+=("CI-08=t3b26" "CI-08=t3b27" "CI-10=t3c06")
 
@@ -95,6 +114,7 @@ awk -v expect="${expected[*]}" '
     n = $2; sub(/.*::/, "", n)
     if (n ~ /^t3[abc][0-9][0-9]/)  seen[substr(n, 1, 5)]++
     else if (n ~ /^t5a[0-9][0-9]/) seen[substr(n, 1, 5)]++
+    else if (n ~ /^t8[a-d][0-9][0-9]/) seen[substr(n, 1, 5)]++
     else if (match(n, /^ci[0-9][0-9]_t3c[0-9][0-9]_/)) seen[substr(n, 6, 5)]++
     if (n ~ /^ci[0-9][0-9]/)       seen[substr(n, 1, 4)]++
     else if (bin ~ /^ci[0-9][0-9]_/) seen[substr(bin, 1, 4)]++

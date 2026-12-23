@@ -162,10 +162,25 @@ fn init_logging(
 }
 
 fn serve_command(lookup: &dyn Fn(&str) -> Option<String>, err: &mut dyn Write) -> u8 {
-    let config = match Config::from_env(lookup) {
+    let mut config = match Config::from_env_for_serve(lookup) {
         Ok(c) => c,
         Err(e) => return fail(err, "serve", &e),
     };
+    // 8A-01, 8A-33: the master key file is checked before anything binds. `serve::run` takes the key
+    // out of `config` before any handler state exists and drops it once the CA is open.
+    match config
+        .node
+        .as_mut()
+        .expect("from_env_for_serve sets the node configuration")
+        .load_master_key()
+    {
+        Ok(true) => tracing::warn!(
+            kind = "master_key_file_mode",
+            "WB_MASTER_KEY_FILE is readable by others; keep the directory that holds it closed to other users"
+        ),
+        Ok(false) => {}
+        Err(e) => return fail(err, "serve", &e),
+    }
     let mounts = mounts::all();
     // Default deny (CI-08) at start: a mounted route that is not a row of the route table, or a
     // row that is neither mounted nor planned, refuses the start before anything listens.
@@ -249,8 +264,9 @@ fn admin_create_command(
     err: &mut dyn Write,
 ) -> u8 {
     const COMMAND: &str = "admin create";
-    // `admin create` needs no public URL; a placeholder lets `Config::from_env` do the rest of its
-    // checks (the database URL, and the refusal of `WB_MIGRATION_DATABASE_URL`).
+    // `admin create` needs no public URL; a placeholder lets `Config::from_env` do the
+    // rest of its checks (the database URL, and the refusal of `WB_MIGRATION_DATABASE_URL`). It
+    // neither reads nor requires the node variables (WB-008 2.1).
     let with_public_url = |k: &str| match k {
         "WB_PUBLIC_URL" => Some("http://127.0.0.1".to_owned()),
         _ => lookup(k),
@@ -266,7 +282,7 @@ fn admin_create_command(
     let created = block_on(async {
         let db = wb_store::Db::connect(config.database_url.expose(), 1)
             .await
-            .map_err(|e| format!("WB_DATABASE_URL: {e}"))?;
+            .map_err(|e| format!("{}: {e}", config.database_url_var))?;
         admin_create(&db, &Hasher::new(), email, display_name, password)
             .await
             .map_err(|e| e.to_string())
@@ -552,6 +568,35 @@ mod tests {
         }
     }
 
+    /// 8A-37: `admin create` names the file variable too when its URL does not connect.
+    #[test]
+    fn admin_create_names_the_file_variable_when_its_url_does_not_connect() {
+        let file = std::env::temp_dir().join(format!("wb-test-url-admin-{}", std::process::id()));
+        std::fs::write(&file, "postgres://u:s3cr3t-pw@127.0.0.1:1/d").unwrap();
+        let lookup = |k: &str| (k == "WB_DATABASE_URL_FILE").then(|| file.display().to_string());
+        let mut err = Vec::new();
+        let code = admin_create_command(
+            &lookup,
+            "a@b.co",
+            "A",
+            false,
+            &mut |_: &str| -> std::io::Result<String> { panic!("not reached") },
+            &mut (&b"correct horse battery\n"[..]),
+            &mut err,
+        );
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(code, 1);
+        let text = String::from_utf8(err).unwrap();
+        assert!(
+            text.starts_with("wb-server admin create: WB_DATABASE_URL_FILE: "),
+            "{text}"
+        );
+        assert!(
+            !text.contains("s3cr3t") && !text.contains("wb-test-url"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn serve_and_migrate_without_their_variables_exit_1_naming_them() {
         let none = |_: &str| None::<String>;
@@ -574,5 +619,154 @@ mod tests {
         let text = String::from_utf8(err).unwrap();
         assert!(text.contains("WB_MIGRATION_DATABASE_URL"), "{text}");
         assert!(!text.contains("s3cr3t"), "{text}");
+    }
+    // ---- the node channel variables (WB-008 2.1, 8A-01, 8A-33) ----
+
+    const KEY_HEX: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    /// A key file of the given mode under the temp dir, removed on drop.
+    struct KeyFile(std::path::PathBuf);
+
+    impl KeyFile {
+        fn new(tag: &str, content: &str, mode: u32) -> KeyFile {
+            use std::os::unix::fs::PermissionsExt;
+            let path =
+                std::env::temp_dir().join(format!("wb-main-test-{}-{tag}", std::process::id()));
+            std::fs::write(&path, content).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            KeyFile(path)
+        }
+    }
+
+    impl Drop for KeyFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// `serve` with every variable but the ones the caller overrides. The database URL points at a
+    /// port where nothing listens: a start that got past the checks would say so, and the tests
+    /// below never see that text.
+    fn serve_exit(overrides: &[(&str, Option<String>)]) -> (u8, String) {
+        let lookup = |k: &str| {
+            if let Some((_, v)) = overrides.iter().find(|(n, _)| *n == k) {
+                return v.clone();
+            }
+            match k {
+                "WB_DATABASE_URL" => Some("postgres://u:p@127.0.0.1:1/d".to_owned()),
+                "WB_PUBLIC_URL" => Some("http://127.0.0.1:3000".to_owned()),
+                "WB_NODE_GATEWAY_URL" => Some("https://127.0.0.1:8443".to_owned()),
+                _ => None,
+            }
+        };
+        let mut err = Vec::new();
+        let code = serve_command(&lookup, &mut err);
+        (code, String::from_utf8(err).unwrap())
+    }
+
+    #[test]
+    fn serve_without_the_gateway_url_or_the_key_file_exits_1_naming_the_variable() {
+        let some = |v: &str| Some(v.to_owned());
+        let (code, text) = serve_exit(&[("WB_NODE_GATEWAY_URL", None)]);
+        assert_eq!(code, 1);
+        assert!(text.contains("WB_NODE_GATEWAY_URL: is required"), "{text}");
+
+        let (code, text) = serve_exit(&[("WB_NODE_GATEWAY_URL", some("http://leak-zz9.example"))]);
+        assert_eq!(code, 1);
+        assert!(text.contains("WB_NODE_GATEWAY_URL"), "{text}");
+        assert!(!text.contains("zz9"), "{text}");
+
+        let (code, text) = serve_exit(&[]);
+        assert_eq!(code, 1);
+        assert!(text.contains("WB_MASTER_KEY_FILE: is required"), "{text}");
+
+        let (code, text) = serve_exit(&[("WB_MASTER_KEY_FILE", some("/no/such/key-zz9"))]);
+        assert_eq!(code, 1);
+        assert!(text.contains("WB_MASTER_KEY_FILE"), "{text}");
+        assert!(!text.contains("zz9"), "{text}");
+    }
+
+    /// 8A-01 and 8A-33: an unusable key file stops `serve` before the database is touched (the
+    /// database URL here points at a closed port, and no text below mentions it).
+    #[test]
+    fn serve_refuses_an_unusable_or_writable_key_file_before_anything_else() {
+        let cases = [
+            ("short", KEY_HEX[..63].to_owned(), 0o600),
+            ("upper", KEY_HEX.to_uppercase(), 0o600),
+            ("group-writable", KEY_HEX.to_owned(), 0o660),
+            ("other-writable", KEY_HEX.to_owned(), 0o602),
+        ];
+        for (tag, content, mode) in cases {
+            let file = KeyFile::new(tag, &content, mode);
+            let (code, text) = serve_exit(&[(
+                "WB_MASTER_KEY_FILE",
+                Some(file.0.to_string_lossy().into_owned()),
+            )]);
+            assert_eq!(code, 1, "{tag}");
+            assert!(text.contains("WB_MASTER_KEY_FILE"), "{tag}: {text}");
+            assert!(
+                !text.contains(KEY_HEX) && !text.contains(&content),
+                "{tag}: {text}"
+            );
+            assert!(
+                !text.contains("wb-main-test"),
+                "{tag}: the path is not printed: {text}"
+            );
+            assert!(
+                !text.contains("127.0.0.1:1"),
+                "{tag}: stopped before the database: {text}"
+            );
+        }
+    }
+
+    /// A usable file (also one readable by others) gets past the key check and on to the database,
+    /// whose closed port is then the error: the key check is not what stopped it.
+    #[test]
+    fn serve_accepts_a_usable_key_file_and_goes_on_to_the_database() {
+        for (tag, mode) in [("ok-600", 0o600), ("ok-644", 0o644)] {
+            let file = KeyFile::new(tag, KEY_HEX, mode);
+            let (code, text) = serve_exit(&[(
+                "WB_MASTER_KEY_FILE",
+                Some(file.0.to_string_lossy().into_owned()),
+            )]);
+            assert_eq!(code, 1, "{tag}");
+            assert!(!text.contains("WB_MASTER_KEY_FILE"), "{tag}: {text}");
+            assert!(!text.contains("WB_NODE_GATEWAY_URL"), "{tag}: {text}");
+        }
+    }
+
+    /// Serve-only: `admin create` neither reads nor requires the node variables.
+    #[test]
+    fn admin_create_ignores_the_node_variables_even_when_they_are_bad() {
+        let lookup = |k: &str| match k {
+            "WB_DATABASE_URL" => Some("postgres://u:p@127.0.0.1:1/d".to_owned()),
+            "WB_HEARTBEAT_MS" | "WB_NODE_GATEWAY_URL" | "WB_MASTER_KEY_FILE" | "WB_GRPC_ADDR" => {
+                Some("bad value".to_owned())
+            }
+            _ => None,
+        };
+        let mut no_prompt = |_: &str| -> std::io::Result<String> { panic!("not a terminal") };
+        let mut err = Vec::new();
+        // Empty stdin: the command stops at the password, which comes after the configuration.
+        let code = admin_create_command(
+            &lookup,
+            "a@b.co",
+            "A",
+            false,
+            &mut no_prompt,
+            &mut (&b""[..]),
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        let text = String::from_utf8(err).unwrap();
+        assert!(text.contains("no password on stdin"), "{text}");
+        for var in [
+            "WB_HEARTBEAT_MS",
+            "WB_NODE_GATEWAY_URL",
+            "WB_MASTER_KEY_FILE",
+            "WB_GRPC_ADDR",
+        ] {
+            assert!(!text.contains(var), "{var}: {text}");
+        }
     }
 }

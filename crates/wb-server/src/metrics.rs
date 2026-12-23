@@ -21,9 +21,13 @@ const LOGIN_OUTCOMES: [&str; 5] = [
 /// The attempted actions of the write routes (the table of 2.11): the only values `deny_action`
 /// takes, and the label set of `wb_authz_denied_total`. A handler that passes another action is a
 /// programming error: its 403 is still recorded, but no series counts it.
-pub(crate) const WRITE_ACTIONS: [&str; 8] = [
+pub(crate) const WRITE_ACTIONS: [&str; 12] = [
     "membership.removed",
     "membership.set",
+    "node.activated",
+    "node.disabled",
+    "node.enabled",
+    "node.token_created",
     "organization.created",
     "project.created",
     "user.created",
@@ -42,6 +46,8 @@ pub struct Metrics {
     logins: [AtomicU64; 5],
     /// In the order of `WRITE_ACTIONS`.
     authz_denied: [AtomicU64; WRITE_ACTIONS.len()],
+    node_enroll_throttled: AtomicU64,
+    node_connections_refused: AtomicU64,
 }
 
 impl Metrics {
@@ -73,6 +79,17 @@ impl Metrics {
         if let Some(i) = WRITE_ACTIONS.iter().position(|a| *a == action) {
             self.authz_denied[i].fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// An `Enroll` call refused by the per-address limit.
+    pub fn node_enroll_throttled(&self) {
+        self.node_enroll_throttled.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A connection closed at accept because the node listener is at its cap.
+    pub fn node_connection_refused(&self) {
+        self.node_connections_refused
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn render(&self) -> String {
@@ -111,6 +128,24 @@ impl Metrics {
             let n = n.load(Ordering::Relaxed);
             let _ = writeln!(out, "wb_authz_denied_total{{action=\"{action}\"}} {n}");
         }
+        for (name, help, n) in [
+            (
+                "wb_node_enroll_throttled_total",
+                "Enroll calls refused by the per-address limit.",
+                &self.node_enroll_throttled,
+            ),
+            (
+                "wb_node_connections_refused_total",
+                "Node listener connections closed at accept because of the cap.",
+                &self.node_connections_refused,
+            ),
+        ] {
+            let n = n.load(Ordering::Relaxed);
+            let _ = writeln!(
+                out,
+                "# HELP {name} {help}\n# TYPE {name} counter\n{name} {n}"
+            );
+        }
         out
     }
 }
@@ -148,12 +183,22 @@ wb_auth_logins_total{outcome=\"unknown_email\"} 0
 # TYPE wb_authz_denied_total counter
 wb_authz_denied_total{action=\"membership.removed\"} 0
 wb_authz_denied_total{action=\"membership.set\"} 0
+wb_authz_denied_total{action=\"node.activated\"} 0
+wb_authz_denied_total{action=\"node.disabled\"} 0
+wb_authz_denied_total{action=\"node.enabled\"} 0
+wb_authz_denied_total{action=\"node.token_created\"} 0
 wb_authz_denied_total{action=\"organization.created\"} 0
 wb_authz_denied_total{action=\"project.created\"} 0
 wb_authz_denied_total{action=\"user.created\"} 0
 wb_authz_denied_total{action=\"user.disabled\"} 0
 wb_authz_denied_total{action=\"user.password_reset\"} 0
 wb_authz_denied_total{action=\"workspace.created\"} 0
+# HELP wb_node_enroll_throttled_total Enroll calls refused by the per-address limit.
+# TYPE wb_node_enroll_throttled_total counter
+wb_node_enroll_throttled_total 0
+# HELP wb_node_connections_refused_total Node listener connections closed at accept because of the cap.
+# TYPE wb_node_connections_refused_total counter
+wb_node_connections_refused_total 0
 ";
 
     const HTTP_HEAD: &str = "\
@@ -281,7 +326,7 @@ wb_auth_logins_total{outcome=\"unknown_email\"} 1
             .lines()
             .filter(|l| l.starts_with("wb_authz_denied_total{"))
             .count();
-        assert_eq!(series, 8, "the label set is fixed:\n{text}");
+        assert_eq!(series, 12, "the label set is fixed:\n{text}");
         assert!(!text.contains("made.up"));
     }
 
@@ -303,5 +348,22 @@ wb_auth_logins_total{outcome=\"unknown_email\"} 1
         assert!(text.contains("status=\"200\"} 2000\n"), "{text}");
         assert!(text.contains("outcome=\"ok\"} 2000\n"), "{text}");
         assert!(text.contains("action=\"user.created\"} 2000\n"), "{text}");
+    }
+
+    #[test]
+    fn the_node_counters_count() {
+        let m = Metrics::new();
+        m.node_enroll_throttled();
+        m.node_connection_refused();
+        m.node_connection_refused();
+        let text = m.render();
+        assert!(
+            text.contains("\nwb_node_enroll_throttled_total 1\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\nwb_node_connections_refused_total 2\n"),
+            "{text}"
+        );
     }
 }

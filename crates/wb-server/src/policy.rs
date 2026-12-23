@@ -2,7 +2,9 @@
 //! Pure: no IO, no async. `api::guard::check` (B-08) loads the scope chain and calls `decide`.
 
 use crate::api::routes::Permission;
+use uuid::Uuid;
 use wb_domain::entity::MemberRole;
+use wb_domain::values::NodeKind;
 
 /// Role of the caller at each level of the scope chain of an object. A level is `None` when the
 /// caller has no membership row there, or when the object has no such level.
@@ -91,6 +93,38 @@ pub fn decide(
         Decision::Allow
     } else {
         Decision::Deny
+    }
+}
+
+/// Who may create an enrollment token, and who may still use one (WB-008 2.8, 8A-32): the one rule
+/// of `POST /node-enrollments` and of the recheck inside `Enroll`.
+///
+/// `scope.read` on the scope of the token comes first (`Hidden`, 404), also for an installation
+/// admin, who has no implicit role; then the kind (`Deny`, 403). `reenroll` is the stored node of a
+/// re-enrollment token, and `kind` the kind of the token.
+pub fn decide_enrollment(
+    actor: Uuid,
+    is_installation_admin: bool,
+    roles: &ScopeRoles,
+    kind: NodeKind,
+    reenroll: Option<&wb_store::nodes::ReenrollNode>,
+) -> Decision {
+    if decide(Permission::ScopeRead, is_installation_admin, Some(roles)) != Decision::Allow {
+        return Decision::Hidden;
+    }
+    match (kind, reenroll) {
+        // Every user holds `node.enroll_personal`.
+        (NodeKind::Personal, None) => Decision::Allow,
+        // Only the owner of a personal node re-enrolls it (ADR-0017 point 1).
+        (NodeKind::Personal, Some(node))
+            if node.kind == kind && node.owner_user_id == Some(actor) =>
+        {
+            Decision::Allow
+        }
+        (NodeKind::Shared, node) if node.is_none_or(|n| n.kind == kind) => {
+            decide(Permission::NodeEnrollShared, is_installation_admin, None)
+        }
+        _ => Decision::Deny,
     }
 }
 
@@ -308,5 +342,72 @@ mod tests {
                 "{perm:?}"
             );
         }
+    }
+
+    /// The order is `scope.read` (404), then the kind (403). `decide(NodeEnrollShared)` alone
+    /// allows an installation admin who cannot see the scope.
+    #[test]
+    fn enrollment_needs_scope_read_first_then_the_kind() {
+        use Decision::{Allow, Deny, Hidden};
+        use NodeKind::{Personal, Shared};
+        let (me, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let none = ScopeRoles::default();
+        let viewer = only(Some(Viewer), None, None);
+        let ws_viewer = only(None, Some(Viewer), None);
+        let mine = wb_store::nodes::ReenrollNode {
+            kind: Personal,
+            owner_user_id: Some(me),
+        };
+        let theirs = wb_store::nodes::ReenrollNode {
+            kind: Personal,
+            owner_user_id: Some(other),
+        };
+        let shared = wb_store::nodes::ReenrollNode {
+            kind: Shared,
+            owner_user_id: None,
+        };
+        for kind in [Personal, Shared] {
+            for admin in [false, true] {
+                assert_eq!(decide_enrollment(me, admin, &none, kind, None), Hidden);
+            }
+        }
+        assert_eq!(
+            decide_enrollment(me, true, &none, Personal, Some(&mine)),
+            Hidden
+        );
+        assert_eq!(decide_enrollment(me, false, &viewer, Personal, None), Allow);
+        assert_eq!(
+            decide_enrollment(me, false, &ws_viewer, Personal, None),
+            Allow
+        );
+        assert_eq!(decide_enrollment(me, false, &viewer, Shared, None), Deny);
+        assert_eq!(decide_enrollment(me, true, &viewer, Shared, None), Allow);
+        assert_eq!(
+            decide_enrollment(me, false, &viewer, Personal, Some(&mine)),
+            Allow
+        );
+        // Neither an organization admin nor the installation admin re-enrolls another's machine.
+        let org_admin = only(Some(Admin), None, None);
+        assert_eq!(
+            decide_enrollment(me, true, &org_admin, Personal, Some(&theirs)),
+            Deny
+        );
+        assert_eq!(
+            decide_enrollment(me, false, &org_admin, Shared, Some(&shared)),
+            Deny
+        );
+        assert_eq!(
+            decide_enrollment(me, true, &viewer, Shared, Some(&shared)),
+            Allow
+        );
+        // A token whose kind is not the kind of the node it names.
+        assert_eq!(
+            decide_enrollment(me, true, &viewer, Shared, Some(&mine)),
+            Deny
+        );
+        assert_eq!(
+            decide_enrollment(me, false, &viewer, Personal, Some(&shared)),
+            Deny
+        );
     }
 }

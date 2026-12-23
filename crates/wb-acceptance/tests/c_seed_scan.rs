@@ -18,6 +18,8 @@
 //! How to run by hand: see `a_common/mod.rs` (same binary and cluster as the part A tests).
 
 mod a_common;
+mod b_common;
+mod n_common;
 mod support;
 
 use a_common::*;
@@ -223,4 +225,75 @@ async fn t3c06_a_seed_in_the_artifact_directory_fails_the_scan_naming_file_and_l
         "evidence.txt:2",
         PLANTED,
     );
+}
+
+// ---- 8A-27: the node channel --------------------------------------------------------------
+
+/// 8A-27: after registrations (stdin and `--token-file`, a refused second use, a status), no token
+/// secret and no private key is in the logs of the server or the daemon, in the database dump (the
+/// audit records included) or in the artifacts. The tests of `n_enroll` and `n_gateway` end with
+/// the same scan over the same seeds: `Server::finish` or `finish_commands`, and for the tests
+/// without a server (8A-12, 17, 31, 35) `Daemon::assert_clean_logs` over their logs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t8a27_no_token_secret_and_no_private_key_appears_in_clear() {
+    let w = b_common::world().await;
+    let org = n_common::org(&w, "a27").await;
+    let token = n_common::mint(&w, &w.admin, "personal", &org).await;
+    let (d, _) = n_common::enrolled_daemon(&w, &token).await;
+    assert_eq!(d.status().await.status.code(), Some(0));
+    let again = n_common::daemon(&w);
+    assert_eq!(again.enroll(&token).await.status.code(), Some(1), "used");
+    let shared = n_common::mint(&w, &w.admin, "shared", &org).await;
+    let from_file = n_common::daemon(&w);
+    assert_eq!(
+        from_file.enroll_from_file(&shared).await.status.code(),
+        Some(0)
+    );
+
+    // The private keys: of both daemons (seeded by the harness) and of the CA.
+    let stored = n_common::unsealed(&w).await;
+    let der_hex: String = stored.key_der.iter().map(|b| format!("{b:02x}")).collect();
+    w.server
+        .seed("CA private key, DER in hex", &der_hex[72..136]);
+    let ca_key = rcgen::KeyPair::try_from(stored.key_der.as_slice()).expect("PKCS#8");
+    for line in ca_key.serialize_pem().lines() {
+        if !line.starts_with("-----") && line.len() >= 16 {
+            w.server.seed("CA private key, PEM", line);
+        }
+    }
+    // Control: the key of a daemon is a seed, so the scan below would find it.
+    let seeds = n_common::seeds(&w);
+    for daemon in [&d, &from_file] {
+        let found = support::scan::scan_bytes(
+            "key.pem",
+            daemon.read_identity("key.pem").as_bytes(),
+            &seeds,
+        );
+        assert!(!found.is_empty(), "the daemon key is not registered");
+    }
+    let token_found = support::scan::scan_bytes("token", token.as_bytes(), &seeds);
+    assert!(!token_found.is_empty(), "the token is not registered");
+
+    // No private key of any kind, also none this test does not know.
+    let dump = support::scan::pg_dump_data(&w.db.owner_url)
+        .await
+        .expect("pg_dump");
+    assert!(
+        dump.contains("node.enrolled"),
+        "the dump holds the audit records"
+    );
+    assert!(
+        !dump.contains("PRIVATE KEY"),
+        "a private key in the database"
+    );
+    for file in std::fs::read_dir(w.server.log_dir()).expect("logs") {
+        let path = file.expect("entry").path();
+        let data = std::fs::read(&path).expect("log file");
+        assert!(
+            !String::from_utf8_lossy(&data).contains("PRIVATE KEY"),
+            "a private key in {}",
+            path.display()
+        );
+    }
+    w.server.finish().await;
 }

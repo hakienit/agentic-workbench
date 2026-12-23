@@ -105,8 +105,8 @@ fn expected() -> Vec<Row> {
         "node.enroll_shared",
         false,
     );
-    add("get", "/nodes", "node.read", false);
-    add("get", "/nodes/{nodeId}", "node.read", false);
+    add("get", "/nodes", "node.read", true);
+    add("get", "/nodes/{nodeId}", "node.read", true);
     add("post", "/nodes/{nodeId}/disable", "node.revoke", true);
     add("post", "/nodes/{nodeId}/enable", "node.revoke", true);
     add("get", "/nodes/{nodeId}/trust-grants", "node.owner", false);
@@ -378,7 +378,9 @@ fn expected_statuses(method: &str, path: &str, permission: &str) -> BTreeSet<&'s
         !matches!(permission, "public" | "authenticated" | "metrics.bearer") || not_get,
         "403",
     );
-    add_if(path.contains('{') || metrics, "404");
+    // WB-008-tasks 2.8: `createNodeEnrollment` alone also answers 404 (a scope the caller cannot see).
+    let node_enrollment = method == "post" && path == format!("{API}/node-enrollments");
+    add_if(path.contains('{') || metrics || node_enrollment, "404");
     add_if(not_get, "409");
     add_if(not_get, "413");
     add_if(not_get, "415");
@@ -623,7 +625,7 @@ fn a27_d40_policy_condition_only_on_the_organization_put() {
     }
 }
 
-/// D40: the conditions are the five of the amended 02 §6.2 / 08 §2, no more, no fewer.
+/// D40: the conditions are the seven of the amended 02 §6.2 / 08 §2, no more, no fewer.
 #[test]
 fn a27_d40_exactly_the_expected_rows_carry_a_condition() {
     let doc = parse(&run_openapi());
@@ -637,7 +639,7 @@ fn a27_d40_exactly_the_expected_rows_carry_a_condition() {
         .filter(|(.., condition)| *condition)
         .map(|(method, path, ..)| (method, path))
         .collect();
-    assert_eq!(want.len(), 5, "amended table has five condition rows");
+    assert_eq!(want.len(), 7, "amended table has seven condition rows");
     assert_eq!(actual, want);
 }
 

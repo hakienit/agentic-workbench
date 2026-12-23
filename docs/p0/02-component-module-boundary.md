@@ -181,7 +181,7 @@ Ranh giới transaction giữa ingest event và chuyển trạng thái: mục 05
 
 Cột "Quyền" chép từ bảng luật route của `08-security-sandbox.md` §2; nếu hai bảng lệch nhau thì mục 08 thắng và bảng này được sửa theo. Test liệt kê route (SEC-23 của mục 08) đọc cột này.
 
-Trong mô tả OpenAPI (C5, `crates/wb-server/openapi.json`; bảng route nằm trong Rust tại `crates/wb-server/src/api/routes.rs`), cột này thành extension `x-permission` với đúng một nhãn, cộng `x-permission-condition` (văn bản tự do) cho hàng có điều kiện thêm. Bốn nhãn cho luật không phải quyền: `public` ("công khai"), `authenticated` ("người dùng"), `node.owner` ("chỉ chủ node"), `metrics.bearer` (bearer token của `/metrics`). Định nghĩa và năm điều kiện hiện có: 08 §2. Hàng có `{scope}` được tách thành ba path `organizations`, `workspaces`, `projects`, giữ `{id}`; 66 route (`docs/specs/WB-001-tasks.md` §2.16), thêm `POST /me/password` từ WB-003 (PM-4 (a), 2026-12-15) thành 67; thay đổi cộng thêm ghi ở `docs/p0/contracts/change-procedure.md`.
+Trong mô tả OpenAPI (C5, `crates/wb-server/openapi.json`; bảng route nằm trong Rust tại `crates/wb-server/src/api/routes.rs`), cột này thành extension `x-permission` với đúng một nhãn, cộng `x-permission-condition` (văn bản tự do) cho hàng có điều kiện thêm. Bốn nhãn cho luật không phải quyền: `public` ("công khai"), `authenticated` ("người dùng"), `node.owner` ("chỉ chủ node"), `metrics.bearer` (bearer token của `/metrics`). Định nghĩa và bảy điều kiện: 08 §2. Hàng có `{scope}` được tách thành ba path `organizations`, `workspaces`, `projects`, giữ `{id}`; 66 route (`docs/specs/WB-001-tasks.md` §2.16), thêm `POST /me/password` từ WB-003 (PM-4 (a), 2026-12-15) thành 67; thay đổi cộng thêm ghi ở `docs/p0/contracts/change-procedure.md`.
 
 | Method và path | Module | Tầng | Quyền (08 §2) | Phục vụ |
 |---|---|---|---|---|
@@ -200,7 +200,7 @@ Trong mô tả OpenAPI (C5, `crates/wb-server/openapi.json`; bảng route nằm 
 | `PUT, DELETE /{scope}/{id}/members/{userId}` | `projects` | tầng tương ứng | `member.manage` | Quyền 8 tầng |
 | `POST /node-enrollments` | `node_gateway` | người dùng (`personal`), cài đặt (`shared`) | `node.enroll_personal` (loại `personal`, chủ = người gọi) hoặc `node.enroll_shared`; token đăng ký lại chỉ chủ node hoặc admin cài đặt (ADR-0017). Luôn cần `scope.read` ở scope của token; không thấy scope hoặc node thì 404 (08 §2, WB-008) | AC-02 |
 | `POST /nodes/{nodeId}/activate` | `node_gateway` | cài đặt | `node.enroll_shared` (chỉ node `shared` ở `pending` có `enrolled_at`; body `pubkeySha256` phải khớp) | AC-02, ADR-0017 |
-| `GET /nodes`, `GET /nodes/{nodeId}` | `node_gateway` | organization, node | `node.read` | AC-02, AC-03 |
+| `GET /nodes`, `GET /nodes/{nodeId}` | `node_gateway` | organization, node | `node.read`; hoặc là chủ của node `personal` (08 §2, 2026-12-22) | AC-02, AC-03 |
 | `POST /nodes/{nodeId}/disable` | `node_gateway` | node | chủ node hoặc `node.revoke` (ghi `disabled_by`) | AC-02 |
 | `POST /nodes/{nodeId}/enable` | `node_gateway` | node | `node.revoke`; chủ node chỉ khi `disabled_by` là chủ node | AC-02, ADR-0017 điểm 7 |
 | `GET /nodes/{nodeId}/trust-grants` | `node_gateway` | node | chỉ chủ node | Bản chiếu chỉ đọc của xác nhận quyền local mà daemon báo qua capability. Tạo và thu hồi chỉ bằng `wb-daemon grant` tại máy node (mục 04 §16); control plane không có route ghi |

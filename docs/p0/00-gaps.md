@@ -197,6 +197,12 @@ Câu trả lời này KHÔNG duyệt:
 - DUYỆT (4): đẩy mã phần A của WB-008 lên một nhánh thử trong kho private và mở pull request nháp để chạy CI, trước khi nghiệm thu; không gộp vào `main`.
 - KHÔNG duyệt: nghiệm thu phần A của WB-008; push mã M2 lên `main`; đóng M0 hay M2.
 
+**Duyệt lần 27 (2026-12-23): WB-008 phần A và bốn tiêu chí mới.** EM hỏi hai việc; PM trả lời nguyên văn: "duyệt cả 2".
+- DUYỆT (1): nghiệm thu phần A của WB-008 (8A-01 đến 8A-38, gồm 8A-31 đến 8A-38 thêm sau Gate 1); commit và push lên `main`; đóng pull request nháp số 2 và xoá nhánh thử. EM đã nêu rõ hai điểm chưa kiểm thật: 8A-35 với tài khoản root (chỉ có bài đơn vị) và giới hạn 30 giây cho kết nối không có chứng chỉ (chưa có bài kiểm).
+- DUYỆT (2): thêm 8B-16, 8B-17, 8B-18 và 8C-33. Giới hạn 32 kết nối mỗi địa chỉ là một cài đặt chỉnh được, mặc định 32.
+- Hệ quả: bắt đầu xây phần B.
+- KHÔNG duyệt: nghiệm thu hay push mã của phần B trở đi; đóng M0 hay M2.
+
 ## Khoảng trống
 
 **G-01. "12 component" nhưng digest liệt kê 16.** Đã giải quyết bằng văn bản gốc (source-details.md §1): 12 là bảng trách nhiệm (API Gateway, Project Service, Workflow Orchestrator, Task Dispatcher, Agent Registry, Policy Engine, Workflow Backend, Event Store, Message Transport, Node Daemon, Worker Runtime, Framework Adapter). Artifact Storage và 3 nhóm adapter còn lại (LLM Provider, Tool, Testing) không được đếm. Cách đọc trước đây của kiến trúc sư (4 nhóm Extensibility là extension point) bị thay. P0 vẫn cần Artifact Storage cho AC-13: là module `artifacts` của `wb-server`, không phải component thứ 13.

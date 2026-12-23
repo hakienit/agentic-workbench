@@ -11,8 +11,9 @@ Parts are accepted one at a time in the order A, B, C, D, with E1 at any point a
 | Wave | Part | Tasks (parallel) | Starts when |
 |---|---|---|---|
 | A1 | A | A-01 backend, A-02 devops, A-03 qa | WB-003 D-3 is committed (it shares `openapi.json`, `openapi.rs`, `scripts/stack-check.sh` and `deploy/README.md` with this wave) |
-| A2 | A | A-04 backend (server), A-05 backend (daemon), A-07 frontend (generated types only, first) | A1 merged and green |
-| A3 | A | A-06 qa | A2 merged |
+| A2 | A | A-04 backend (server), A-05 backend (daemon), A-07 frontend (generated types only, first) | A1 and the addition of 2.3 are merged and green (except the planned C5 hash) |
+| A2b | A | A-08 backend (server, store), A-09 devops | A2 merged. The two start in parallel; the final `stack-check.sh` run needs both |
+| A3 | A | A-06 qa | A2 merged; its tests for 8A-37 and 8A-38 need A-08 and A-09 |
 | E1.1 | E1 | E-01 frontend | A accepted |
 | E1.2 | E1 | E-02 qa | E-01 merged |
 | B1 | B | B-01 backend (store, server), B-02 backend (daemon) | A accepted |
@@ -24,7 +25,7 @@ Parts are accepted one at a time in the order A, B, C, D, with E1 at any point a
 | D1 | D | D-01 backend (store, server), D-02 backend (daemon) | C accepted |
 | D2 | D | D-03 qa | D1 merged |
 
-Gate per wave: `scripts/check.sh`; `scripts/check-web.sh` for E, A2 and A3; `scripts/check-extra.sh deny` for A1 (new crates); `scripts/stack-check.sh` at the end of A. Two planned red windows, both from the regenerated `openapi.json`: the live freeze test for C5, until the architect copies the hash at the end of A1 (`change-procedure.md` entry 4); and the generated-types check of `check-web.sh`, until A-07 lands. No push to `main` while either is red.
+Gate per wave: `scripts/check.sh`; `scripts/check-web.sh` for E, A2 and A3; `scripts/check-extra.sh deny` for A1 (new crates); `scripts/stack-check.sh` at the end of A. Two planned red windows, both from the regenerated `openapi.json`: the live freeze test for C5, until the architect copies the hash after the regeneration of A-08 (`change-procedure.md` entry 4); and the generated-types check of `check-web.sh`, until A-07 lands. No push to `main` while either is red.
 
 Why A-01 is one task: configuration, dependencies, the store functions and the API document are used by both A-04 and A-05 or by the gate, and only one task per wave may touch `Cargo.toml` and `Cargo.lock`.
 
@@ -36,8 +37,8 @@ Read by `serve` only. `migrate`, `openapi` and `admin create` neither read nor r
 
 | Variable | Rule | Default |
 |---|---|---|
-| `WB_NODE_GATEWAY_URL` | required; `https`, a host (DNS name or IP), optional port, no path, query or user info | none |
-| `WB_MASTER_KEY_FILE` | required; a regular file holding exactly 64 lower-case hex characters and at most one final LF (32 bytes) | none |
+| `WB_NODE_GATEWAY_URL` | required; `https`, a host (DNS name or IPv4; no IPv6 in P0), optional port, no path (not even a final `/`), query, fragment or user info | none |
+| `WB_MASTER_KEY_FILE` | required; an absolute path to a regular file holding exactly 64 lower-case hex characters and at most one final LF (32 bytes) | none |
 | `WB_GRPC_ADDR` | socket address | `127.0.0.1:8443` (loopback, as `WB_HTTP_ADDR`; compose sets `0.0.0.0:8443`) |
 | `WB_HEARTBEAT_MS` | 1000 to 60000 | 15000 |
 | `WB_LEASE_HEARTBEATS` | 2 to 10 | 3 |
@@ -49,7 +50,53 @@ Master key file mode: writable by group or others, refuse to start; readable by 
 
 `lease_ms = WB_HEARTBEAT_MS * WB_LEASE_HEARTBEATS`. `startup_grace = WB_RECONNECT_BACKOFF_MAX_MS + lease_ms` (ADR-0018 point 2). An error names the variable and never prints its value or the file content. The first two are checked before any bind (8A-01). The last five are read from part B on.
 
-Order in `serve`: configuration, database, master key, CA (load or create), node listener bind, HTTP listener bind, serve both. A stop signal drains both within the existing 30 s.
+Order in `serve`: configuration, master key file, web build, database, CA (load or create, then verify), node listener bind, HTTP listener bind, serve both. The key file comes before the database, as built in A-01: a bad file fails without a connection. Nothing binds before the CA is verified. A stop signal drains both within the existing 30 s.
+
+**Database URL (8A-37).** Read by `serve` and `admin create`. `migrate` and `openapi` ignore both variables.
+- Exactly one of `WB_DATABASE_URL` and `WB_DATABASE_URL_FILE`. A variable that is present counts as set, also when it is empty. The error (`ConfigError.var`, then its text), so that the existing tests stay green:
+  - none set: `WB_DATABASE_URL`, `is required (or WB_DATABASE_URL_FILE)`
+  - both set: `WB_DATABASE_URL_FILE`, `must not be set together with WB_DATABASE_URL`
+  - the one that is set is empty: that variable, `is required`
+  - any file or content error: `WB_DATABASE_URL_FILE` and one of these texts (as built in A-08, accepted): `must be an absolute path`, `must be a readable regular file`, `must not be writable by group or others`, `must be at most 4096 bytes`, `must hold one line of UTF-8 text, with at most one final LF`, `must not be an empty file`
+- `WB_DATABASE_URL_FILE`: absolute path to a regular file, not writable by group or others, at most 4096 bytes, UTF-8, at most one final LF, not empty. Same handling as `load_master_key`: check before opening, check the open handle again, bounded read. No warning for "readable by others", because the one warning of 8A-33 belongs to the master key.
+- The content gets the same checks as the value of `WB_DATABASE_URL`, with no second parser. Every later database error names the variable that was used. No error or log holds the path, the content or the URL.
+
+**Role check (8A-38).** `serve` only, after the schema check and before the installation switches are recorded, so before any write and any bind. `admin create` is not checked. One query in `wb-store`, over every role that `session_user` is a member of, itself included:
+
+```sql
+SELECT bool_or(r.rolsuper),
+       bool_or(r.rolname IN ('pg_execute_server_program', 'pg_write_server_files')),
+       bool_or(r.rolcreaterole),
+       bool_or(r.oid = d.datdba),
+       bool_or(r.oid = n.nspowner),
+       bool_or(r.oid = c.relowner),
+       bool_or(has_table_privilege(r.oid, c.oid, 'UPDATE, DELETE, TRUNCATE')
+               OR has_any_column_privilege(r.oid, c.oid, 'UPDATE'))
+  FROM pg_roles r, pg_database d,
+       pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE pg_has_role(session_user, r.oid, 'MEMBER')
+   AND d.datname = current_database()
+   AND c.oid = 'public.audit_record'::regclass;
+```
+
+The schema name is fixed, so that a `search_path` set on the role cannot point the check at another table.
+
+The first true column gives the message `<variable>: the database role <rule>`. Columns and rules, in this order (rules 2, 3 and 5 added on 2026-12-22 after the security review):
+1. `is a superuser`
+2. `can become a superuser`: these two predefined roles reach the operating system user of the server
+3. `can create roles`
+4. `owns the database`
+5. `owns the schema of audit_record`: the owner of a schema can drop a table in it without owning it, and the append-only triggers do not stop `DROP TABLE`
+6. `owns audit_record`
+7. `can change audit_record`
+
+Rule 4 comes before rule 5 because schema `public` belongs to `pg_database_owner` by default (PostgreSQL 15 and newer), and the database owner is an implicit member of that role. Both rules are then true, also for a member of the owner role, and the message stays `owns the database`. A superuser is a member of every role, so all rules are true for it and rule 1 is reported.
+
+`CREATEROLE` is refused on every server version, not only before 16, because the application role never needs it and one rule without a version branch can be tested on our PostgreSQL 17.
+
+A membership counts like the right itself, because `SET ROLE` reaches it. A failed query, no row or a NULL also refuses, with `<variable>: the database role check failed: <reason>`; the reason is a fixed text or an SQLSTATE, never the URL.
+
+**Compose.** The secret `wb_database_url` holds `postgres://wb_app:<content of wb_app_password>@postgres:5432/wb` without a final LF. `wb-server` mounts `wb_database_url` and `wb_master_key` only, and gets `WB_DATABASE_URL_FILE=/run/secrets/wb_database_url`. A restart and `admin create` in a second process read the same read-only file, so nothing is written in the container and no `tmpfs` is needed (ADR-0021, update 2026-12-22).
 
 ### 2.2 Test-only switches
 
@@ -65,12 +112,14 @@ Compiled only with the Cargo feature `failpoints` (which refuses a release profi
 | Crate | Where | Need | To check in A-01 |
 |---|---|---|---|
 | `rcgen` 0.14.12 (as SP-03), no default features; `pem`, `ring`, `x509-parser` | `wb-server`, `wb-daemon` | make keys, CSRs and certificates | exact feature names; no `aws-lc-sys` in `Cargo.lock`; licence |
-| `x509-parser` 0.18.1 | `wb-server` | read SAN, EKU and serial of a client certificate, read the CSR | same version as the one `rcgen` pulls; licences of its tree |
+| `x509-parser` 0.18.1 | `wb-server`, `wb-daemon` | server: read SAN, EKU and serial of a client certificate, read the CSR; daemon: read the validity of `cert.pem` (`status`, and renewal in C-02) | same version as the one `rcgen` pulls; licences of its tree |
 | `ring`, `zeroize` | `wb-server` | AES-256-GCM, wiping | already in the lock |
 | `tokio-rustls`, `rustls` | `wb-daemon` | the CA probe of 2.6 | already in the lock; `ring` provider only |
 | `rustix` (`fs`, `process`) | `wb-daemon` | effective uid, file lock, free disk | already in the lock |
 
-`deny.toml` allows no exception without a PM reply. A refused licence stops the task. No `toml`, `crc32fast` or `sysinfo`. CI-01 needs no rule change: 02 §3 already allows `tonic` in both binaries. `wb-acceptance` gets `wb-proto` with `grpc` and `rcgen` as dev-dependencies.
+`deny.toml` allows no exception without a PM reply. A refused licence stops the task. No `toml`, `crc32fast` or `sysinfo`. CI-01 needs no rule change: 02 §3 already allows `tonic` in both binaries. `wb-acceptance` gets these dev-dependencies, which CI-01 exempts from its third-party rules: `wb-proto` with `grpc`; `rcgen`; `tonic` (client with a chosen identity, calls to unknown paths, the fake server of 8A-17); `x509-parser` (read issued certificates, 8A-19, 8C-18); `rustls` and `tokio-rustls` (capture the listener certificate, 8A-30).
+
+**Addition before A2 starts** (owner of A-01, one change of manifests and `Cargo.lock`): `x509-parser` in `wb-daemon`; `tonic`, `x509-parser`, `rustls`, `tokio-rustls` as dev-dependencies of `wb-acceptance`. All are workspace dependencies already in the lock, so no new crate enters. CI-01 has no rule for `x509-parser`, and allows it in `wb-daemon`.
 
 ### 2.4 Byte-exact values
 
@@ -104,8 +153,12 @@ SP-03 did not test this. It is the riskiest new mechanism of part A.
 2. Probe: open TCP and TLS to `url` with no client certificate and a verifier that records the presented chain and then always returns an error. The handshake therefore never completes and no application data is sent. The verifier type is private to the probe.
 3. Take the one presented certificate whose DER hash equals `ca_sha256`. None: fail with "CA does not match the token".
    The probe has a 10 s limit for connect and handshake together, and refuses a chain of more than 4 certificates or 16 KiB.
-4. Open a second connection with `ClientTlsConfig::new().ca_certificate(<that PEM>)`, no `.domain_name()`, no identity. The standard verifier checks chain, host, expiry and EKU.
+4. Open a second connection with `tls_config_with_verifier(ClientTlsConfig::new(), pinned_verifier(<that certificate>))`, no identity. `pinned_verifier` (`enroll.rs`) is the standard WebPKI verifier with the pinned CA as its only root, plus a required `serverAuth` EKU. It checks chain, host, expiry and EKU.
 5. Only then call `Enroll`. Compare `ca_certificate_pem` of the answer with the pinned one; different is an error.
+
+Limits, as built: 10 s for the second connection (TCP, TLS and HTTP/2 together), then a separate 30 s for the `Enroll` call. There is no retry. From the moment the request is sent, every failure, also a bad answer or a failed write of the identity, ends with "The token may be used up: check the node list and create a new token." The one exception is `rate_limited`, which the server answers before it looks at the token (2.13). A failure before the send does not say it.
+
+**Every connection of the daemon to the control plane** follows step 4 (security-reviewer, accepted 2026-12-22): `pinned_verifier` with the stored `ca.pem`. The client identity is added with `.identity()` on the `ClientTlsConfig`. `.ca_certificate()` is never used in `wb-daemon`. The probe of step 2 is the only exception; it never completes a handshake.
 
 ### 2.7 gRPC refusals (T-2)
 
@@ -113,7 +166,8 @@ SP-03 did not test this. It is the riskiest new mechanism of part A.
 
 | Where | Code | Reason | Daemon does |
 |---|---|---|---|
-| Layer: no certificate, no node SAN, no `clientAuth` | `UNAUTHENTICATED` | `certificate_required` | retry with backoff |
+| Layer: no certificate, no node SAN, no `clientAuth`, not valid yet | `UNAUTHENTICATED` | `certificate_required` | retry with backoff |
+| Layer, or any call or message: certificate expired | `UNAUTHENTICATED` | `certificate_expired` | state `reenroll_required`, exit 4 |
 | Any call or message: node `disabled` | `PERMISSION_DENIED` | `node_disabled` | write state, exit 3 |
 | Any call or message: serial not accepted (2.10) | `UNAUTHENTICATED` | `certificate_superseded` | state `reenroll_required`, exit 4 |
 | `Enroll`: token unknown, used, expired, or creator disabled | `PERMISSION_DENIED` | `token_refused` (one reason, no oracle) | print, exit 1 |
@@ -148,9 +202,11 @@ Errors: 403 permission.denied; 404 scope or node not visible (new status on this
         400 workspaceId together with reenrollNodeId, or kind/organizationId different from that node
 
 GET /api/v1/nodes?limit&cursor                      operation listNodes      Permission: node.read
-200 NodePage: { "items": NodeDto[], "nextCursor": string|null }   (paging as the other lists)
+x-permission-condition: filtered by membership, or the owner of a personal node
+200 NodePage: { "items": NodeDto[], "nextCursor"?: string }   (absent on the last page, as the other lists)
 GET /api/v1/nodes/{nodeId}                          operation getNode        Permission: node.read
-200 NodeDto; 404 not visible
+x-permission-condition: or the owner of a personal node
+200 NodeDto; 404 not visible (the owner of a personal node sees it without a membership; 08 section 2)
 
 POST /api/v1/nodes/{nodeId}/activate                operation activateNode   Permission: node.enroll_shared
 Body ActivateNodeRequest: { "pubkeySha256": string, 64 lower-case hex }
@@ -200,8 +256,11 @@ UPDATE execution_node SET cert_serial = $2, prev_cert_serial = NULL, cert_first_
   status = CASE WHEN status = 'disabled' THEN 'disabled' WHEN kind = 'shared' THEN 'pending' ELSE 'online' END
  WHERE id = $1;
 
--- Accept a call or message (S = the serial of the connection). 0 rows: read the row, answer 2.7.
+-- Accept a call or message (S = the serial, N = the not_after of the certificate of the connection).
+-- 0 rows: read the row, answer 2.7. Both date checks are needed: cert_expires_at is the date of the
+-- current certificate only, N covers a connection that still uses the previous one.
 ... WHERE id = $1 AND status <> 'disabled'
+      AND cert_expires_at > now() AND $N > now()
       AND (cert_serial = $S OR (prev_cert_serial = $S AND cert_first_used_at IS NULL))
 
 -- First use, on an accepted Hello.
@@ -241,7 +300,11 @@ UPDATE execution_node SET status = CASE kind WHEN 'shared' THEN 'pending' ELSE '
    AND (disabled_by IS NOT NULL OR enrolled_at > disabled_at);
 ```
 
-`RenewCertificate` locks the node row (`FOR UPDATE`), then decides: disabled, refuse; unsettled (2.12), `UNAVAILABLE` `session_unsettled`, and the daemon retries after one heartbeat interval; `S = cert_serial`, issue; `S = prev_cert_serial` and never first-used, issue again (8C-22); `S = prev_cert_serial` and first-used, set `disabled` with `disabled_by` NULL and audit `node.cert_reuse` (8C-21); else refuse. Issue sets `prev_cert_serial = S`, the new serial, expiry and `pubkey_sha256`, and clears `cert_first_used_at`. `RenewCertificate` and `Connect` pass the layer even with a superseded serial and do the serial check themselves, so that reuse is seen: a `Hello` with `S = prev_cert_serial` after first use is also `node.cert_reuse` (ADR-0027 point 6). Any other serial is `certificate_superseded` and audited as `node.cert_refused`, windowed.
+The accept check is the store function `get_node_accept(node_id, serial, not_after)` in `nodes.rs`. It returns the organization id with one of: accepted, disabled, expired, previous serial after first use, other serial, unknown node (answered as other serial). An expired certificate is refused as expired before reuse is considered, as TLS does on a new connection.
+
+rustls does not check the dates again when it resumes a session, and an open connection outlives its certificate. So the layer also checks the dates of the client certificate on each request (part A), before it marks the connection as certified.
+
+`RenewCertificate` locks the node row (`FOR UPDATE`), then decides: disabled, refuse; expired, refuse; unsettled (2.12), `UNAVAILABLE` `session_unsettled`, and the daemon retries after one heartbeat interval; `S = cert_serial`, issue; `S = prev_cert_serial` and never first-used, issue again (8C-22); `S = prev_cert_serial` and first-used, set `disabled` with `disabled_by` NULL and audit `node.cert_reuse` (8C-21); else refuse. Issue sets `prev_cert_serial = S`, the new serial, expiry and `pubkey_sha256`, and clears `cert_first_used_at`. `RenewCertificate` and `Connect` pass the layer even with a superseded serial and do the serial check themselves, so that reuse is seen: a `Hello` with `S = prev_cert_serial` after first use is also `node.cert_reuse` (ADR-0027 point 6). Any other serial is `certificate_superseded` and audited as `node.cert_refused`, windowed.
 
 `GET` lists filter by membership inside the query, as the WB-003 lists do.
 
@@ -254,9 +317,13 @@ Checks at the start of `enroll` and `run`: the effective user is not root; the d
 - `identity/key.pem` (PKCS#8), `cert.pem`, `ca.pem`.
 - `identity/node.toml`, exactly two lines, values are a UUID and a URL so no escaping is needed: `node_id = "<uuid>"` and `control_plane_url = "<url>"`. Written last: its presence means "enrolled".
 - Renewal writes key and certificate together into `identity.new/` and swaps by rename, so a crash leaves one complete pair. At start a complete `identity.new/` wins if `identity/` is missing.
+- As built in A-05 and accepted: `enroll --force` moves the old set to `identity.old/` during the swap and removes it at the end; the start checks cover `identity.old/` too and remove a leftover. A successful `enroll` removes `state.json`. A bad URL inside a token is a bad token (usage error, exit 2, no connection). On Linux the default directory is `$XDG_STATE_HOME/wb-daemon`, else `$HOME/.local/state/wb-daemon`, else (neither variable holds an absolute path) `/var/lib/wb-daemon`, which the operator creates for the daemon's user because root is refused. A hostname that is empty or not UTF-8 is sent as `unknown`.
+- **Two locks.** `lock` is held by `run` for its whole life and means "one daemon". `enroll.lock` guards every read-then-write of the identity directories: `enroll`, the crash recovery at start, and renewal. `enroll` never takes `lock`, so `enroll --force` beside a running daemon stays possible. A process that needs both takes `lock` first.
+- **Renewal under `enroll.lock`** (C-02). Take it without waiting, before the key is made and before `RenewCertificate` is called, and hold it to the end of the swap. If it is busy, skip and try at the next check. After taking it, read `identity/` again: when its certificate is not the one this process loaded, do not renew (else the renewal of the old node would overwrite the new identity); log it and exit 1 with "identity changed, start again".
+- `state.json` also holds `pubkeySha256` of the key in use. `status` and the next start ignore the file when it is not the hash of the current key, so a daemon that still runs with a replaced identity cannot mark the new one as disabled.
 - `state.json`: `{"state": "connected"|"connecting"|"pending"|"disabled"|"upgrade_required"|"reenroll_required", "heartbeatIntervalMs": n, "reconnectBackoffMaxMs": n, "updatedAt": "..."}`. It serves `status` and the next start. A missing or bad file means defaults. It never blocks a start (T-22).
 
-CLI: `enroll [--token-file <f>] [--force] [--data-dir <d>]`, `run [--data-dir <d>]`, `status [--data-dir <d>]`. Any positional argument to `enroll` is a usage error (exit 2) that does not echo it. `status` prints `key: value` lines: `node_id`, `control_plane_url`, `pubkey_sha256` (from the current key), `cert_not_after`, `state`. An expired certificate prints `state: reenroll_required` whatever the file says. Logs go to stderr and never hold a token, key or CSR.
+CLI: `enroll [--token-file <f>] [--force] [--data-dir <d>]`, `run [--data-dir <d>]`, `status [--data-dir <d>]`. Any positional argument to `enroll` is a usage error (exit 2) that does not echo it. `status` prints `key: value` lines: `node_id`, `control_plane_url`, `pubkey_sha256` (from the current key), `cert_not_after` (read from `cert.pem` with `x509-parser`; it is not copied into `node.toml`), `state`. An expired certificate prints `state: reenroll_required` whatever the file says. Logs go to stderr and never hold a token, key or CSR.
 
 ### 2.12 Session rules (part B and C)
 
@@ -280,7 +347,12 @@ Rules of 08 §12 apply. No token, key or CSR in `details`. The table is in 08 §
 
 `Enroll` limit: 10 per minute per address (/64 for IPv6), checked before the token (8A-20). Reuse `Throttle::new(u32::MAX, 10)` with a constant key. Known limit: daemons behind one NAT or edge proxy share the limit. The counter `wb_node_enroll_throttled_total` shows it.
 
-Limits of the node listener: TLS handshake 10 s; 256 open connections, more are closed at accept and counted in `wb_node_connections_refused_total`; a connection with no client certificate lives at most 30 s; request body at most 16 KiB for `Enroll` and `RenewCertificate` (limited body in the layer), 4 MiB for `Connect`. ponytail: one global cap, per-address caps if one address fills it.
+Limits of the node listener: TLS handshake 10 s; 256 open connections, more are closed at accept and counted in `wb_node_connections_refused_total`; a connection is closed when no request with a valid node certificate has arrived within 30 s, also when the TLS client has a certificate; request body at most 16 KiB for every unary RPC (`Enroll`, `RenewCertificate`, `FetchSecret`; limited body in the layer), message at most 4 MiB for the streaming ones (`Connect`, `UploadArtifact`).
+
+From B-01 on:
+- At most 32 open connections per address (/64 for IPv6), under the global 256; more are closed at accept and counted in the same counter. Known limit: behind one NAT, an L4 edge or the port publishing of a container engine, all daemons can share one address, so at most 32 of them connect.
+- One `Connect` stream per connection. A second one is `protocol_violation`; the first goes on.
+- A connection whose accept check (2.10) refused a call is closed once the answer is sent, at the latest after 1 s. The daemon always opens a new one.
 
 ### 2.14 Spool (part D)
 
@@ -292,7 +364,7 @@ Structure as `docs/p0/04` §10. Bytes:
 - Open: a bad record at the end of the last segment is cut off. A bad record elsewhere is not cut: records before it are sent, the directory stays, an error is logged and health is `degraded`.
 - `fsync` after 50 ms or 64 events. An event is sent only after its `fsync`.
 - Cap 1 GiB. Above 80 percent: `degraded`, `spool_high`, capacity 0.
-- After `enroll` changes the node id (an ordinary token with `--force`), a non-empty `spool/` is renamed `spool-<old node id>/`: those streams belong to the old node.
+- `spool/node_id` names the node the streams belong to. When it differs from `node.toml` at the start of `run` (an ordinary token with `--force`), `run` renames `spool/` to `spool-<old node id>/` while it holds `lock`. `enroll` does not touch the spool: a daemon can still be writing it.
 
 Test hook: `WB_TEST_EMIT_EVENTS=<n>[:<payload bytes>]` appends `n` `EXECUTION_FAILED` events with invented workspace, project, run, task and execution ids and fence 1 to the daemon stream at start.
 
@@ -311,7 +383,7 @@ Quotas per node in a one-hour window (06 §5.1), counted from stored rows so tha
 
 ### 2.16 Web
 
-- Route `/nodes`, header link "Nodes", title and one `h1` "Nodes". Data from `GET /nodes`, organization names from the existing lookup, `isInstallationAdmin` from the session data.
+- Route `/nodes`, header link "Nodes", title and one `h1` "Nodes". Data from `GET /nodes`, organization names from the existing lookup, `isInstallationAdmin` from the session data. The owner of a personal node may have no membership, so the lookup may not know its organization: show the organization id then, not an error.
 - Refresh every 10 s while the document is visible, with every loaded page; it stops 5 minutes after the last pointer or key input and resumes on input. A failed refresh keeps the rows and shows an alert.
 - The token lives only in the state of the dialog. It is not put in the query cache, the URL, storage or a log. It is dropped on close, on unmount and on session end.
 - Command shown: `wb-daemon enroll`, then "paste the token when asked".
@@ -324,12 +396,14 @@ Quotas per node in a one-hour window (06 §5.1), counted from stored rows so tha
 - Owner: backend-engineer. Tier: critical. securityReview: true.
 - Files: `Cargo.toml`, `Cargo.lock`, `crates/wb-server/{Cargo.toml,openapi.json}`, `crates/{wb-daemon,wb-acceptance}/Cargo.toml` (the second only for the dev-dependencies of 2.3), `crates/wb-server/src/{config.rs,main.rs}`, `crates/wb-server/src/api/{state.rs,routes.rs,dto.rs,openapi.rs}`, `crates/wb-store/src/{lib.rs,nodes.rs,events.rs}`, `crates/wb-store/tests/store_nodes.rs`.
 - Do: 2.1 (parse all, use later), 2.3, typed bodies of 2.8, the SQL of 2.10 for tokens, enroll, lists, CA and node stream. The file mode rule of 2.1; the creator recheck and the enable condition of 2.10 (store functions with tests); the code `conflict.reenroll_required` and the field `disabledAutomatically`. Feature `failpoints` for `wb-daemon`. Keep the `serve`-only rule of the two required variables. Stop on a refused licence or on `aws-lc-sys`.
+- As built (2026-12-22, reported by the EM): also changed `crates/wb-server/tests/openapi.rs` (404 for `createNodeEnrollment`). The security-reviewer accepts wave A1 with conditions, now in A-04 and A-05. Open: the addition of 2.3.
 - Covers: 8A-01 (configuration half), 02, 14, 15, 16, 32, 33.
 
 **A-02 Stack and scripts**
 - Owner: devops-engineer. Tier: critical. securityReview: true.
 - Files: `compose.yaml`, `.env.example`, `deploy/wb-entrypoint.sh`, `scripts/{gen-secrets,stack-check,check}.sh`, `.github/workflows/ci.yml`, `deploy/README.md`.
 - Do: secret `wb_master_key`: 32 random bytes as 64 hex (the script makes 24 bytes for the passwords today, so the length becomes a parameter), existing file modes, never overwrite an existing one. `deploy/README.md`: the key is the fourth secret; store its backup apart from the database dump, because both together allow anyone to issue node certificates; the modes of 2.1. Also `WB_MASTER_KEY_FILE=/run/secrets/wb_master_key`, `WB_GRPC_ADDR=0.0.0.0:8443`, required `WB_NODE_GATEWAY_URL`, port `127.0.0.1:${WB_HOST_NODE_PORT:-8443}:8443`. `stack-check.sh`: both ports on loopback only, ports from 18080 to 18999, new expected count. `check.sh`: second failpoints build and the `t8` ids. No new secret on `wb-migrate`. The entrypoint needs a change only if `admin` would require the new variables; it must not. Record the duration of the Linux job (section 6).
+- As built (2026-12-22, reported by the EM): also changed `scripts/pipeline-check.sh` (static total 73).
 - Covers: 8A-28.
 
 **A-03 Harness for the new configuration, and architecture checks**
@@ -340,28 +414,65 @@ Quotas per node in a one-hour window (06 §5.1), counted from stored rows so tha
 
 **A-04 Node gateway: PKI, listener, layer, Enroll, routes**
 - Owner: backend-engineer. Tier: critical. securityReview: true.
-- Files: `crates/wb-server/src/node_gateway/{mod,pki,layer,enroll,admin,service}.rs`, `crates/wb-server/src/api/{mod,nodes,serve,ops,mounts,guard,state,router}.rs`, `crates/wb-server/src/{policy,metrics}.rs`, `crates/wb-server/src/api/planned-routes.txt`.
+- Files: `crates/wb-server/src/node_gateway/{mod,pki,layer,enroll,admin,service}.rs`, `crates/wb-server/src/api/{mod,nodes,serve,ops,mounts,guard,state,router}.rs`, `crates/wb-server/src/{policy,metrics,config}.rs`, `crates/wb-server/src/api/{dto.rs,planned-routes.txt}` (`config.rs` and `dto.rs` only to remove `dead_code` allowances that are no longer needed and to convert rows; no schema change).
 - Do: 2.4, 2.5, 2.7 (part A rows), 2.8 (three routes), 2.13 with the listener limits and both counters. Check the CA against its key at load (2.1). Call the policy recheck inside the `Enroll` transaction. The layer uses the SP-03 allowlist by full path. Unit tests: seal and open, wrong key, issued certificate fields, allowlist against the descriptor.
+- Security conditions (security-reviewer, 2026-12-22):
+  1. Order for a token: `scope.read` on the scope of the token first (404), then the kind (403). `policy::decide(NodeEnrollShared)` passes an installation admin without a role, so it is not enough alone. For a re-enrollment, also check `scope.read` on the scope stored in the node row: `get_node_visible` does not prove it.
+  2. One policy function serves the route and the closure of `update_enrollment_token_used`. `NodeEnrollPersonal` never goes through `guard::check`, which answers 500 for it by design.
+  3. A re-enrollment token stores the node's own `workspace_id`. At `Enroll`, kind, owner, organization, workspace and node id come from the token row, never from the request. A shared node gets no owner.
+  4. Commit the token use after a bad CSR (8A-18). Roll back on a database error, and when `update_node_reenrolled` returns `None`. Use only the public key of the CSR. Bound and check all four `NodeInfo` strings: hostname at most 255 bytes, the other three at most 64, none with control characters.
+  5. Always open and verify the CA row that `insert_ca_if_absent` returns, also when this server inserted it. Wipe an unused candidate key. Log the fingerprint when a CA is created. Bind nothing before that (8A-34).
+  6. Take the master key out of `config` before `AppState::new`, so no HTTP handler holds it. Drop it once the CA is open.
+  7. Add `node` (`execution_node`) to `guard::target_type`, and `node.activated`, `node.disabled`, `node.enabled`, `node.token_created` to the sorted `WRITE_ACTIONS`. The denied record of `node.token_created` for a re-enrollment names the node.
+  8. `/readyz` proves the listener (8A-29): `node_listener` holds only while the accept task runs. The stack check reads only `docker inspect` (8A-28), so the compose health check depends on it.
+- As built, accepted: an empty hostname is a bad request and uses up the token, like the other cases of 8A-18. A re-enrollment request whose fields contradict the node answers 400 naming the field, but only after the 404 and 403 checks, so that it tells nothing about a node the caller cannot see. Refusal records have no organization in part A: for `Enroll` this stays so (the token may be unknown), for `secret.denied` B-01 fills it from the accept check.
+- Done (2026-12-22, reported by the EM): the 16 KiB cap also covers `FetchSecret`, and an expired certificate gets the reason `certificate_expired`.
 - Covers: 8A-01 to 07, 09 to 11, 13 to 16, 18 to 27, 29, 30, 32, 34, 36 (server side).
 
 **A-05 Daemon: enroll and status**
 - Owner: backend-engineer. Tier: critical. securityReview: true.
 - Files: `crates/wb-daemon/src/{main,identity,state,enroll,failpoint}.rs`.
 - Do: 2.6 with its limits, 2.11 with its start checks (root refused for `enroll` too), each with a unit test. At a terminal, prompt and read one line without echo (T-19); otherwise read one line of stdin. Without `--force` an existing identity is refused before any connection.
+- Security conditions (security-reviewer, 2026-12-22): the `compile_error!` guard of `failpoint.rs` exists before any `WB_TEST_*` variable is read. The token URL follows the same rules as `parse_gateway_url` of `wb-server`, with the same test cases (the crates cannot share code, so the cases are copied). The probe verifier that accepts nothing stays private to the probe; the second connection uses `pinned_verifier`, never `.ca_certificate()` (2.6).
 - `run` exists in part A only as the start checks of 2.11, then exits 1 with "not available yet"; B-02 adds the rest. 8A-35 needs both commands.
 - Covers: 8A-08, 12, 13, 17, 31, 35.
 
 **A-06 Acceptance tests of part A**
 - Owner: qa-engineer. Tier: standard. securityReview: false.
-- Files: `crates/wb-acceptance/tests/{n_enroll,n_gateway}.rs`, `crates/wb-acceptance/tests/n_common/mod.rs`, `crates/wb-acceptance/tests/support/{mod,daemon,node_client}.rs`, `crates/wb-acceptance/tests/c_seed_scan.rs`.
+- Files: `crates/wb-acceptance/tests/{n_enroll,n_gateway}.rs`, `crates/wb-acceptance/tests/n_common/mod.rs`, `crates/wb-acceptance/tests/support/{mod,daemon,node_client}.rs`, `crates/wb-acceptance/tests/{c_seed_scan,a_logs_metrics}.rs`, `crates/wb-acceptance/tests/b_common/mod.rs`, `scripts/check.sh` (only the expected ids 37 and 38) (`a_logs_metrics.rs` and `b_common/mod.rs`: `wb_authz_denied_total` has 12 series after A-04, not 8).
 - Do: one test per id, in local and hosted configuration for the routes as 3B-28 does. 8A-17 proves with a fake server that no `Enroll` arrived; extra case: the server presents the genuine CA certificate with a leaf that CA did not sign. Bad token URL and a `node_id` that is no UUID are cases of 8A-31. 8A-36: `Connect` is not built in part A, so the "already connected daemon" is an open mTLS connection that still gets its `PERMISSION_DENIED` from `FetchSecret`. The root and other-owner cases of 8A-35 follow the rule of 8B-13: unit test, and Linux as root or reported as not run.
-- Covers: 8A-01 to 8A-27, 29 to 36.
+- 8A-37 (file and variable cases) and 8A-38 go into `n_gateway.rs`, with 2.1 as the contract. 8A-37 runs `serve` and `admin create`. 8A-38 uses `WB_TEST_SUPER_DATABASE_URL` (A-09) through the existing `check_local_url` guard, only to make and drop uniquely named roles and to change the throwaway database of the test. Each role is a member of `wb_app`, so that it passes the schema check, plus one right: SUPERUSER; owner of the database; owner of `audit_record`; UPDATE, DELETE, TRUNCATE, UPDATE of one column; one of these through another role. Six more cases (2026-12-22, rules 2, 3 and 5 of 2.1; `{r}` is the role of the URL, `{g}` a second role, "through" means `GRANT {g} TO {r} WITH INHERIT FALSE`): `GRANT pg_execute_server_program TO {r}`; `pg_write_server_files` granted to `{g}`, through; `ALTER ROLE {r} CREATEROLE`; `{g}` with CREATEROLE, through; `ALTER SCHEMA public OWNER TO {r}`; `ALTER SCHEMA public OWNER TO {g}`, through. The cases for the database owner keep `owns the database`. The test also checks that no audit row was written. A missing variable fails the test, it does not skip it. Register the superuser password as a seed of the secret scan. This task also adds the Rust ids 37 and 38 to the expected list of `scripts/check.sh`. The test for 8A-25 gets the case of an owner without a membership (sees the node, gets 404 for a re-enrollment token) and of a shared node (not seen).
+- Covers: 8A-01 to 8A-27, 29 to 38 (8A-37 without its stack case).
 
 **A-07 Generated API types**
 - Owner: frontend-engineer. Tier: mechanical. securityReview: false.
 - Files: `apps/web/src/api/schema.d.ts`.
-- Do: `npm run gen:api` as soon as A-01 is merged. No other change.
+- Do: `npm run gen:api` as soon as A-01 is merged. No other change. Run it once more after A-08; a condition text should not change the types, and the drift check proves it.
 - Covers: the drift check of `check-web.sh`.
+
+**A-08 Database URL from a file, role check, condition texts**
+- Owner: backend-engineer. Tier: critical. securityReview: true.
+- Files: `crates/wb-server/src/{config,main}.rs`, `crates/wb-server/src/api/{serve,routes}.rs`, `crates/wb-server/openapi.json` (regenerated), `crates/wb-server/tests/openapi.rs` (the two rows get a condition, 5 becomes 7), `crates/wb-store/src/db.rs`, one test file in `crates/wb-store/tests/`. If the role reader fits better in another store module, tell the EM first.
+- Do: "Database URL" and "Role check" of 2.1; the two texts of 2.8, exactly. `Config` keeps the name of the variable that was used, for the later errors (`serve.rs`, `main.rs`). Unit tests: both, none, empty, each file rule, no path or content in an error. Store test with the two existing test roles: `wb_owner` is refused, `wb_app` passes, and `wb_app` is refused after `wb_owner` grants it UPDATE, DELETE, TRUNCATE or one column in the throwaway database. The superuser, separate-owner and membership cases need the URL of A-09 and are in A-06. Tell the EM when `openapi.json` is final; the architect then copies the C5 hash.
+- The harness and the e2e servers keep `WB_DATABASE_URL`; no change there. A developer who runs `serve` with the owner role is now refused, as intended.
+- As built (2026-12-22, reported by the EM), results of the role check on a real cluster. Accepted: `wb_app`. Refused: the database owner; a superuser; a member of the owner role without inherit; a separate owner of `audit_record`; `wb_app` with UPDATE, DELETE, TRUNCATE or UPDATE of one column; a member of a role with UPDATE; a member of `pg_write_all_data`. The C5 hash is copied.
+- Reviewed (security-reviewer, 2026-12-22): A-08 and A-09 are accepted, with no critical or high finding. Two gaps in the role query, one medium and one low, are closed before the trial branch, by rules 2, 3 and 5 of 2.1. To do: the query and the texts in `crates/wb-store/src/db.rs`, and these cases in `crates/wb-store/tests/store_role_check.rs`, each direct and through a role membership without inherit: `pg_execute_server_program`, `pg_write_server_files`, `CREATEROLE`, owner of schema `public`. The existing cases keep their texts. Not built when this was written.
+- Two older conditions close when 8A-37 is green in both `n_gateway.rs` and `stack-check.sh stack`: condition C1 of the M1 sign-off (not contract C1), and R-3 of WB-004.
+- Covers: 8A-37 (server), 8A-38, the condition texts of 8A-25.
+
+**A-09 Compose stack: URL file**
+- Owner: devops-engineer. Tier: critical. securityReview: true.
+- Files: `compose.yaml`, `deploy/wb-entrypoint.sh`, `scripts/{gen-secrets,stack-check,pipeline-check,pg-test-cluster}.sh`, `deploy/README.md`. Not `check.sh`: A-06 changes it together with the tests, so it stays green in between.
+- Do:
+  1. `gen-secrets.sh`: fifth file `wb_database_url`, written after `wb_app_password` with the content of 2.1, mode 644, never printed. An existing installation gets it from its existing password. If the file exists and does not match `wb_app_password`, stop, name both files, never a value, and create nothing.
+  2. `compose.yaml`: `wb-server` mounts `wb_database_url` instead of `wb_app_password`, and gets `WB_DATABASE_URL_FILE`. `postgres` and `wb-migrate` do not change; neither mounts the new secret. No `tmpfs`.
+  3. Entrypoint, `serve | admin`: unset `WB_MIGRATION_DATABASE_URL`, then `exec`. It reads no secret and sets no URL. It does not unset `WB_DATABASE_URL`, so that the server refuses both together. `migrate` does not change.
+  4. `stack-check.sh`: new check `8A-37`: read the environment of process 1 and `Config.Env` of `docker inspect` for `wb-server`; no name `WB_DATABASE_URL`, no value with `postgres://` or `postgresql://`; control: process 1 has `WB_DATABASE_URL_FILE`. Compare whole names (`grep -qx` on the part before `=`), because `WB_DATABASE_URL` is a prefix of `WB_DATABASE_URL_FILE`. On failure print names only, never values. The control of 4B-24 changes to `WB_DATABASE_URL_FILE`. 4B-23 checks that `wb_database_url` is readable, and that `wb_owner_password` and `wb_app_password` are absent.
+  5. Update the secret lists, fixtures and totals of `stack-check.sh` (`stack`: 32 becomes 33) and `pipeline-check.sh` (`static`: 73 becomes 79, as built, in the run of the EM on 2026-12-22; the last case, `password-length`, comes from the security review). In `pipeline-check.sh` the affected ids are 4A-25 (exact mount lists and fixtures), 4A-27 (the new file is not hex: compare it with the URL built from `wb_app_password`; "pairwise different" stays for the other four; add the mismatch case), 4A-28, 4A-29 and 4A-31 (one more file each).
+  6. `pg-test-cluster.sh`: `env` also exports `WB_TEST_SUPER_DATABASE_URL` for `wb_super` (127.0.0.1, the cluster port, database `postgres`), in the same private file. A cluster made before this change needs one `destroy` and `start`; this touches only the throwaway cluster of the script.
+  7. `deploy/README.md`: an existing installation runs `scripts/gen-secrets.sh` once before the next `up`; changing the `wb_app` password means the database role and both files; `serve` refuses an owner or superuser role.
+- To run without A-08: steps 1 to 3 and 6, and `pipeline-check.sh`. The stack becomes healthy only with the server of A-08.
+- Covers: 8A-37 (stack case), 8A-28 stays green.
 
 **E-01 Nodes page and token dialog**
 - Owner: frontend-engineer. Tier: critical. securityReview: true (shows a credential).
@@ -377,14 +488,21 @@ Quotas per node in a one-hour window (06 §5.1), counted from stored rows so tha
 
 **B-01 Sessions, heartbeat, sweeper**
 - Owner: backend-engineer. Tier: critical. securityReview: true.
-- Files: `crates/wb-server/src/node_gateway/{mod,service,session,sweeper}.rs`, `crates/wb-server/src/api/serve.rs`, `crates/wb-server/src/metrics.rs`, `crates/wb-store/src/{nodes,events}.rs`, `crates/wb-store/tests/store_nodes.rs`.
+- Files: `crates/wb-server/src/node_gateway/{mod,layer,service,session,sweeper}.rs`, `crates/wb-server/src/api/serve.rs`, `crates/wb-server/src/metrics.rs`, `crates/wb-store/src/{nodes,events}.rs`, `crates/wb-store/tests/store_nodes.rs`.
 - Do: 2.12 without duplicate detection (a new session simply replaces the old), the heartbeat and sweeper SQL of 2.10, the accept check on every message, the capability caps. Metrics `wb_grpc_streams_active`, `wb_nodes{status}`.
+- Security conditions (security-reviewer, 2026-12-22), built in this order and before any other work of `Connect`:
+  1. `get_node_accept` (2.10): `crates/wb-store/src/nodes.rs`, tests in `store_nodes.rs`. `service.rs` calls it first in `Connect`, `FetchSecret` and `UploadArtifact`; `session.rs` calls it for every message, in the transaction that stores the effect. `RenewCertificate` stays `UNIMPLEMENTED`; C-01 starts it with the same function. Until C-01, "previous serial after first use" is refused as `certificate_superseded`.
+  2. Closing a refused connection: a mark in `NodeConnInfo`, set by `layer.rs` (whenever the layer refuses a request), `service.rs` and `session.rs`, read by `NodeStream` in `mod.rs`. The mark must also wake a connection that is idle.
+  3. One `Connect` per connection: a flag in `NodeConnInfo` (`mod.rs`), taken in `service.rs`. No store function.
+  4. The cap of 32 per address: `Incoming` in `mod.rs`, with the address key that `Enroll` refusals already use. No store function.
+  5. `secret.denied` gets the organization that `get_node_accept` returns.
 - Covers: 8B-01, 02, 04 to 08, 10 to 12, 14, 15.
 
 **B-02 Daemon: run and reconnect**
 - Owner: backend-engineer. Tier: critical. securityReview: true.
-- Files: `crates/wb-daemon/src/{main,session,state,failpoint}.rs`.
-- Do: root check first, lock, connect, heartbeat, capability, backoff, state file.
+- Files: `crates/wb-daemon/src/{main,session,state,enroll,failpoint}.rs` (`enroll.rs` only to share `pinned_verifier`).
+- Do: root check first, `lock`, connect, heartbeat, capability, backoff, state file with `pubkeySha256` (2.11).
+- Security condition (security-reviewer, 2026-12-22): connect with `pinned_verifier` over the stored `ca.pem` and `.identity()`, never `.ca_certificate()` (2.6).
 - Covers: 8B-01, 03, 05, 07 to 09, 11 to 13.
 
 **B-03 Acceptance tests of part B**
@@ -395,14 +513,15 @@ Quotas per node in a one-hour window (06 §5.1), counted from stored rows so tha
 
 **C-01 Activate, disable, enable, renew, reuse detection**
 - Owner: backend-engineer. Tier: critical. securityReview: true.
-- Files: `crates/wb-server/src/node_gateway/{admin,enroll,service,session,pki}.rs`, `crates/wb-server/src/api/{nodes,mounts,guard}.rs`, `crates/wb-server/src/policy.rs`, `crates/wb-server/src/api/planned-routes.txt`, `crates/wb-store/src/nodes.rs`, `crates/wb-store/tests/store_nodes.rs`.
+- Files: `crates/wb-server/src/node_gateway/{admin,enroll,service,session,pki}.rs`, `crates/wb-server/src/api/{nodes,mounts,guard,error}.rs` (`error.rs`: the constructor for `conflict.reenroll_required`; "Enable" is its first caller, and unused code fails clippy in A-04), `crates/wb-server/src/policy.rs`, `crates/wb-server/src/api/planned-routes.txt`, `crates/wb-store/src/nodes.rs`, `crates/wb-store/tests/store_nodes.rs`.
 - Do: routes of 2.8 with the enable condition, automatic disables that leave `disabled_by` NULL (so `disabledAutomatically` is true), renewal of 2.10, duplicate rules of 2.12 in the given order. T-15: a disable by a holder of `node.revoke` on a node its owner disabled replaces `disabled_by` and is audited, without a second event.
 - Covers: 8C-01 to 07, 09 to 14, 16, 18 to 24, 27 to 31.
 
 **C-02 Daemon: renew, stop, re-enroll**
 - Owner: backend-engineer. Tier: critical. securityReview: true.
 - Files: `crates/wb-daemon/src/{main,renew,session,enroll,identity,failpoint}.rs`.
-- Do: renew at start and hourly after two thirds of the life, counted from the time of issue; check every second when the life is under one hour (test build). Swap, then reconnect with the same boot id. Exit codes of 2.7. `enroll --force` replaces the identity whatever `state.json` says, and resets it to `connecting`; with an ordinary token the machine becomes a new node (8C-32).
+- Do: renew at start and hourly after two thirds of the life, counted from the time of issue; check every second when the life is under one hour (test build). Swap, then reconnect with the same boot id. Exit codes of 2.7. Renewal follows "Renewal under `enroll.lock`" of 2.11 (condition of the security-reviewer), with a unit test for a busy lock and for an identity replaced meanwhile. `enroll --force` replaces the identity whatever `state.json` says, and removes that file (built in A-05); with an ordinary token the machine becomes a new node (8C-32).
+- Security condition (security-reviewer, 2026-12-22): the renewal call and the reconnect after it use `pinned_verifier` over the stored `ca.pem` and `.identity()`, never `.ca_certificate()` (2.6).
 - Covers: 8C-08, 12, 15, 17, 22, 24, 25, 32.
 
 **C-03 Acceptance tests of part C**
@@ -455,7 +574,7 @@ The test of an id carries the id in its name. A row with several ids has one tes
 | 8A-21, 8A-22, 8A-23, 8A-24 | A-04 | A-06 `n_gateway.rs` |
 | 8A-25, 8A-26 | A-01, A-04 | A-06 `n_enroll.rs` |
 | 8A-27 | A-04, A-05 | A-06 `c_seed_scan.rs` |
-| 8A-28 | A-02 | A-02 `scripts/stack-check.sh` |
+| 8A-28 | A-02 | `scripts/stack-check.sh` only; `check.sh` leaves id 28 out of its expected list |
 | 8A-29, 8A-30 | A-04 | A-06 `n_gateway.rs` |
 | 8B-01, 8B-05, 8B-07, 8B-08, 8B-11, 8B-12 | B-01, B-02 | B-03 `n_channel.rs` |
 | 8B-02, 8B-04, 8B-06, 8B-10, 8B-14 | B-01 | B-03 `n_channel.rs` |
@@ -472,6 +591,8 @@ The test of an id carries the id in its name. A row with several ids has one tes
 | 8A-32 | A-01, A-04 | A-06 `n_enroll.rs` |
 | 8A-33 | A-01 | A-06 `n_gateway.rs` |
 | 8A-34, 8A-36 | A-04 | A-06 `n_gateway.rs` |
+| 8A-37 | A-08, A-09 | A-06 `n_gateway.rs` (variable and file cases); `scripts/stack-check.sh` (environment case) |
+| 8A-38 | A-08 | A-06 `n_gateway.rs`, A-08 store test |
 | 8B-15 | B-01 | B-03 `n_channel.rs` |
 | 8C-27, 8C-28, 8C-29, 8C-30, 8C-31 | C-01 (8C-27, 8C-28 also A-01) | C-03 `n_lifecycle.rs` |
 | 8C-32 | C-02 | C-03 `n_lifecycle.rs` |
@@ -489,7 +610,7 @@ The test of an id carries the id in its name. A row with several ids has one tes
 | 8E-44 | E-01 | E-02 with `w_e2e_scan.rs` |
 | 8E-45, 8E-46, 8E-47, 8E-48, 8E-49, 8E-50, 8E-51, 8E-52 | E-03 (8E-48 also C-01) | E-04 `nodes-actions.spec.ts` |
 
-Total: 36 + 15 + 32 + 11 + 54 = 148 ids.
+Total: 38 + 15 + 32 + 11 + 54 = 150 ids.
 
 ## 5. Risks and who verifies them
 
@@ -566,9 +687,21 @@ Way 1 is the one to write in the operator text, since way 2 needs a hand-made AP
 | Contract | Change |
 |---|---|
 | C1, C2, C3, C4 | none expected. If A-01 finds a missing field in `wb-domain`, it stops |
-| C5 | additive, one regeneration in A-01: `change-procedure.md` entry 4 |
+| C5 | additive, regenerated in A-01 and again in A-08 (two condition texts): `change-procedure.md` entry 4 |
 | C6 | none; no new migration |
 
 Documents changed with this design: ADR-0026 and ADR-0027; AT-02 and FJ-5 in `docs/p0/10`; 02 §6.2; 04 §10 (spool bytes; no ADR, since 04 already decided the structure); 08 §2, §10 and §12; the default of `WB_GRPC_ADDR` in 01 §9.1; `change-procedure.md` entry 4.
+
+**Proposed criteria, waiting for the PM. Not approved, not counted in the 150, and no task covers them.** The EM asks before part B starts.
+- 8B-16: Given 32 open connections from one address, when one more is opened from it, then it is closed, and a daemon on another address still connects.
+- 8B-17: Given a connection with a running `Connect`, when a second `Connect` is called on it, then the second is refused and the first continues.
+- 8B-18: Given an open connection whose certificate has expired since, when the daemon sends its next message, then it is refused and `status` says that the machine must enroll again.
+- 8C-33: Given `enroll --force` replaced the identity while the daemon runs, when a renewal of the old identity falls due, then the new identity is unchanged.
+
+**Open problem for 8B-16.** Behind Docker port publishing or an L4 edge, all daemons can reach the server from one address. The cap of 32 per address (B-01 condition 4) then limits the whole installation to 32 connections. The same shared address also shares the `Enroll` limit of 10 per minute. Option, recommended: a setting, for example `WB_NODE_CONNECTIONS_PER_ADDRESS`, default 32, from 1 to 256 (256 is the cap of all connections, so it switches the address cap off). The operator raises it behind such an edge. Not proposed: trusting a forwarded address (PROXY protocol), which needs a trusted-edge setting and a parser before TLS. The EM asks the PM together with 8B-16.
+
+For later tickets:
+- The next migration that is opened anyway revokes UPDATE and DELETE on `pki_ca` from `wb_app` (LOW, older than this work). The operator step of ADR-0026 for a lost key uses the owner role, so it still works.
+- A ticket that adds archiving of an organization or workspace disables the nodes of that scope in the same transaction.
 
 To check first, because no shell was available: `rcgen` features and licences of new crates; whether ADR 0026 or 0027 is taken on another branch; the login predicate for a disabled user; free disk; how `tonic` 0.14.10 sets a handshake timeout and accepts a wrapped listener for the connection cap.

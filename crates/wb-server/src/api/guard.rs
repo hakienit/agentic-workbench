@@ -119,7 +119,7 @@ impl DenyWindow {
     /// `true`: this is the first 403 of the window and the slot is now taken, so the caller appends
     /// the record. `false`: inside a window, append nothing. The window is fixed from the first 403,
     /// so a steady flood is audited once per window.
-    fn reserve(&self, user_id: Uuid, action: &'static str, now: Instant) -> bool {
+    pub(crate) fn reserve(&self, user_id: Uuid, action: &'static str, now: Instant) -> bool {
         let key = (user_id, action);
         let mut slots = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         match slots.map.get(&key) {
@@ -152,7 +152,7 @@ impl DenyWindow {
 
     /// Gives the slot back after a failed append, only if it is still the reservation made at
     /// `reserved_at` (it may have expired and been taken again).
-    fn release(&self, user_id: Uuid, action: &'static str, reserved_at: Instant) {
+    pub(crate) fn release(&self, user_id: Uuid, action: &'static str, reserved_at: Instant) {
         let key = (user_id, action);
         let mut slots = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if slots
@@ -202,6 +202,7 @@ fn target_type(action: &str) -> &'static str {
         Some("membership") => "membership",
         Some("audit") => "audit_record",
         Some("install") => "installation",
+        Some("node") => "execution_node",
         _ => "unknown",
     }
 }
@@ -279,7 +280,19 @@ pub(crate) async fn append_denied(
     chain: Option<&wb_store::projects::ScopeChain>,
     action: &'static str,
 ) -> Result<(), ApiError> {
-    append_denied_at(state, caller, chain, action, Instant::now()).await
+    append_denied_at(state, caller, chain, action, None, Instant::now()).await
+}
+
+/// `append_denied` for a refused call that names an existing object: the record holds its id
+/// (a re-enrollment token names the node).
+pub(crate) async fn append_denied_on(
+    state: &AppState,
+    caller: &Caller,
+    chain: Option<&wb_store::projects::ScopeChain>,
+    action: &'static str,
+    target_id: Option<Uuid>,
+) -> Result<(), ApiError> {
+    append_denied_at(state, caller, chain, action, target_id, Instant::now()).await
 }
 
 async fn append_denied_at(
@@ -287,6 +300,7 @@ async fn append_denied_at(
     caller: &Caller,
     chain: Option<&wb_store::projects::ScopeChain>,
     action: &'static str,
+    target_id: Option<Uuid>,
     now: Instant,
 ) -> Result<(), ApiError> {
     if !state.denied_window.reserve(caller.user_id, action, now) {
@@ -315,7 +329,7 @@ async fn append_denied_at(
             actor_id: Some(caller.user_id),
             action,
             target_type: target_type(action),
-            target_id: None,
+            target_id: target_id.map(|id| id.to_string()),
             outcome: AuditOutcome::Denied,
             correlation_id: caller.request_id,
             details: json!({}),
@@ -439,6 +453,7 @@ mod tests {
             ("membership.set", "membership"),
             ("membership.removed", "membership"),
             ("audit.read", "audit_record"),
+            ("node.disabled", "execution_node"),
             ("install.config_changed", "installation"),
             ("something.else", "unknown"),
         ] {
@@ -655,7 +670,7 @@ mod tests {
         let c = caller(false);
         let t0 = Instant::now();
         for _ in 0..2 {
-            let err = append_denied_at(&state, &c, None, "user.created", t0)
+            let err = append_denied_at(&state, &c, None, "user.created", None, t0)
                 .await
                 .expect_err("the append fails");
             assert_eq!(err.status.as_u16(), 500);

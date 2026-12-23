@@ -17,3 +17,9 @@ hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] 
 http-body-util.workspace = true
 http.workspace = true
 bytes.workspace = true
+wb-proto = { workspace = true, features = ["grpc"] }
+rcgen.workspace = true
+tonic.workspace = true
+x509-parser.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true

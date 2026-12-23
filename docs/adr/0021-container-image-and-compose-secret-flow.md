@@ -77,3 +77,17 @@ R-3 (URL trong `/proc/1/environ` của tiến trình 1): security-reviewer chấ
 - master key hoặc audit key xuất hiện (hai key này phải là file).
 
 Mục này thay câu "security-reviewer xem lại" ở Consequences.
+
+## Update 2026-12-22: URL của role ứng dụng nằm trong file (WB-008, PM duyệt)
+
+Điều kiện thứ ba của R-3 đã xảy ra: khoá chủ `wb_master_key` có trong `wb-server` từ WB-008 phần A. Tiêu chí 8A-37; task A-08 (server) và A-09 (compose, script). Phần `serve | admin` của điểm 2 và phần secret của `wb-server` ở điểm 3 được thay như sau:
+- `scripts/gen-secrets.sh` ghi thêm file `secrets/wb_database_url` (mode 644 trong thư mục 700, như các file khác), dựng từ `wb_app_password`. Compose gắn file này vào `wb-server` thay cho `wb_app_password`, và đặt `WB_DATABASE_URL_FILE=/run/secrets/wb_database_url`. Entrypoint không đọc mật khẩu và không dựng URL cho `serve` và `admin` nữa.
+- Khởi động lại container và `exec ... wb-entrypoint admin create` (tiến trình thứ hai) đọc cùng một file chỉ đọc, nên không có thứ tự ghi hay tranh chấp.
+- Cái giá: mật khẩu của `wb_app` nằm ở hai file có cùng mức bảo vệ. Đổi mật khẩu phải đổi cả hai; generator dừng khi hai file không khớp.
+- Giới hạn còn lại: `wb-migrate` vẫn nhận `WB_MIGRATION_DATABASE_URL` qua môi trường. Container đó chạy một lần rồi thoát, và không có khoá chủ.
+
+Không chọn:
+- Entrypoint ghi URL vào `tmpfs` `/run/wb`: cần `tmpfs` với uid và gid 10001, mode 0700, khoảng 64 KiB; `tmpfs` trống lại sau mỗi lần khởi động lại, và tiến trình `admin create` ghi lại file mà tiến trình 1 có thể đang đọc. Nhiều phần động hơn, không lợi hơn về bảo mật.
+- Server tự dựng URL từ các phần cộng file mật khẩu: thêm nhiều biến cấu hình và một cách thứ hai để mô tả kết nối.
+
+Đảo lại dễ: `WB_DATABASE_URL` vẫn được nhận.

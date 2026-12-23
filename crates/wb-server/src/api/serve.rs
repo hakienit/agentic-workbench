@@ -6,10 +6,12 @@
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+use tokio::sync::watch;
 use wb_domain::entity::{ActorType, AuditOutcome};
 use wb_store::audit::NewAudit;
 use wb_store::migrate::SchemaStatus;
@@ -19,6 +21,7 @@ use crate::api::router::{Mount, build};
 use crate::api::state::AppState;
 use crate::api::web::WebRoot;
 use crate::config::Config;
+use crate::node_gateway::{Gateway, Limits, load_ca};
 
 const CONFIG_ACTION: &str = "install.config_changed";
 
@@ -99,21 +102,26 @@ async fn record_switches(db: &Db, config: &Config) -> Result<bool, StoreError> {
 
 /// Steps 2 and 3 of the start sequence: connect and ping, schema check, install switches.
 async fn open_database(config: &Config) -> Result<Db, ServeError> {
+    let var = config.database_url_var;
+    let failed = |e: StoreError| ServeError(format!("{var}: {e}"));
     let db = Db::connect(config.database_url.expose(), 16)
         .await
-        .map_err(|e| ServeError(format!("WB_DATABASE_URL: {e}")))?;
-    let status = {
-        let conn = db
-            .client()
-            .await
-            .map_err(|e| ServeError(format!("WB_DATABASE_URL: {e}")))?;
-        wb_store::migrate::schema_status(&conn)
-            .await
-            .map_err(|e| ServeError(format!("schema check: {e}")))?
-    };
+        .map_err(failed)?;
+    let conn = db.client().await.map_err(failed)?;
+    let status = wb_store::migrate::schema_status(&conn)
+        .await
+        .map_err(|e| ServeError(format!("schema check: {e}")))?;
     if let Some(why) = schema_refusal(status) {
         return Err(ServeError(why));
     }
+    // 8A-38: before the first write and before any bind.
+    let refusal = wb_store::db::role_refusal(&conn)
+        .await
+        .map_err(|e| ServeError(format!("{var}: the database role check failed: {e}")))?;
+    if let Some(rule) = refusal {
+        return Err(ServeError(format!("{var}: the database role {rule}")));
+    }
+    drop(conn);
     record_switches(&db, config)
         .await
         .map_err(|e| ServeError(format!("{CONFIG_ACTION}: {e}")))?;
@@ -186,9 +194,27 @@ fn warn_armed_failpoints() {
     }
 }
 
+/// The request body of a node call read whole, or `None` when it is over `limit` or cannot be read.
+/// It lives here because `axum` stays in `api/` (CI-02).
+pub async fn buffer_body<B>(body: B, limit: usize) -> Option<axum::body::Body>
+where
+    B: axum::body::HttpBody<Data = axum::body::Bytes> + Send + 'static,
+    B::Error: Into<axum::BoxError>,
+{
+    let bytes = axum::body::to_bytes(axum::body::Body::new(body), limit)
+        .await
+        .ok()?;
+    Some(axum::body::Body::from(bytes))
+}
+
+/// Resolves when the shutdown signal has arrived.
+async fn signalled(mut stop: watch::Receiver<bool>) {
+    let _ = stop.wait_for(|stopped| *stopped).await;
+}
+
 /// The start sequence of `serve`. It is `async`: the caller (`main`) owns the Tokio runtime.
 /// Returns `Ok` after a SIGTERM or SIGINT and a drain.
-pub async fn run(config: Config, mounts: Vec<Mount>) -> Result<(), ServeError> {
+pub async fn run(mut config: Config, mounts: Vec<Mount>) -> Result<(), ServeError> {
     #[cfg(feature = "failpoints")]
     warn_armed_failpoints();
     // First, before the database and before the bind: a bad build directory refuses the start (5A-19).
@@ -199,7 +225,22 @@ pub async fn run(config: Config, mounts: Vec<Mount>) -> Result<(), ServeError> {
         .transpose()
         .map_err(ServeError)?;
     let db = open_database(&config).await?;
+    let not_configured = || ServeError("the node channel is not configured".into());
+    let node = config.node.as_mut().ok_or_else(not_configured)?;
+    // The master key leaves the configuration here, so no HTTP handler ever holds it, and it is
+    // wiped as soon as the CA is open.
+    let master = node.master_key.take().ok_or_else(not_configured)?;
+    let (gateway_url, grpc_addr) = (node.gateway_url.clone(), node.grpc_addr);
+    // Before any bind: a CA that does not open or does not match refuses the start (8A-34).
+    let ca = load_ca(&db, &master).await.map_err(ServeError)?;
+    drop(master);
     let shutdown = shutdown_signal()?;
+    let node_listener = TcpListener::bind(grpc_addr)
+        .await
+        .map_err(|e| ServeError(format!("WB_GRPC_ADDR: cannot bind: {e}")))?;
+    let node_addr = node_listener
+        .local_addr()
+        .map_err(|e| ServeError(format!("WB_GRPC_ADDR: {e}")))?;
     let listener = TcpListener::bind(config.http_addr)
         .await
         .map_err(|e| ServeError(format!("WB_HTTP_ADDR: cannot bind: {e}")))?;
@@ -212,10 +253,42 @@ pub async fn run(config: Config, mounts: Vec<Mount>) -> Result<(), ServeError> {
         Some(web) => state.with_web(web),
         None => state,
     };
-    let app = build(state, mounts);
+    let gateway = Gateway::new(state.db.clone(), ca, gateway_url, state.metrics.clone())
+        .map_err(ServeError)?;
+    let gateway = Arc::new(gateway);
+    let app = build(state.with_node(gateway.clone()), mounts);
+
+    let (stop, stopped) = watch::channel(false);
+    tokio::spawn(async move {
+        shutdown.await;
+        let _ = stop.send(true);
+    });
+    let node_server = gateway
+        .serve(node_listener, Limits::default(), signalled(stopped.clone()))
+        .map_err(ServeError)?;
+    let cut_off = signalled(stopped.clone());
+    let node_task = tokio::spawn(async move {
+        let done = tokio::select! {
+            served = node_server => served,
+            () = async { cut_off.await; tokio::time::sleep(DRAIN_DEADLINE).await } => {
+                tracing::warn!(
+                    kind = "shutdown_drain_timeout",
+                    listener = "node",
+                    drain_seconds = DRAIN_DEADLINE.as_secs(),
+                    "connections still open after the drain deadline; stopping"
+                );
+                Ok(())
+            }
+        };
+        if let Err(e) = &done {
+            tracing::error!(kind = "node_listener_failed", error = %e, "node listener stopped");
+        }
+        done
+    });
     tracing::info!(
         kind = "startup",
         addr = %addr,
+        node_addr = %node_addr,
         version = env!("CARGO_PKG_VERSION"),
         public_url = %public_url,
         db = %db_target,
@@ -223,7 +296,11 @@ pub async fn run(config: Config, mounts: Vec<Mount>) -> Result<(), ServeError> {
         db_tls = "off",
         "wb-server listening"
     );
-    serve(listener, app, shutdown, DRAIN_DEADLINE).await
+    serve(listener, app, signalled(stopped), DRAIN_DEADLINE).await?;
+    node_task
+        .await
+        .map_err(|e| ServeError(format!("node listener: {e}")))?
+        .map_err(ServeError)
 }
 
 #[cfg(test)]
@@ -309,6 +386,89 @@ mod tests {
         let text = err.to_string();
         assert!(text.starts_with("WB_DATABASE_URL: "), "{text}");
         assert!(!text.contains("s3cr3t-pw"));
+    }
+
+    /// 8A-37: a later database error names the variable the URL came from, not the path or URL.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn run_names_the_file_variable_when_its_url_does_not_connect() {
+        let file = std::env::temp_dir().join(format!("wb-test-url-serve-{}", std::process::id()));
+        std::fs::write(&file, "postgres://u:s3cr3t-pw@127.0.0.1:1/d\n").unwrap();
+        let config = Config::from_env_for_serve(&|k| match k {
+            "WB_DATABASE_URL_FILE" => Some(file.display().to_string()),
+            "WB_PUBLIC_URL" => Some("http://127.0.0.1:3000".to_owned()),
+            "WB_NODE_GATEWAY_URL" => Some("https://127.0.0.1:8443".to_owned()),
+            "WB_MASTER_KEY_FILE" => Some("/not/read/by/run".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        let why = run(config, Vec::new()).await.unwrap_err().to_string();
+        std::fs::remove_file(&file).unwrap();
+        assert!(why.starts_with("WB_DATABASE_URL_FILE: "), "{why}");
+        assert!(
+            !why.contains("s3cr3t") && !why.contains("wb-test-url"),
+            "{why}"
+        );
+    }
+
+    /// 8A-38: the owner role is refused before a row is written and before any bind (the port is
+    /// taken: a start that reached it would name the listener), naming the variable and the rule.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn run_refuses_the_owner_role_before_any_write_and_any_bind() {
+        use crate::node_gateway::testing::TestDb;
+
+        let db = TestDb::create().await;
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = taken.local_addr().unwrap().to_string();
+        let config = Config::from_env_for_serve(&|k| match k {
+            "WB_DATABASE_URL" => Some(db.owner_url.clone()),
+            "WB_PUBLIC_URL" => Some("http://127.0.0.1:3000".to_owned()),
+            "WB_HTTP_ADDR" | "WB_GRPC_ADDR" => Some(addr.clone()),
+            "WB_NODE_GATEWAY_URL" => Some("https://127.0.0.1:8443".to_owned()),
+            "WB_MASTER_KEY_FILE" => Some("/not/read/by/run".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        let why = run(config, Vec::new()).await.unwrap_err().to_string();
+        assert_eq!(why, "WB_DATABASE_URL: the database role owns the database");
+        assert_eq!(db.count("SELECT count(*) FROM audit_record").await, 0);
+        assert_eq!(db.count("SELECT count(*) FROM pki_ca").await, 0);
+        db.drop_database().await;
+    }
+
+    /// 8A-34: the CA is checked before anything binds. Both ports are taken, so a start that
+    /// reached a bind names the listener; the control case shows that it does with a good CA.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn run_refuses_a_ca_that_does_not_match_its_fingerprint_before_any_bind() {
+        use crate::node_gateway::testing::{TestDb, master};
+
+        let db = TestDb::create().await;
+        load_ca(&db.app, &master()).await.expect("CA");
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = taken.local_addr().unwrap().to_string();
+        let start = || {
+            let mut config = Config::from_env_for_serve(&|k| match k {
+                "WB_DATABASE_URL" => Some(db.app_url.clone()),
+                "WB_PUBLIC_URL" => Some("http://127.0.0.1:3000".to_owned()),
+                "WB_HTTP_ADDR" | "WB_GRPC_ADDR" => Some(addr.clone()),
+                "WB_NODE_GATEWAY_URL" => Some("https://127.0.0.1:8443".to_owned()),
+                "WB_MASTER_KEY_FILE" => Some("/not/read/by/run".to_owned()),
+                _ => None,
+            })
+            .unwrap();
+            config.node.as_mut().unwrap().master_key = Some(master());
+            run(config, Vec::new())
+        };
+        let control = start().await.unwrap_err().to_string();
+        assert!(
+            control.starts_with("WB_GRPC_ADDR: cannot bind"),
+            "{control}"
+        );
+
+        db.run("UPDATE pki_ca SET fingerprint_sha256 = repeat('0', 64)")
+            .await;
+        let why = start().await.unwrap_err().to_string();
+        assert!(why.contains("fingerprint"), "{why}");
+        db.drop_database().await;
     }
 
     /// `with_graceful_shutdown` and `into_make_service_with_connect_info::<SocketAddr>()` together:

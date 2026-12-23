@@ -9,6 +9,7 @@ pub mod guard;
 pub mod members;
 pub mod middleware;
 pub mod mounts;
+pub mod nodes;
 pub mod openapi;
 pub mod ops;
 pub mod router;

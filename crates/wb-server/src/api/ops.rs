@@ -16,6 +16,7 @@ use crate::api::extract::json_response;
 use crate::api::router::Mount;
 use crate::api::routes::Method;
 use crate::api::state::{AppState, Caller};
+use crate::node_gateway::Gateway;
 
 /// The committed document (C5). `wb-server openapi` prints the same bytes; a unit test compares them.
 const OPENAPI_JSON: &str = include_str!("../../openapi.json");
@@ -70,11 +71,29 @@ async fn readyz(State(state): State<AppState>) -> Response {
         Err(_) => Err("the readiness check timed out".to_owned()),
     };
     match verdict {
-        Ok(()) => json_response(StatusCode::OK, &serde_json::json!({ "status": "ok" })),
+        Ok(()) => match node_check(state.node.as_deref().map(Gateway::is_listening)) {
+            None => json_response(StatusCode::OK, &serde_json::json!({ "status": "ok" })),
+            Some(check) => {
+                tracing::warn!(kind = "not_ready", check = check, "readiness check failed");
+                ApiError::not_ready(check).into_response()
+            }
+        },
         Err(why) => {
             tracing::warn!(kind = "not_ready", check = "database", reason = %why, "readiness check failed");
             ApiError::not_ready("database").into_response()
         }
+    }
+}
+
+/// The node channel part of readiness (8A-29). `listening` is `None` without a gateway, which only
+/// exists once the CA is open. The two failpoints are `false` in a normal build.
+fn node_check(listening: Option<bool>) -> Option<&'static str> {
+    match listening {
+        _ if wb_store::failpoint::armed("node.ca_not_loaded") => Some("node_ca"),
+        None => Some("node_ca"),
+        _ if wb_store::failpoint::armed("node.listener_down") => Some("node_listener"),
+        Some(false) => Some("node_listener"),
+        Some(true) => None,
     }
 }
 
@@ -166,6 +185,13 @@ mod tests {
                 (Method::Get, "/api/v1/openapi.json"),
             ]
         );
+    }
+
+    #[test]
+    fn ready_needs_an_open_ca_and_a_running_node_listener() {
+        assert_eq!(node_check(None), Some("node_ca"));
+        assert_eq!(node_check(Some(false)), Some("node_listener"));
+        assert_eq!(node_check(Some(true)), None);
     }
 
     #[test]

@@ -1,0 +1,562 @@
+//! The data directory, its start checks and the stored identity (docs/specs/WB-008-tasks.md 2.11).
+
+use std::ffi::OsString;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use uuid::Uuid;
+
+use crate::Failure;
+
+const IDENTITY: &str = "identity";
+const IDENTITY_NEW: &str = "identity.new";
+const IDENTITY_OLD: &str = "identity.old";
+/// `node.toml` is last: its presence means "enrolled".
+const FILES: [&str; 4] = ["key.pem", "cert.pem", "ca.pem", "node.toml"];
+
+/// `--data-dir`, else `WB_DAEMON_DATA_DIR`, else the default of docs/p0/01 section 9.2.
+pub fn data_dir(
+    flag: Option<PathBuf>,
+    env: &dyn Fn(&str) -> Option<OsString>,
+    macos: bool,
+) -> Result<PathBuf, Failure> {
+    let var = |name| env(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let absolute = |name| var(name).filter(|p| p.is_absolute());
+    let path = match flag.or_else(|| var("WB_DAEMON_DATA_DIR")) {
+        Some(path) => path,
+        None if macos => absolute("HOME")
+            .ok_or_else(|| Failure::Failed("HOME is not set; use --data-dir".to_owned()))?
+            .join("Library/Application Support/wb-daemon"),
+        None => absolute("XDG_STATE_HOME")
+            .or_else(|| absolute("HOME").map(|h| h.join(".local/state")))
+            .unwrap_or_else(|| PathBuf::from("/var/lib"))
+            .join("wb-daemon"),
+    };
+    // `components` drops a trailing `/`, which would make `symlink_metadata` follow a link.
+    let path: PathBuf = path.components().collect();
+    if path.as_os_str().is_empty() {
+        return Err(Failure::Usage(Some("--data-dir is empty")));
+    }
+    Ok(path)
+}
+
+fn check_user(euid: u32) -> Result<(), Failure> {
+    if euid == 0 {
+        return Err(Failure::Failed("refusing to run as root".to_owned()));
+    }
+    Ok(())
+}
+
+/// `is_dir` comes from `symlink_metadata`, so it is false for a link to a directory.
+fn check_dir_meta(is_dir: bool, uid: u32, mode: u32, euid: u32) -> Result<(), &'static str> {
+    if !is_dir {
+        Err("is not a real directory (a symbolic link is not accepted)")
+    } else if uid != euid {
+        Err("is owned by another user")
+    } else if mode & 0o077 != 0 {
+        Err("is open to group or others (mode must be 0700)")
+    } else {
+        Ok(())
+    }
+}
+
+/// A missing path passes: the caller creates it or does not need it.
+fn check_dir(path: &Path, euid: u32) -> Result<(), Failure> {
+    let failed = |why: String| Failure::Failed(format!("{}: {why}", path.display()));
+    match fs::symlink_metadata(path) {
+        Ok(m) => check_dir_meta(m.is_dir(), m.uid(), m.mode(), euid)
+            .map_err(|why| failed(why.to_owned())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(failed(e.to_string())),
+    }
+}
+
+/// The checks at the start of `enroll` and `run`. Creates a missing data directory and finishes a
+/// swap that a crash cut in two.
+pub fn start_checks(data: &Path) -> Result<(), Failure> {
+    let euid = rustix::process::geteuid().as_raw();
+    check_user(euid)?;
+    let failed = |e: io::Error| Failure::Failed(format!("{}: {e}", data.display()));
+    if matches!(fs::symlink_metadata(data), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(data)
+            .map_err(failed)?;
+    }
+    for path in [
+        data.to_path_buf(),
+        data.join(IDENTITY),
+        data.join(IDENTITY_NEW),
+        data.join(IDENTITY_OLD),
+    ] {
+        check_dir(&path, euid)?;
+    }
+    // Not while an `enroll` is in the middle of its swap: `recover` would move its files.
+    match try_lock_enroll(data).map_err(|e| lock_failed(data, &e))? {
+        Some(_lock) => recover(data).map_err(failed),
+        None => Ok(()),
+    }
+}
+
+fn present(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// The directory that holds the identity: `identity/`, or a complete `identity.new/` when
+/// `identity/` is missing. `None`: not enrolled.
+pub fn current(data: &Path) -> io::Result<Option<PathBuf>> {
+    let dir = data.join(IDENTITY);
+    if present(&dir)? {
+        return Ok(present(&dir.join("node.toml"))?.then_some(dir));
+    }
+    let new = data.join(IDENTITY_NEW);
+    for file in FILES {
+        if !present(&new.join(file))? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(new))
+}
+
+/// Finishes a swap of `store` that was cut in two. Only under `lock_enroll`.
+pub fn recover(data: &Path) -> io::Result<()> {
+    if current(data)?.is_some_and(|dir| dir == data.join(IDENTITY_NEW)) {
+        fs::rename(data.join(IDENTITY_NEW), data.join(IDENTITY))?;
+        sync_dir(data)?;
+    }
+    if present(&data.join(IDENTITY))? {
+        remove_dir(&data.join(IDENTITY_OLD))?;
+    }
+    Ok(())
+}
+
+fn remove_dir(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+fn sync_dir(path: &Path) -> io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
+/// A temporary file (exclusive create, 0600), `fsync`, rename, `fsync` of the directory.
+fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let tmp = dir.join(format!(".{name}.tmp"));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    fs::rename(&tmp, dir.join(name))?;
+    sync_dir(dir)
+}
+
+/// Writes the whole set into `identity.new/`, then swaps by rename: a crash leaves the old set or
+/// the new one, never a mix. `contents` is in the order of [`FILES`].
+pub fn store(data: &Path, contents: [&str; 4]) -> io::Result<()> {
+    let (identity, new, old) = (
+        data.join(IDENTITY),
+        data.join(IDENTITY_NEW),
+        data.join(IDENTITY_OLD),
+    );
+    remove_dir(&new)?;
+    DirBuilder::new().mode(0o700).create(&new)?;
+    for (name, content) in FILES.iter().zip(contents) {
+        write_file(&new, name, content.as_bytes())?;
+    }
+    remove_dir(&old)?;
+    if present(&identity)? {
+        fs::rename(&identity, &old)?;
+    }
+    fs::rename(&new, &identity)?;
+    sync_dir(data)?;
+    remove_dir(&old)
+}
+
+/// `false`: somebody else holds the lock. Every other error is an error.
+fn locked(result: rustix::io::Result<()>) -> io::Result<bool> {
+    match result {
+        Ok(()) => Ok(true),
+        Err(rustix::io::Errno::WOULDBLOCK) => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// `None`: another `enroll` runs.
+fn try_lock_enroll(data: &Path) -> io::Result<Option<File>> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(data.join("enroll.lock"))?;
+    let lock = rustix::fs::FlockOperation::NonBlockingLockExclusive;
+    Ok(locked(rustix::fs::flock(&file, lock))?.then_some(file))
+}
+
+fn lock_failed(data: &Path, error: &io::Error) -> Failure {
+    Failure::Failed(format!(
+        "{}: cannot lock enroll.lock: {error}",
+        data.display()
+    ))
+}
+
+/// One `enroll` at a time on a data directory; held until the returned file is dropped. Not the
+/// `lock` of `run`: an `enroll --force` beside a running daemon stays possible.
+pub fn lock_enroll(data: &Path) -> Result<File, Failure> {
+    try_lock_enroll(data)
+        .map_err(|e| lock_failed(data, &e))?
+        .ok_or_else(|| Failure::Failed(format!("{}: another enroll is running", data.display())))
+}
+
+/// At most `max` bytes of a text file.
+pub fn read_small(path: &Path, max: u64) -> io::Result<String> {
+    let mut text = String::new();
+    File::open(path)?.take(max).read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// A validated control plane URL.
+pub struct Url {
+    /// `https://host[:port]`, host in lower case.
+    pub text: String,
+    pub host: String,
+    pub port: Option<u16>,
+}
+
+/// The rules of `WB_NODE_GATEWAY_URL` (2.1), a copy of `parse_gateway_url` of `wb-server` (the
+/// crates cannot share code). Only letters, digits, `.` and `-` pass in the host, so no quote,
+/// backslash or control character reaches `node.toml`.
+pub fn parse_url(value: &str) -> Option<Url> {
+    let (scheme, authority) = value.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    let host_ok = host.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    });
+    if !host_ok {
+        return None;
+    }
+    let port = match port {
+        None => None,
+        Some(p) if p.bytes().all(|b| b.is_ascii_digit()) => {
+            Some(p.parse::<u16>().ok().filter(|n| *n > 0)?)
+        }
+        Some(_) => return None,
+    };
+    let host = host.to_ascii_lowercase();
+    let text = match port {
+        Some(p) => format!("https://{host}:{p}"),
+        None => format!("https://{host}"),
+    };
+    Some(Url { text, host, port })
+}
+
+/// Exactly two lines. The values are a UUID and a validated URL, so nothing needs escaping.
+pub fn node_toml(node_id: Uuid, url: &Url) -> String {
+    format!(
+        "node_id = \"{node_id}\"\ncontrol_plane_url = \"{}\"\n",
+        url.text
+    )
+}
+
+pub fn parse_node_toml(text: &str) -> Option<(Uuid, Url)> {
+    let mut lines = text.strip_suffix('\n')?.split('\n');
+    let mut value = |key: &str| {
+        lines
+            .next()?
+            .strip_prefix(key)?
+            .strip_prefix(" = \"")?
+            .strip_suffix('"')
+    };
+    let node_id = Uuid::parse_str(value("node_id")?).ok()?;
+    let url = parse_url(value("control_plane_url")?)?;
+    lines.next().is_none().then_some((node_id, url))
+}
+
+#[cfg(test)]
+pub mod testing {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// A directory of mode 0700 under the temporary directory, removed on drop.
+    pub struct TempDir(PathBuf);
+
+    impl TempDir {
+        pub fn new() -> Self {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "wb-daemon-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .unwrap();
+            TempDir(path)
+        }
+
+        pub fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::testing::TempDir;
+    use super::*;
+
+    // The two case lists are those of `parse_gateway_url` in `wb-server/src/config.rs`.
+    #[test]
+    fn url_accepts_https_host_and_optional_port_only() {
+        for (input, url, host, port) in [
+            (
+                "https://wb.example.com",
+                "https://wb.example.com",
+                "wb.example.com",
+                None,
+            ),
+            (
+                "HTTPS://WB.Example.COM:8443",
+                "https://wb.example.com:8443",
+                "wb.example.com",
+                Some(8443),
+            ),
+            (
+                "https://127.0.0.1:18443",
+                "https://127.0.0.1:18443",
+                "127.0.0.1",
+                Some(18443),
+            ),
+            (
+                "https://localhost:8443",
+                "https://localhost:8443",
+                "localhost",
+                Some(8443),
+            ),
+            ("https://10.0.0.5", "https://10.0.0.5", "10.0.0.5", None),
+        ] {
+            let g = parse_url(input).unwrap_or_else(|| panic!("{input}"));
+            assert_eq!(
+                (g.text.as_str(), g.host.as_str(), g.port),
+                (url, host, port),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn url_refuses_everything_else() {
+        for input in [
+            "http://wb.example.com",
+            "http://127.0.0.1:8443",
+            "wb.example.com:8443",
+            "ftp://wb.example.com",
+            "https://",
+            "https://:8443",
+            "https://wb.example.com/",
+            "https://wb.example.com/app",
+            "https://wb.example.com?x=1",
+            "https://wb.example.com#zz9fr",
+            "https://user:pw@wb.example.com",
+            "https://user@wb.example.com",
+            "https://wb.example.com:",
+            "https://wb.example.com:0",
+            "https://wb.example.com:65536",
+            "https://wb.example.com:+443",
+            "https://[::1]:8443",
+            "https://wb example.com",
+            "https://wb..example.com",
+            "https://-wb.example.com",
+            "https://wb.example.com\n",
+            "https://wb.example.com\\app",
+            "https://wb.example.com\"",
+        ] {
+            assert!(parse_url(input).is_none(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn root_is_refused() {
+        assert!(check_user(0).is_err());
+        assert!(check_user(501).is_ok());
+    }
+
+    #[test]
+    fn a_directory_must_be_real_owned_and_closed() {
+        assert_eq!(check_dir_meta(true, 501, 0o40700, 501), Ok(()));
+        assert!(check_dir_meta(false, 501, 0o120700, 501).is_err());
+        assert!(check_dir_meta(true, 502, 0o40700, 501).is_err());
+        assert!(check_dir_meta(true, 0, 0o40700, 501).is_err());
+        for bit in [0o040, 0o020, 0o010, 0o004, 0o002, 0o001] {
+            assert!(
+                check_dir_meta(true, 501, 0o40700 | bit, 501).is_err(),
+                "{bit:o}"
+            );
+        }
+    }
+
+    #[test]
+    fn data_dir_order_and_defaults() {
+        let env = |pairs: &'static [(&str, &str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| OsString::from(v))
+            }
+        };
+        let get = |flag: Option<&str>, pairs, macos| {
+            data_dir(flag.map(PathBuf::from), &env(pairs), macos)
+                .unwrap()
+                .into_os_string()
+        };
+        const ALL: &[(&str, &str)] = &[
+            ("WB_DAEMON_DATA_DIR", "/e"),
+            ("HOME", "/h"),
+            ("XDG_STATE_HOME", "/x"),
+        ];
+        assert_eq!(get(Some("/f/"), ALL, false), "/f");
+        assert_eq!(get(None, ALL, false), "/e");
+        assert_eq!(
+            get(None, &[("HOME", "/h")], true),
+            "/h/Library/Application Support/wb-daemon"
+        );
+        assert_eq!(
+            get(None, &[("HOME", "/h"), ("XDG_STATE_HOME", "/x")], false),
+            "/x/wb-daemon"
+        );
+        assert_eq!(
+            get(None, &[("HOME", "/h")], false),
+            "/h/.local/state/wb-daemon"
+        );
+        assert_eq!(get(None, &[], false), "/var/lib/wb-daemon");
+        assert!(data_dir(None, &env(&[]), true).is_err());
+        assert!(data_dir(Some(PathBuf::new()), &env(&[]), false).is_err());
+    }
+
+    #[test]
+    fn a_complete_identity_new_wins_only_when_identity_is_missing() {
+        let tmp = TempDir::new();
+        let data = tmp.path();
+        store(data, ["k", "c", "a", "n"]).unwrap();
+        fs::rename(data.join(IDENTITY), data.join(IDENTITY_NEW)).unwrap();
+        fs::remove_file(data.join(IDENTITY_NEW).join("node.toml")).unwrap();
+        start_checks(data).unwrap();
+        assert!(current(data).unwrap().is_none(), "incomplete: ignored");
+
+        fs::write(data.join(IDENTITY_NEW).join("node.toml"), "n").unwrap();
+        start_checks(data).unwrap();
+        assert_eq!(current(data).unwrap(), Some(data.join(IDENTITY)));
+        assert!(!data.join(IDENTITY_NEW).exists());
+    }
+
+    #[test]
+    fn a_leftover_identity_old_is_closed_and_removed_at_the_next_start() {
+        let tmp = TempDir::new();
+        let data = tmp.path();
+        let mode = |path: PathBuf| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        // The crash point between the two renames of `store`.
+        store(data, ["k", "c", "a", "n"]).unwrap();
+        fs::rename(data.join(IDENTITY), data.join(IDENTITY_OLD)).unwrap();
+        assert_eq!(mode(data.join(IDENTITY_OLD)), 0o700);
+        for file in FILES {
+            assert_eq!(mode(data.join(IDENTITY_OLD).join(file)), 0o600, "{file}");
+        }
+        // The crash point after the second rename.
+        DirBuilder::new()
+            .mode(0o700)
+            .create(data.join(IDENTITY))
+            .unwrap();
+
+        let held = lock_enroll(data).unwrap();
+        start_checks(data).unwrap();
+        assert!(data.join(IDENTITY_OLD).exists(), "an enroll is running");
+        drop(held);
+        start_checks(data).unwrap();
+        assert!(!data.join(IDENTITY_OLD).exists());
+    }
+
+    #[test]
+    fn only_would_block_means_that_the_lock_is_held() {
+        assert!(locked(Ok(())).unwrap());
+        assert!(!locked(Err(rustix::io::Errno::WOULDBLOCK)).unwrap());
+        assert!(locked(Err(rustix::io::Errno::NOLCK)).is_err());
+    }
+
+    #[test]
+    fn a_lock_that_cannot_be_taken_is_reported_not_skipped() {
+        let tmp = TempDir::new();
+        fs::create_dir(tmp.path().join("enroll.lock")).unwrap();
+        for result in [start_checks(tmp.path()), lock_enroll(tmp.path()).map(drop)] {
+            let Err(Failure::Failed(message)) = result else {
+                panic!("{result:?}");
+            };
+            assert!(message.contains("cannot lock enroll.lock: "), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_missing_data_dir_is_created_closed() {
+        let tmp = TempDir::new();
+        let data = tmp.path().join("a/b");
+        start_checks(&data).unwrap();
+        assert_eq!(
+            fs::metadata(&data).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
+    #[test]
+    fn node_toml_round_trips_and_refuses_other_shapes() {
+        let id = Uuid::from_u128(7);
+        let url = parse_url("https://wb.example.com:8443").unwrap();
+        let text = node_toml(id, &url);
+        let (got, url) = parse_node_toml(&text).unwrap();
+        assert_eq!(
+            (got, url.text.as_str()),
+            (id, "https://wb.example.com:8443")
+        );
+        for bad in [
+            text.trim_end().to_owned(),
+            format!("{text}x = \"1\"\n"),
+            text.replace(&id.to_string(), "../x"),
+            text.replace("https://", "http://"),
+        ] {
+            assert!(parse_node_toml(&bad).is_none(), "{bad:?}");
+        }
+    }
+}

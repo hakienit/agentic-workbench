@@ -191,9 +191,11 @@ impl RouteSpec {
         self.permission.can_refuse() || self.is_write()
     }
 
-    /// 404: the route has a path parameter, plus `getMetrics` (token not configured).
+    /// 404: the route has a path parameter, plus `getMetrics` (token not configured) and
+    /// `createNodeEnrollment` (the organization, workspace or node of the body is not visible to
+    /// the caller; WB-008 2.8, change-procedure entry 4).
     pub fn answers_404(&self) -> bool {
-        self.has_path_param() || self.is("getMetrics")
+        self.has_path_param() || self.is("getMetrics") || self.is("createNodeEnrollment")
     }
 
     /// 409: state-changing routes, which are every method except GET (02 section 6.1).
@@ -513,7 +515,7 @@ pub const ROUTES: &[RouteSpec] = &[
         "members",
         P::MemberManage,
     ),
-    // 24 to 30: nodes
+    // 24 to 30: nodes (typed bodies of docs/specs/WB-008-tasks.md 2.8)
     post(
         "/api/v1/node-enrollments",
         "createNodeEnrollment",
@@ -524,15 +526,24 @@ pub const ROUTES: &[RouteSpec] = &[
         "kind `shared`, or re-enrolling a shared node, needs node.enroll_shared; \
              re-enrolling a personal node only by its owner",
     )
+    .req(Schema("CreateNodeEnrollmentRequest"))
+    .res(Schema("NodeEnrollmentDto"))
     .status(201),
     post(
         "/api/v1/nodes/{nodeId}/activate",
         "activateNode",
         "nodes",
         P::NodeEnrollShared,
-    ),
-    get("/api/v1/nodes", "listNodes", "nodes", P::NodeRead).list(),
-    get("/api/v1/nodes/{nodeId}", "getNode", "nodes", P::NodeRead),
+    )
+    .req(Schema("ActivateNodeRequest"))
+    .res(Schema("NodeDto")),
+    get("/api/v1/nodes", "listNodes", "nodes", P::NodeRead)
+        .res(Schema("NodePage"))
+        .list()
+        .cond("filtered by membership, or the owner of a personal node"),
+    get("/api/v1/nodes/{nodeId}", "getNode", "nodes", P::NodeRead)
+        .res(Schema("NodeDto"))
+        .cond("or the owner of a personal node"),
     post(
         "/api/v1/nodes/{nodeId}/disable",
         "disableNode",
@@ -540,7 +551,8 @@ pub const ROUTES: &[RouteSpec] = &[
         P::NodeRevoke,
     )
     .cond("or the node owner; writes disabled_by")
-    .req(Body::None),
+    .req(Body::None)
+    .res(Schema("NodeDto")),
     post(
         "/api/v1/nodes/{nodeId}/enable",
         "enableNode",
@@ -548,7 +560,8 @@ pub const ROUTES: &[RouteSpec] = &[
         P::NodeRevoke,
     )
     .cond("or the node owner when disabled_by is the owner")
-    .req(Body::None),
+    .req(Body::None)
+    .res(Schema("NodeDto")),
     get(
         "/api/v1/nodes/{nodeId}/trust-grants",
         "listNodeTrustGrants",
@@ -923,11 +936,13 @@ mod tests {
             assert_eq!(r.answers_429(), r.operation_id == "login");
             assert_eq!(r.answers_503(), r.operation_id == "getReadyz");
         }
-        // 404 on a path parameter, and on getMetrics only besides.
+        // 404 on a path parameter, and besides on getMetrics and createNodeEnrollment only (the
+        // organization, workspace or node of its body can be invisible: WB-008 2.8).
         for r in ROUTES {
             assert_eq!(
                 r.answers_404(),
-                r.path.contains('{') || r.operation_id == "getMetrics",
+                r.path.contains('{')
+                    || matches!(r.operation_id, "getMetrics" | "createNodeEnrollment"),
                 "{}",
                 r.operation_id
             );
@@ -942,13 +957,15 @@ mod tests {
     }
 
     #[test]
-    fn conditions_are_the_five_of_the_contract() {
+    fn conditions_are_the_seven_of_the_contract() {
         let with: Vec<_> = ROUTES
             .iter()
             .filter(|r| r.condition.is_some())
             .map(|r| (r.method, r.path))
             .collect();
-        assert_eq!(with.len(), 5);
+        assert_eq!(with.len(), 7);
+        assert!(with.contains(&(Method::Get, "/api/v1/nodes")));
+        assert!(with.contains(&(Method::Get, "/api/v1/nodes/{nodeId}")));
         assert!(with.contains(&(Method::Get, "/api/v1/organizations")));
         assert!(with.contains(&(Method::Post, "/api/v1/node-enrollments")));
         assert!(with.contains(&(Method::Post, "/api/v1/nodes/{nodeId}/disable")));

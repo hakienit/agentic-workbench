@@ -12,7 +12,7 @@
 //!
 //! Guard against a vacuous pass: a test built only from "table minus planned list" is green on a
 //! server that mounts nothing of part B, so the 16 part B rows and the size of the planned list
-//! (38 after part B) are asserted by name.
+//! (35 since WB-008 part A mounted three node routes; 38 before) are asserted by name.
 
 mod a_common;
 mod b_common;
@@ -29,8 +29,9 @@ use serde_json::{Value, json};
 use support::db::TestDb;
 use support::{Client, Response, Server, ServerOpts};
 
-/// The planned list after part B: 67 rows of the table, 29 mounted (13 of part A and 16 of part B).
-const MAX_PLANNED_AFTER_PART_B: usize = 38;
+/// 67 rows of the table, 32 mounted: 13 of WB-003 part A, 16 of part B and 3 of WB-008 part A
+/// (`createNodeEnrollment`, `listNodes`, `getNode`; docs/specs/WB-008-tasks.md 2.8).
+const MAX_PLANNED: usize = 35;
 const ROWS: usize = 67;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -169,8 +170,8 @@ async fn t3b24_the_served_table_and_the_mounted_set_match_the_committed_files() 
 
     let planned = planned_keys();
     assert!(
-        planned.len() <= MAX_PLANNED_AFTER_PART_B,
-        "the planned list grew: {} rows, at most {MAX_PLANNED_AFTER_PART_B}",
+        planned.len() <= MAX_PLANNED,
+        "the planned list grew: {} rows, at most {MAX_PLANNED}",
         planned.len()
     );
     for key in &planned {
@@ -225,7 +226,7 @@ async fn t3b24_the_served_table_and_the_mounted_set_match_the_committed_files() 
         probed_planned, planned,
         "the rows that answer 404 without a session differ from planned-routes.txt"
     );
-    assert_eq!(rows.len() - planned.len(), 29, "mounted rows after part B");
+    assert_eq!(rows.len() - planned.len(), 32, "mounted rows");
     w.server.finish().await;
 }
 
@@ -306,15 +307,15 @@ async fn t3b27_planned_routes_answer_404_and_the_planned_list_is_the_unmounted_s
     let rows = routes();
     let planned = planned_keys();
     assert!(
-        planned.len() <= MAX_PLANNED_AFTER_PART_B,
-        "the planned list grew: {} rows, at most {MAX_PLANNED_AFTER_PART_B}",
+        planned.len() <= MAX_PLANNED,
+        "the planned list grew: {} rows, at most {MAX_PLANNED}",
         planned.len()
     );
     assert_eq!(
         planned.len(),
-        rows.len() - 29,
+        rows.len() - 32,
         "after part B the planned list holds the {} rows that are not mounted",
-        rows.len() - 29
+        rows.len() - 32
     );
     let nobody = w.server.client();
 
@@ -536,7 +537,7 @@ async fn t3b29_error_bodies_and_request_ids_for_each_status() {
     ));
     cases.push((
         "404 planned route",
-        get(&w.admin, &format!("{API}/nodes")).await,
+        get(&w.admin, &format!("{API}/approvals")).await,
         404,
         "not_found",
         None,

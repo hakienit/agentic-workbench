@@ -16,6 +16,7 @@ use crate::api::guard::DenyWindow;
 use crate::api::web::WebRoot;
 use crate::config::Config;
 use crate::metrics::Metrics;
+use crate::node_gateway::Gateway;
 
 /// Cheap to clone: every field is shared. `db` is an `Arc` because `wb_store::Db` is not `Clone`.
 #[derive(Clone)]
@@ -31,6 +32,8 @@ pub struct AppState {
     pub listen_port: u16,
     /// The web build, loaded once at start (ADR-0024); `None` without `WB_WEB_DIR`.
     pub web: Option<Arc<WebRoot>>,
+    /// The node gateway of `serve`; `None` only in unit tests without one.
+    pub node: Option<Arc<Gateway>>,
 }
 
 impl AppState {
@@ -52,6 +55,14 @@ impl AppState {
             denied_window: Arc::new(DenyWindow::default()),
             listen_port,
             web: None,
+            node: None,
+        }
+    }
+
+    pub fn with_node(self, gateway: Arc<Gateway>) -> AppState {
+        AppState {
+            node: Some(gateway),
+            ..self
         }
     }
 

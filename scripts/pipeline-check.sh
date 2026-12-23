@@ -49,7 +49,7 @@ export LC_ALL=C
 tmp_base=${TMPDIR:-/tmp}
 tmp_base=${tmp_base%/}
 tmp_dirs=""
-secret_names="wb_pg_superuser_password wb_owner_password wb_app_password"
+secret_names="wb_pg_superuser_password wb_owner_password wb_app_password wb_master_key wb_database_url"
 
 # ---------------------------------------------------------------- output, counters, cleanup
 
@@ -298,14 +298,14 @@ chk_dockerignore() {
   ! di_excluded "$1" .env.example || { reason=".dockerignore excludes .env.example"; return 1; }
 }
 
-# 4A-24: published ports of a rendered compose JSON
+# 4A-24: published ports of a rendered compose JSON (8A-28 adds the node port 8443 to the 8080 of WB-004)
 chk_ports() {
   local got
   jq -e '.services | type == "object" and length > 0' "$1" >/dev/null 2>&1 || { reason="$1 has no services"; return 1; }
-  got=$(jq -c '[.services | to_entries[] | .key as $s | (.value.ports // [])[] | {s: $s, ip: (.host_ip // ""), t: (.target | tostring)}]' "$1") \
+  got=$(jq -c '[.services | to_entries[] | .key as $s | (.value.ports // [])[] | {s: $s, ip: (.host_ip // ""), t: (.target | tostring)}] | sort_by(.t)' "$1") \
     || { reason="cannot read ports of $1"; return 1; }
-  [ "$got" = '[{"s":"wb-server","ip":"127.0.0.1","t":"8080"}]' ] \
-    || { reason="published ports are $got; expected exactly container 8080 of wb-server on 127.0.0.1"; return 1; }
+  [ "$got" = '[{"s":"wb-server","ip":"127.0.0.1","t":"8080"},{"s":"wb-server","ip":"127.0.0.1","t":"8443"}]' ] \
+    || { reason="published ports are $got; expected exactly containers 8080 (web and API) and 8443 (node channel, WB-008) of wb-server, both on 127.0.0.1"; return 1; }
   jq -e '[.services[] | select(.network_mode == "host")] | length == 0' "$1" >/dev/null 2>&1 \
     || { reason="a service uses network_mode: host"; return 1; }
 }
@@ -313,12 +313,20 @@ chk_ports() {
 # 4A-25: secret mounts of a rendered compose JSON
 chk_secret_mounts() {
   jq -e '.services | type == "object" and length > 0' "$1" >/dev/null 2>&1 || { reason="$1 has no services"; return 1; }
-  jq -e '([.secrets | keys[]] | sort) == ["wb_app_password","wb_owner_password","wb_pg_superuser_password"]' "$1" >/dev/null 2>&1 \
-    || { reason="top-level secrets are not exactly the three of contract 2.4"; return 1; }
+  jq -e '([.secrets | keys[]] | sort) == ["wb_app_password","wb_database_url","wb_master_key","wb_owner_password","wb_pg_superuser_password"]' "$1" >/dev/null 2>&1 \
+    || { reason="top-level secrets are not exactly the five (the three of contract 2.4, wb_master_key and wb_database_url of WB-008)"; return 1; }
   jq -e '[.services | to_entries[] | select((.value.secrets // []) | any(.source == "wb_owner_password")) | .key] | sort == ["postgres","wb-migrate"]' "$1" >/dev/null 2>&1 \
     || { reason="wb_owner_password is not mounted in exactly postgres and wb-migrate"; return 1; }
-  jq -e '[.services["wb-server"].secrets[]?.source] == ["wb_app_password"]' "$1" >/dev/null 2>&1 \
-    || { reason="wb-server does not mount exactly wb_app_password"; return 1; }
+  jq -e '[.services["wb-server"].secrets[]?.source] | sort == ["wb_database_url","wb_master_key"]' "$1" >/dev/null 2>&1 \
+    || { reason="wb-server does not mount exactly wb_database_url and wb_master_key"; return 1; }
+  jq -e '[.services | to_entries[] | select((.value.secrets // []) | any(.source == "wb_database_url")) | .key] == ["wb-server"]' "$1" >/dev/null 2>&1 \
+    || { reason="wb_database_url is not mounted in wb-server only"; return 1; }
+  jq -e '[.services | to_entries[] | select((.value.secrets // []) | any(.source == "wb_app_password")) | .key] == ["postgres"]' "$1" >/dev/null 2>&1 \
+    || { reason="wb_app_password is not mounted in postgres only (wb-server reads wb_database_url instead)"; return 1; }
+  jq -e '.services["wb-server"].environment.WB_DATABASE_URL_FILE == "/run/secrets/wb_database_url"' "$1" >/dev/null 2>&1 \
+    || { reason="wb-server does not get WB_DATABASE_URL_FILE=/run/secrets/wb_database_url"; return 1; }
+  jq -e '[.services | to_entries[] | select((.value.secrets // []) | any(.source == "wb_master_key")) | .key] == ["wb-server"]' "$1" >/dev/null 2>&1 \
+    || { reason="wb_master_key is not mounted in wb-server only"; return 1; }
   jq -e '[.services[] | (.environment // {}) | keys[] | select(test("DATABASE_URL$"))] | length == 0' "$1" >/dev/null 2>&1 \
     || { reason="a service has an environment key ending in DATABASE_URL"; return 1; }
   jq -e '[.services[] | (.environment // {}) | to_entries[] | select(.value | tostring | test("postgres(ql)?://"))] | length == 0' "$1" >/dev/null 2>&1 \
@@ -657,19 +665,35 @@ make_fixtures_jq() {
 {"services":{
  "postgres":{"image":"postgres:17.12-trixie@sha256:$h64","secrets":[{"source":"wb_pg_superuser_password"},{"source":"wb_owner_password"},{"source":"wb_app_password"}],"environment":{"POSTGRES_PASSWORD_FILE":"/run/secrets/wb_pg_superuser_password"}},
  "wb-migrate":{"image":"wb-server:dev","security_opt":["no-new-privileges:true"],"cap_drop":["ALL"],"read_only":true,"secrets":[{"source":"wb_owner_password"}],"depends_on":{"postgres":{"condition":"service_healthy"}}},
- "wb-server":{"image":"wb-server:dev","build":{"context":"."},"security_opt":["no-new-privileges:true"],"cap_drop":["ALL"],"read_only":true,"ports":[{"mode":"ingress","host_ip":"127.0.0.1","target":8080,"published":"8080","protocol":"tcp"}],
-  "secrets":[{"source":"wb_app_password"}],"environment":{"WB_PUBLIC_URL":"http://127.0.0.1:8080"},
+ "wb-server":{"image":"wb-server:dev","build":{"context":"."},"security_opt":["no-new-privileges:true"],"cap_drop":["ALL"],"read_only":true,"ports":[{"mode":"ingress","host_ip":"127.0.0.1","target":8080,"published":"8080","protocol":"tcp"},{"mode":"ingress","host_ip":"127.0.0.1","target":8443,"published":"8443","protocol":"tcp"}],
+  "secrets":[{"source":"wb_database_url"},{"source":"wb_master_key"}],"environment":{"WB_PUBLIC_URL":"http://127.0.0.1:8080","WB_DATABASE_URL_FILE":"/run/secrets/wb_database_url"},
   "depends_on":{"postgres":{"condition":"service_healthy"},"wb-migrate":{"condition":"service_completed_successfully"}},
   "healthcheck":{"test":["CMD","bash","-c","exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /readyz HTTP/1.1\\\\r\\\\nHost: 127.0.0.1:8080\\\\r\\\\n' >&3"]}}},
- "secrets":{"wb_pg_superuser_password":{},"wb_owner_password":{},"wb_app_password":{}}}
+ "secrets":{"wb_pg_superuser_password":{},"wb_owner_password":{},"wb_app_password":{},"wb_master_key":{},"wb_database_url":{}}}
 EOF
   jq -e . "$fx/good.json" >/dev/null || { echo "pipeline-check: internal error: good.json fixture is not JSON" >&2; exit 1; }
   jq '.services["wb-server"].ports[0].host_ip = "0.0.0.0"' "$fx/good.json" >"$fx/ports-any.json"
   jq '.services.postgres.ports = [{"host_ip":"127.0.0.1","target":5432,"published":"5432","protocol":"tcp"}]' "$fx/good.json" >"$fx/ports-pg.json"
-  jq '.services["wb-server"].ports += [{"host_ip":"127.0.0.1","target":8443,"published":"8443","protocol":"tcp"}]' "$fx/good.json" >"$fx/ports-two.json"
+  jq '.services["wb-server"].ports += [{"host_ip":"127.0.0.1","target":9090,"published":"9090","protocol":"tcp"}]' "$fx/good.json" >"$fx/ports-two.json"  # a third port (before WB-008: the node port, now part of the good shape)
+  jq '.services["wb-server"].ports[1].host_ip = "0.0.0.0"' "$fx/good.json" >"$fx/ports-node-any.json"
+  jq '.services["wb-server"].ports = [.services["wb-server"].ports[0]]' "$fx/good.json" >"$fx/ports-node-missing.json"
+  jq '.services["wb-migrate"].ports = [{"host_ip":"127.0.0.1","target":8443,"published":"8444","protocol":"tcp"}]' "$fx/good.json" >"$fx/ports-node-extra.json"
   jq '.services["wb-server"].network_mode = "host"' "$fx/good.json" >"$fx/ports-host.json"
   jq '.services["wb-server"].secrets += [{"source":"wb_owner_password"}]' "$fx/good.json" >"$fx/sec-owner-on-server.json"
   jq 'del(.services["wb-migrate"].secrets)' "$fx/good.json" >"$fx/sec-owner-missing.json"
+  jq '.services["wb-migrate"].secrets += [{"source":"wb_master_key"}]' "$fx/good.json" >"$fx/sec-key-on-migrate.json"
+  jq '.services.postgres.secrets += [{"source":"wb_master_key"}]' "$fx/good.json" >"$fx/sec-key-on-postgres.json"
+  jq '.services["wb-server"].secrets = [{"source":"wb_database_url"}]' "$fx/good.json" >"$fx/sec-key-missing.json"
+  jq '.services["wb-server"].secrets += [{"source":"wb_app_password"}]' "$fx/good.json" >"$fx/sec-app-on-server.json"
+  jq '.services["wb-migrate"].secrets += [{"source":"wb_database_url"}]' "$fx/good.json" >"$fx/sec-url-on-migrate.json"
+  jq '.services.postgres.secrets += [{"source":"wb_database_url"}]' "$fx/good.json" >"$fx/sec-url-on-postgres.json"
+  jq '.services["wb-server"].secrets = [{"source":"wb_master_key"}]' "$fx/good.json" >"$fx/sec-url-missing.json"
+  jq 'del(.secrets.wb_database_url)' "$fx/good.json" >"$fx/sec-url-undefined.json"
+  jq '.secrets.wb_extra = {}' "$fx/good.json" >"$fx/sec-six.json"
+  jq 'del(.services["wb-server"].environment.WB_DATABASE_URL_FILE)' "$fx/good.json" >"$fx/sec-url-env-missing.json"
+  jq '.services["wb-server"].environment.WB_DATABASE_URL_FILE = "/run/secrets/wb_app_password"' "$fx/good.json" >"$fx/sec-url-env-wrong.json"
+  jq '.services.postgres.secrets |= map(select(.source != "wb_app_password"))' "$fx/good.json" >"$fx/sec-app-off-postgres.json"
+  jq 'del(.secrets.wb_master_key)' "$fx/good.json" >"$fx/sec-key-undefined.json"
   jq '.services["wb-server"].environment.WB_MIGRATION_DATABASE_URL = "x"' "$fx/good.json" >"$fx/sec-env-url.json"
   jq '.services["wb-server"].environment.WB_DATABASE_URL = "postgres://u:p@postgres/wb"' "$fx/good.json" >"$fx/sec-env-url2.json"
   jq '.services.postgres.secrets += [{"source":"wb_owner_password"}] | .services["wb-server"].secrets = [{"source":"wb_owner_password"}]' "$fx/good.json" >"$fx/sec-swapped.json"
@@ -1170,7 +1194,7 @@ EOF
 
 gen_reason=""
 s_generator() {
-  local f v n vals="" a b c secdir d out out1 out2 leaked=""
+  local f v n vals="" a b c k secdir d out out1 out2 leaked=""
   make_fixtures_once
   if ! make_scratch; then
     gen_reason="$scratch_reason"
@@ -1203,16 +1227,26 @@ s_generator() {
         bad 4A-27 "$f has mode $(path_mode "$f"), not 644" "$n"
       else
         v=$(<"$f")
-        if grep -Eq '^[0-9a-f]{32,}$' <<<"$v"; then ok 4A-27 "$n"; else bad 4A-27 "$f does not hold at least 32 hex characters" "$n"; fi
+        if [ "$n" = wb_database_url ]; then
+          # WB-008 A-09: not hex; it is the URL of wb_app_password, with no final newline
+          if [ "$v" = "postgres://wb_app:$(<"$secdir/wb_app_password")@postgres:5432/wb" ] && [ "$(wc -c <"$f" | tr -d ' ')" = "${#v}" ] \
+            && grep -Eq '^postgres://wb_app:[0-9a-f]{48}@postgres:5432/wb$' <<<"$v"; then
+            ok 4A-27 "$n"
+          else
+            bad 4A-27 "$f is not postgres://wb_app:<content of wb_app_password>@postgres:5432/wb without a final newline" "$n"
+          fi
+        elif grep -Eq '^[0-9a-f]{32,}$' <<<"$v"; then ok 4A-27 "$n"; else bad 4A-27 "$f does not hold at least 32 hex characters" "$n"; fi
       fi
     done
     a=$(cat "$secdir/wb_pg_superuser_password" 2>/dev/null || true)
     b=$(cat "$secdir/wb_owner_password" 2>/dev/null || true)
     c=$(cat "$secdir/wb_app_password" 2>/dev/null || true)
-    if [ -n "$a" ] && [ -n "$b" ] && [ -n "$c" ] && [ "$a" != "$b" ] && [ "$a" != "$c" ] && [ "$b" != "$c" ]; then
+    k=$(cat "$secdir/wb_master_key" 2>/dev/null || true)
+    if [ -n "$a" ] && [ -n "$b" ] && [ -n "$c" ] && [ -n "$k" ] && [ "$a" != "$b" ] && [ "$a" != "$c" ] && [ "$b" != "$c" ] \
+      && [ "$k" != "$a" ] && [ "$k" != "$b" ] && [ "$k" != "$c" ]; then
       ok 4A-27 pairwise-different
     else
-      bad 4A-27 "the three secrets are not three different non-empty values" pairwise-different
+      bad 4A-27 "the four hex secrets are not four different non-empty values" pairwise-different
     fi
     # 4A-28: a second run leaves every file byte-identical and prints no value
     for n in $secret_names; do vals="$vals$(shasum -a 256 "$secdir/$n" 2>/dev/null | cut -d' ' -f1) "; done
@@ -1239,7 +1273,7 @@ s_generator() {
   fi
   # 4A-27 negative cases, each in its own mini tree (the generator finds its root from its own path)
   if [ -n "$gen_reason" ] && [ ! -x "${scratch_dir:-/nonexistent}/scripts/gen-secrets.sh" ]; then
-    bad_all "$gen_reason" 4A-27:mode-755-directory 4A-27:git-tracked 4A-27:symlink 4A-27:file-mode-600 4A-27:argument
+    bad_all "$gen_reason" 4A-27:mode-755-directory 4A-27:git-tracked 4A-27:symlink 4A-27:file-mode-600 4A-27:argument 4A-27:url-mismatch 4A-27:url-from-existing 4A-27:password-length
   else
     gen_negatives
   fi
@@ -1262,14 +1296,14 @@ gen_expect_refusal() {  # gen_expect_refusal <case> <mini dir> <expected exit: n
 }
 
 gen_negatives() {
-  local d real out
+  local d real out old_sum
   # control: a fresh tree passes
-  if ! mini_root; then bad_all "cannot build a fixture tree" 4A-27:mode-755-directory 4A-27:git-tracked 4A-27:symlink 4A-27:file-mode-600 4A-27:argument; return; fi
+  if ! mini_root; then bad_all "cannot build a fixture tree" 4A-27:mode-755-directory 4A-27:git-tracked 4A-27:symlink 4A-27:file-mode-600 4A-27:argument 4A-27:url-mismatch 4A-27:url-from-existing 4A-27:password-length; return; fi
   d=$mini_dir
   out=$(wfile)
   run_cap "$out" "$d/scripts/gen-secrets.sh"
   if [ "$rc" -ne 0 ]; then
-    bad_all "control failed: the generator exits $rc in a fresh fixture tree, so the refusals prove nothing" 4A-27:mode-755-directory 4A-27:git-tracked 4A-27:symlink 4A-27:file-mode-600 4A-27:argument
+    bad_all "control failed: the generator exits $rc in a fresh fixture tree, so the refusals prove nothing" 4A-27:mode-755-directory 4A-27:git-tracked 4A-27:symlink 4A-27:file-mode-600 4A-27:argument 4A-27:url-mismatch 4A-27:url-from-existing 4A-27:password-length
     show_tail "$out"
     return
   fi
@@ -1312,6 +1346,64 @@ gen_negatives() {
   # an argument is a usage error
   mini_root && d=$mini_dir
   gen_expect_refusal argument "$d" 2 "" extra-argument
+  # WB-008 A-09: wb_database_url that does not match wb_app_password is refused, both files are named, nothing is created
+  # (the master key is removed first: it must still be missing afterwards), and no value is printed
+  mini_root && d=$mini_dir
+  real=$(cd "$d" && pwd -P)
+  run_cap "$(wfile)" "$d/scripts/gen-secrets.sh"
+  if [ "$rc" -ne 0 ]; then
+    bad 4A-27 "control failed: the generator exits $rc in a fresh fixture tree" url-mismatch
+  else
+    rm "$d/secrets/wb_master_key"
+    printf '%s' "postgres://wb_app:$(printf '0%.0s' $(seq 1 48))@postgres:5432/wb" >"$d/secrets/wb_database_url"
+    out=$(wfile)
+    run_cap "$out" "$d/scripts/gen-secrets.sh"
+    if [ "$rc" -eq 0 ]; then bad 4A-27 "generator exited 0 with a wb_database_url that does not match wb_app_password" url-mismatch
+    elif ! grep -qF -- "$real/secrets/wb_database_url" "$out" || ! grep -qF -- "$real/secrets/wb_app_password" "$out"; then
+      bad 4A-27 "generator refused but its output does not name both wb_database_url and wb_app_password" url-mismatch
+    elif [ -e "$d/secrets/wb_master_key" ]; then bad 4A-27 "generator refused but created wb_master_key" url-mismatch
+    elif grep -qF -f "$d/secrets/wb_app_password" "$out" || grep -qF -f "$d/secrets/wb_database_url" "$out"; then
+      bad 4A-27 "generator printed a secret value" url-mismatch
+    else ok 4A-27 url-mismatch; fi
+  fi
+  # an existing wb_app_password that is not hex of at least 32 characters is refused before anything is created
+  mini_root && d=$mini_dir
+  real=$(cd "$d" && pwd -P)
+  run_cap "$(wfile)" "$d/scripts/gen-secrets.sh"
+  if [ "$rc" -ne 0 ]; then
+    bad 4A-27 "control failed: the generator exits $rc in a fresh fixture tree" password-length
+  else
+    rm "$d/secrets/wb_master_key" "$d/secrets/wb_database_url"
+    printf '%s' "$(printf 'a%.0s' $(seq 1 20))" >"$d/secrets/wb_app_password"
+    old_sum=$(cat "$d/secrets/wb_pg_superuser_password" "$d/secrets/wb_owner_password" "$d/secrets/wb_app_password" | shasum -a 256)
+    out=$(wfile)
+    run_cap "$out" "$d/scripts/gen-secrets.sh"
+    if [ "$rc" -ne 1 ]; then bad 4A-27 "generator exited $rc, expected 1, with a wb_app_password of 20 characters" password-length
+    elif ! grep -qF -- "$real/secrets/wb_app_password" "$out"; then bad 4A-27 "generator refused but its output does not name wb_app_password" password-length
+    elif [ -e "$d/secrets/wb_master_key" ] || [ -e "$d/secrets/wb_database_url" ]; then bad 4A-27 "generator refused but created a file" password-length
+    elif [ "$(cat "$d/secrets/wb_pg_superuser_password" "$d/secrets/wb_owner_password" "$d/secrets/wb_app_password" | shasum -a 256)" != "$old_sum" ]; then bad 4A-27 "an existing secret changed" password-length
+    elif grep -qF -f "$d/secrets/wb_app_password" "$out"; then bad 4A-27 "generator printed a secret value" password-length
+    else ok 4A-27 password-length; fi
+  fi
+  # an installation with the four older secrets only gets wb_database_url from its existing password, and keeps the rest
+  mini_root && d=$mini_dir
+  real=$(cd "$d" && pwd -P)
+  run_cap "$(wfile)" "$d/scripts/gen-secrets.sh"
+  if [ "$rc" -ne 0 ]; then
+    bad 4A-27 "control failed: the generator exits $rc in a fresh fixture tree" url-from-existing
+  else
+    old_sum=$(cat "$d/secrets/wb_pg_superuser_password" "$d/secrets/wb_owner_password" "$d/secrets/wb_app_password" "$d/secrets/wb_master_key" | shasum -a 256)
+    rm "$d/secrets/wb_database_url"
+    out=$(wfile)
+    run_cap "$out" "$d/scripts/gen-secrets.sh"
+    if [ "$rc" -ne 0 ]; then bad 4A-27 "generator exited $rc on an installation with the four older secrets" url-from-existing
+    elif [ "$(cat "$d/secrets/wb_pg_superuser_password" "$d/secrets/wb_owner_password" "$d/secrets/wb_app_password" "$d/secrets/wb_master_key" | shasum -a 256)" != "$old_sum" ]; then
+      bad 4A-27 "an existing secret changed" url-from-existing
+    elif [ "$(<"$d/secrets/wb_database_url")" != "postgres://wb_app:$(<"$d/secrets/wb_app_password")@postgres:5432/wb" ] || [ "$(path_mode "$d/secrets/wb_database_url")" != 644 ]; then
+      bad 4A-27 "wb_database_url was not made from the existing wb_app_password with mode 644" url-from-existing
+    elif grep -qF -f "$d/secrets/wb_app_password" "$out"; then bad 4A-27 "generator printed a secret value" url-from-existing
+    else ok 4A-27 url-from-existing; fi
+  fi
 }
 
 s_ignored() {  # 4A-31
@@ -1339,9 +1431,9 @@ elif have docker-compose; then
 fi
 compose_exec() {  # compose in the scratch tree with a clean environment (no shell value may override .env)
   if [ "$compose_kind" = plugin ]; then
-    ( cd "$scratch_dir" && env -u WB_PUBLIC_URL -u WB_HOST_PORT -u WB_IMAGE_TAG -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES docker compose "$@" )
+    ( cd "$scratch_dir" && env -u WB_PUBLIC_URL -u WB_HOST_PORT -u WB_NODE_GATEWAY_URL -u WB_HOST_NODE_PORT -u WB_IMAGE_TAG -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES docker compose "$@" )
   else
-    ( cd "$scratch_dir" && env -u WB_PUBLIC_URL -u WB_HOST_PORT -u WB_IMAGE_TAG -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES docker-compose "$@" )
+    ( cd "$scratch_dir" && env -u WB_PUBLIC_URL -u WB_HOST_PORT -u WB_NODE_GATEWAY_URL -u WB_HOST_NODE_PORT -u WB_IMAGE_TAG -u COMPOSE_FILE -u COMPOSE_PROJECT_NAME -u COMPOSE_PROFILES -u COMPOSE_ENV_FILES docker-compose "$@" )
   fi
 }
 
@@ -1364,7 +1456,7 @@ s_compose() {
     cfg_reason=".env.example not found"
   fi
   if [ -n "$cfg_reason" ]; then
-    bad_all "$cfg_reason" 4A-23 4A-24 4A-25 4A-26 4A-29:wb_pg_superuser_password 4A-29:wb_owner_password 4A-29:wb_app_password 4A-21 4A-33
+    bad_all "$cfg_reason" 4A-23 4A-24 4A-25 4A-26 4A-29:wb_pg_superuser_password 4A-29:wb_owner_password 4A-29:wb_app_password 4A-29:wb_master_key 4A-29:wb_database_url 4A-21 4A-33
     return
   fi
   cp "$scratch_dir/.env.example" "$scratch_dir/.env"
@@ -1385,6 +1477,9 @@ s_compose() {
     st_bad chk_ports "$fx/ports-any.json"
     st_bad chk_ports "$fx/ports-pg.json"
     st_bad chk_ports "$fx/ports-two.json"
+    st_bad chk_ports "$fx/ports-node-any.json"
+    st_bad chk_ports "$fx/ports-node-missing.json"
+    st_bad chk_ports "$fx/ports-node-extra.json"
     st_bad chk_ports "$fx/ports-host.json"
     st_bad chk_ports "$fx/empty.json"
     crit 4A-24 "" chk_ports "$cfg_json"
@@ -1392,6 +1487,19 @@ s_compose() {
     st_ok chk_secret_mounts "$fx/good.json"
     st_bad chk_secret_mounts "$fx/sec-owner-on-server.json"
     st_bad chk_secret_mounts "$fx/sec-owner-missing.json"
+    st_bad chk_secret_mounts "$fx/sec-key-on-migrate.json"
+    st_bad chk_secret_mounts "$fx/sec-key-on-postgres.json"
+    st_bad chk_secret_mounts "$fx/sec-key-missing.json"
+    st_bad chk_secret_mounts "$fx/sec-key-undefined.json"
+    st_bad chk_secret_mounts "$fx/sec-app-on-server.json"
+    st_bad chk_secret_mounts "$fx/sec-url-on-migrate.json"
+    st_bad chk_secret_mounts "$fx/sec-url-on-postgres.json"
+    st_bad chk_secret_mounts "$fx/sec-url-missing.json"
+    st_bad chk_secret_mounts "$fx/sec-url-undefined.json"
+    st_bad chk_secret_mounts "$fx/sec-six.json"
+    st_bad chk_secret_mounts "$fx/sec-url-env-missing.json"
+    st_bad chk_secret_mounts "$fx/sec-url-env-wrong.json"
+    st_bad chk_secret_mounts "$fx/sec-app-off-postgres.json"
     st_bad chk_secret_mounts "$fx/sec-env-url.json"
     st_bad chk_secret_mounts "$fx/sec-env-url2.json"
     st_bad chk_secret_mounts "$fx/sec-swapped.json"
@@ -2076,7 +2184,7 @@ run_static() {
   s_ignored
   s_chrome
   s_web_image
-  finish 70
+  finish 79
 }
 
 run_msrv() {

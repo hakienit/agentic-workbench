@@ -892,6 +892,33 @@ async fn q02_a_server_that_exits_at_start_is_tried_twice_then_fails_with_the_log
 }
 
 #[tokio::test]
+async fn q02_one_attempt_starts_a_failing_server_once() {
+    let db = TestDb::create().await;
+    let marks = scratch("q02_one_attempt").join("marks.txt");
+    let opts = standin_opts(&db, &marks)
+        .env("WB_STANDIN_EXIT", "1")
+        .one_attempt();
+    let failed = tokio::spawn(async move {
+        Server::start(opts).await;
+    })
+    .await;
+    assert!(failed.is_err());
+    assert_eq!(marks_of(&marks, "serve").len(), 1, "no retry");
+}
+
+#[test]
+fn q02_unset_removes_a_variable_from_serve_and_admin_create() {
+    let opts = ServerOpts::from_urls("postgres://o", "postgres://a", "unset")
+        .env("WB_DATABASE_URL_FILE", "/x")
+        .unset("WB_DATABASE_URL");
+    let serve = server::serve_env_for(&opts, 1, 2, Path::new("/k"), "http://127.0.0.1:1");
+    for env in [server::admin_env(&opts), serve] {
+        assert!(!env.contains_key("WB_DATABASE_URL"));
+        assert_eq!(env["WB_DATABASE_URL_FILE"], "/x");
+    }
+}
+
+#[tokio::test]
 async fn t3c06_finish_fails_and_names_the_log_line_of_a_leaked_token() {
     let db = TestDb::create().await;
     let marks = scratch("t3c06_leak").join("marks.txt");

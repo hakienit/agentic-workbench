@@ -2,13 +2,13 @@
 //! not mounted here and not in `planned-routes.txt` fails the unit test below (CI-08).
 
 use crate::api::router::Mount;
-use crate::api::{audit, auth, members, ops, tenancy};
+use crate::api::{audit, auth, members, nodes, ops, tenancy};
 
 /// Rows of the route table that are not mounted yet. The list can only shrink: lowering this
-/// constant is the only allowed edit (3B-27). After part A: 54, after part B: 38. Read by the unit
+/// constant is the only allowed edit (3B-27). After WB-003 part A: 54, part B: 38; after WB-008 part A: 35. Read by the unit
 /// test only.
 #[cfg(test)]
-pub const MAX_PLANNED: usize = 38;
+pub const MAX_PLANNED: usize = 35;
 
 pub fn all() -> Vec<Mount> {
     let mut mounts = ops::mounts();
@@ -17,6 +17,7 @@ pub fn all() -> Vec<Mount> {
     mounts.extend(audit::mounts());
     mounts.extend(tenancy::mounts());
     mounts.extend(members::mounts());
+    mounts.extend(nodes::mounts());
     mounts
 }
 

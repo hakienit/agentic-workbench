@@ -17,13 +17,18 @@ contract and are proven only when the part B checks have run.
 
 ## Start
 
-1. `scripts/gen-secrets.sh` creates `./secrets/` and three password files. It never prints a value.
+1. `scripts/gen-secrets.sh` creates `./secrets/` with three password files, the master key
+   `wb_master_key` and the database URL file `wb_database_url`. It never prints a value, and it keeps
+   every file that already exists (an older installation gets only the new files).
 2. `cp .env.example .env`, then edit `WB_PUBLIC_URL` and `WB_HOST_PORT` together. In local mode the
    port in `WB_PUBLIC_URL` must be the port of `WB_HOST_PORT`: the browser and the login check send
-   that `Host` and `Origin`.
+   that `Host` and `Origin`. `WB_NODE_GATEWAY_URL` is required (the server does not start without it):
+   it is the `https://` address that node daemons dial, a host and an optional port, no path. Locally
+   keep its port equal to `WB_HOST_NODE_PORT`.
 3. `<COMPOSE> up -d --build`. The stack is `postgres`, `wb-migrate` (runs once, then exits) and
-   `wb-server`. `wb-server` is published on `127.0.0.1:<WB_HOST_PORT>` only. Postgres publishes no
-   port at all. The image also carries the web build (in `/srv/web`, set by `compose.yaml`), so
+   `wb-server`. `wb-server` is published on two ports, both on `127.0.0.1` only: the web and API port
+   `<WB_HOST_PORT>` (8080) and the node channel port `<WB_HOST_NODE_PORT>` (8443, gRPC with TLS).
+   Postgres publishes no port at all. The image also carries the web build (in `/srv/web`, set by `compose.yaml`), so
    `wb-server` serves the pages on the same port as the API.
 4. Create the first administrator (next section), then open `http://127.0.0.1:<WB_HOST_PORT>/` in a
    browser and sign in with that email and password.
@@ -32,6 +37,9 @@ Hosted mode: set `WB_PUBLIC_URL=https://...` and put an edge proxy in front of `
 You run that proxy yourself; it is not part of the compose file. Between `wb-server` and Postgres
 the traffic is clear text inside the compose network at M1 (a decision of ticket WB-003);
 `sslmode=require` is refused.
+
+The node port carries TLS that `wb-server` makes itself (a certificate for each node, checked on every
+call). An edge in front of it must forward plain TCP and never terminate that TLS.
 
 Browser and plain HTTP: over `https://` the session cookie is always `Secure`. On
 `http://127.0.0.1` or `http://localhost` it is sent without `Secure`, because Safari on macOS 26 and
@@ -53,12 +61,17 @@ until it expires. Do not rewrite `Host` or `Origin` to work around this.
 
 The password file holds the password as one line. On a terminal, leave out `-T` and the redirect:
 the command then asks for the password twice. Name `wb-entrypoint` in this command. A plain
-`docker exec` skips the entrypoint, which is what builds the database URL from the secret file.
+`docker exec` skips the entrypoint, which removes the migration URL variable that `serve` and `admin` refuse.
 
 ## Secrets: what protects them and what does not
 
 The passwords live in `./secrets/`: `wb_pg_superuser_password`, `wb_owner_password`,
-`wb_app_password`. The directory is mode 700 and owned by you; the files are mode 644 so that the
+`wb_app_password`. The fourth secret is the master key `wb_master_key`: 32 random bytes written as 64
+lower-case hex characters. Only `wb-server` mounts it (`WB_MASTER_KEY_FILE=/run/secrets/wb_master_key`);
+it seals the private key of the internal certificate authority in the database (ADR-0026).
+The fifth secret is `wb_database_url`: the database URL of `wb-server`, `postgres://wb_app:<content of
+wb_app_password>@postgres:5432/wb`, with no final newline. `wb-server` reads it through
+`WB_DATABASE_URL_FILE=/run/secrets/wb_database_url`, so the URL is in no environment variable. The directory is mode 700 and owned by you; the files are mode 644 so that the
 non-root users inside the containers (uid 10001 for `wb-server`, uid 999 for Postgres) can read the
 mounted files. The directory is git-ignored and excluded from the image build context.
 
@@ -69,14 +82,31 @@ Read this part as it is written:
   `secrets/` is readable by every other user of the machine. Never copy the files out of `secrets/`.
   Never loosen the mode of `secrets/`; `scripts/gen-secrets.sh` refuses to run if it is not 700.
 - Inside a container, every process can read the secrets mounted into that container. Each container
-  mounts only what it needs: `wb-server` the app password, `wb-migrate` the owner password,
-  `postgres` all three (it creates the two roles and runs as the database).
-- The database URL that `wb-entrypoint` builds sits in the environment of the `wb-server` process,
-  so a process with the same uid inside that container can read it through `/proc`. It is not in
-  `docker inspect` and not in any compose file.
+  mounts only what it needs: `wb-server` the database URL file and the master key, `wb-migrate` the owner
+  password, `postgres` the three passwords (it creates the two roles and runs as the database). No
+  container but `wb-server` sees the master key.
+- The database URL (with the app password in it) is a file. It is not in the environment of the
+  `wb-server` process, not in `docker inspect` and not in any compose file. A process of the same uid
+  inside that container can still read the file. `wb-server` mounts the URL file, not
+  `wb_app_password`; only `postgres` mounts `wb_app_password`.
+- An installation made before this change: run `scripts/gen-secrets.sh` once, before the next
+  `<COMPOSE> up`. It makes `wb_database_url` from your existing `wb_app_password` and changes nothing
+  else. If `wb_database_url` already exists and does not match `wb_app_password`, the script stops,
+  names both files, and creates nothing. Without the file, `wb-server` does not start.
+- To change the password of the `wb_app` role, change the database role and both files
+  (`wb_app_password` and `wb_database_url`) together. The script does not do it. `wb-server` refuses to
+  start when its role is a superuser, owns the database or `audit_record`, or may change `audit_record`.
 - The script keeps any file that already exists. Never delete a secret file and regenerate it on a
   volume that was already initialised: the new password would not match the role stored in the
   volume. How to rotate a password is not defined at M1.
+- The master key. Back it up apart from the database dump, in another place with its own access: the dump
+  and the key together let anyone issue node certificates. A dump alone does not give the CA key. A restore
+  needs both. A lost key cannot be recovered: every node must then enrol again (ADR-0026). Never regenerate
+  it on a database that already has a CA: `wb-server` refuses to start with a key that does not open the
+  stored CA, and it never replaces that CA. Hosted: supply the same file yourself with mode 0400 or 0600,
+  owned by the user of the server. `wb-server` refuses a file that is writable by group or others. A file
+  readable by others gets one `warn` line at start; under compose, which mounts mode 644 from the 700
+  directory, that warning is expected. Rotation of the key is not built.
 
 ## Postgres access rule
 

@@ -156,13 +156,16 @@ EOF
     dd="$(printf 'select current_setting($$data_directory$$);\n' | admin_psql -At)"
     [ "$dd" = "$DATA" ] || die "connected server has data_directory '$dd', expected '$DATA'"
 
-    local owner_pw app_pw
+    local owner_pw app_pw super_pw
+    super_pw="$(awk -F: '$(NF-1)=="'"$SUPER_ROLE"'"{print $NF}' "$DIR/pgpass")"
     owner_pw="$(awk -F: '$(NF-1)=="wb_owner"{print $NF}' "$DIR/pgpass")"
     app_pw="$(awk -F: '$(NF-1)=="wb_app"{print $NF}' "$DIR/pgpass")"
     printf "set log_statement = 'none';\ncreate role wb_owner login createdb password '%s';\ncreate role wb_app login password '%s';\ncreate database wb_owner owner wb_owner;\n" \
       "$owner_pw" "$app_pw" | admin_psql
-    printf "export WB_TEST_OWNER_DATABASE_URL='postgres://wb_owner:%s@127.0.0.1:%s/wb_owner'\nexport WB_TEST_APP_DATABASE_URL='postgres://wb_app:%s@127.0.0.1:%s/wb_owner'\n" \
-      "$owner_pw" "$PORT" "$app_pw" "$PORT" > "$DIR/env"
+    # WB_TEST_SUPER_DATABASE_URL (WB-008 A-09): the superuser of this throwaway cluster, for tests that make and drop
+    # roles (8A-38). 127.0.0.1 and this cluster's port only (the port guard above refuses 5432); database postgres.
+    printf "export WB_TEST_OWNER_DATABASE_URL='postgres://wb_owner:%s@127.0.0.1:%s/wb_owner'\nexport WB_TEST_APP_DATABASE_URL='postgres://wb_app:%s@127.0.0.1:%s/wb_owner'\nexport WB_TEST_SUPER_DATABASE_URL='postgres://%s:%s@127.0.0.1:%s/postgres'\n" \
+      "$owner_pw" "$PORT" "$app_pw" "$PORT" "$SUPER_ROLE" "$super_pw" "$PORT" > "$DIR/env"
     : > "$DIR/ready"
   fi
   echo "pg-test-cluster: running on 127.0.0.1:$PORT (data $DATA)"

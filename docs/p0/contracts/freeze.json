@@ -95,11 +95,11 @@
         "docs/p0/08-security-sandbox.md"
       ],
       "status": "frozen",
-      "note": "Hash updated for WB-003 part A, entry 1 of 'Changes recorded after G1' in change-procedure.md: route 67 POST /api/v1/me/password, status matrix of WB-003-tasks 2.9 with Retry-After on login's 429, nine new schemas, UserDto gains required status. Additive (new route; 'Statuses'; 'Generic bodies'; new response field). Hash written by the EM after B-02 (recorded exception); recorded, not recomputed, by the architect at task A-2 on 2026-12-15. Security-reviewer and code-reviewer review pending. Hash updated again on 2026-12-22 for WB-003 amendment D-3, entry 3: description of the login Set-Cookie header only; value printed by the freeze test in the EM's run, copied and not recomputed by the architect.",
+      "note": "Hash updated for WB-003 part A, entry 1 of 'Changes recorded after G1' in change-procedure.md: route 67 POST /api/v1/me/password, status matrix of WB-003-tasks 2.9 with Retry-After on login's 429, nine new schemas, UserDto gains required status. Additive (new route; 'Statuses'; 'Generic bodies'; new response field). Hash written by the EM after B-02 (recorded exception); recorded, not recomputed, by the architect at task A-2 on 2026-12-15. Security-reviewer and code-reviewer review pending. Hash updated again on 2026-12-22 for WB-003 amendment D-3, entry 3: description of the login Set-Cookie header only; value printed by the freeze test in the EM's run, copied and not recomputed by the architect. Hash updated again on 2026-12-22 for WB-008 part A (A-01 and A-08), entry 4: typed bodies of the six node routes, 404 on createNodeEnrollment, conflict.reenroll_required on enableNode, condition texts on listNodes and getNode. Value printed by the freeze test in the EM's run on the final file, copied and not recomputed by the architect, who read the node parts of the file. Checked by the EM on 2026-12-22: compared with 98c95aa, no change outside the node parts; the freeze test passes with this record.",
       "paths": [
         "crates/wb-server/openapi.json"
       ],
-      "sha256": "eab09cc3c0af3f243c43cdff75e9b0de9838a1925b2ce88593104e6aa60568f4"
+      "sha256": "bf678764d784e5a7e26a86e46ed31ad704eb7413c244565d135d8cb5e73a97cf"
     },
     {
       "id": "C6",

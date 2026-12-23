@@ -1,6 +1,20 @@
 {
   "components": {
     "schemas": {
+      "ActivateNodeRequest": {
+        "additionalProperties": false,
+        "description": "Body of `activateNode`: the key hash the administrator compared with `wb-daemon status`.",
+        "properties": {
+          "pubkeySha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pubkeySha256"
+        ],
+        "type": "object"
+      },
       "AgentExecutionDto": {
         "description": "An execution row without its prompt `input`, its policy snapshot and its lease bookkeeping.",
         "properties": {
@@ -194,6 +208,36 @@
         "required": [
           "currentPassword",
           "newPassword"
+        ],
+        "type": "object"
+      },
+      "CreateNodeEnrollmentRequest": {
+        "additionalProperties": false,
+        "description": "Body of `createNodeEnrollment`. `kind` is a `String`, checked by the handler, so a wrong value\nanswers 400 with `field` `kind`; the schema lists the two values.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "personal",
+              "shared"
+            ],
+            "type": "string"
+          },
+          "organizationId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "reenrollNodeId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "workspaceId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "organizationId"
         ],
         "type": "object"
       },
@@ -675,6 +719,192 @@
           "items": {
             "items": {
               "$ref": "#/components/schemas/MembershipDto"
+            },
+            "type": "array"
+          },
+          "nextCursor": {
+            "description": "Absent on the last page.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "NodeDto": {
+        "description": "A node as the API shows it. Every nullable field is present, with `null` when unknown.",
+        "properties": {
+          "arch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "capacityTotal": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "capacityUsed": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "daemonVersion": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "disabledAutomatically": {
+            "description": "`status` is `disabled` and the system, not a person, disabled it (`disabled_by` is empty).\n\"Enable\" answers 409 `conflict.reenroll_required` until the node is enrolled again.",
+            "type": "boolean"
+          },
+          "enrolledAt": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "personal",
+              "shared"
+            ],
+            "type": "string"
+          },
+          "lastHeartbeatAt": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "organizationId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "os": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "ownerUserId": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pubkeySha256": {
+            "description": "Lower-case hex SHA-256 of the DER public key; `wb-daemon status` prints the same value.",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "online",
+              "unreachable",
+              "disabled"
+            ],
+            "type": "string"
+          },
+          "workspaceId": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "organizationId",
+          "workspaceId",
+          "name",
+          "kind",
+          "ownerUserId",
+          "status",
+          "pubkeySha256",
+          "daemonVersion",
+          "os",
+          "arch",
+          "capacityTotal",
+          "capacityUsed",
+          "lastHeartbeatAt",
+          "enrolledAt",
+          "disabledAutomatically"
+        ],
+        "type": "object"
+      },
+      "NodeEnrollmentDto": {
+        "description": "The one answer that carries an enrollment token: shown once, never stored in clear, never logged\n(the hand-written `Debug` hides it). `Cache-Control: no-store`.",
+        "properties": {
+          "expiresAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "personal",
+              "shared"
+            ],
+            "type": "string"
+          },
+          "organizationId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "reenrollNodeId": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "token": {
+            "description": "`wbenroll1.<P>.<S>` (WB-008 2.4). A credential for one hour.",
+            "format": "password",
+            "type": "string"
+          },
+          "workspaceId": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "token",
+          "kind",
+          "organizationId",
+          "workspaceId",
+          "reenrollNodeId",
+          "expiresAt"
+        ],
+        "type": "object"
+      },
+      "NodePage": {
+        "description": "Id ascending, keyset (the cursor is the id of the last item); only nodes the caller can see.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/NodeDto"
             },
             "type": "array"
           },
@@ -2412,7 +2642,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "$ref": "#/components/schemas/CreateNodeEnrollmentRequest"
               }
             }
           },
@@ -2423,7 +2653,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/NodeEnrollmentDto"
                 }
               }
             },
@@ -2458,6 +2688,16 @@
               }
             },
             "description": "The caller lacks the permission, or the Origin of the request is not allowed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not found, or not visible to the caller"
           },
           "409": {
             "content": {
@@ -2552,7 +2792,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/NodePage"
                 }
               }
             },
@@ -2617,7 +2857,8 @@
         "tags": [
           "nodes"
         ],
-        "x-permission": "node.read"
+        "x-permission": "node.read",
+        "x-permission-condition": "filtered by membership, or the owner of a personal node"
       }
     },
     "/api/v1/nodes/{nodeId}": {
@@ -2639,7 +2880,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/NodeDto"
                 }
               }
             },
@@ -2704,7 +2945,8 @@
         "tags": [
           "nodes"
         ],
-        "x-permission": "node.read"
+        "x-permission": "node.read",
+        "x-permission-condition": "or the owner of a personal node"
       }
     },
     "/api/v1/nodes/{nodeId}/activate": {
@@ -2725,7 +2967,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "$ref": "#/components/schemas/ActivateNodeRequest"
               }
             }
           },
@@ -2736,7 +2978,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/NodeDto"
                 }
               }
             },
@@ -2863,7 +3105,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/NodeDto"
                 }
               }
             },
@@ -2981,7 +3223,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/NodeDto"
                 }
               }
             },
@@ -3025,7 +3267,7 @@
                 }
               }
             },
-            "description": "State conflict: duplicate, last organization admin, invalid state transition, or Idempotency-Key reused with another body"
+            "description": "State conflict: `conflict.concurrent_change` (the node is not disabled) or `conflict.reenroll_required` (the system disabled the node and it has not been enrolled again since; its key may have been copied)"
           },
           "413": {
             "content": {

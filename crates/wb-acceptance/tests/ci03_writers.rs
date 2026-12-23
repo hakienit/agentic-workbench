@@ -13,6 +13,9 @@
 //! - `wb_store::auth::<writer>` is named only under `crates/wb-server/src/api/auth/`.
 //! - `wb_store::projects::<writer>` (tenancy tables; includes `lock_organization`,
 //!   `lock_user_for_update`, `lock_user_key_share`) only in `crates/wb-server/src/projects.rs`.
+//! - `wb_store::nodes::<writer>` and `wb_store::events::<writer>` (WB-008 part A, node tables and
+//!   event tables; docs/specs/WB-008-tasks.md 2.9, T-13) only under `crates/wb-server/src/node_gateway/`.
+//!   Both modules must exist and have a writer, as `auth` and `projects` must.
 //! - Any other module of `wb_store` (but `db`, `migrate`, `failpoint`) has no allowed caller of a
 //!   writer. `audit::append` may be called from anywhere (it is a reader name by rule). A call of a
 //!   function with no prefix of either kind is named, from every file.
@@ -51,9 +54,11 @@ const READER_NAMES: [&str; 3] = ["scope_chain", "schema_status", "append"];
 /// Modules of `wb-store` that write no table: any name is fine.
 const INFRA_MODULES: [&str; 3] = ["db", "migrate", "failpoint"];
 /// Modules that must exist and have a writer, with their file.
-const WRITER_MODULES: [(&str, &str); 2] = [
+const WRITER_MODULES: [(&str, &str); 4] = [
     ("auth", "crates/wb-store/src/auth.rs"),
     ("projects", "crates/wb-store/src/projects.rs"),
+    ("nodes", "crates/wb-store/src/nodes.rs"),
+    ("events", "crates/wb-store/src/events.rs"),
 ];
 /// Pure functions (no database access) whose name has no prefix of the rule: (module, name).
 /// `canonical_json` builds the bytes of an audit row; `for_test` builds a value in tests.
@@ -64,6 +69,8 @@ const STORE_SRC: &str = "crates/wb-store/src/";
 const STORE_LIB: &str = "crates/wb-store/src/lib.rs";
 const AUTH_CALLERS: &str = "crates/wb-server/src/api/auth/";
 const PROJECTS_CALLER: &str = "crates/wb-server/src/projects.rs";
+/// WB-008 2.9: the node gateway is the only caller of the writers of `nodes` and `events`.
+const NODE_CALLERS: &str = "crates/wb-server/src/node_gateway/";
 /// The D-1 row locks (2.5): writers of the `projects` group by the `lock_` rule.
 const D1_LOCKS: [&str; 2] = ["lock_user_for_update", "lock_user_key_share"];
 
@@ -97,6 +104,7 @@ fn may_write(module: &str, path: &str) -> bool {
     match module {
         "auth" => path.starts_with(AUTH_CALLERS),
         "projects" => path == PROJECTS_CALLER,
+        "nodes" | "events" => path.starts_with(NODE_CALLERS),
         _ => false,
     }
 }
@@ -338,6 +346,7 @@ fn check(files: &[(String, String)]) -> Vec<String> {
                                     match module {
                                         "auth" => AUTH_CALLERS,
                                         "projects" => PROJECTS_CALLER,
+                                        "nodes" | "events" => NODE_CALLERS,
                                         _ => "no module may call it",
                                     }
                                 )),
@@ -874,27 +883,26 @@ fn ci03_t3c02_store_modules_do_not_call_each_others_writers() {
 
 #[test]
 fn ci03_t3c02_a_scan_that_finds_no_writer_fails_closed() {
-    // lib.rs, auth.rs and projects.rs are all missing.
+    // lib.rs and the four writer modules are all missing.
     let v = check(&[]);
-    assert_eq!(v.len(), 3, "{v:?}");
+    assert_eq!(v.len(), 5, "{v:?}");
     assert!(v.iter().all(|m| m.contains("file not found")), "{v:?}");
-    let empty = vec![
-        (
-            STORE_LIB.to_string(),
-            "pub mod auth;\npub mod projects;".to_string(),
-        ),
-        (
-            "crates/wb-store/src/auth.rs".to_string(),
-            "pub fn get_user() {}".to_string(),
-        ),
-        (
-            "crates/wb-store/src/projects.rs".to_string(),
-            "pub fn get_project() {}".to_string(),
-        ),
-    ];
+    for (_, file) in WRITER_MODULES {
+        assert!(v.iter().any(|m| m.starts_with(file)), "{file}: {v:?}");
+    }
+    let mut empty = vec![(
+        STORE_LIB.to_string(),
+        "pub mod auth;\npub mod projects;\npub mod nodes;\npub mod events;".to_string(),
+    )];
+    for (_, file) in WRITER_MODULES {
+        empty.push((file.to_string(), "pub fn get_x() {}".to_string()));
+    }
     let v = check(&empty);
-    assert_eq!(v.len(), 2, "{v:?}");
+    assert_eq!(v.len(), 4, "{v:?}");
     assert!(v.iter().all(|m| m.contains("no writer found")), "{v:?}");
+    for (_, file) in WRITER_MODULES {
+        assert!(v.iter().any(|m| m.starts_with(file)), "{file}: {v:?}");
+    }
 }
 
 // ---- review round: scope, classification, bypass forms ---------------------------------------
@@ -1417,4 +1425,250 @@ fn ci03_extern_crate_and_raw_identifiers_do_not_hide_the_store() {
         1,
         "wb_store::projects",
     );
+}
+
+// ---- WB-008 part A (A-03): the node tables, T-13 -----------------------------------------------
+
+const NODES_FILE: &str = "crates/wb-store/src/nodes.rs";
+const EVENTS_FILE: &str = "crates/wb-store/src/events.rs";
+const NODE_MODULES: [&str; 2] = ["nodes", "events"];
+const NODE_CALLER_MSG: &str = "named outside its module (crates/wb-server/src/node_gateway/)";
+
+#[test]
+fn ci03_wb008_the_scan_sees_the_writers_of_nodes_and_events() {
+    let files = live();
+    for file in [NODES_FILE, EVENTS_FILE] {
+        assert!(
+            !writers_of(&files, file).is_empty(),
+            "{file} has no writer: the scan would pass without proof"
+        );
+    }
+}
+
+#[test]
+fn ci03_wb008_node_and_event_writers_called_outside_the_gateway_are_named() {
+    let files = live();
+    for module in NODE_MODULES {
+        for name in [
+            "insert_x", "update_x", "upsert_x", "delete_x", "set_x", "lock_x",
+        ] {
+            for path in [
+                "crates/wb-server/src/api/nodes.rs", // the handlers: no SQL
+                "crates/wb-server/src/api/serve.rs",
+                "crates/wb-server/src/api/auth/users.rs",
+                "crates/wb-server/src/projects.rs",
+                "crates/wb-server/src/main.rs",
+                "crates/wb-server/src/node_gateway.rs", // a file next to the folder
+                "crates/wb-server/src/api/node_gateway/x.rs", // a folder of the same name elsewhere
+                "crates/wb-server/src/node_gateway_x/y.rs", // same prefix, other folder
+                "crates/wb-server/tests/x.rs",
+                "crates/wb-daemon/src/main.rs",
+                "crates/wb-acceptance/tests/x.rs",
+            ] {
+                assert_named(
+                    &files,
+                    path,
+                    &format!("fn f() {{ wb_store::{module}::{name}(); }}"),
+                    1,
+                    &format!("writer wb_store::{module}::{name} {NODE_CALLER_MSG}"),
+                );
+            }
+            for path in [
+                "crates/wb-server/src/node_gateway/mod.rs",
+                "crates/wb-server/src/node_gateway/enroll.rs",
+                "crates/wb-server/src/node_gateway/ingest.rs",
+                "crates/wb-server/src/node_gateway/new_file.rs",
+                "crates/wb-server/src/node_gateway/sub/deep.rs",
+            ] {
+                assert_legal(
+                    &files,
+                    path,
+                    &format!("fn f() {{ wb_store::{module}::{name}(); }}"),
+                );
+            }
+        }
+    }
+    // One file of the gateway may write both groups in one transaction; the readers are free.
+    assert_legal(
+        &files,
+        "crates/wb-server/src/node_gateway/session.rs",
+        "fn f() { wb_store::nodes::update_x(); wb_store::events::insert_y(); }",
+    );
+    assert_legal(
+        &files,
+        "crates/wb-server/src/api/nodes.rs",
+        "fn f() { wb_store::nodes::get_node(); wb_store::nodes::list_nodes(); wb_store::events::count_x(); wb_store::events::latest_x(); }",
+    );
+    // The gateway is no caller of the other groups: it holds no leave to write accounts or tenancy.
+    assert_named(
+        &files,
+        "crates/wb-server/src/node_gateway/enroll.rs",
+        "fn f() { wb_store::auth::insert_user(); }",
+        1,
+        "wb_store::auth::insert_user",
+    );
+    assert_named(
+        &files,
+        "crates/wb-server/src/node_gateway/enroll.rs",
+        "fn f() { wb_store::projects::insert_project(); }",
+        1,
+        "wb_store::projects::insert_project",
+    );
+    // A multi-line path is still one path.
+    assert_named(
+        &files,
+        "crates/wb-server/src/api/nodes.rs",
+        "fn f() {\n    wb_store\n        ::nodes\n        ::insert_x(\n    );\n}",
+        2,
+        "insert_x",
+    );
+}
+
+#[test]
+fn ci03_wb008_a_node_module_function_with_no_prefix_is_named() {
+    let files = live();
+    for file in [NODES_FILE, EVENTS_FILE] {
+        for form in [
+            "pub async fn purge() {}",
+            "pub(crate) fn purge() {}",
+            "impl T {\n    pub async fn purge() {}\n}",
+        ] {
+            assert_named(
+                &files,
+                file,
+                form,
+                if form.starts_with("impl") { 2 } else { 1 },
+                "`purge` has no writer prefix",
+            );
+        }
+        // Prefixes of the rule are fine to define; private functions are no business.
+        assert_legal(
+            &files,
+            file,
+            "pub async fn revoke_x() {}\npub async fn get_x() {}\nfn purge() {}",
+        );
+    }
+    // The call, even from the gateway, even for a reader-looking name that is not a reader.
+    for module in NODE_MODULES {
+        assert_named(
+            &files,
+            "crates/wb-server/src/node_gateway/enroll.rs",
+            &format!("fn f() {{ wb_store::{module}::purge(); }}"),
+            1,
+            "no writer or reader prefix",
+        );
+    }
+}
+
+#[test]
+fn ci03_wb008_use_of_the_node_modules_in_the_server_is_named() {
+    let files = live();
+    let writer = |file| {
+        writers_of(&files, file)
+            .into_iter()
+            .next()
+            .expect("a writer")
+    };
+    for (text, shown) in [
+        ("use wb_store::nodes;", "wb_store::nodes"),
+        ("use wb_store::events;", "wb_store::events"),
+        ("use wb_store::nodes::NodeRow;", "wb_store::nodes::NodeRow"),
+        ("use wb_store::{Db, events};", "wb_store::events"),
+        (
+            "use wb_store::{\n    Db,\n    nodes as n,\n};",
+            "wb_store::nodes",
+        ),
+        (
+            "pub use wb_store::events::EventRow;",
+            "wb_store::events::EventRow",
+        ),
+    ] {
+        // The allowed caller names the full path too, like `api/auth/` does.
+        for path in [
+            "crates/wb-server/src/api/nodes.rs",
+            "crates/wb-server/src/node_gateway/enroll.rs",
+            "crates/wb-server/src/main.rs",
+            "crates/wb-daemon/src/main.rs",
+        ] {
+            assert_named(&files, path, text, 1, shown);
+        }
+    }
+    // A short-name call is named whatever brought it in, the gateway included.
+    for (module, file) in [("nodes", NODES_FILE), ("events", EVENTS_FILE)] {
+        let w = writer(file);
+        for path in [
+            "crates/wb-server/src/api/nodes.rs",
+            "crates/wb-server/src/node_gateway/enroll.rs",
+        ] {
+            assert_exactly(
+                &files,
+                path,
+                &format!("use super::{module};\nfn f() {{ {module}::{w}(); }}"),
+                &[(2, &format!("{module}::{w}"))],
+            );
+        }
+    }
+    // Legal: the type paths and the readers.
+    assert_legal(
+        &files,
+        "crates/wb-server/src/api/nodes.rs",
+        "type X = wb_store::nodes::NodeRow;\ntype Y = wb_store::events::EventRow;",
+    );
+}
+
+#[test]
+fn ci03_wb008_the_store_modules_of_the_node_tables_call_no_other_writer() {
+    let files = live();
+    // The caller of both is the gateway, which holds the transaction: no module of the store
+    // writes through another, so the single writer of a table stays one function of one module.
+    assert_named(
+        &files,
+        NODES_FILE,
+        "fn f() { crate::events::insert_x(); }",
+        1,
+        "wb-store writer events::insert_x",
+    );
+    assert_named(
+        &files,
+        EVENTS_FILE,
+        "fn f() { super::nodes::update_x(); }",
+        1,
+        "wb-store writer nodes::update_x",
+    );
+    assert_named(
+        &files,
+        NODES_FILE,
+        "fn f() { crate::auth::insert_user(); }",
+        1,
+        "wb-store writer auth::insert_user",
+    );
+    assert_named(
+        &files,
+        "crates/wb-store/src/projects.rs",
+        "fn f() { crate::nodes::insert_x(); }",
+        1,
+        "wb-store writer nodes::insert_x",
+    );
+    assert_named(
+        &files,
+        "crates/wb-store/src/audit.rs",
+        "fn f() { crate::events::insert_x(); }",
+        1,
+        "wb-store writer events::insert_x",
+    );
+    // Its own module and the readers of the other one are fine.
+    assert_legal(
+        &files,
+        NODES_FILE,
+        "fn f() { crate::nodes::insert_x(); crate::events::latest_x(); crate::audit::append(); }",
+    );
+    // No root re-export of a node writer.
+    for text in ["pub use nodes::insert_x;", "pub use crate::events::*;"] {
+        assert_all(
+            &files,
+            "crates/wb-store/src/lib.rs",
+            text,
+            &[(1, "`pub use` of")],
+        );
+    }
 }

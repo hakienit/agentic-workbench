@@ -17,14 +17,14 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::ToSchema;
-use utoipa::openapi::schema::{Object, ObjectBuilder, SchemaFormat, Type};
+use utoipa::openapi::schema::{Object, ObjectBuilder, SchemaFormat, SchemaType, Type};
 use wb_domain::entity::{
-    ActorType, AuditOutcome, EventDisposition, EvidenceStatus, MemberRole, UserStatus,
+    ActorType, AuditOutcome, EventDisposition, EvidenceStatus, MemberRole, NodeStatus, UserStatus,
 };
 use wb_domain::event::{EventType, SourceType};
 use wb_domain::ids::*;
 use wb_domain::state::{AgentExecutionState, RunSubState, WorkflowRunState, WorkflowTaskState};
-use wb_domain::values::{AgentFrameworkId, CredentialMode};
+use wb_domain::values::{AgentFrameworkId, CredentialMode, NodeKind};
 
 // ---- schema helpers for wb-domain types (they have no `ToSchema`) ----
 
@@ -54,11 +54,21 @@ enum_schema!(user_status_schema, UserStatus);
 enum_schema!(member_role_schema, MemberRole);
 enum_schema!(actor_type_schema, ActorType);
 enum_schema!(audit_outcome_schema, AuditOutcome);
+enum_schema!(node_kind_schema, NodeKind);
+enum_schema!(node_status_schema, NodeStatus);
 
 /// Lowercase hyphenated UUID text. `utoipa`'s `uuid` feature is off, so the format is named by hand.
 fn uuid_schema() -> Object {
     ObjectBuilder::new()
         .schema_type(Type::String)
+        .format(Some(SchemaFormat::Custom("uuid".to_owned())))
+        .build()
+}
+
+/// `string` or `null`, for a field that is always present (WB-008 2.8 writes `uuid|null`).
+fn nullable_uuid_schema() -> Object {
+    ObjectBuilder::new()
+        .schema_type(SchemaType::Array(vec![Type::String, Type::Null]))
         .format(Some(SchemaFormat::Custom("uuid".to_owned())))
         .build()
 }
@@ -658,6 +668,110 @@ pub struct EvidenceDto {
     pub stored_at: Option<String>,
 }
 
+// ---- nodes (routes 24 to 29; docs/specs/WB-008-tasks.md 2.8) ----
+
+/// Body of `createNodeEnrollment`. `kind` is a `String`, checked by the handler, so a wrong value
+/// answers 400 with `field` `kind`; the schema lists the two values.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateNodeEnrollmentRequest {
+    #[schema(schema_with = node_kind_schema)]
+    pub kind: String,
+    #[schema(schema_with = uuid_schema)]
+    pub organization_id: OrganizationId,
+    #[serde(default)]
+    #[schema(schema_with = uuid_schema)]
+    pub workspace_id: Option<WorkspaceId>,
+    #[serde(default)]
+    #[schema(schema_with = uuid_schema)]
+    pub reenroll_node_id: Option<NodeId>,
+}
+
+/// The one answer that carries an enrollment token: shown once, never stored in clear, never logged
+/// (the hand-written `Debug` hides it). `Cache-Control: no-store`.
+#[derive(Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeEnrollmentDto {
+    /// `wbenroll1.<P>.<S>` (WB-008 2.4). A credential for one hour.
+    #[schema(format = Password)]
+    pub token: String,
+    #[schema(schema_with = node_kind_schema)]
+    pub kind: NodeKind,
+    #[schema(schema_with = uuid_schema)]
+    pub organization_id: OrganizationId,
+    #[schema(schema_with = nullable_uuid_schema, required = true)]
+    pub workspace_id: Option<WorkspaceId>,
+    #[schema(schema_with = nullable_uuid_schema, required = true)]
+    pub reenroll_node_id: Option<NodeId>,
+    #[schema(format = DateTime)]
+    pub expires_at: String,
+}
+
+impl std::fmt::Debug for NodeEnrollmentDto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeEnrollmentDto")
+            .field("token", &"[REDACTED]")
+            .field("kind", &self.kind)
+            .field("organization_id", &self.organization_id)
+            .field("workspace_id", &self.workspace_id)
+            .field("reenroll_node_id", &self.reenroll_node_id)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// A node as the API shows it. Every nullable field is present, with `null` when unknown.
+// No certificate, serial, token, key or capability value is in this type: `pubkeySha256` is a
+// public hash. A test keeps those words out of the schema text (the doc comments are the
+// OpenAPI descriptions).
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeDto {
+    #[schema(schema_with = uuid_schema)]
+    pub id: NodeId,
+    #[schema(schema_with = uuid_schema)]
+    pub organization_id: OrganizationId,
+    #[schema(schema_with = nullable_uuid_schema, required = true)]
+    pub workspace_id: Option<WorkspaceId>,
+    pub name: String,
+    #[schema(schema_with = node_kind_schema)]
+    pub kind: NodeKind,
+    #[schema(schema_with = nullable_uuid_schema, required = true)]
+    pub owner_user_id: Option<UserId>,
+    #[schema(schema_with = node_status_schema)]
+    pub status: NodeStatus,
+    /// Lower-case hex SHA-256 of the DER public key; `wb-daemon status` prints the same value.
+    #[schema(pattern = "^[0-9a-f]{64}$", required = true)]
+    pub pubkey_sha256: Option<String>,
+    #[schema(required = true)]
+    pub daemon_version: Option<String>,
+    #[schema(required = true)]
+    pub os: Option<String>,
+    #[schema(required = true)]
+    pub arch: Option<String>,
+    pub capacity_total: u32,
+    pub capacity_used: u32,
+    #[schema(format = DateTime, required = true)]
+    pub last_heartbeat_at: Option<String>,
+    #[schema(format = DateTime, required = true)]
+    pub enrolled_at: Option<String>,
+    /// `status` is `disabled` and the system, not a person, disabled it (`disabled_by` is empty).
+    /// "Enable" answers 409 `conflict.reenroll_required` until the node is enrolled again.
+    pub disabled_automatically: bool,
+}
+
+/// Body of `activateNode`: the key hash the administrator compared with `wb-daemon status`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[allow(
+    dead_code,
+    reason = "route activateNode, WB-008 C-01 (no handler reads it yet)"
+)]
+pub struct ActivateNodeRequest {
+    #[schema(pattern = "^[0-9a-f]{64}$")]
+    pub pubkey_sha256: String,
+}
+
 // ---- pages (02 section 6.1: `?cursor=&limit=`, response `nextCursor`) ----
 
 macro_rules! page {
@@ -691,6 +805,11 @@ page!(
     EventDto
 );
 page!(EvidencePage, EvidenceDto);
+page!(
+    /// Id ascending, keyset (the cursor is the id of the last item); only nodes the caller can see.
+    NodePage,
+    NodeDto
+);
 
 #[cfg(test)]
 mod tests {
@@ -754,5 +873,96 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[test]
+    fn node_enrollment_debug_hides_the_token() {
+        let dto = NodeEnrollmentDto {
+            token: "wbenroll1.payload-zz9.secret-zz9".to_owned(),
+            kind: NodeKind::Shared,
+            organization_id: OrganizationId::from_uuid(uuid::Uuid::now_v7()),
+            workspace_id: None,
+            reenroll_node_id: None,
+            expires_at: "2026-12-22T10:00:00Z".to_owned(),
+        };
+        for text in [format!("{dto:?}"), format!("{dto:#?}")] {
+            assert!(
+                !text.contains("zz9") && !text.contains("wbenroll1"),
+                "{text}"
+            );
+            assert!(text.contains("[REDACTED]"), "{text}");
+        }
+        // The wire form still carries it: it is the one answer that shows the token.
+        let json = serde_json::to_value(&dto).unwrap();
+        assert_eq!(json["token"], "wbenroll1.payload-zz9.secret-zz9");
+        assert_eq!(json["workspaceId"], Value::Null, "present, with null");
+        assert_eq!(json["reenrollNodeId"], Value::Null);
+    }
+
+    #[test]
+    fn node_dto_serialises_every_field_with_null_for_the_unknown_ones() {
+        let dto = NodeDto {
+            id: NodeId::from_uuid(uuid::Uuid::now_v7()),
+            organization_id: OrganizationId::from_uuid(uuid::Uuid::now_v7()),
+            workspace_id: None,
+            name: "build-1".to_owned(),
+            kind: NodeKind::Shared,
+            owner_user_id: None,
+            status: NodeStatus::Pending,
+            pubkey_sha256: None,
+            daemon_version: None,
+            os: None,
+            arch: None,
+            capacity_total: 0,
+            capacity_used: 0,
+            last_heartbeat_at: None,
+            enrolled_at: None,
+            disabled_automatically: false,
+        };
+        let json = serde_json::to_value(&dto).unwrap();
+        let keys: std::collections::BTreeSet<_> =
+            json.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys.len(), 16);
+        for key in [
+            "workspaceId",
+            "ownerUserId",
+            "pubkeySha256",
+            "daemonVersion",
+            "os",
+            "arch",
+            "lastHeartbeatAt",
+            "enrolledAt",
+        ] {
+            assert_eq!(json[key], Value::Null, "{key}");
+        }
+        assert_eq!(json["status"], "pending");
+        assert_eq!(json["disabledAutomatically"], false);
+    }
+
+    #[test]
+    fn node_requests_reject_unknown_fields_and_a_bad_hash_shape_is_for_the_handler() {
+        let org = OrganizationId::from_uuid(uuid::Uuid::now_v7());
+        let ok = format!(r#"{{"kind":"personal","organizationId":"{org}"}}"#);
+        let req: CreateNodeEnrollmentRequest = serde_json::from_str(&ok).unwrap();
+        assert_eq!((req.workspace_id, req.reenroll_node_id), (None, None));
+        for extra in [r#","token":"x""#, r#","createdBy":"x""#] {
+            let body = format!(r#"{{"kind":"personal","organizationId":"{org}"{extra}}}"#);
+            assert!(
+                serde_json::from_str::<CreateNodeEnrollmentRequest>(&body).is_err(),
+                "{extra}"
+            );
+        }
+        assert!(
+            serde_json::from_str::<CreateNodeEnrollmentRequest>(r#"{"kind":"personal"}"#).is_err()
+        );
+        assert!(
+            serde_json::from_str::<CreateNodeEnrollmentRequest>(
+                r#"{"kind":"personal","organizationId":"not-a-uuid"}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ActivateNodeRequest>(r#"{"pubkeySha256":"ab","x":1}"#).is_err()
+        );
+        assert!(serde_json::from_str::<ActivateNodeRequest>("{}").is_err());
     }
 }

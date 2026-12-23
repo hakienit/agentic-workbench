@@ -3,9 +3,13 @@
 //! - `db`: the per-test database of `crates/wb-store/tests/common/mod.rs` (`TestDb`), reused as is.
 //!   Missing `WB_TEST_*` variables fail the test, never skip it.
 //! - `server`: `Server::start` (migrate, serve, wait for `/healthz`), `restart`, `stop`, `finish`,
-//!   `admin_create`, `serve_once`.
+//!   `admin_create`, `serve_once`. `serve` gets the node channel configuration of WB-008 2.1 and
+//!   2.15 (`node_port`, a master key file per database, heartbeat 1000, lease 3, backoff 4000).
 //! - `client`: the HTTP client (`Host` and `Origin` as a browser sets them, the last `wb_session`).
 //! - `scan`: the JSON-line check (3A-32) and the seed scan (3C-06).
+//! - `daemon` (WB-008 2.15): the real `wb-daemon` binary on a data directory of the test.
+//! - `node_client` (WB-008 2.15): a gRPC client with a chosen identity, certificates from any CA
+//!   (the CA of the server included: the test holds its master key) and raw TLS probes.
 //!
 //! Every test calls `server.finish().await` at its end. Test names start with the criterion id.
 #![allow(
@@ -18,9 +22,13 @@
 pub mod db;
 
 pub mod client;
+pub mod daemon;
+pub mod node_client;
 pub mod scan;
 pub mod server;
 
 pub use client::{Client, Req, Response};
 pub use scan::Seeds;
-pub use server::{Server, ServerOpts, admin_create, finish_commands, serve_once};
+pub use server::{
+    Server, ServerOpts, admin_create, finish_commands, master_key_file, master_key_hex, serve_once,
+};

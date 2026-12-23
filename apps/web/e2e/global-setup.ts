@@ -10,11 +10,27 @@
 //   run's process (the digits are a pid) is no longer alive.
 // - Passwords reach psql, pg_dump and the servers through the environment or stdin, never argv.
 // - globalTeardown is not run when globalSetup throws, so setup cleans up after itself.
+// - WB-008 (tasks 2.1, 2.15): both servers get the node channel configuration, as the acceptance
+//   harness gives it: a gateway URL and a gRPC address on a port of their own, one master key file
+//   (the two servers share one database, so one CA, so one key), heartbeat 1000, lease 3, backoff
+//   4000. The key file lies in a private temporary directory, outside `target/e2e`, so that the
+//   seed scan of that directory can hold the key as a seed (line 2 of `seeds.txt`).
 import { spawn, spawnSync, type ChildProcess, type SpawnSyncReturns } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, rmSync, writeSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  rmSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import http from "node:http";
 import net from "node:net";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -37,6 +53,8 @@ interface State {
   pg: Pg;
   database: string;
   createdDatabase: boolean;
+  /** Private directory of the master key file; removed at shutdown. */
+  keyDir?: string;
   servers: { name: string; child: ChildProcess; exited: boolean }[];
 }
 type Holder = { [STATE_KEY]?: State };
@@ -159,6 +177,16 @@ function freePort(): Promise<number> {
   });
 }
 
+/** `count` loopback ports that differ from each other. */
+async function freePorts(count: number): Promise<number[]> {
+  const ports: number[] = [];
+  while (ports.length < count) {
+    const port = await freePort();
+    if (!ports.includes(port)) ports.push(port);
+  }
+  return ports;
+}
+
 function healthy(port: number): Promise<boolean> {
   return new Promise((resolve) => {
     const req = http.get({ host: "127.0.0.1", port, path: "/healthz", timeout: 2000 }, (res) => {
@@ -182,7 +210,14 @@ interface ServerConfig {
   failLimit: string;
 }
 
-async function startServer(state: State, bin: string, config: ServerConfig, port: number) {
+async function startServer(
+  state: State,
+  bin: string,
+  config: ServerConfig,
+  port: number,
+  nodePort: number,
+  masterKeyFile: string,
+) {
   const dir = path.join(OUT, "logs", config.name);
   mkdirSync(dir, { recursive: true });
   const out = openSync(path.join(dir, "stdout.log"), "w", 0o600);
@@ -198,6 +233,12 @@ async function startServer(state: State, bin: string, config: ServerConfig, port
       WB_LOG_FORMAT: "json",
       WB_LOGIN_FAIL_LIMIT: config.failLimit,
       WB_LOGIN_ADDR_PER_MINUTE: "1000000",
+      WB_NODE_GATEWAY_URL: `https://127.0.0.1:${String(nodePort)}`,
+      WB_GRPC_ADDR: `127.0.0.1:${String(nodePort)}`,
+      WB_MASTER_KEY_FILE: masterKeyFile,
+      WB_HEARTBEAT_MS: "1000",
+      WB_LEASE_HEARTBEATS: "3",
+      WB_RECONNECT_BACKOFF_MAX_MS: "4000",
     },
     stdio: ["ignore", out, err],
   });
@@ -242,6 +283,7 @@ export async function shutdown({ dump }: { dump: boolean }): Promise<void> {
   if (state === undefined) return;
   delete holder[STATE_KEY];
   await stopServers(state);
+  if (state.keyDir !== undefined) rmSync(state.keyDir, { recursive: true, force: true });
   if (!state.createdDatabase) return;
   try {
     if (dump) {
@@ -307,12 +349,20 @@ export default async function globalSetup(): Promise<void> {
       }),
     );
 
+    // 2.1: exactly 64 lower-case hex characters, mode 0600 (not writable by group or others).
+    const masterKey = randomBytes(32).toString("hex");
+    state.keyDir = mkdtempSync(path.join(tmpdir(), "wb-e2e-key-"));
+    const masterKeyFile = path.join(state.keyDir, "master.key");
+    writeFileSync(masterKeyFile, masterKey, { mode: 0o600 });
+    chmodSync(masterKeyFile, 0o600);
+
     const password = randomBytes(24).toString("base64url");
     const seeds = path.join(OUT, "seeds.txt");
     const fd = openSync(seeds, "w", 0o600);
     chmodSync(seeds, 0o600);
     try {
-      writeSync(fd, `${password}\n`);
+      // Line 1 is the admin password (the scan test reads it); line 2 is the master key.
+      writeSync(fd, `${password}\n${masterKey}\n`);
     } finally {
       closeSync(fd);
     }
@@ -325,11 +375,28 @@ export default async function globalSetup(): Promise<void> {
       }),
     );
 
-    const mainPort = await freePort();
-    let throttlePort = await freePort();
-    while (throttlePort === mainPort) throttlePort = await freePort();
-    await startServer(state, bin, { name: "main", failLimit: "1000000" }, mainPort);
-    await startServer(state, bin, { name: "throttle", failLimit: "2" }, throttlePort);
+    const [mainPort, throttlePort, mainNodePort, throttleNodePort] = (await freePorts(4)) as [
+      number,
+      number,
+      number,
+      number,
+    ];
+    await startServer(
+      state,
+      bin,
+      { name: "main", failLimit: "1000000" },
+      mainPort,
+      mainNodePort,
+      masterKeyFile,
+    );
+    await startServer(
+      state,
+      bin,
+      { name: "throttle", failLimit: "2" },
+      throttlePort,
+      throttleNodePort,
+      masterKeyFile,
+    );
 
     process.env["WB_E2E_URL"] = `http://127.0.0.1:${String(mainPort)}`;
     process.env["WB_E2E_THROTTLE_URL"] = `http://127.0.0.1:${String(throttlePort)}`;

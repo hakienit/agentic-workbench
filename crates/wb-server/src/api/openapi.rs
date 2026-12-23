@@ -61,6 +61,11 @@ const JSON: &str = "application/json";
     EventPage,
     EvidenceDto,
     EvidencePage,
+    CreateNodeEnrollmentRequest,
+    NodeEnrollmentDto,
+    NodeDto,
+    NodePage,
+    ActivateNodeRequest,
 )))]
 struct ApiDoc;
 
@@ -224,8 +229,17 @@ fn responses(r: &RouteSpec) -> utoipa::openapi::Responses {
         (
             r.answers_409(),
             "409",
-            "State conflict: duplicate, last organization admin, invalid state transition, or \
-             Idempotency-Key reused with another body",
+            match r.operation_id {
+                "enableNode" => {
+                    "State conflict: `conflict.concurrent_change` (the node is not disabled) or \
+                     `conflict.reenroll_required` (the system disabled the node and it has not been \
+                     enrolled again since; its key may have been copied)"
+                }
+                _ => {
+                    "State conflict: duplicate, last organization admin, invalid state transition, \
+                     or Idempotency-Key reused with another body"
+                }
+            },
         ),
         (r.answers_413(), "413", "Request body too large"),
         (
@@ -802,5 +816,251 @@ mod tests {
         let ops = first.find("\"operationId\": \"login\"").unwrap();
         let tail = &first[ops..];
         assert!(tail.find("\"requestBody\"").unwrap() < tail.find("\"x-permission\"").unwrap());
+    }
+    /// WB-008 2.8 (change-procedure entry 4): the six node routes carry named schemas.
+    #[test]
+    fn node_routes_have_the_typed_bodies_and_statuses_of_wb_008_2_8() {
+        let doc = document();
+        let ref_of = |name: &str| format!("#/components/schemas/{name}");
+        let req = |path: &str| {
+            doc["paths"][path]["post"]["requestBody"]["content"][JSON]["schema"]["$ref"]
+                .as_str()
+                .map(str::to_owned)
+        };
+        let res = |path: &str, method: &str, status: &str| {
+            doc["paths"][path][method]["responses"][status]["content"][JSON]["schema"]["$ref"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let enroll = "/api/v1/node-enrollments";
+        assert_eq!(req(enroll), Some(ref_of("CreateNodeEnrollmentRequest")));
+        assert_eq!(res(enroll, "post", "201"), ref_of("NodeEnrollmentDto"));
+        assert!(
+            doc["paths"][enroll]["post"]["responses"]
+                .get("200")
+                .is_none()
+        );
+        // The new 404 (the organization, workspace or node is not visible), with the error body.
+        assert_eq!(
+            res(enroll, "post", "404"),
+            ref_of("ErrorResponse"),
+            "createNodeEnrollment answers 404"
+        );
+        assert_eq!(res("/api/v1/nodes", "get", "200"), ref_of("NodePage"));
+        assert_eq!(
+            res("/api/v1/nodes/{nodeId}", "get", "200"),
+            ref_of("NodeDto")
+        );
+        let activate = "/api/v1/nodes/{nodeId}/activate";
+        assert_eq!(req(activate), Some(ref_of("ActivateNodeRequest")));
+        assert_eq!(res(activate, "post", "200"), ref_of("NodeDto"));
+        for action in ["disable", "enable"] {
+            let path = format!("/api/v1/nodes/{{nodeId}}/{action}");
+            assert_eq!(req(&path), None, "{action} takes no body");
+            assert_eq!(res(&path, "post", "200"), ref_of("NodeDto"), "{action}");
+        }
+        // The new code is named on the 409 of enableNode, and only there.
+        let conflict = |path: &str| {
+            doc["paths"][path]["post"]["responses"]["409"]["description"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        assert!(conflict("/api/v1/nodes/{nodeId}/enable").contains("conflict.reenroll_required"),);
+        assert!(!conflict("/api/v1/nodes/{nodeId}/disable").contains("reenroll_required"));
+        // Unchanged: operation count and every permission label of the node routes.
+        assert_eq!(operations(&doc).len(), 67);
+        let perm = |path: &str, method: &str| {
+            doc["paths"][path][method]["x-permission"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(perm(enroll, "post"), "node.enroll_personal");
+        assert_eq!(perm(activate, "post"), "node.enroll_shared");
+        assert_eq!(perm("/api/v1/nodes", "get"), "node.read");
+        assert_eq!(perm("/api/v1/nodes/{nodeId}", "get"), "node.read");
+        assert_eq!(
+            perm("/api/v1/nodes/{nodeId}/disable", "post"),
+            "node.revoke"
+        );
+        assert_eq!(perm("/api/v1/nodes/{nodeId}/enable", "post"), "node.revoke");
+    }
+
+    /// 404 is declared on `createNodeEnrollment` and on no other route without a path parameter
+    /// except `getMetrics`.
+    #[test]
+    fn the_new_404_belongs_to_create_node_enrollment_alone() {
+        let without_param: Vec<_> = ROUTES
+            .iter()
+            .filter(|r| !r.has_path_param() && r.answers_404())
+            .map(|r| r.operation_id)
+            .collect();
+        assert_eq!(without_param, ["createNodeEnrollment", "getMetrics"]);
+    }
+
+    fn property_names(schema: &Value) -> BTreeSet<String> {
+        schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// 8A-25: no certificate or token material in `NodeDto`; its fields are exactly those of 2.8,
+    /// all required, and the ones that can be unknown are nullable (present with `null`).
+    #[test]
+    fn node_dto_holds_exactly_the_fields_of_2_8_all_required_and_no_secret_material() {
+        let doc = document();
+        let schema = &doc["components"]["schemas"]["NodeDto"];
+        let want: BTreeSet<String> = [
+            "id",
+            "organizationId",
+            "workspaceId",
+            "name",
+            "kind",
+            "ownerUserId",
+            "status",
+            "pubkeySha256",
+            "daemonVersion",
+            "os",
+            "arch",
+            "capacityTotal",
+            "capacityUsed",
+            "lastHeartbeatAt",
+            "enrolledAt",
+            "disabledAutomatically",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(property_names(schema), want);
+        let required: BTreeSet<String> = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(required, want, "every field is present in every answer");
+        for field in [
+            "workspaceId",
+            "ownerUserId",
+            "pubkeySha256",
+            "daemonVersion",
+            "os",
+            "arch",
+            "lastHeartbeatAt",
+            "enrolledAt",
+        ] {
+            let ty = &schema["properties"][field]["type"];
+            assert!(
+                ty.as_array().is_some_and(|t| t.iter().any(|x| x == "null")),
+                "{field} is nullable: {ty}"
+            );
+        }
+        for field in [
+            "id",
+            "organizationId",
+            "name",
+            "kind",
+            "status",
+            "capacityTotal",
+            "capacityUsed",
+            "disabledAutomatically",
+        ] {
+            let ty = &schema["properties"][field]["type"];
+            assert!(!ty.is_array(), "{field} is not nullable: {ty}");
+        }
+        assert_eq!(
+            schema["properties"]["status"]["enum"],
+            serde_json::json!(["pending", "online", "unreachable", "disabled"])
+        );
+        assert_eq!(
+            schema["properties"]["kind"]["enum"],
+            serde_json::json!(["personal", "shared"])
+        );
+        assert_eq!(
+            schema["properties"]["disabledAutomatically"]["type"],
+            "boolean"
+        );
+        // No credential-shaped word anywhere in the schema.
+        let text = schema.to_string().to_lowercase();
+        for word in [
+            "token",
+            "secret",
+            "serial",
+            "certificate",
+            "csr",
+            "pem",
+            "private",
+            "password",
+        ] {
+            assert!(!text.contains(word), "NodeDto mentions {word}");
+        }
+    }
+
+    #[test]
+    fn node_enrollment_dto_and_the_two_requests_have_the_fields_of_2_8() {
+        let doc = document();
+        let schemas = &doc["components"]["schemas"];
+        let enrollment = &schemas["NodeEnrollmentDto"];
+        assert_eq!(
+            property_names(enrollment),
+            [
+                "token",
+                "kind",
+                "organizationId",
+                "workspaceId",
+                "reenrollNodeId",
+                "expiresAt"
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+        );
+        assert_eq!(enrollment["required"].as_array().unwrap().len(), 6);
+        for field in ["workspaceId", "reenrollNodeId"] {
+            assert!(
+                enrollment["properties"][field]["type"]
+                    .as_array()
+                    .is_some_and(|t| t.iter().any(|x| x == "null")),
+                "{field}"
+            );
+        }
+        let create = &schemas["CreateNodeEnrollmentRequest"];
+        assert_eq!(create["additionalProperties"], false, "no other field");
+        assert_eq!(
+            property_names(create),
+            ["kind", "organizationId", "workspaceId", "reenrollNodeId"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        );
+        assert_eq!(
+            create["required"],
+            serde_json::json!(["kind", "organizationId"])
+        );
+        assert_eq!(
+            create["properties"]["kind"]["enum"],
+            serde_json::json!(["personal", "shared"])
+        );
+        let activate = &schemas["ActivateNodeRequest"];
+        assert_eq!(activate["additionalProperties"], false);
+        assert_eq!(activate["required"], serde_json::json!(["pubkeySha256"]));
+        assert_eq!(
+            activate["properties"]["pubkeySha256"]["pattern"],
+            "^[0-9a-f]{64}$"
+        );
+        assert_eq!(
+            schemas["NodePage"]["required"],
+            serde_json::json!(["items"]),
+            "paging as the other lists: nextCursor is absent on the last page"
+        );
+        assert_eq!(
+            schemas["NodePage"]["properties"]["items"]["items"]["$ref"],
+            "#/components/schemas/NodeDto"
+        );
     }
 }

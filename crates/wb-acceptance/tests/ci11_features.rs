@@ -13,6 +13,10 @@
 //! `-F failpoints` on `wb-server`: no `failpoints` line). `{f}` lists the root and every dependency.
 //! `normal,build` leaves out dev-dependencies: they are no part of a release artefact.
 //!
+//! WB-008 (A-03): `wb-daemon` has its own `failpoints` feature (tasks 2.2: it cannot depend on
+//! `wb-store`), so the control run holds for it too: with the feature on, the check must flag
+//! `wb-daemon` itself.
+//!
 //! A second listing covers the whole workspace (`--workspace`, same flags): no package line of it holds
 //! a `FORBIDDEN` feature (`WORKSPACE_ALLOWED` is empty), so a crate that is no binary cannot switch
 //! the feature on for the others. The feature list is the LAST ` [..]` of a line (the path of a
@@ -280,4 +284,49 @@ fn ci11_t3c04_the_workspace_listing_fails_closed_and_has_no_allowance_today() {
     // Not a binary, and still refused: no crate of the workspace may switch the feature on.
     let v = check_workspace(&format!("{all}wb-acceptance v0.1.0 (/x) [failpoints]\n"));
     assert_eq!(v, ["line 4: wb-acceptance enables feature `failpoints`"]);
+}
+
+// ---- WB-008 part A (A-03): the daemon has a failpoints feature of its own ------------------------
+
+#[test]
+fn ci11_wb008_a_daemon_listing_with_failpoints_names_the_daemon() {
+    // The shape of `cargo tree -p wb-daemon -F failpoints`: the root carries the feature.
+    let listing = "wb-daemon v0.1.0 (/x/crates/wb-daemon) [failpoints]\n\
+                   wb-domain v0.1.0 (/x/crates/wb-domain) []\n\
+                   wb-proto v0.1.0 (/x/crates/wb-proto) [default,grpc]\n";
+    assert_eq!(
+        check("wb-daemon", listing),
+        ["line 1: wb-daemon enables feature `failpoints`"]
+    );
+    // The default build of the daemon is clean, and the same text with the feature off passes.
+    assert_eq!(
+        check("wb-daemon", &listing.replace("[failpoints]", "[]")),
+        Vec::<String>::new()
+    );
+    // The workspace listing names it as well, whatever binary the line is for.
+    let all = format!("{listing}wb-server v0.1.0 (/x) []\nwb-worker v0.1.0 (/x) []\n");
+    assert_eq!(
+        check_workspace(&all),
+        ["line 1: wb-daemon enables feature `failpoints`"]
+    );
+}
+
+/// The live control: a build of the daemon with its feature `failpoints` is flagged, in the
+/// package listing and in the workspace listing.
+#[test]
+fn ci11_wb008_control_a_failpoints_build_of_the_daemon_is_flagged() {
+    let listing = cargo_tree(&["-p", "wb-daemon"], &["-F", "failpoints"]);
+    let v = check("wb-daemon", &listing);
+    assert!(
+        v.iter()
+            .any(|m| m.contains("wb-daemon enables feature `failpoints`")),
+        "the daemon's own feature is not found in cargo's output: {v:?}"
+    );
+    let ws = cargo_tree(&["--workspace"], &["--features", "wb-daemon/failpoints"]);
+    let v = check_workspace(&ws);
+    assert!(
+        v.iter()
+            .any(|m| m.contains("wb-daemon enables feature `failpoints`")),
+        "the workspace listing does not flag the daemon: {v:?}"
+    );
 }
