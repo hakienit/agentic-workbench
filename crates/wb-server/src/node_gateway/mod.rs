@@ -37,6 +37,7 @@ use wb_store::{Db, StoreError};
 
 use crate::api::auth::throttle::Throttle;
 use crate::api::guard::DenyWindow;
+use crate::api::state::log_lost_record;
 use crate::config::{MasterKey, NodeConfig};
 use crate::metrics::Metrics;
 
@@ -519,14 +520,15 @@ impl Gateway {
         action: &'static str,
         rec: &NewAudit<'_>,
     ) -> Result<(), StoreError> {
-        let slot = self.slot(key, action);
-        if slot.is_some() {
+        let Some(slot) = self.slot(key, action) else {
+            return wb_store::db::commit(tx).await;
+        };
+        log_lost_record(action, async move {
             wb_store::audit::append(&tx, rec).await?;
-        }
-        wb_store::db::commit(tx).await?;
-        if let Some(slot) = slot {
-            slot.keep();
-        }
+            wb_store::db::commit(tx).await
+        })
+        .await?;
+        slot.keep();
         Ok(())
     }
 
@@ -541,7 +543,7 @@ impl Gateway {
         let Some(slot) = self.slot(key, action) else {
             return Ok(());
         };
-        self.append_alone(rec).await?;
+        log_lost_record(action, self.append_alone(rec)).await?;
         slot.keep();
         Ok(())
     }
@@ -549,10 +551,9 @@ impl Gateway {
     /// The record of a refusal whose answer does not depend on it (a throttled call). A failure is
     /// logged and the slot is kept, so that a flood still costs one try per window.
     async fn note_refusal(&self, key: Uuid, action: &'static str, rec: &NewAudit<'_>) {
-        if self.refusals.reserve(key, action, Instant::now())
-            && let Err(e) = self.append_alone(rec).await
-        {
-            tracing::error!(kind = "audit_failed", error = %e, action, "refusal not recorded");
+        if self.refusals.reserve(key, action, Instant::now()) {
+            // The line of `log_lost_record` is the only trace: nothing else depends on the result.
+            let _ = log_lost_record(action, self.append_alone(rec)).await;
         }
     }
 
@@ -683,7 +684,7 @@ pub(crate) mod testing {
                 .and_then(|u| u.rsplit_once('/'))
                 .map(|(_, d)| d.to_owned())
                 .unwrap_or_default();
-            let admin = Db::connect(&url(OWNER_VAR, &admin_db), 1)
+            let admin = Db::connect_owner(&url(OWNER_VAR, &admin_db))
                 .await
                 .expect("the test cluster");
             let gate = admin.client().await.expect("admin connection");
@@ -985,6 +986,83 @@ pub(crate) mod tests {
                 .unwrap_or_default()
         };
         Some((get("grpc-status"), get("grpc-message")))
+    }
+
+    /// 9B-08 on the node channel: one line for each lost record, whether its write failed or was
+    /// dropped; none for a written one, and none for a repeat that the window suppresses.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_lost_refusal_record_is_logged_exactly_once() {
+        use crate::api::state::testing::{captured, field};
+
+        let db = TestDb::create().await;
+        let gw = super::testing::gateway(&db).await;
+        let rec = NewAudit {
+            organization_id: None,
+            actor_type: wb_domain::entity::ActorType::System,
+            actor_id: None,
+            action: "secret.denied",
+            target_type: "installation",
+            target_id: None,
+            outcome: wb_domain::entity::AuditOutcome::Denied,
+            correlation_id: None,
+            details: serde_json::json!({}),
+            client_ip: None,
+        };
+        let [recorded, noted, committed, later] = [(); 4].map(|()| Uuid::now_v7());
+        let action = "secret.denied";
+        let soon = Duration::from_millis(500);
+        let (log, _second, _guard) = captured();
+        let lines = || log.of_kind("audit_failed");
+
+        // Dropped while the audit lock is held.
+        let lock = db.sql().await;
+        lock.batch_execute("BEGIN; LOCK TABLE audit_record IN ACCESS EXCLUSIVE MODE")
+            .await
+            .expect("lock");
+        let cut = tokio::time::timeout(soon, gw.record_refusal(recorded, action, &rec)).await;
+        assert!(cut.is_err());
+        assert_eq!(lines().len(), 1, "record_refusal: {:?}", lines());
+        assert_eq!(field(&lines()[0], "action"), action);
+        let cut = tokio::time::timeout(soon, gw.note_refusal(noted, action, &rec)).await;
+        assert!(cut.is_err());
+        assert_eq!(lines().len(), 2, "note_refusal: {:?}", lines());
+        let mut conn = gw.db.client().await.expect("pool");
+        let tx = wb_store::db::begin(&mut conn).await.expect("begin");
+        let cut = tokio::time::timeout(soon, gw.commit_refusal(tx, committed, action, &rec)).await;
+        assert!(cut.is_err());
+        assert_eq!(lines().len(), 3, "commit_refusal: {:?}", lines());
+        drop(conn);
+        lock.batch_execute("ROLLBACK").await.expect("unlock");
+
+        // Failed. The cut calls gave their slots back, but `note_refusal` keeps its own.
+        db.run("REVOKE INSERT ON audit_record FROM wb_app").await;
+        assert!(gw.record_refusal(recorded, action, &rec).await.is_err());
+        assert_eq!(lines().len(), 4, "record_refusal: {:?}", lines());
+        gw.note_refusal(later, action, &rec).await;
+        assert_eq!(lines().len(), 5, "note_refusal: {:?}", lines());
+        let mut conn = gw.db.client().await.expect("pool");
+        let tx = wb_store::db::begin(&mut conn).await.expect("begin");
+        let answer = gw.commit_refusal(tx, committed, action, &rec).await;
+        assert!(answer.is_err());
+        assert_eq!(lines().len(), 6, "commit_refusal: {:?}", lines());
+
+        // Written, then suppressed by the window: the second one does not touch the table.
+        db.run("GRANT INSERT ON audit_record TO wb_app").await;
+        gw.record_refusal(recorded, action, &rec)
+            .await
+            .expect("written");
+        db.run("REVOKE INSERT ON audit_record FROM wb_app").await;
+        gw.record_refusal(recorded, action, &rec)
+            .await
+            .expect("suppressed");
+        let tx = wb_store::db::begin(&mut conn).await.expect("begin");
+        gw.commit_refusal(tx, recorded, action, &rec)
+            .await
+            .expect("suppressed");
+        assert_eq!(lines().len(), 6, "{:?}", lines());
+        assert_eq!(db.count("SELECT count(*) FROM audit_record").await, 1);
+        drop((conn, lock, gw));
+        db.drop_database().await;
     }
 
     /// 8A-29: `/readyz` names the part of the node channel that is missing.

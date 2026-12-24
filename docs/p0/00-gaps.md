@@ -258,6 +258,15 @@ Câu trả lời này KHÔNG duyệt:
 - DUYỆT: commit tài liệu lên `main`; đẩy phần E1 của WB-008 lên một nhánh thử kèm pull request nháp.
 - KHÔNG duyệt: nghiệm thu E1; commit mã của E1 lên `main`; nghiệm thu phần nào của WB-009 và WB-010; phát hành; đóng M0 hay M2.
 
+**Duyệt lần 38 (2026-12-24): cách tính thời gian chờ của 9A-07, WB-009 phần A.** Kiến trúc sư cho rằng launchd tính 10 giây từ lần khởi động trước, không phải từ lúc daemon tắt; EM khuyên chấp nhận. PM trả lời nguyên văn: "đồng ý 9A-07 tính từ lần khởi động".
+- DUYỆT: trên macOS, thời gian chờ được đo từ lần khởi động này tới lần khởi động sau. Daemon đã chạy lâu mà bị tắt đột ngột thì được bật lại ngay; vòng lặp khởi động lại liên tục vẫn bị chặn. Linux (9A-06) không đổi.
+
+**Duyệt lần 39 (2026-12-24): nhánh thử WB-009, file AppArmor, B-06.** EM nêu ba câu trả lời "cho phép nhánh thử WB-009", "đồng ý cài file AppArmor" và "đồng ý B-06 trên GitHub", đều khuyên chấp nhận; PM trả lời nguyên văn: "cả 3".
+- DUYỆT: đẩy WB-009 lên một nhánh thử kèm pull request nháp, dùng chung cho cả ba phần A, B, C của ticket.
+- DUYỆT: ADR-0029 điểm 4. Mỗi máy Ubuntu 24.04 cần quản trị viên cài một lần một file AppArmor nhỏ cho `wb-daemon`. Không cài thì máy đó chỉ chạy agent trong container, hoặc không nhận việc của agent. Các điểm kỹ thuật còn lại của ADR-0029 chờ security-reviewer.
+- DUYỆT: máy Linux của GitHub được tính là máy chứng minh cho WB-002 B-06. EM còn phải đối chiếu A-01 đến A-42.
+- KHÔNG duyệt: nghiệm thu E1; nghiệm thu phần nào của WB-009; commit mã của E1 hay WB-009 lên `main`; đóng M0.
+
 ## Khoảng trống
 
 **G-01. "12 component" nhưng digest liệt kê 16.** Đã giải quyết bằng văn bản gốc (source-details.md §1): 12 là bảng trách nhiệm (API Gateway, Project Service, Workflow Orchestrator, Task Dispatcher, Agent Registry, Policy Engine, Workflow Backend, Event Store, Message Transport, Node Daemon, Worker Runtime, Framework Adapter). Artifact Storage và 3 nhóm adapter còn lại (LLM Provider, Tool, Testing) không được đếm. Cách đọc trước đây của kiến trúc sư (4 nhóm Extensibility là extension point) bị thay. P0 vẫn cần Artifact Storage cho AC-13: là module `artifacts` của `wb-server`, không phải component thứ 13.

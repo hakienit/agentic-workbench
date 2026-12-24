@@ -62,9 +62,8 @@ async fn t3a01_serve_refuses_when_migration_url_is_set() {
 /// `serve` starts, then it exits non-zero before it binds a listener and its error names the
 /// versions or the migration.
 ///
-/// Gap: the binary embeds one migration (version 1), so "lower" can only be a database with nothing
-/// applied. The refusal for that case says the schema is missing; no version number can be named.
-/// This test asserts the refusal, and that the text speaks of migrations.
+/// The binary embeds versions 1 and 2. A database with nothing applied is refused with "the schema
+/// is missing", which can name no version; a database at version 1 is refused with both numbers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t3a02_serve_refuses_a_schema_that_is_not_current() {
     // Case 1: lower. Nothing applied.
@@ -80,7 +79,7 @@ async fn t3a02_serve_refuses_a_schema_that_is_not_current() {
     assert!(!has_startup_line(&text), "lower: a startup line was logged");
     finish_commands(&opts).await;
 
-    // Cases 2 and 3 start from a migrated database and change `schema_migration` as the owner.
+    // The other cases start from a migrated database and change `schema_migration` as the owner.
     let db = TestDb::create().await;
     let opts = ServerOpts::for_db(&db);
     let migrated = run_migrate(&opts).await;
@@ -95,7 +94,7 @@ async fn t3a02_serve_refuses_a_schema_that_is_not_current() {
     // Case 2: higher. The database holds a version the binary does not know.
     owner
         .execute(
-            "INSERT INTO schema_migration (version, name, checksum) VALUES (2, 'future', $1)",
+            "INSERT INTO schema_migration (version, name, checksum) VALUES (9999, 'future', $1)",
             &[&"a".repeat(64)],
         )
         .await
@@ -103,17 +102,40 @@ async fn t3a02_serve_refuses_a_schema_that_is_not_current() {
     let out = serve_once(&opts).await;
     let text = output_text(&out);
     assert!(!out.status.success(), "higher: serve must exit non-zero");
-    let numbers = numbers_in(&text);
     assert!(
-        numbers.iter().any(|n| n == "2") && numbers.iter().any(|n| n == "1"),
-        "higher: the error must name the database version 2 and the binary version 1, got: {text}"
+        text.contains("at migration 9999") && text.contains("knows up to 2"),
+        "higher: the error must name the database version 9999 and the binary version 2, got: {text}"
     );
     assert!(
         !has_startup_line(&text),
         "higher: a startup line was logged"
     );
     owner
-        .execute("DELETE FROM schema_migration WHERE version = 2", &[])
+        .execute("DELETE FROM schema_migration WHERE version = 9999", &[])
+        .await
+        .unwrap();
+
+    // Case 2b: lower, one version behind. The row of version 2 goes and comes back.
+    owner
+        .batch_execute(
+            "CREATE TEMP TABLE kept AS SELECT * FROM schema_migration WHERE version = 2; \
+             DELETE FROM schema_migration WHERE version = 2",
+        )
+        .await
+        .unwrap();
+    let out = serve_once(&opts).await;
+    let text = output_text(&out);
+    assert!(!out.status.success(), "behind: serve must exit non-zero");
+    assert!(
+        text.contains("at migration 1") && text.contains("needs 2"),
+        "behind: the error must name the database version 1 and the binary version 2, got: {text}"
+    );
+    assert!(
+        !has_startup_line(&text),
+        "behind: a startup line was logged"
+    );
+    owner
+        .batch_execute("INSERT INTO schema_migration SELECT * FROM kept")
         .await
         .unwrap();
 
@@ -205,8 +227,8 @@ async fn t3a03_public_url_must_be_https_or_loopback() {
 // ---------------------------------------------------------------------------------------------
 
 /// 3A-04: Given an empty database and the owner role in `WB_MIGRATION_DATABASE_URL`, when
-/// `wb-server migrate` runs, then it exits 0 and `schema_migration` holds version 1 with the
-/// checksum of `0001_baseline.sql`.
+/// `wb-server migrate` runs, then it exits 0 and `schema_migration` holds versions 1 and 2 with the
+/// checksums of `0001_baseline.sql` and `0002_break_glass_redaction.sql`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t3a04_migrate_applies_the_baseline() {
     let db = TestDb::create().await;
@@ -224,19 +246,27 @@ async fn t3a04_migrate_applies_the_baseline() {
         "migrate printed the owner password"
     );
 
-    let sql = std::fs::read_to_string(repo_file("crates/wb-store/migrations/0001_baseline.sql"))
-        .expect("0001_baseline.sql is in the repository");
     let owner = db.owner().await;
     let rows = owner
-        .query("SELECT version, checksum FROM schema_migration", &[])
+        .query(
+            "SELECT version, checksum FROM schema_migration ORDER BY version",
+            &[],
+        )
         .await
         .unwrap();
-    assert_eq!(rows.len(), 1, "schema_migration must hold one row");
-    assert_eq!(rows[0].get::<_, i32>(0), 1);
+    let applied: Vec<(i32, String)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+    let file = |name: &str| {
+        let path = format!("crates/wb-store/migrations/{name}");
+        let sql = std::fs::read_to_string(repo_file(&path)).expect("the migration file");
+        lower_hex_sha256(&sql)
+    };
     assert_eq!(
-        rows[0].get::<_, String>(1),
-        lower_hex_sha256(&sql),
-        "the checksum is the lowercase hex SHA-256 of 0001_baseline.sql"
+        applied,
+        [
+            (1, file("0001_baseline.sql")),
+            (2, file("0002_break_glass_redaction.sql")),
+        ],
+        "each checksum is the lowercase hex SHA-256 of its file"
     );
     finish_commands(&opts).await;
 }

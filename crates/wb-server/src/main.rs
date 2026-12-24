@@ -1,6 +1,8 @@
-//! `wb-server`: `serve`, `migrate`, `admin create`, `openapi`, `--version` (docs/specs/WB-003-tasks.md 2.4).
+//! `wb-server`: `serve`, `migrate`, `admin create`, `break-glass`, `openapi`, `--version`
+//! (docs/specs/WB-003-tasks.md 2.4, WB-009-tasks.md 2.5).
 
 mod api;
+mod break_glass;
 mod config;
 mod logging;
 mod metrics;
@@ -18,7 +20,7 @@ use api::auth::password::{Hasher, Secret};
 use api::{mounts, router, serve};
 use config::{Config, log_settings};
 
-const USAGE: &str = "usage: wb-server <command>\n\n  serve                                           start the HTTP server\n  migrate                                         apply the database migrations (owner role)\n  admin create --email <email> --display-name <name>\n                                                  create an installation admin; the password is read from stdin\n  openapi                                         print the OpenAPI 3.1 document to stdout\n  --version                                       print the version\n";
+const USAGE: &str = "usage: wb-server <command>\n\n  serve                                           start the HTTP server\n  migrate                                         apply the database migrations (owner role)\n  admin create --email <email> --display-name <name>\n                                                  create an installation admin; the password is read from stdin\n  break-glass redact (--event <stream>,<seq> | --audit <record id>) --reason <secret_leaked|secret_suspected> --ticket <ref> --operator <name> --confirm\n                                                  replace leaked content by a tombstone (owner role); ticket and name are stored for ever: never the secret\n                                                  (refused when they look like a key: a word that starts with sk-, AKIA, ghp_, github_pat_, a name word over 40 characters)\n  break-glass search                              list the events and audit records that hold a value, read from a prompt or stdin (owner role)\n  openapi                                         print the OpenAPI 3.1 document to stdout\n  --version                                       print the version\n";
 
 /// Longest password line read from stdin. The password rule allows 1024 bytes, so a longer line is
 /// refused whatever it holds; the limit only bounds the memory of a hostile stdin.
@@ -29,6 +31,7 @@ enum Command {
     Serve,
     Migrate,
     AdminCreate { email: String, display_name: String },
+    BreakGlass(break_glass::Command),
     OpenApi,
     Version,
 }
@@ -40,6 +43,7 @@ impl Command {
             Command::Serve => "serve",
             Command::Migrate => "migrate",
             Command::AdminCreate { .. } => "admin create",
+            Command::BreakGlass(_) => "break-glass",
             Command::OpenApi => "openapi",
             Command::Version => "--version",
         }
@@ -55,6 +59,7 @@ fn parse(args: &[OsString]) -> Option<Command> {
         ["openapi"] => Some(Command::OpenApi),
         ["--version"] => Some(Command::Version),
         ["admin", "create", flags @ ..] => admin_create_flags(flags),
+        ["break-glass", rest @ ..] => break_glass::parse(rest).map(Command::BreakGlass),
         _ => None,
     }
 }
@@ -106,6 +111,21 @@ fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         },
         Some(Command::Serve) => serve_command(&lookup, err),
         Some(Command::Migrate) => migrate_command(&lookup, err),
+        // No logging for it: what it says goes to stdout and stderr (WB-009 2.5).
+        Some(Command::BreakGlass(command)) => {
+            let stdin = std::io::stdin();
+            let terminal = stdin.is_terminal();
+            let mut prompt = |text: &str| rpassword::prompt_password(text);
+            break_glass::run(
+                &command,
+                &lookup,
+                terminal,
+                &mut prompt,
+                &mut stdin.lock(),
+                out,
+                err,
+            )
+        }
         Some(Command::AdminCreate {
             email,
             display_name,
@@ -214,6 +234,18 @@ fn migrate_command(lookup: &dyn Fn(&str) -> Option<String>, err: &mut dyn Write)
     }
 }
 
+/// The first line of `stdin` without its `\n` or `\r\n`, reading at most `limit` bytes; the flag
+/// says whether a `\n` ended it. For the secrets of `admin create` and `break-glass search`.
+fn read_line(stdin: &mut dyn BufRead, limit: u64) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut line = Vec::new();
+    stdin.take(limit).read_until(b'\n', &mut line)?;
+    let ended = line.pop_if(|b| *b == b'\n').is_some();
+    if ended {
+        line.pop_if(|b| *b == b'\r');
+    }
+    Ok((line, ended))
+}
+
 /// How the password reaches `admin create` (T-5): on a terminal, a prompt without echo asked twice
 /// (a mismatch is an error); otherwise one line of stdin with one trailing `\n` or `\r\n` removed
 /// and nothing else trimmed. The password is never an argument. The reasons are fixed texts.
@@ -231,20 +263,12 @@ fn read_admin_password(
             Err("the two passwords do not match")
         };
     }
-    let mut line = Vec::new();
-    stdin
-        .take(MAX_PASSWORD_LINE_BYTES)
-        .read_until(b'\n', &mut line)
-        .map_err(|_| "cannot read the password")?;
-    if line.is_empty() {
+    let (line, ended) =
+        read_line(stdin, MAX_PASSWORD_LINE_BYTES).map_err(|_| "cannot read the password")?;
+    if line.is_empty() && !ended {
         return Err("no password on stdin");
     }
-    if line.last() == Some(&b'\n') {
-        line.pop();
-        if line.last() == Some(&b'\r') {
-            line.pop();
-        }
-    } else if line.len() as u64 >= MAX_PASSWORD_LINE_BYTES {
+    if !ended && line.len() as u64 >= MAX_PASSWORD_LINE_BYTES {
         return Err("the password line is too long");
     }
     String::from_utf8(line)
@@ -356,6 +380,9 @@ mod tests {
             &["admin"],
             &["admin", "delete"],
             &["admin", "create"],
+            &["break-glass"],
+            &["break-glass", "search", "the value"],
+            &["break-glass", "redact", "--secret-ref", "x"],
             &["admin", "create", "--email", "a@b.co"],
             &["admin", "create", "--display-name", "A"],
             &["admin", "create", "--email", "a@b.co", "--display-name"],
@@ -406,6 +433,10 @@ mod tests {
         assert_eq!(parse(&words(&["migrate"])), Some(Command::Migrate));
         assert_eq!(parse(&words(&["openapi"])), Some(Command::OpenApi));
         assert_eq!(parse(&words(&["--version"])), Some(Command::Version));
+        assert_eq!(
+            parse(&words(&["break-glass", "search"])),
+            Some(Command::BreakGlass(break_glass::Command::Search))
+        );
         let create = Some(Command::AdminCreate {
             email: "a@b.co".into(),
             display_name: "Ada Lovelace".into(),

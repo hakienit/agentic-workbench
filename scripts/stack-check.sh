@@ -4,7 +4,7 @@
 #
 #   scripts/stack-check.sh preflight   engine and disk report and gate (no criterion)
 #   scripts/stack-check.sh image       4B-01, 4B-03 (per binary), 4B-04, 7B-07 to 7B-09 (WB-007 part B)
-#   scripts/stack-check.sh stack       4B-02, 4B-05 to 4B-19, 4B-21 to 4B-26, 7B-10 to 7B-16 (WB-007 part B), 8A-28, 8A-37 (WB-008)
+#   scripts/stack-check.sh stack       4B-02, 4B-05 to 4B-19, 4B-21 to 4B-26, 7B-10 to 7B-16 (WB-007 part B), 8A-28, 8A-37 (WB-008), 9C-12 container (WB-009)
 #   scripts/stack-check.sh linux       4B-20
 #
 # One line per criterion (per case where it has cases): "PASS 4B-nn" or "FAIL 4B-nn: <reason>", then
@@ -155,6 +155,24 @@ summary_ok() {
       END { if (!found) print "missing"; else if (ok) print "ok"; else print "short " bad }' "$f")
     [ "$res" = ok ] || { reason="summary group ${g%%:*} (needs ${g#*:}/${g#*:} or more, each with a passing test): $res"; return 1; }
   done
+}
+
+# latest_migration <migrations dir>: prints the highest version of the NNNN_name.sql files. The files must be numbered
+# 1..N with no gap and no duplicate, so a missing or misnamed file fails here and never lowers what 4B-21 expects.
+# Returns 1 with the reason in $reason otherwise.
+latest_migration() {
+  local d=$1 f b n=0 max=0 v
+  for f in "$d"/*.sql; do
+    [ -f "$f" ] || continue
+    b=${f##*/}
+    [[ $b =~ ^[0-9]{4}_[A-Za-z0-9_]+\.sql$ ]] || { reason="migration file $b is not named NNNN_name.sql"; return 1; }
+    v=$((10#${b%%_*}))
+    n=$((n + 1))
+    [ "$v" -le "$max" ] || max=$v
+  done
+  [ "$n" -ge 1 ] || { reason="no migration file in $d"; return 1; }
+  [ "$max" -eq "$n" ] || { reason="migration files in $d are not numbered 1 to $n without a gap or a duplicate (highest $max, $n files)"; return 1; }
+  echo "$max"
 }
 
 # scan_save <dir of an unpacked docker save> <file of canary values, one per line> <work dir>
@@ -573,7 +591,7 @@ web_image_checks() {
   fi
 }
 
-# ---------------------------------------------------------------- stack: 4B-02, 4B-05 to 4B-19, 4B-21 to 4B-26, 8A-28, 8A-37
+# ---------------------------------------------------------------- stack: 4B-02, 4B-05 to 4B-19, 4B-21 to 4B-26, 8A-28, 8A-37, 9C-12
 
 wait_healthy() {  # wait_healthy <service> <seconds>: 0 when the container reports healthy
   local cid st t=0
@@ -760,7 +778,7 @@ stack_web_checks() {  # stack_web_checks <exit status of the 4B-14 admin create>
 cap=""
 login_code=""
 cmd_stack() {
-  local out up_ok=0 cookie1_ok=0 cookie2_ok=0 req cid role n adm_rc old_migrate new_migrate code body s seed_hits seed_name c keyed bound inspect_names inspect_urls pid1_names pid1_urls
+  local out up_ok=0 cookie1_ok=0 cookie2_ok=0 req cid role n adm_rc old_migrate new_migrate code body s seed_hits seed_name want_ver bg_rc ctl_rc ctl c keyed bound inspect_names inspect_urls pid1_names pid1_urls
   engine_check
   gate_disk "$gate_image_gb" "$gate_image_gb"
   have curl || die "curl not found"
@@ -801,9 +819,9 @@ cmd_stack() {
     show_tail "$cap/failed-up.logs"
   fi
   if [ "$up_ok" -ne 1 ]; then
-    bad_all "the stack is not up (4B-05)" 4B-02 4B-06 4B-07 4B-08 4B-09 4B-10 4B-11:wb_owner 4B-11:wb_app 4B-12 4B-13 4B-14 4B-15 4B-16:healthz 4B-16:readyz 4B-17 4B-18 4B-21 4B-22 4B-23 4B-24 4B-25 4B-26 7B-10 7B-11 7B-12 7B-13 7B-14 7B-15 7B-16 8A-28 8A-37
+    bad_all "the stack is not up (4B-05)" 4B-02 4B-06 4B-07 4B-08 4B-09 4B-10 4B-11:wb_owner 4B-11:wb_app 4B-12 4B-13 4B-14 4B-15 4B-16:healthz 4B-16:readyz 4B-17 4B-18 4B-21 4B-22 4B-23 4B-24 4B-25 4B-26 7B-10 7B-11 7B-12 7B-13 7B-14 7B-15 7B-16 8A-28 8A-37 9C-12:container
     stack_teardown_19 4B-19 0
-    finish 33
+    finish 34
     return
   fi
 
@@ -881,10 +899,14 @@ cmd_stack() {
     elif grep -Eq 'no pg_hba\.conf entry|pg_hba\.conf rejects connection' "$out"; then ok 4B-26
     else bad 4B-26 "the TCP connection of postgres failed, but not with a pg_hba.conf message: $(oneline "$(cat "$out")")"; fi
   fi
-  # 4B-21: schema_migration is at version 1
+  # 4B-21: schema_migration is at the highest version of crates/wb-store/migrations (2 since WB-009 C-01; read from the
+  # files of the scratch copy, which is the tree that the image was built from, so the next migration needs no edit here)
+  want_ver=$(latest_migration "$scratch/crates/wb-store/migrations") || want_ver=""
   out=$(wfile)
   run_cap "$out" psql_pg postgres wb -tA -c "select max(version) from schema_migration"
-  if [ "$rc" -eq 0 ] && [ "$(tr -d '\r ' <"$out" | tail -n 1)" = 1 ]; then ok 4B-21; else bad 4B-21 "max(version) is '$(oneline "$(cat "$out")")', expected 1"; fi
+  if [ -z "$want_ver" ]; then bad 4B-21 "cannot tell the expected version: $reason"
+  elif [ "$rc" -eq 0 ] && [ "$(tr -d '\r ' <"$out" | tail -n 1)" = "$want_ver" ]; then ok 4B-21
+  else bad 4B-21 "max(version) is '$(oneline "$(cat "$out")")', expected $want_ver"; fi
   # 4B-23: the owner secret and the app password are not in wb-server (control: the database URL file is readable;
   # since WB-008 8A-37 it replaces the app password in this container)
   out=$(wfile)
@@ -1019,6 +1041,26 @@ cmd_stack() {
     fi
   fi
 
+  # 9C-12 container (WB-009 C-03, T-8): `break-glass search` runs in a one-off wb-migrate container, the only place with the
+  # owner secret besides postgres, and `serve` cannot run it. The value is a random 48-hex string that is stored nowhere,
+  # given on stdin from a mode-600 file (never an argument or a variable); the run must exit 0 and its output must not hold
+  # it. Control: the same command in the wb-server container fails at the entrypoint, naming the missing secret. It runs
+  # after the restart of 4B-17 and uses the running stack: no new build, no new service.
+  printf '%s\n' "$(hexval 24)" >"$work/seed.search"
+  chmod 600 "$work/seed.search"
+  out=$(wfile)
+  run_cap "$out" compose_p run --rm --no-deps -T wb-migrate break-glass search <"$work/seed.search"
+  bg_rc=$rc
+  ctl=$(wfile)
+  run_cap "$ctl" compose_p exec -T wb-server wb-entrypoint break-glass search <"$work/seed.search"
+  ctl_rc=$rc
+  if [ "$bg_rc" -ne 0 ]; then bad 9C-12 "break-glass search in the one-off wb-migrate container exited $bg_rc (output not shown: it may hold database text)" container
+  elif grep -qF -f "$work/seed.search" "$out"; then bad 9C-12 "the output of break-glass search holds the searched value" container
+  elif [ "$ctl_rc" -eq 0 ]; then bad 9C-12 "break-glass search ran inside wb-server, which must not have the owner secret" container
+  elif ! grep -q 'wb_owner_password' "$ctl"; then bad 9C-12 "control failed: in wb-server the command failed, but not at the missing wb_owner_password secret" container
+  elif grep -qF -f "$work/seed.search" "$ctl"; then bad 9C-12 "the error output holds the searched value" container
+  else ok 9C-12 container; fi
+
   # 4B-16: with postgres stopped, /healthz answers 200 and /readyz answers 503 naming database
   run_cap "$(wfile)" compose_p stop postgres
   n=0
@@ -1069,7 +1111,7 @@ cmd_stack() {
   elif ! grep -qF "WB_HTTP_ADDR=0.0.0.0:8080" "$work/cap-all"; then
     bad 4B-18 "control failed: the captured inspect output holds no container environment"
   else
-    req="wb_pg_superuser_password wb_owner_password wb_app_password wb_master_key wb_database_url admin"
+    req="wb_pg_superuser_password wb_owner_password wb_app_password wb_master_key wb_database_url admin search"
     [ "$cookie1_ok" -eq 0 ] || req="$req cookie1"
     [ "$cookie2_ok" -eq 0 ] || req="$req cookie2"
     [ "$cookie3_ok" -eq 0 ] || req="$req cookie3"
@@ -1087,7 +1129,7 @@ cmd_stack() {
     esac
   fi
   stack_teardown_19 4B-19 1
-  finish 33
+  finish 34
 }
 
 # 4B-19: down -v leaves no container, network or volume of the project. Strict mode (the stack came up): the three

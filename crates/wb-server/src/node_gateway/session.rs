@@ -525,12 +525,10 @@ impl Gateway {
             details: json!({ "reason": "certificate_superseded", "certSerial": node.serial }),
             client_ip: conn.peer.map(|a| a.ip()),
         };
-        if let Err(e) = self
+        // A failure is logged where the record is written.
+        let _ = self
             .record_refusal(node.node_id, "node.cert_refused", &rec)
-            .await
-        {
-            tracing::error!(kind = "audit_failed", error = %e, "node.cert_refused not recorded");
-        }
+            .await;
     }
 
     /// The answer to a failed accept check: the connection closes after it. A superseded certificate
@@ -701,10 +699,7 @@ impl Gateway {
         };
         self.record_refusal(node.node_id, "secret.denied", &rec)
             .await
-            .map_err(|e| {
-                tracing::error!(kind = "audit_failed", error = %e, "secret.denied not recorded");
-                unavailable_status()
-            })
+            .map_err(|_| unavailable_status())
     }
 }
 
@@ -3857,21 +3852,8 @@ mod tests {
         use wb_proto::Message;
 
         use super::*;
+        use crate::api::state::testing::captured;
         use crate::node_gateway::ingest::tests::{event, events, valid};
-
-        /// Captures the lines of this thread. With one subscriber alive, `tracing` decides whether
-        /// a line is wanted from the thread that reaches it first, which can be another test
-        /// without one; a second subscriber that stays alive ends that.
-        fn captured() -> (
-            Capture,
-            tracing::Dispatch,
-            tracing::subscriber::DefaultGuard,
-        ) {
-            let logs = Capture::default();
-            let second = tracing::Dispatch::new(Capture::default());
-            let guard = tracing::subscriber::set_default(logs.clone());
-            (logs, second, guard)
-        }
 
         fn batch(events: Vec<pb::PlatformEvent>) -> pb::DaemonMessage {
             message(Daemon::EventBatch(pb::EventBatch { events }))

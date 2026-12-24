@@ -184,20 +184,20 @@ fn ci06_t3c05_unmodified_migrations_have_no_violation() {
 #[test]
 fn ci06_t3c05_a_down_migration_file_is_named() {
     for name in [
-        "0002_add_x.down.sql",
-        "0001_baseline.down.sql",
-        "0002_down.sql",
-        "0002_undo_baseline.sql",
-        "0002_revert_x.sql",
-        "0002_rollback.sql",
-        "0002_x_reverse.sql",
-        "0003_reverse_index.sql", // a first word is refused as before
-        "0002_cool_down.sql",     // a last word is refused: `cool down` is not a forward name
-        "0002_rewind_x.sql",
-        "0002-x-down.sql",
-        "0002_X_DOWN.sql",
+        "9002_add_x.down.sql",
+        "9001_baseline.down.sql",
+        "9002_down.sql",
+        "9002_undo_baseline.sql",
+        "9002_revert_x.sql",
+        "9002_rollback.sql",
+        "9002_x_reverse.sql",
+        "9003_reverse_index.sql", // a first word is refused as before
+        "9002_cool_down.sql",     // a last word is refused: `cool down` is not a forward name
+        "9002_rewind_x.sql",
+        "9002-x-down.sql",
+        "9002_X_DOWN.sql",
         "down.sql",
-        "0001_baseline_down.sql",
+        "9001_baseline_down.sql",
     ] {
         let v = violations_of(with(live(), name, false, "SELECT 1;\n"));
         assert!(
@@ -213,25 +213,25 @@ fn ci06_t3c05_a_down_word_inside_the_slug_or_part_of_a_longer_word_is_a_forward_
     // EM decision: whole words at the first or last place of the slug only. A middle word is
     // legal; so is a longer word that only starts or ends like a down word.
     for name in [
-        "0002_shut_down_log.sql",
-        "0002_a_reverse_b.sql",
-        "0002_add_undo_log_table.sql",
-        "0002_downtown_index.sql",
-        "0002_undone_cleanup.sql",
-        "0002_add_rollbacks.sql",
-        "0002_countdown.sql",
-        "0002_reversed_index.sql",
+        "9002_shut_down_log.sql",
+        "9002_a_reverse_b.sql",
+        "9002_add_undo_log_table.sql",
+        "9002_downtown_index.sql",
+        "9002_undone_cleanup.sql",
+        "9002_add_rollbacks.sql",
+        "9002_countdown.sql",
+        "9002_reversed_index.sql",
     ] {
         let v = violations_of(with(live(), name, false, "SELECT 1;\n"));
         assert_eq!(v, Vec::<String>::new(), "{name}");
     }
     // The ends of the slug, with the separators a name may carry.
     for (name, down) in [
-        ("0002_down_x.sql", true),
-        ("0002_x_down.sql", true),
-        ("0002_x_Down.sql", true),
-        ("0002_x.down.sql", true),
-        ("0002_x_down_y.sql", false),
+        ("9002_down_x.sql", true),
+        ("9002_x_down.sql", true),
+        ("9002_x_Down.sql", true),
+        ("9002_x.down.sql", true),
+        ("9002_x_down_y.sql", false),
     ] {
         let v = violations_of(with(live(), name, false, "SELECT 1;\n"));
         assert_eq!(
@@ -266,12 +266,12 @@ fn ci06_t3c05_a_file_the_check_cannot_read_fails_the_test_and_ds_store_is_ignore
     // A migration that is not UTF-8 is not read as empty text (no down marker could be seen in it).
     std::fs::remove_file(dir.join(".DS_Store.bak")).unwrap();
     std::fs::remove_file(dir.join(".DS_Store2")).unwrap();
-    std::fs::write(dir.join("0002_b.sql"), [0xffu8, 0xfe, b'\n']).unwrap();
+    std::fs::write(dir.join("9002_b.sql"), [0xffu8, 0xfe, b'\n']).unwrap();
     let panicked = std::panic::catch_unwind(|| read_entries(&dir));
     let why = panicked.expect_err("an unreadable file must panic");
     let why = why.downcast_ref::<String>().cloned().unwrap_or_default();
     assert!(
-        why.contains("cannot read") && why.contains("0002_b.sql"),
+        why.contains("cannot read") && why.contains("9002_b.sql"),
         "{why}"
     );
 }
@@ -287,20 +287,20 @@ fn ci06_t3c05_a_down_marker_in_a_file_is_named_with_its_line() {
     ] {
         let v = violations_of(with(
             live(),
-            "0002_add_x.sql",
+            "9002_add_x.sql",
             false,
             &format!("CREATE TABLE x (id int);\n{marker}\nDROP TABLE x;\n"),
         ));
         assert!(
             v.iter()
-                .any(|m| m.starts_with("0002_add_x.sql:2:") && m.contains("marker")),
+                .any(|m| m.starts_with("9002_add_x.sql:2:") && m.contains("marker")),
             "{marker}: {v:?}"
         );
     }
     // A comment that only mentions the word in a sentence is not a marker.
     let v = violations_of(with(
         live(),
-        "0002_add_x.sql",
+        "9002_add_x.sql",
         false,
         "-- the lock is taken down the table list in order, to avoid a deadlock\nSELECT 1;\n",
     ));
@@ -317,13 +317,13 @@ fn ci06_t3c05_other_shapes_are_named() {
         "{v:?}"
     );
     for name in [
-        "0002_x.txt",
-        "0002_x.sql.bak",
-        "0002_x.down.sql.bak", // refused as a shape: the extension is not `.sql`
+        "9002_x.txt",
+        "9002_x.sql.bak",
+        "9002_x.down.sql.bak", // refused as a shape: the extension is not `.sql`
         "02_x.sql",
-        "0002.sql",
-        "0002_X.sql",
-        "0002_x y.sql",
+        "9002.sql",
+        "9002_X.sql",
+        "9002_x y.sql",
         "README.md",
     ] {
         let v = violations_of(with(live(), name, false, ""));
@@ -343,7 +343,7 @@ fn ci06_t3c05_other_shapes_are_named() {
     assert_eq!(
         violations_of(with(
             live(),
-            "0002_add_index.sql",
+            "9002_add_index.sql",
             false,
             "CREATE INDEX i ON t (a);\n"
         )),

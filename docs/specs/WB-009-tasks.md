@@ -1,6 +1,6 @@
 # WB-009 tasks: daemon as a service, database time limits, break-glass
 
-Spec: `docs/specs/WB-009.md` (approved 2026-12-24, all recommendations). Architect: 2026-12-24. Security review of the break-glass design: done 2026-12-24, its nine findings are in the text below. Status: A-01, B-01 and C-01 started. New ADR: 0028. No new dependency, no new crate, no HTTP route, no change of C1 to C6.
+Spec: `docs/specs/WB-009.md` (approved 2026-12-24, all recommendations). Architect: 2026-12-24. Security review of the break-glass design: done 2026-12-24, its nine findings are in the text below. Status 2026-12-24: B-01, C-01 and C-02 are built, not accepted; 2.4, 2.5, 2.7 and 2.8 are aligned with the code. New ADR: 0028. No new dependency, no new crate, no HTTP route, no change of C1 to C6.
 
 "Believed" marks a fact about systemd, launchd or a hosted runner that nobody checked here. The task that needs it proves it.
 
@@ -69,6 +69,7 @@ All limits belong to the connections of `serve` and `admin create`, set in `Db::
 | `idle_in_transaction_session_timeout` | 30 s | startup options |
 | `tcp_user_timeout` | 15 s | `Config::tcp_user_timeout`, only when `get_tcp_user_timeout()` is `None` |
 | one sweeper tick | 20 s | around `sweep` in `tick()`; use `gw.live.task_limit_ms`, which has this value and which tests can shorten |
+| lock wait for one node in the sweeper | 2 s | `SET LOCAL lock_timeout` in the transaction of that node (`db::limit_lock_wait`) |
 
 - **The URL wins.** Startup options become `-c statement_timeout=15000 -c idle_in_transaction_session_timeout=30000 <options of the URL>`. Postgres takes the last value of a name.
 - **Warning at start.** `serve` reads `current_setting` of both names once after the connect. A value of 0 gives one `warn` line, `kind = db_limit_off`, with the name. `tcp_user_timeout=0` in a URL reads as "not set" in tokio-postgres 0.7.19, so it gets our 15 s and no warning is needed.
@@ -77,9 +78,11 @@ All limits belong to the connections of `serve` and `admin create`, set in `Db::
   2. If the last good check of this connection (`metrics.recycled`, else `metrics.created`) is before `silent_at`, fail at once.
   3. Else run the empty query with a limit of 5 s. On expiry set `silent_at` to now and fail. On another error only fail.
 
-  So the first silent connection costs 5 s, every other idle one nothing, and a new connection gets the rest of the 10 s.
+  So the first silent connection costs 5 s, every other idle one nothing, and a new connection gets the rest of the 10 s. An expired check logs one `warn` line, `kind = db_check_silent`, in `wb-store`, because the pool drops the error of a hook.
+- **Sweeper, one held row.** A node row that another session holds costs 2 s and one `node_sweep_failed` line; the tick goes on with the next node. Known ceiling: about 10 held rows use up the 20 s of a tick, and the rest waits for a later tick.
 - **`Db::connect_owner(url)`**: same parsing and refusals, pool size 1, `-c statement_timeout=0 -c idle_in_transaction_session_timeout=30000` put *after* the options of the URL, so both values always hold. The idle limit stays on: a network lost between `append` and `COMMIT` must not hold the audit lock. Used by break-glass only. `migrate` keeps its own connection; C-01 adds `SET statement_timeout = 0` there (9B-06).
-- **9B-08.** `api::state::append_alone` logs `tracing::error!(kind = "audit_failed", error, action)` on every failure, then returns the error as today. This covers the guard and the login records in one place. A cancelled statement (57014) already maps to 500.
+- **9B-08.** One helper, `api::state::log_lost_record`, runs the write of a refusal record. It logs one `tracing::error!(kind = "audit_failed", error, action)` line when the write fails, and also when the caller stops waiting before the write ends; then the error goes on as today. The line says "not confirmed written", because a `COMMIT` without an answer may have been stored. Users of the helper: `append_alone` of the API (guard, recheck of memberships, login) and `commit_refusal`, `record_refusal` and `note_refusal` of the node gateway. A cancelled statement (57014) already maps to 500.
+- **Not through the helper, on purpose:** `event.quarantined`, `event.integrity` and `node.quarantine_flood` of the ingest. They are in the transaction of their batch. When the append fails, the whole batch rolls back, the session ends with `unavailable` (`node_session_refused`, cause `database`), the window slot is given back, and the daemon sends the batch again.
 - Order of the limits: 15 s in Postgres is below 20 s in the server tasks and 30 s of a request, so for a single statement Postgres gives up first when it can hear us. A task that also waits for its connection (10 s) can reach its own 20 s limit first; that is safe, because the dropped transaction rolls back.
 - Known effect: a burst that waits over 15 s for the audit lock gets 500 (spec, Risks).
 
@@ -95,10 +98,10 @@ wb-server break-glass search
 
 - Each option once, in any order, with exactly one target. `--secret-ref` and `--artifact` of 08 §12a do not exist yet and are usage errors.
 - Reason codes: `secret_leaked`, `secret_suspected`. The list is closed, in SQL and in Rust. A code for another purpose, such as personal data, widens what break-glass is for: it needs the PM and a migration.
-- `--ticket`: `[A-Za-z0-9._/#-]`, 1 to 32 characters; the usage text says "never the secret", because the value is stored for ever. `--operator`: 1 to 100 characters; letters, digits, space and `. - _ @ '`.
-- `search` takes its value from a prompt without echo, asked once, or from one line of stdin (the reader of `admin create`). 8 characters to 4096 bytes. A multi-line secret is searched by one of its lines.
-- Exit codes: 0 done (also "nothing found"); 2 for a wrong command line, including a missing confirmation or a value outside the lists above; 1 for everything refused or failed later. No logging is installed; errors go to stderr.
-- Environment: `WB_MIGRATION_DATABASE_URL` only. Refused with 1: a missing variable, a schema that is not current (`schema_status`), a session whose role does not own `platform_event` and `audit_record`.
+- `--ticket`: `[A-Za-z0-9._/#-]`, 1 to 32 characters; the usage text says "never the secret", because the value is stored for ever. `--operator`: 1 to 100 characters; letters, digits, space and `. - _ @ '`, not only spaces. A value that looks like a key is a usage error: in either option `AKIA`, `ghp_`, `github_pat_`, or `sk-` at the start of a word (`task-12` is fine); in `--operator` also a word over 40 characters.
+- `search` takes its value from a prompt without echo, asked once, or from one line of stdin. It shares the line reader of `admin create`: one `\n`, and one `\r` before it, are removed, nothing else is trimmed. 8 characters to 4096 bytes, valid UTF-8. A multi-line secret is searched by one of its lines.
+- Exit codes: 0 done (also "nothing found"); 2 for a wrong command line, including a missing confirmation or an option value outside the lists above; 1 for everything refused or failed later. A bad search value is also 1, before any connection: it is never on the command line. No logging is installed; errors go to stderr.
+- Environment: `WB_MIGRATION_DATABASE_URL` only. Refused with 1, for `redact` and for `search`: a missing variable, a schema that is not current (`schema_status`), a session whose role does not own `platform_event` and `audit_record`, one of the six triggers of 2.7 missing, disabled or calling another function.
 
 ### 2.6 Part C: tombstone, record and hashed bytes (T-6)
 
@@ -127,8 +130,11 @@ The reverse also holds: an audit record that a `data.break_glass` record names m
 ### 2.7 Part C: migration `0002_break_glass_redaction.sql`
 
 ```sql
+SET LOCAL lock_timeout = '10s';
+LOCK TABLE execution_node, event_stream, platform_event, audit_record IN EXCLUSIVE MODE;
+
 CREATE FUNCTION wb_is_tombstone(v jsonb) RETURNS boolean
-LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
+LANGUAGE sql IMMUTABLE SET search_path = pg_catalog, pg_temp AS $$
   SELECT CASE WHEN jsonb_typeof(v) = 'object' THEN
     coalesce(v - ARRAY['redacted_by_break_glass', 'at', 'reason'] = '{}'::jsonb
       AND v -> 'redacted_by_break_glass' = 'true'::jsonb
@@ -140,7 +146,7 @@ $$;
 
 -- The argument is the one column that may change.
 CREATE FUNCTION wb_redaction_only() RETURNS trigger
-LANGUAGE plpgsql SET search_path = pg_catalog AS $$
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
   col text := TG_ARGV[0];
   o jsonb;
@@ -150,7 +156,7 @@ BEGIN
     o := to_jsonb(OLD);
     n := to_jsonb(NEW);
     IF current_setting('wb.break_glass', true) = 'on'
-       AND pg_has_role(current_user, (SELECT relowner FROM pg_class WHERE oid = TG_RELID), 'USAGE')
+       AND pg_has_role(current_user, (SELECT relowner FROM pg_catalog.pg_class WHERE oid = TG_RELID), 'USAGE')
        AND o - col = n - col
        AND NOT public.wb_is_tombstone(o -> col)
        AND public.wb_is_tombstone(n -> col)
@@ -174,10 +180,12 @@ CREATE INDEX execution_node_last_boot_idx ON execution_node (last_boot_id);
 REVOKE UPDATE, DELETE ON pki_ca FROM wb_app;
 ```
 
-- Not `SECURITY DEFINER`: `current_user` must be the caller. A NULL in the condition falls through to the refusal. `CREATE OR REPLACE TRIGGER` leaves no moment without a trigger. The error text is that of `wb_forbid_mutation`. The SQL was not run; C-01 proves it.
+- **All table locks first**, in the order in which the transactions of `serve` first lock these tables. Without this the statements below lock in another order and can deadlock with a running `serve`. EXCLUSIVE, although they need less: `serve` starts with row locks (table mode ROW SHARE), and the ingest writes an event before its stream. Only EXCLUSIVE stops such a transaction at its first lock. Reads go on. `lock_timeout` applies to each table, so the wait for the four can add up to about 40 s. Past the limit the migration fails with 55P03 and applies nothing; run it again. The lock is a safety net: the upgrade order below stays.
+- Not `SECURITY DEFINER`: `current_user` must be the caller. A test checks that no function in `public` is. `pg_temp` stands last in the `search_path`, because Postgres searches it first when it is not named; a temporary table could then hide `pg_class`. A NULL in the condition falls through to the refusal. `CREATE OR REPLACE TRIGGER` leaves no moment without a trigger. The error text is that of `wb_forbid_mutation`.
 - No `\d` in the pattern: it can also match digits outside ASCII.
 - Unchanged: the `TRUNCATE` triggers, both triggers of `execution_policy_snapshot`, every grant on `platform_event` and `audit_record`.
-- A closing `DO` block fails the migration unless all of this holds:
+- On `pki_ca`, `wb_app` keeps SELECT and INSERT only.
+- A closing `DO` block fails the migration unless all of this holds (six triggers in total):
   - both row triggers exist, are enabled and call `wb_redaction_only`;
   - the `TRUNCATE` triggers of `platform_event` and `audit_record` and both triggers of `execution_policy_snapshot` exist, are enabled and call `wb_forbid_mutation` (enabled is `tgenabled` `O` or `A`);
   - `wb_app` is a member of no role: the check of 0001 on `pg_auth_members`, repeated, because the owner test of the trigger rests on it;
@@ -188,14 +196,18 @@ REVOKE UPDATE, DELETE ON pki_ca FROM wb_app;
 
 ### 2.8 Part C: transaction and search
 
-`wb_store::break_glass`: `get_refusal` (role and schema), `set_event_tombstone`, `set_audit_tombstone`, `list_event_page`, `list_audit_page`. The names satisfy the CI-03 prefixes. `crates/wb-server/src/break_glass.rs` is the only allowed caller and names the full path.
+`wb_store::break_glass`: `get_refusal` (schema, role and the six triggers; before both commands), `set_event_tombstone`, `set_audit_tombstone`, `get_redaction_record`, `list_event_page`, `list_audit_page`. The names satisfy the CI-03 prefixes. `crates/wb-server/src/break_glass.rs` is the only allowed caller and names the full path.
 
 One redaction, one transaction:
 1. `BEGIN`; `SET LOCAL wb.break_glass = 'on'`; `SET LOCAL lock_timeout = '30s'`.
 2. `SELECT organization_id, public.wb_is_tombstone(<column>), <disposition or action> ... FOR UPDATE`. The old content is not selected. Unknown, already redacted, quarantined, `data.break_glass`: refuse with a fixed text.
-3. `UPDATE` the one column. For an audit record `RETURNING` gives the row as stored now, for the hash.
+3. `UPDATE` the one column. An audit record is then read again with `list_audit` in the same transaction, for the hash: the same row mapping as the checkers, so no second one that could differ.
 4. `audit::append`, last; it holds the audit lock until the commit. Its failure rolls everything back (9C-04).
-5. `COMMIT`, then print.
+5. `COMMIT`, then print. Two failures here, both exit 1:
+   - The commit gives an error: the text says that the redaction may be stored. Run the same command again; "redacted already" means that it was, and that run also prints the `chain_seq` and `hash` of the record. The error text names both.
+   - stdout cannot be written after the commit: stderr says "committed" and gets the full report, with `chain_seq` and `hash`.
+
+A run on a target that is redacted already exits 1 and prints on stderr `record of that redaction: chain_seq <n> hash <hex>`, or `no data.break_glass record names this target`. Every error of the redaction before its commit ends with `nothing was changed`.
 
 Lock order as everywhere: rows first, audit lock last. No deadlock with `serve`: it never updates these rows and takes the audit lock last too.
 
@@ -203,12 +215,15 @@ Printed after success: the target, `chain_seq` and `hash` (hex) of the new recor
 
 Search: pages of 500 by key, `(stream_id, seq) > ($1, $2)` and `chain_seq > $1`, plain `SELECT` only. The process walks every string and key of `payload` and `details` and looks for:
 - the value;
+- its JSON-escaped form, escaped once and twice, for JSON that is stored inside a string;
 - its URL-encoded form, everything but `A-Z a-z 0-9 - . _ ~` encoded, with upper-case and with lower-case hex;
 - its base64 core at the three offsets (skip 0, 1 or 2 leading bytes, encode the whole groups of 3 that remain, no padding), standard and URL-safe alphabet.
 
 JSON numbers are compared too, by their text and with the plain value only. The pages therefore select `<column>::text`, and the numbers are read from that text outside its strings: `serde_json` turns a number above 64 bits into a float and loses digits. Do not turn on `arbitrary_precision`; it would change every crate of the build. Unit test: a secret of 30 digits stored as a number is found.
 
-One line per place, `event <stream>,<seq>` or `audit <id>`, usable as the argument of `redact`. Then always: a secret split over several events is not found, and the other places of the spec were not searched. The search is not audited: it changes nothing, and whoever holds the owner URL can read the tables anyway.
+One line per place, `event <stream>,<seq>` or `audit <id>`, usable as the argument of `redact`. Then always a line `N found.` with the limits: a secret split over several events is not found, and the other places of the spec were not searched. A second line follows: "The value is compared exactly, with case and spaces. Found forms: plain, JSON-escaped, URL-encoded, base64 without line breaks. Other encodings and cut texts can be missed. Rows stored while the search ran can be missing: run it again. 0 found is no proof." The search is not audited: it changes nothing, and whoever holds the owner URL can read the tables anyway.
+
+The search is no snapshot: each page is a statement of its own, so rows written while it runs can be missed. Rotate the secret first, then search, and search again after the last redaction. `deploy/README.md` says this too, and what to do after an uncertain commit (step 5).
 
 ### 2.9 T-7 and T-8
 
@@ -245,7 +260,7 @@ For the search value use the prompt, or a 0600 file with `run -T ... < file`, de
 
 **B-01 Limits**
 - Owner: backend-engineer. Tier: critical. securityReview: false.
-- Files: `crates/wb-store/src/db.rs`, `crates/wb-store/Cargo.toml` (dev features only), `crates/wb-store/tests/store_limits.rs` (new), `crates/wb-server/src/node_gateway/sweeper.rs`, `crates/wb-server/src/api/serve.rs`, `crates/wb-server/src/api/state.rs`.
+- Files: `crates/wb-store/src/db.rs`, `crates/wb-store/Cargo.toml` (dev features only), `crates/wb-store/tests/store_limits.rs` (new), `crates/wb-server/src/node_gateway/sweeper.rs`, `crates/wb-server/src/api/serve.rs`, `crates/wb-server/src/api/state.rs`, `crates/wb-server/src/node_gateway/mod.rs` (the helper of 9B-08).
 - Do 2.4. Tests in `store_limits.rs`: 9B-01 with 16 idle connections (answer between 9 and 12 s), 9B-02, URL wins, `connect_owner` reads `statement_timeout` 0 and the idle limit 30 s although the URL sets other values, 9B-07 on the built `Config`.
 - Covers: 9B-01, 02, 06 (break-glass half), 07; product side of 03, 04, 05, 08.
 
@@ -279,7 +294,7 @@ For the search value use the prompt, or a 0600 file with `run -T ... < file`, de
 **C-03 Container and compose**
 - Owner: devops-engineer. Tier: standard. securityReview: true (owner password).
 - Files: `deploy/wb-entrypoint.sh`, `scripts/stack-check.sh`, `deploy/README.md`.
-- Step 1, with C-01: 4B-21 expects version 2. Step 2, after C-02: 2.9 with its rules for the search value and the owner URL, the two commands and "rotate first" in the README, one stack check that `break-glass search` runs in the one-off container and that `serve` still has no owner secret (4B-23).
+- Step 1, with C-01: 4B-21 expects version 2. Step 2, after C-02: 2.9 with its rules for the search value and the owner URL, the two commands, "rotate first" and "search again after the last redaction" (2.8) in the README, one stack check that `break-glass search` runs in the one-off container and that `serve` still has no owner secret (4B-23).
 - `scripts/pipeline-check.sh` belongs to A-02. If its entrypoint check needs a change, A-02 makes it.
 
 **C-04 Acceptance tests of part C**
@@ -339,4 +354,6 @@ Rollback: A removes files; B is one commit; C needs a new migration that puts `w
 - C1 to C6: no change. `change-procedure.md` entry 5 records migration 0002.
 - Changed with this design: ADR-0028 (new) and a note in ADR-0020; 01 §9.1 and §9.2; 06 §11; 07 §7; 08 §12, §12a and §16; 09 §6; `WB-008-tasks.md` section 8.
 - Stays open from that section: the hosted-use items that are not database limits (session budget behind one address, busy places, size of the budget map).
+- Decision of the EM, 2026-12-24 (B-01): `tracing` is a normal dependency of `wb-store`, not only for tests. The pool drops the errors of its checks without a line, so the store itself logs `db_check_silent`. The crate was already in the workspace.
+- Follow-up, not in this ticket (security review of C-01, 2026-12-24, low): `serve` checks at start that the six append-only triggers exist and are enabled. The break-glass command checks it before each redaction and each search; a trigger disabled by hand or by a restore that stopped halfway is unnoticed until then.
 - For the M4 ticket: blob redaction before any evidence is stored (PM-3 (a)); every reader of `payload` accepts a tombstone.

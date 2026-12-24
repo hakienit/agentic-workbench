@@ -67,9 +67,10 @@ WB_DAEMON_BIN="$target/debug/wb-daemon"
 export WB_SERVER_BIN WB_DAEMON_BIN
 [ -x "$WB_SERVER_BIN" ] && [ -x "$WB_DAEMON_BIN" ] || die "the build did not make wb-server and wb-daemon under $target/debug"
 
-# secure_dir <dir>: the directory must be owned by root and not writable by group or others, or wb-daemon (and the
-# runner user) could swap the binary or a unit (9A-10). A hosted image may ship a looser mode: then it is corrected,
-# with a line that says so. The runner is thrown away, so this changes nothing of value.
+# secure_dir <dir>: the directory must be owned by root and not writable by group or others, or wb-daemon could swap
+# the binary or the unit of the system unit (9A-10, Linux only). A hosted image may ship a looser mode: then it is
+# corrected, with a line that says so. The runner is thrown away, so this changes nothing of value. Not used on macOS:
+# the LaunchAgent runs as the logged-in user, and /usr/local/bin there may belong to Homebrew's user.
 secure_dir() {
   local d=$1 owner mode
   if [ "$(uname -s)" = Linux ]; then
@@ -120,7 +121,6 @@ else
   step "install the agent (macOS)"
   sudo install -d -m 0755 /usr/local/bin
   sudo install -m 0755 -o root -g wheel "$WB_DAEMON_BIN" /usr/local/bin/wb-daemon
-  secure_dir /usr/local/bin
   install -d -m 0700 ~/Library/Logs/wb-daemon
   install -d -m 0755 ~/Library/LaunchAgents
   sed "s|@HOME@|$HOME|g" deploy/service/wb-daemon.plist > ~/Library/LaunchAgents/wb-daemon.plist

@@ -1,13 +1,14 @@
 //! Shared server state and the signed-in caller (docs/specs/WB-003-tasks.md 2.14).
 
+use std::future::Future;
 use std::net::IpAddr;
 use std::sync::Arc;
 
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use uuid::Uuid;
-use wb_store::Db;
 use wb_store::audit::NewAudit;
+use wb_store::{Db, StoreError};
 
 use crate::api::auth::password::Hasher;
 use crate::api::auth::throttle::Throttle;
@@ -76,13 +77,49 @@ impl AppState {
 
 /// Appends one audit record in a transaction of its own (a refusal, a throttled attempt: the action
 /// it describes did not happen or rolled back, so the record cannot share its transaction, 2.11).
-/// A failed append is an error, and the handler answers 500.
+/// A failed append is logged (`audit_failed`, 9B-08) and is an error, and the handler answers 500.
+/// A caller may also drop this future (the client left, the request limit): that is logged too.
 pub async fn append_alone(state: &AppState, rec: &NewAudit<'_>) -> Result<(), ApiError> {
-    let mut conn = state.db.client().await?;
-    let tx = wb_store::db::begin(&mut conn).await?;
-    wb_store::audit::append(&tx, rec).await?;
-    wb_store::db::commit(tx).await?;
-    Ok(())
+    let append = async {
+        let mut conn = state.db.client().await?;
+        let tx = wb_store::db::begin(&mut conn).await?;
+        wb_store::audit::append(&tx, rec).await?;
+        wb_store::db::commit(tx).await
+    };
+    Ok(log_lost_record(rec.action, append).await?)
+}
+
+/// Runs `write`, the write of one refusal record: one `audit_failed` line when it fails or is
+/// dropped before it ends (9B-08), none when it succeeds. The HTTP API and the node gateway use it.
+pub(crate) async fn log_lost_record(
+    action: &str,
+    write: impl Future<Output = Result<(), StoreError>>,
+) -> Result<(), StoreError> {
+    let mut unfinished = Unfinished(Some(action));
+    let written = write.await;
+    unfinished.0 = None;
+    written.inspect_err(|e| audit_failed(action, &e.to_string()))
+}
+
+/// The record may still be there when a `COMMIT` got no answer, so the line says "not confirmed".
+fn audit_failed(action: &str, error: &str) {
+    tracing::error!(
+        kind = "audit_failed",
+        error = %error,
+        action,
+        "audit record not confirmed written"
+    );
+}
+
+/// Logs the action of an append whose future was dropped before it ended.
+struct Unfinished<'a>(Option<&'a str>);
+
+impl Drop for Unfinished<'_> {
+    fn drop(&mut self) {
+        if let Some(action) = self.0 {
+            audit_failed(action, "the caller stopped waiting");
+        }
+    }
 }
 
 /// The UUIDv7 of a request (2.10 step 1), in the request extensions and in `X-Request-Id`.
@@ -255,6 +292,20 @@ pub(crate) mod testing {
         }
     }
 
+    /// Captures the lines of this thread. With one subscriber alive, `tracing` decides whether a
+    /// line is wanted from the thread that reaches it first, which can be another test without one;
+    /// a second subscriber that stays alive ends that (as in `node_gateway/session.rs`).
+    pub fn captured() -> (
+        Capture,
+        tracing::Dispatch,
+        tracing::subscriber::DefaultGuard,
+    ) {
+        let logs = Capture::default();
+        let second = tracing::Dispatch::new(Capture::default());
+        let guard = tracing::subscriber::set_default(logs.clone());
+        (logs, second, guard)
+    }
+
     impl Capture {
         /// The events whose `kind` field is `kind`.
         pub fn of_kind(&self, kind: &str) -> Vec<Vec<(String, String)>> {
@@ -274,5 +325,71 @@ pub(crate) mod testing {
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.as_str())
             .unwrap_or_else(|| panic!("no field {name}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wb_domain::entity::{ActorType, AuditOutcome};
+
+    use super::testing::{captured, config, field, state};
+    use super::*;
+    use crate::node_gateway::testing::TestDb;
+
+    fn denied() -> NewAudit<'static> {
+        NewAudit {
+            organization_id: None,
+            actor_type: ActorType::User,
+            actor_id: None,
+            action: "member.add",
+            target_type: "membership",
+            target_id: None,
+            outcome: AuditOutcome::Denied,
+            correlation_id: None,
+            details: serde_json::json!({}),
+            client_ip: None,
+        }
+    }
+
+    /// 9B-08: a lost record leaves a log line. The base database has no tables, so the append fails.
+    #[tokio::test]
+    async fn a_record_that_cannot_be_written_is_logged_as_audit_failed() {
+        let state = state().await;
+        let (log, _second, _guard) = captured();
+        append_alone(&state, &denied()).await.expect_err("no table");
+        let lines = log.of_kind("audit_failed");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(field(&lines[0], "action"), "member.add");
+    }
+
+    /// 9B-08: also when the caller is gone while the audit lock is held. One line for the lost
+    /// record, none for one that was written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dropped_append_is_logged_once_and_a_written_record_is_not() {
+        let db = TestDb::create().await;
+        let pool = Db::connect(&db.app_url, 2).await.expect("app role");
+        let state = AppState::new(pool, config("http://127.0.0.1:3000", None), 3000);
+        let lock = db.sql().await;
+        lock.batch_execute("BEGIN; LOCK TABLE audit_record IN ACCESS EXCLUSIVE MODE")
+            .await
+            .expect("lock");
+        let (log, _second, _guard) = captured();
+        let rec = denied();
+        let cut = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            append_alone(&state, &rec),
+        );
+        assert!(cut.await.is_err(), "the append waits for the lock");
+        let lines = log.of_kind("audit_failed");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(field(&lines[0], "action"), "member.add");
+        assert_eq!(field(&lines[0], "error"), "the caller stopped waiting");
+
+        lock.batch_execute("ROLLBACK").await.expect("unlock");
+        append_alone(&state, &rec).await.expect("written");
+        assert_eq!(log.of_kind("audit_failed").len(), 1);
+        assert_eq!(db.count("SELECT count(*) FROM audit_record").await, 1);
+        drop((lock, state));
+        db.drop_database().await;
     }
 }

@@ -123,10 +123,14 @@ ran for a minute and is then killed may come back at once. A fast loop stays imp
 
 - After `wb-daemon enroll --force`, always start the service again with the command of "Start again".
   The running daemon sees the new identity and stops with exit 4.
-- The directory of the binary (`/usr/local/bin`) and, for the system unit, `/etc/systemd/system` must be
-  writable by root only: owned by root, with no write bit for group or others. Whoever can write there can
-  replace the binary or the unit that runs as the service user. Check with `ls -ld` and fix with `sudo chown
-  root` and `sudo chmod go-w`.
+- System unit (Linux): `/usr/local/bin` and `/etc/systemd/system` must be writable by root only: owned by
+  root, with no write bit for group or others. Whoever can write there can replace the binary or the unit
+  that runs as `wb-daemon`. Check with `ls -ld`; fix with `sudo chown root` and `sudo chmod go-w`.
+- User unit and LaunchAgent: the service runs as you, so root-only directories protect little, and you do
+  not need to change them. The risk is the same kind: whoever can write the directory of the binary can
+  replace the program that runs as you. On a Mac where Homebrew owns `/usr/local/bin` (an Intel Mac), do
+  not change the owner of that directory; install the binary into a directory that only you can write
+  and use that path in the unit instead.
 - The data directory keeps mode 0700. If you set `XDG_STATE_HOME` only in your shell, the service does
   not see it, and `enroll` and the service use two directories. Then give `--data-dir` in the unit too.
 - A reboot or a new login starts a disabled daemon once; the server refuses it again and it stays

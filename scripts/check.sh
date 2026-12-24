@@ -117,6 +117,11 @@ for part in $wb8_parts; do
     i=$((i + 1))
   done
 done
+# 9B (WB-009, crates/wb-acceptance/tests/o_limits.rs): the four criteria with an acceptance test. The others
+# have tests in wb-store and wb-server (docs/specs/WB-009-tasks.md). 9A runs only in the two service jobs of ci.yml.
+expected+=("9B=t9b03" "9B=t9b04" "9B=t9b05" "9B=t9b08")
+# 9C (o_break_glass.rs): 9C-07 and 9C-08 are proved in crates/wb-store/tests/migration.rs (m2_ cases).
+expected+=("9C=t9c01" "9C=t9c02" "9C=t9c03" "9C=t9c04" "9C=t9c05" "9C=t9c06" "9C=t9c09" "9C=t9c10" "9C=t9c11" "9C=t9c12" "9C=t9c13")
 expected+=("CI-01=ci01" "CI-02=ci02" "CI-03=ci03" "CI-06=ci06" "CI-07=ci07" "CI-11=ci11" "CI-05=ci05")
 expected+=("CI-08=t3b26" "CI-08=t3b27" "CI-10=t3c06")
 
@@ -129,6 +134,7 @@ awk -v expect="${expected[*]}" '
     if (n ~ /^t3[abc][0-9][0-9]/)  seen[substr(n, 1, 5)]++
     else if (n ~ /^t5a[0-9][0-9]/) seen[substr(n, 1, 5)]++
     else if (n ~ /^t8[a-d][0-9][0-9]/) seen[substr(n, 1, 5)]++
+    else if (n ~ /^t9[bc][0-9][0-9]/) seen[substr(n, 1, 5)]++
     else if (match(n, /^ci[0-9][0-9]_t3c[0-9][0-9]_/)) seen[substr(n, 6, 5)]++
     if (n ~ /^ci[0-9][0-9]/)       seen[substr(n, 1, 4)]++
     else if (bin ~ /^ci[0-9][0-9]_/) seen[substr(bin, 1, 4)]++

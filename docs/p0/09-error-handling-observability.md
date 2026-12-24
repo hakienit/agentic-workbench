@@ -261,7 +261,7 @@ Ghi chú 2026-12-15 (WB-003, M1): `wb-server` không dùng `tracing-subscriber`,
 
 Nơi đến:
 - Control plane: stdout; bộ thu log là việc của người vận hành.
-- Daemon: stdout (journald hoặc launchd) và file xoay vòng trong thư mục trạng thái.
+- Daemon: stdout (journald hoặc launchd) và file xoay vòng trong thư mục trạng thái. Ghi chú 2026-12-24 (WB-009): hiện daemon chỉ ghi stderr, không có file riêng và không xoay vòng. Khi chạy như service, stderr vào journald (Linux) hoặc `~/Library/Logs/wb-daemon/wb-daemon.log` trong thư mục 0700 (macOS LaunchAgent, không xoay vòng). File xoay vòng để cho ticket sau.
 - Worker: stderr; daemon đọc, redact lớp 1, ghi vào log của node và gom thành artifact `_daemon/execution-log.jsonl` của attempt; daemon phát `EVIDENCE_CREATED` cho nó trên stream daemon sau `WORKER_EXITED` (04 §13, 06 §4). Stderr của tiến trình agent thành dòng log `kind: agent.stderr` (cắt mỗi dòng ở 8 KiB).
 
 **Redaction log**: hai lớp như mục 08 §9 (daemon trước khi spool hoặc ghi log node; control plane trước khi ghi DB hoặc log). Áp cho payload event, log, transcript, artifact văn bản, `message` và `detail` của lỗi. Thêm:

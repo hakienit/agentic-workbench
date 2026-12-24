@@ -102,9 +102,8 @@ pub async fn enroll(
                 let _place = place;
                 let rec = refusal_record("node.enroll_throttled", "rate_limited", peer);
                 let work = gw.note_refusal(address_key(peer), "node.enroll_throttled", &rec);
-                if gw.live.within_limit(work).await.is_none() {
-                    tracing::error!(kind = "audit_failed", "refusal not recorded in time");
-                }
+                // A record that the limit cuts is logged where it is written.
+                let _ = gw.live.within_limit(work).await;
             });
             // Only a panic of the task; the answer does not depend on the record.
             let _ = noted.await;

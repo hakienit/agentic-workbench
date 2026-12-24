@@ -337,37 +337,111 @@ pub fn canonical_json(r: &AuditRow) -> Vec<u8> {
     text.into_bytes()
 }
 
+/// An exact tombstone of break-glass (WB-009 2.6): these three keys and nothing else.
+pub fn is_tombstone(v: &Value) -> bool {
+    let Some(map) = v.as_object() else {
+        return false;
+    };
+    let at_form = b"0000-00-00T00:00:00.000000Z";
+    map.len() == 3
+        && map.get("redacted_by_break_glass") == Some(&Value::Bool(true))
+        && matches!(
+            map.get("reason").and_then(Value::as_str),
+            Some("secret_leaked" | "secret_suspected")
+        )
+        && map.get("at").and_then(Value::as_str).is_some_and(|at| {
+            at.len() == at_form.len()
+                && at.bytes().zip(at_form).all(|(b, &form)| match form {
+                    b'0' => b.is_ascii_digit(),
+                    _ => b == form,
+                })
+        })
+}
+
+/// `SHA-256(prev_hash || canonical_json(record))`.
+pub fn record_hash(r: &AuditRow) -> Vec<u8> {
+    let mut hasher = Sha256::new();
+    hasher.update(&r.prev_hash);
+    hasher.update(canonical_json(r));
+    hasher.finalize().to_vec()
+}
+
 /// Checks the whole chain: `chain_seq` is 1, 2, 3 ... with no gap and no duplicate, the first
 /// `prev_hash` is 32 zero bytes, each later `prev_hash` is the `hash` before it, and every `hash`
 /// is `SHA-256(prev_hash || canonical_json(record))`. Returns the first problem.
+///
+/// The one exception is a record that break-glass redacted (WB-009 2.6, ADR-0028): its details are
+/// an exact tombstone, and exactly one later, successful and intact `data.break_glass` record names
+/// it with the SHA-256 of the record as stored now. A named record must be a tombstone.
 pub fn verify_chain(rows: &[AuditRow]) -> Result<(), String> {
     let mut previous: Vec<u8> = vec![0; 32];
     for (i, r) in rows.iter().enumerate() {
+        let seq = r.chain_seq;
         let expected_seq = i as i64 + 1;
-        if r.chain_seq != expected_seq {
+        if seq != expected_seq {
             return Err(format!(
-                "row {i}: chain_seq is {}, expected {expected_seq} (gap or duplicate)",
-                r.chain_seq
+                "row {i}: chain_seq is {seq}, expected {expected_seq} (gap or duplicate)"
             ));
         }
         if r.prev_hash != previous {
             return Err(format!(
-                "chain_seq {}: prev_hash is not the hash of the previous record",
-                r.chain_seq
-            ));
-        }
-        let mut hasher = Sha256::new();
-        hasher.update(&r.prev_hash);
-        hasher.update(canonical_json(r));
-        let expected: Vec<u8> = hasher.finalize().to_vec();
-        if r.hash != expected {
-            return Err(format!(
-                "chain_seq {}: hash is not SHA-256(prev_hash || canonical JSON); canonical JSON was {}",
-                r.chain_seq,
-                String::from_utf8_lossy(&canonical_json(r))
+                "chain_seq {seq}: prev_hash is not the hash of the previous record"
             ));
         }
         previous = r.hash.clone();
+        let named: Vec<&AuditRow> = rows
+            .iter()
+            .filter(|b| {
+                b.action == "data.break_glass"
+                    && b.target_type == "audit_record"
+                    && b.target_id.as_deref() == Some(r.id.as_str())
+            })
+            .collect();
+        if !named.is_empty() && !is_tombstone(&r.details) {
+            return Err(format!(
+                "chain_seq {seq}: a data.break_glass record names it, but it is no tombstone"
+            ));
+        }
+        if r.hash == record_hash(r) {
+            continue;
+        }
+        if !is_tombstone(&r.details) {
+            return Err(format!(
+                "chain_seq {seq}: hash is not SHA-256(prev_hash || canonical JSON); canonical JSON was {}",
+                String::from_utf8_lossy(&canonical_json(r))
+            ));
+        }
+        let &[by] = named.as_slice() else {
+            return Err(format!(
+                "chain_seq {seq}: a redacted record needs one data.break_glass record, found {}",
+                named.len()
+            ));
+        };
+        if by.chain_seq <= seq {
+            return Err(format!(
+                "chain_seq {seq}: its data.break_glass record does not come later"
+            ));
+        }
+        if by.outcome != "success" {
+            return Err(format!(
+                "chain_seq {seq}: its data.break_glass record has outcome {}",
+                by.outcome
+            ));
+        }
+        if by.hash != record_hash(by) {
+            return Err(format!(
+                "chain_seq {seq}: its data.break_glass record does not match its own hash"
+            ));
+        }
+        let now: String = Sha256::digest(canonical_json(r))
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if by.details["newContentSha256"] != Value::String(now) {
+            return Err(format!(
+                "chain_seq {seq}: the record is not the one newContentSha256 was made of"
+            ));
+        }
     }
     Ok(())
 }

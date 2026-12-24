@@ -4,6 +4,8 @@ Status: accepted (PM, 2026-12-15, WB-003 PM-3 (b), trong câu trả lời "Commi
 Ticket: WB-003
 Ghi chú 2026-12-15 (WB-003 task A-2, không đổi quyết định): 13 khoá của JSON chuẩn hoá, theo đúng thứ tự byte, là `action, actorId, actorType, chainSeq, clientIp, correlationId, details, id, occurredAt, organizationId, outcome, targetId, targetType`. Hợp đồng 2.5 trước đó liệt kê sai thứ tự (`actorId` trước `action`) và đã được sửa. Code (`wb_store::audit::canonical_json`) và bộ kiểm độc lập của test nghiệm thu (`crates/wb-acceptance/tests/a_common/mod.rs`) cùng ra thứ tự này.
 
+Ghi chú 2026-12-24 (WB-009): ADR-0028 thêm một ngoại lệ khi kiểm chuỗi, cho bản ghi có `details` đã bị lệnh break-glass thay bằng tombstone. Cách tính `hash` không đổi.
+
 ## Context
 - Migration 0001 đã đóng băng (C6, G1 ngày 2026-12-15) đặt `audit_record.chain_seq`, `prev_hash`, `hash` là `NOT NULL`, `prev_hash` và `hash` đúng 32 byte (`docs/p0/07-schema-data-ownership.md` §3.7). M1 (WB-003) bắt đầu ghi audit, nên phải ghi một giá trị vào ba cột đó.
 - ADR-0010 (ghi chú sau SR-09) và `docs/p0/08-security-sandbox.md` §12 chọn `hash = HMAC-SHA-256(khoá audit, prev_hash || JSON chuẩn hoá)` với khoá ở `WB_AUDIT_KEY_FILE`, đầu chuỗi xuất ra log mỗi giờ, job kiểm chuỗi. ĐX-62 (PM, 2026-12-14) đặt chuỗi đó sau DoD.
