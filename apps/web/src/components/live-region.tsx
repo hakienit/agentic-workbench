@@ -21,7 +21,11 @@ export function LiveRegion({ children }: { children: ReactNode }) {
   const text = message !== null && message.path === pathname ? message.text : "";
   return (
     <AnnounceContext.Provider value={announce}>
-      <div aria-live="polite" aria-atomic="true" className="min-h-6 text-sm text-success">
+      <div
+        aria-live="polite"
+        aria-atomic="true"
+        className="min-h-6 text-sm text-success wrap-anywhere"
+      >
         {text}
       </div>
       {children}

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 5A-10: one summary line over the Vitest and Playwright JSON reports. WB-005 tasks 2.2.
-// WB-008 E-02 adds a line for the browser criteria 8E of step E1, under the same rule.
+// WB-008 E-02 and E-04 add a line for the browser criteria 8E, under the same rule.
 //
 //   node scripts/web/summary.mjs --vitest <json> --playwright <json>
 //
@@ -33,12 +33,11 @@ const EXPECTED_PLAYWRIGHT = [...range(20, 63), ...range(65, 68), "5A-70"].filter
 // switch stays for a deliberate, named exception. No criterion leaves the expected list: each still has
 // chromium (and firefox) tests. The line below says which proof is missing.
 const NO_WEBKIT = process.env.WB_NO_WEBKIT === "1";
-// WB-008 step E1. 8E-39 and 8E-24 to 8E-35, 8E-45 to 8E-54 come with step E2 (task E-04).
-// 8E-44 is the seed scan step of scripts/check-web.sh (an ignored cargo test), not in a report.
-const EXPECTED_8E = [
-  ...Array.from({ length: 23 }, (_, i) => `8E-${String(i + 1).padStart(2, "0")}`),
-  ...[36, 37, 38, 40, 41, 42, 43].map((n) => `8E-${n}`),
-];
+// WB-008 steps E1 and E2. 8E-44 is the seed scan step of scripts/check-web.sh (an ignored cargo
+// test), not in a report.
+const EXPECTED_8E = Array.from({ length: 54 }, (_, i) => i + 1)
+  .filter((n) => n !== 44)
+  .map((n) => `8E-${String(n).padStart(2, "0")}`);
 const ID = /^(5A-\d\d|8E-\d\d|3A-37)(?!\d)/;
 
 function die(message) {

@@ -234,7 +234,9 @@ export function sql(statements: string): void {
 
 /**
  * Node rows in any status, with their `node` event stream (no route can make `unreachable`).
- * One row per name. A personal node needs `ownerUserId`.
+ * One row per name. A personal node needs `ownerUserId`. A `disabled` row without `disabledBy` is
+ * one the system disabled (SEC-36); `enrolledSince` says it was registered again after that.
+ * Returns the ids in the order of the names.
  */
 export function seedNodes(fields: {
   organizationId: string;
@@ -242,23 +244,32 @@ export function seedNodes(fields: {
   kind?: NodeKind;
   status?: NodeStatus;
   ownerUserId?: string;
-}): void {
+  disabledBy?: string;
+  enrolledSince?: boolean;
+  pubkeySha256?: string;
+}): string[] {
   const { organizationId, names, kind = "shared", status = "pending", ownerUserId } = fields;
   if (kind === "personal" && ownerUserId === undefined) throw new Error("personal: no owner");
   const owner = kind === "personal" ? literal(ownerUserId ?? "") : "NULL";
-  const at = (yes: boolean) => (yes ? "now()" : "NULL");
-  const statements = names.map((name) => {
-    const id = literal(randomUUID());
+  const by = fields.disabledBy === undefined ? "NULL" : literal(fields.disabledBy);
+  const disabled = status === "disabled";
+  const hash = literal(fields.pubkeySha256 ?? randomBytes(32).toString("hex"));
+  const enrolled = fields.enrolledSince ? "now()" : "now() - interval '1 hour'";
+  const at = (yes: boolean, when = "now()") => (yes ? when : "NULL");
+  const ids = names.map(() => randomUUID());
+  const statements = names.map((name, n) => {
+    const id = literal(ids[n]!);
     return `
       INSERT INTO execution_node (id, organization_id, name, kind, owner_user_id, status,
-        enrolled_at, activated_at, last_heartbeat_at, disabled_at)
+        pubkey_sha256, enrolled_at, activated_at, last_heartbeat_at, disabled_at, disabled_by)
       VALUES (${id}, ${literal(organizationId)}, ${literal(name)}, ${literal(kind)}, ${owner},
-        ${literal(status)}, now(), ${at(status !== "pending")}, ${at(status === "online")},
-        ${at(status === "disabled")});
+        ${literal(status)}, ${hash}, ${enrolled}, ${at(status === "online" || status === "unreachable")},
+        ${at(status === "online")}, ${at(disabled, "now() - interval '30 minutes'")}, ${by});
       INSERT INTO event_stream (stream_id, kind, organization_id, node_id)
       VALUES (${id}, 'node', ${literal(organizationId)}, ${id});`;
   });
   sql(`BEGIN;${statements.join("")}\nCOMMIT;`);
+  return ids;
 }
 
 /** A second installation admin, by `wb-server admin create`: it belongs to no organization. */
@@ -286,20 +297,59 @@ export async function createAdminAccount(): Promise<ApiUser> {
   return { ...user, id };
 }
 
-/** `wb-daemon enroll` with the token on stdin, in a directory of its own that is removed after. */
-export function enrollDaemon(token: string): void {
+/** Records an enrollment token, and its secret part, for the seed scan (8E-44). */
+export function recordToken(token: string): void {
+  recordSeed(token);
+  recordSeed(token.split(".").at(-1) ?? "");
+}
+
+/** `POST /node-enrollments` by `api`; the token is recorded as a seed. */
+export async function enrollmentToken(
+  api: Api,
+  body: { kind: NodeKind; organizationId: string; reenrollNodeId?: string },
+): Promise<string> {
+  const { token } = await api.call<{ token: string }>("POST", "/api/v1/node-enrollments", body);
+  recordToken(token);
+  return token;
+}
+
+/** A machine of the real `wb-daemon`: a data directory of its own, gone after `remove`. */
+export function daemonMachine() {
   const root = mkdtempSync(path.join(tmpdir(), "wb-e2e-daemon-"));
-  try {
+  const run = (command: "enroll" | "status", input = ""): string => {
     const result = spawnSync(
       requireEnv("WB_E2E_DAEMON_BIN"),
-      ["enroll", "--data-dir", path.join(root, "data")],
-      { env: { HOME: root }, cwd: root, input: `${token}\n`, encoding: "utf8", timeout: 60_000 },
+      [command, "--data-dir", path.join(root, "data")],
+      { env: { HOME: root }, cwd: root, input, encoding: "utf8", timeout: 60_000 },
     );
     if (result.status !== 0) {
-      const why = (result.stderr ?? "").replaceAll(token, "[token]").trim();
-      throw new Error(`wb-daemon enroll: exit ${String(result.status)}: ${why}`);
+      const why = (result.stderr ?? "").replaceAll(input.trim() || "\0", "[token]").trim();
+      throw new Error(`wb-daemon ${command}: exit ${String(result.status)}: ${why}`);
     }
+    return result.stdout;
+  };
+  const line = (out: string, key: string) => {
+    const value = new RegExp(`^${key}: (\\S+)$`, "m").exec(out)?.[1];
+    if (value === undefined) throw new Error(`wb-daemon status: no ${key}`);
+    return value;
+  };
+  return {
+    /** The token goes on stdin. */
+    enroll: (token: string) => void run("enroll", `${token}\n`),
+    status: () => {
+      const out = run("status");
+      return { nodeId: line(out, "node_id"), pubkeySha256: line(out, "pubkey_sha256") };
+    },
+    remove: () => rmSync(root, { recursive: true, force: true }),
+  };
+}
+
+/** `wb-daemon enroll` on a machine that is removed at once. */
+export function enrollDaemon(token: string): void {
+  const machine = daemonMachine();
+  try {
+    machine.enroll(token);
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    machine.remove();
   }
 }

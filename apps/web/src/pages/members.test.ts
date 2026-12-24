@@ -1,7 +1,7 @@
 // F-05 unit tests of the pure helpers of the Members tab. The criteria tests are QA's (e2e).
 import { describe, expect, it } from "vitest";
 import { ApiFailure } from "../api/client";
-import { actionFailureText } from "../api/errors";
+import { actionFailureText, errorText } from "../api/errors";
 import { messages } from "../messages";
 import { memberLabel, removeConfirmText, replaceMember, withoutMember } from "./members";
 
@@ -88,5 +88,18 @@ describe("cache updates", () => {
   it("leaves an empty cache empty", () => {
     expect(replaceMember(undefined, member("a"))).toBeUndefined();
     expect(withoutMember(undefined, "a")).toBeUndefined();
+  });
+});
+
+describe("a write without an answer", () => {
+  const lost = new ApiFailure({ status: 0 });
+
+  it("says the action may have been applied, for a member too", () => {
+    expect(actionFailureText(lost)).toBe(messages.form.noAnswer);
+    expect(actionFailureText(lost, true)).toBe(messages.form.noAnswer);
+  });
+
+  it("leaves the text of a failed read as it was", () => {
+    expect(errorText(lost)).toBe(messages.errors.generic(null));
   });
 });

@@ -3,13 +3,13 @@
 //
 // A token is a credential: every one made here goes into the seeds file, and no assertion takes it
 // as an argument (a failure would copy it into the report). The page is asked for booleans.
-import AxeBuilder from "@axe-core/playwright";
-import type { BrowserContext, Locator, Page, Route } from "@playwright/test";
+import type { BrowserContext, Locator, Page } from "@playwright/test";
 import { messages } from "../src/messages";
 import {
   createAdminAccount,
   enrollDaemon,
   recordSeed,
+  recordToken,
   seedNodes,
   unique,
   type ApiUser,
@@ -19,7 +19,18 @@ import {
   type Api,
 } from "./support/api";
 import { expect, test } from "./support/fixtures";
-import { hold, liveRegion, openAs, signOutButton, type SignedIn } from "./support/ui";
+import {
+  axeViolations,
+  failWith,
+  hold,
+  liveRegion,
+  openAs,
+  signOutButton,
+  stub,
+  tabTo,
+  watchCsp,
+  type SignedIn,
+} from "./support/ui";
 
 const t = messages.nodes.token;
 const NODES_API = "/api/v1/nodes";
@@ -90,14 +101,9 @@ async function createToken(page: Page): Promise<{ token: string; expiresAt: stri
   ]);
   expect(response.status()).toBe(201);
   const answer = (await response.json()) as { token: string; expiresAt: string };
-  seedToken(answer.token);
+  recordToken(answer.token);
   await expect(tokenField(page)).toBeVisible();
   return answer;
-}
-
-function seedToken(token: string) {
-  recordSeed(token);
-  recordSeed(token.split(".").at(-1) ?? "");
 }
 
 /** Whether the token, or its payload or secret part, is anywhere in the document. */
@@ -137,31 +143,6 @@ function watchRequests(page: Page) {
   page.on("requestfailed", done);
   const settled = () => expect.poll(() => seen.open).toBe(0);
   return { seen, settled };
-}
-
-const stub = (page: Page, pathname: string, method: string, answer: (route: Route) => unknown) =>
-  page.route(
-    (url) => url.pathname === pathname,
-    async (route) => {
-      if (route.request().method() !== method) await route.fallback();
-      else await answer(route);
-    },
-  );
-
-const failWith = (status: number, code: string, requestId: string) => (route: Route) =>
-  route.fulfill({
-    status,
-    headers: { "content-type": "application/json", "x-request-id": requestId },
-    body: JSON.stringify({ error: { code, message: "stubbed failure" } }),
-  });
-
-/** Presses Tab until `target` has the focus. */
-async function tabTo(page: Page, target: Locator) {
-  for (let n = 0; n < 40; n += 1) {
-    if (await target.evaluate((el) => el === document.activeElement)) return;
-    await page.keyboard.press("Tab");
-  }
-  throw new Error("the control was not reached by Tab in 40 presses");
 }
 
 const focusInDialog = (page: Page) =>
@@ -258,6 +239,13 @@ async function canHoldRendering(page: Page) {
 const holding = <T>(page: Page, run: (hold: Hold) => T) =>
   page.evaluate(`(${run.toString()})(window.wbHold)`) as Promise<T>;
 
+/** Kind, organization and status: the cells after the name. */
+async function expectCells(row: Locator, texts: string[]) {
+  for (const [n, text] of texts.entries()) {
+    await expect(row.getByRole("gridcell").nth(n)).toHaveText(text);
+  }
+}
+
 // 8E-01, 8E-02: the page and who reaches it --------------------------------------------------
 
 for (const who of ["an installation admin", "an organization viewer"] as const) {
@@ -304,19 +292,19 @@ test("8E-03 only the nodes of the caller's organization are listed, with name, k
   seedNodes({ organizationId: foreign.id, names: [`foreign-${id}`], status: "online" });
   await openNodes(page, signedIn, user);
 
-  await expect(grid(page).getByRole("columnheader")).toHaveText([
+  // Step E2 adds a column of actions after these four.
+  const columns = grid(page).getByRole("columnheader");
+  for (const [n, title] of [
     messages.field.name,
     messages.nodes.kind,
     messages.nodes.organization,
     messages.nodes.status,
-  ]);
+  ].entries()) {
+    await expect(columns.nth(n)).toHaveText(title);
+  }
   const row = grid(page).getByRole("row", { name: `mine-${id}` });
   await expect(row.getByRole("rowheader")).toHaveText(`mine-${id}`);
-  await expect(row.getByRole("gridcell")).toHaveText([
-    messages.nodes.kinds.shared,
-    org.name,
-    messages.nodes.statuses.online,
-  ]);
+  await expectCells(row, [messages.nodes.kinds.shared, org.name, messages.nodes.statuses.online]);
   await expect(grid(page).getByRole("rowheader")).toHaveCount(1);
   await expect(page.locator("body")).not.toContainText(`foreign-${id}`);
 });
@@ -337,7 +325,7 @@ test("8E-03 the owner of a personal node without a membership sees it, with the 
     ownerUserId: user.id,
   });
   await openNodes(page, signedIn, user);
-  await expect(grid(page).getByRole("row", { name }).getByRole("gridcell")).toHaveText([
+  await expectCells(grid(page).getByRole("row", { name }), [
     messages.nodes.kinds.personal,
     org.id,
     messages.nodes.statuses.online,
@@ -361,7 +349,7 @@ for (const status of Object.keys(STATUS_TEXT) as NodeStatus[]) {
     const name = `node-${unique()}`;
     seedNodes({ organizationId: orgs[0]!.id, names: [name], status });
     await openNodes(page, signedIn, user);
-    await expect(grid(page).getByRole("row", { name }).getByRole("gridcell").last()).toHaveText(
+    await expect(grid(page).getByRole("row", { name }).getByRole("gridcell").nth(2)).toHaveText(
       STATUS_TEXT[status],
     );
   });
@@ -1152,7 +1140,7 @@ for (const way of ["a double click", "two presses of Enter"] as const) {
     await expect(organizationSelect(page)).toBeDisabled();
     await expect(kindSelect(page)).toBeDisabled();
     release();
-    seedToken(((await (await answered).json()) as { token: string }).token);
+    recordToken(((await (await answered).json()) as { token: string }).token);
     await expect(tokenField(page)).toBeVisible();
     await requests.settled();
     expect(requests.seen.posts).toBe(1);
@@ -1181,16 +1169,23 @@ for (const [status, code, text] of [
   });
 }
 
-// 8E-36 to 8E-43: accessibility and client security ------------------------------------------
+test("8E-23 a token request whose answer is lost says a token may exist and shows none", async ({
+  page,
+  api,
+  signedIn,
+}) => {
+  const { user } = await member(api);
+  await openNodes(page, signedIn, user);
+  await openDialog(page);
+  await stub(page, ENROLL_API, "POST", (route) => route.abort("failed"));
+  await submitButton(page).click();
+  await expect(dialogOf(page).getByRole("alert")).toHaveText(t.noAnswer);
+  await expect(page.getByRole("alert")).toHaveCount(1);
+  await expect(tokenField(page)).toHaveCount(0);
+  await expect(submitButton(page)).toBeVisible();
+});
 
-async function axeViolations(page: Page): Promise<string[]> {
-  // The Page type of @axe-core/playwright is of a newer playwright-core; see a11y.spec.ts.
-  const forAxe = page as unknown as ConstructorParameters<typeof AxeBuilder>[0]["page"];
-  const result = await new AxeBuilder({ page: forAxe })
-    .withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"])
-    .analyze();
-  return result.violations.map((v) => `${v.id}: ${JSON.stringify(v.nodes[0]?.target)}`);
-}
+// 8E-36 to 8E-43: accessibility and client security ------------------------------------------
 
 for (const state of ["loading", "empty", "error", "data"] as const) {
   test(`8E-36 the page in the ${state} state has no axe violation`, async ({
@@ -1264,7 +1259,7 @@ test("8E-37 a token is created with the keyboard only @engines", async ({
   await tabTo(page, submitButton(page));
   const answered = page.waitForResponse((r) => new URL(r.url()).pathname === ENROLL_API);
   await page.keyboard.press("Enter");
-  seedToken(((await (await answered).json()) as { token: string }).token);
+  recordToken(((await (await answered).json()) as { token: string }).token);
   await expect(tokenField(page)).toBeFocused();
   await tabTo(page, dialogOf(page).getByRole("button", { name: t.close }));
   await page.keyboard.press("Enter");
@@ -1321,45 +1316,6 @@ test("8E-40 a created token is announced in a polite live region, without the to
   );
   expect(inRegions, "a live region holds the token").toBe(false);
 });
-
-/**
- * CSP violations and CSP console errors of a page. WebKit reports `style-src-attr inline` for every
- * `<select>` element, also one with no attribute at all on a page with no script of the app (the
- * test below proves it); React Aria's Select renders a hidden one. Only that report is set aside:
- * WebKit, directive `style-src-attr`, on a SELECT that carries no `style` attribute, and WebKit's
- * console line for a refused inline style. That line names no element, so the event is what tells
- * an inline style of the app from the report of the engine. Chromium sets nothing aside.
- */
-async function watchCsp(page: Page, engine: string) {
-  const reports: { text: string; engineSelect: boolean }[] = [];
-  const consoleErrors: string[] = [];
-  await page.exposeFunction("wbCsp", (text: string, engineSelect: boolean) => {
-    reports.push({ text, engineSelect });
-  });
-  await page.addInitScript(() => {
-    const w = window as unknown as { wbCsp: (text: string, engineSelect: boolean) => void };
-    document.addEventListener("securitypolicyviolation", (e) => {
-      const target = e.target instanceof Element ? e.target : null;
-      w.wbCsp(
-        `${e.violatedDirective} ${e.blockedURI} on ${target?.nodeName ?? "?"}`,
-        e.violatedDirective === "style-src-attr" &&
-          target?.nodeName === "SELECT" &&
-          !target.hasAttribute("style"),
-      );
-    });
-  });
-  page.on("console", (m) => {
-    if (m.type() === "error" && /content.security.policy|refused to/i.test(m.text()))
-      consoleErrors.push(m.text());
-  });
-  const inlineStyle = /^Refused to apply a stylesheet\b.*\bstyle-src\b/;
-  return () => [
-    ...reports.filter((r) => !(engine === "webkit" && r.engineSelect)).map((r) => r.text),
-    ...consoleErrors
-      .filter((text) => !(engine === "webkit" && inlineStyle.test(text)))
-      .map((text) => `console ${text}`),
-  ];
-}
 
 test("8E-41 the page and the dialog raise no CSP violation and stay on their origin @engines", async ({
   page,

@@ -69,10 +69,16 @@ export interface ConfirmDialogProps extends Omit<ModalProps, "children"> {
   confirmLabel: string;
   cancelLabel?: string;
   /**
-   * Runs on confirm; the dialog closes when it settles. It must handle its own errors
+   * Runs on confirm; the dialog closes when it settles, and cannot be dismissed before (else it can
+   * be opened and confirmed again). The caller bounds the wait (a request with a timeout). It must handle its own errors
    * (a rejected promise is not caught here and reaches the console).
    */
   onConfirm: () => void | Promise<void>;
+  /**
+   * The confirm button does nothing and reads as disabled. It stays focusable: a focused button that
+   * becomes `disabled` drops focus to <body>, where Escape no longer reaches the dialog.
+   */
+  isConfirmDisabled?: boolean;
   /** Confirm button style; "danger" by default (this component is for destructive actions). */
   variant?: Extract<ButtonVariant, "primary" | "danger">;
 }
@@ -84,11 +90,17 @@ export function ConfirmDialog({
   confirmLabel,
   cancelLabel = "Cancel",
   onConfirm,
+  isConfirmDisabled = false,
   variant = "danger",
   ...modalProps
 }: ConfirmDialogProps) {
+  const [pending, setPending] = useState(false);
   return (
-    <Modal {...modalProps}>
+    <Modal
+      {...modalProps}
+      isDismissable={!pending && modalProps.isDismissable !== false}
+      isKeyboardDismissDisabled={pending || modalProps.isKeyboardDismissDisabled}
+    >
       <Dialog title={title} role="alertdialog">
         {({ close }) => (
           <ConfirmBody
@@ -96,7 +108,10 @@ export function ConfirmDialog({
             confirmLabel={confirmLabel}
             cancelLabel={cancelLabel}
             onConfirm={onConfirm}
+            isConfirmDisabled={isConfirmDisabled}
             variant={variant}
+            pending={pending}
+            setPending={setPending}
           >
             {children}
           </ConfirmBody>
@@ -112,21 +127,28 @@ function ConfirmBody({
   confirmLabel,
   cancelLabel,
   onConfirm,
+  isConfirmDisabled,
   variant,
+  pending,
+  setPending,
 }: {
   close: () => void;
   children: ReactNode;
   confirmLabel: string;
   cancelLabel: string;
   onConfirm: () => void | Promise<void>;
+  isConfirmDisabled: boolean;
   variant: "primary" | "danger";
+  pending: boolean;
+  setPending: (pending: boolean) => void;
 }) {
-  const [pending, setPending] = useState(false);
   const confirm = async () => {
+    if (isConfirmDisabled) return;
     setPending(true);
     try {
       await onConfirm();
     } finally {
+      setPending(false);
       close();
     }
   };
@@ -137,7 +159,14 @@ function ConfirmBody({
         <Button variant="secondary" autoFocus onPress={close} isDisabled={pending}>
           {cancelLabel}
         </Button>
-        <Button variant={variant} onPress={confirm} isPending={pending}>
+        <Button
+          variant={variant}
+          onPress={confirm}
+          isPending={pending}
+          aria-disabled={isConfirmDisabled || undefined}
+          // "!": Button's own `aria-disabled:cursor-progress` would win by order.
+          className={isConfirmDisabled ? "opacity-50 aria-disabled:cursor-not-allowed!" : undefined}
+        >
           {confirmLabel}
         </Button>
       </div>

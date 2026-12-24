@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import { ApiFailure } from "../api/client";
 import { messages } from "../messages";
 import { MeContext, type Me } from "../session";
-import { EnrollForm, type AllOrganizations } from "./enroll-dialog";
+import { createFailureText, EnrollForm, type AllOrganizations } from "./enroll-dialog";
 
 const loaded: AllOrganizations = {
   items: [
@@ -44,5 +44,17 @@ describe("EnrollForm", () => {
     const html = markup(loaded);
     expect(html).not.toContain('role="alert"');
     expect(html).toContain(messages.nodes.token.submit);
+  });
+});
+
+describe("createFailureText", () => {
+  it("says a token may have been created when no answer came", () => {
+    expect(createFailureText(new ApiFailure({ status: 0 }))).toBe(messages.nodes.token.noAnswer);
+  });
+
+  it("reads an answered refusal as every other write does", () => {
+    expect(createFailureText(new ApiFailure({ status: 403 }))).toBe(
+      messages.errors["auth.forbidden"],
+    );
   });
 });

@@ -13,7 +13,7 @@ import {
   TextField,
 } from "@workbench/ui";
 import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { api, unwrap } from "../api/client";
+import { api, unwrap, type ApiFailure } from "../api/client";
 import { actionFailureText, toFailure } from "../api/errors";
 import { useOrganizations } from "../api/lookup";
 import type { components } from "../api/schema";
@@ -92,6 +92,11 @@ function EnrollBody({ organizations, onClose }: BodyProps) {
   );
 }
 
+/** There is no list of tokens to check: the text of a lost answer says what may exist. */
+export function createFailureText(f: ApiFailure): string {
+  return f.status === 0 ? t.noAnswer : actionFailureText(f);
+}
+
 export function EnrollForm({
   organizations,
   onClose,
@@ -120,7 +125,7 @@ export function EnrollForm({
           await unwrap(api.POST("/api/v1/node-enrollments", { body: { kind, organizationId } })),
         );
       } catch (e) {
-        setFailure(actionFailureText(toFailure(e)));
+        setFailure(createFailureText(toFailure(e)));
       }
     });
   }
