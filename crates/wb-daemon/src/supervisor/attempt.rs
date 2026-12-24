@@ -1728,6 +1728,44 @@ mod tests {
         assert_eq!(node.states(), ["accepted", "spawned", "ended", "closed"]);
     }
 
+    /// 10.3: the start does not wait for `work/`.
+    #[test]
+    fn the_workspaces_that_a_full_start_deletes_share_its_budget_and_the_sweep_takes_the_rest() {
+        let node = Node::with(Options {
+            timing: Timing {
+                sweep_budget: Duration::from_millis(500),
+                ..Timing::default()
+            },
+            ..Options::default()
+        });
+        let mut journal = Journal::open(node.tmp.path()).unwrap();
+        let mut names = Vec::new();
+        for n in 1..=2 {
+            let entry = super::super::testing::entry(n);
+            journal.entry(&entry).unwrap();
+            journal.spawned(entry.command).unwrap();
+            leftover(&node, &entry.name());
+            // A folder that takes all the time it gets.
+            lock(&node.stand.refuse).insert(entry.name(), "stuck");
+            names.push(std::ffi::OsString::from(entry.name()));
+        }
+        drop(journal);
+        let shared = Arc::clone(&node.shared);
+        *lock(&shared.journal) = Journal::open(node.tmp.path()).unwrap();
+        full_while_there_is_a_workspace(&node, "commands.log");
+        // No sweep takes an entry out of the list.
+        shared.stop.set((Instant::now(), "stopped")).unwrap();
+        assert_eq!(shared.recover().unwrap().len(), 2);
+        // `run/` and the folder of each, all with one limit.
+        let limits = lock(&node.stand.runs).clone();
+        assert_eq!(limits.len(), 4);
+        assert!(limits.iter().all(|until| *until == limits[0]), "{limits:?}");
+        assert_eq!(
+            lock(&shared.dead).iter().cloned().collect::<Vec<_>>(),
+            names
+        );
+    }
+
     #[test]
     fn a_record_with_a_pid_that_finds_no_room_does_not_hold_the_clocks() {
         let node = Node::with(Options {

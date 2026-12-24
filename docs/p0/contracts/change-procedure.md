@@ -108,7 +108,7 @@ Each entry names the contract, why it is additive, the hash it changes, and who 
    - Additive under the C2 rule: a new module; no existing type, value or transition changes. No new dependency of `wb-domain`.
    - Hash it changes: C2 only. Planned red window: from the merge of B-01 until the solution-architect copies the C2 hash from the output of the freeze test. If another hash differs, stop. On 2026-12-24 the EM gave the C2 value only; the solution-architect copied it and did not recompute it. The live freeze test on the updated record is still to be run by the EM.
    - As built (read by the solution-architect on 2026-12-24): `lib.rs` holds the module lines known before plus `pub mod redact;`, and nothing else. `redact.rs` uses only the standard library and `serde_json`, which `wb-domain` already had. The solution-architect had no shell to diff the files.
-   - Reviewed by: the solution-architect against 02, 05, 09 (no text change needed): done on 2026-12-24. The security-reviewer for the module and the code-reviewer for the diff: pending.
+   - Reviewed by: the solution-architect against 02, 05, 09 (no text change needed): done on 2026-12-24. The security-reviewer for the module and the code-reviewer for the diff: finished and accepted (EM report, 2026-12-24).
    - Not changed: C1, C3, C4, C5, C6.
 
 ## Review by the owning section

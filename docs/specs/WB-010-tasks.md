@@ -388,7 +388,7 @@ The PM approved 10C-19, 10C-20 and 10C-21 on 2026-12-24 ("Duyệt lần 42"). Th
 
 # Part B: the daemon supervises workers
 
-Split written 2026-12-24 by the architect, revised the same day with the code review and the security review of the split; the findings of both are in the text. Scope: criteria 10B-01 to 10B-18 only. State on 2026-12-24: B-01 is built and not merged (EM report); B-02 to B-06 are open. Part A is accepted ("Duyệt lần 45").
+Split written 2026-12-24 by the architect, revised the same day with the code review and the security review of the split; the findings of both are in the text. Scope: criteria 10B-01 to 10B-18 only. State on 2026-12-24: the product code of B-01 to B-04 is written and not merged; its tests may still change. Sections 10.2, 10.3, 10.5 and 10.6 were compared with the code of `supervisor/` that day, by reading only. Part A is accepted ("Duyệt lần 45").
 
 New in total: one additive line in C2 (`pub mod redact;`, entry 7 of `change-procedure.md`), the dated note of 10-T-3 in ADR-0003, two keys of `daemon.toml`. No new ADR, crate, third-party dependency, migration, route, permission, process type, proto field or error code. C1 and C3 to C6 stay.
 
@@ -436,7 +436,7 @@ Steps of 04 §8.2, on the raw protobuf message, because a changed snapshot never
 
 | # | Check | Result |
 |---|---|---|
-| 0 | Every id of the envelope and the three scope ids are UUIDs, fence, deadline and task id present, `node_id` is this node | Nothing starts, no event, one error line that names the field |
+| 0 | Every id of the envelope and the three scope ids are UUIDs, fence, deadline and task id present, the fence is from 1 to 2^63 − 1, `node_id` is this node | Nothing starts, no event, one error line that names the field |
 | 1 | `command_id` or (execution, fence) is in `commands.log` | Nothing new |
 | 2 | Deadline passed (local clock; the offset of `Welcome` comes with M4) | `deadline_exceeded` |
 | 3 | `max_workers` reached, spool high, or the daemon is stopping | `capacity` |
@@ -451,6 +451,8 @@ Consent (`consent_missing`) is part C.
 
 Order of writes. Refused: first `TASK_REJECTED` in the spool, then the line in `commands.log`. A crash between them gives a second refusal, which is harmless; the other order would lose the answer. Accepted: first the line, then `TASK_ACCEPTED`, then the workspace, then the worker. A crash there never gives a second worker, and the next start writes a missing `TASK_ACCEPTED` (10.3).
 
+Before the line `accepted`, the slot is taken under the lock that `stop_all` also takes, and the stop is checked again under it. So a stop either waits for this attempt, or came first; then the command is refused with `capacity`.
+
 ### 10.3 Files for a restart
 
 `commands.log` (0600): one JSON line per step, fsync before the daemon acts.
@@ -459,12 +461,12 @@ Order of writes. Refused: first `TASK_REJECTED` in the spool, then the line in `
 - `{"state":"ended", commandId, exitedEventId, failedEventId?, occurredAt, durationMs, exitCode?, signal?, finalWorkerSeq, lastReadSeq?, code?, reason?, workerSpawned?}` (`lastReadSeq` only after a cut, 10.6): the chosen result, before its events are appended. No `exitedEventId` when no worker was started.
 - `{"state":"closed", commandId}`, after the end events are in the spool.
 
-A last line without a newline is cut off at the start. Any other unreadable line ends the start with exit 1, because guessing could start a worker twice. The file is not compacted before M4 (04 §8.1 needs acknowledgements).
+A last line without a newline is cut off at the start. Any other unreadable line ends the start with exit 1, because guessing could start a worker twice. Unreadable also means a value that no event could carry: a fence outside 1 to 2^63 − 1, a `finalWorkerSeq` above 2^63 − 1, a `code` or `reason` that has not the form of one. The file is not compacted before M4 (04 §8.1 needs acknowledgements).
 
-`workers/<worker_id>.json` (0600): `{bootId, machineBootId, commandId, attemptDir, pid?, startedAt?}`. Written without `pid` before the start and again with it right after. `machineBootId` is the boot of the machine (Linux: `/proc/sys/kernel/random/boot_id`; macOS: `/usr/sbin/sysctl -n kern.bootsessionuuid`, believed). If it differs, no pid matches. A process group is not recorded, because after a restart its number alone may select nothing.
+`workers/<worker_id>.json` (0600): `{bootId, machineBootId, commandId, attemptDir, pid?, startedAt?}`. Written without `pid` before the start and again with it right after. The loop of the attempt does the second write: without room it tries again every 100 ms while the clocks run, and gives up when the worker is dead. If the daemon dies before that write, the next start finds the worker only by the marker in its environment (10.6). `machineBootId` is the boot of the machine (Linux: `/proc/sys/kernel/random/boot_id`; macOS: `/usr/sbin/sysctl -n kern.bootsessionuuid`, believed). If it differs, no pid matches. A process group is not recorded, because after a restart its number alone may select nothing.
 
 At the start, before the first connection, for each accepted line without `closed`, in this order:
-1. Kill what is left (10.6).
+1. Kill what is left (10.6), then delete `run/`. All attempts together have 30 s for `run/`; one that could not be deleted is logged and goes first in the list of old workspaces.
 2. `nodeId` is another node (the directory was enrolled again): no event; go to step 5. Its spool was moved aside already.
 3. No `ended` line: choose the result and write that line. With `spawned`: `WORKER_EXITED` with the last number of the stream and, if the stream has no end event, `EXECUTION_FAILED` `worker.orphaned` (`daemon_restart`, `workerSpawned` true). Without `spawned`: `EXECUTION_FAILED` `worker.spawn_failed` (`daemon_restart`, `workerSpawned` false).
 4. Append those events of the lines that the daemon streams in the spool do not hold, with the ids of the lines: `TASK_ACCEPTED` (only without `spawned`; with it the event is in the spool already), then the events of `ended`. The same id twice is one event. M4 must treat it so in ingest too, because by then the first copy may be acknowledged and deleted here.
@@ -476,16 +478,18 @@ At the start, for every open attempt and before the first new one, the daemon de
 
 If a process survives the kill, the daemon logs it, writes nothing for that attempt, keeps record and workspace, counts the slot as used and tries again every 60 s.
 
-**No room at the start.** If a line or an event of these steps fails with `StorageFull` or `QuotaExceeded` (own backlog at the cap, or a full disk), the start does not wait: the attempt stays open exactly as above, with one log line, and the daemon connects. Sending the backlog is what frees room. A failed line of `commands.log` is cut back to the old length first; if that fails, exit 1. Each new try starts from what `commands.log` holds by then, not from the copy read at the start, so an `ended` line is never chosen twice.
+**No room at the start.** If a line or an event of these steps fails with `StorageFull` or `QuotaExceeded` (own backlog at the cap, or a full disk), the start does not wait: the attempt stays open exactly as above, with one log line, and the daemon connects. Sending the backlog is what frees room. A failed line of `commands.log` is cut back to the old length first; if that fails, exit 1. Each new try starts from what `commands.log` holds by then, not from the copy read at the start, so an `ended` line is never chosen twice. When there is no room, the daemon also deletes the workspace of that attempt at once, for at most 30 s, because it may be what fills the disk; its processes are dead, and a recovery copies no evidence. The next try, 60 s later, uses the room. This is the one case in which the start deletes more than `run/`, so a full disk can delay the first connection by up to 30 s for each open attempt.
 
 **Damage.** An end event behind a damaged record cannot be read and counts as lost: the run becomes `worker.orphaned`, with the last readable number.
 
-**Thread.** `serve` runs `supervise` on a `std` thread of its own and waits for its result or for a signal; a result that is ready is taken first. A signal ends the daemon at once with exit 0. That is safe because every step can be repeated after a crash. `Spool::open` before it stays on the runtime thread (the residual on slow starts in `WB-008-tasks` 2.14 remains for that part).
+**Thread.** `serve` runs `supervise` on a `std` thread of its own and waits for its result or for a signal; a result that is ready is taken first. A signal ends the daemon at once with exit 0. That is safe because every step can be repeated after a crash. The lock of `run` is held until the process ends, because threads of the supervisor can still write `commands.log` when `serve` returns. `Spool::open` before it stays on the runtime thread (the residual on slow starts in `WB-008-tasks` 2.14 remains for that part).
 
 ### 10.4 Threads
 
 The session keeps its one `tokio` thread. The supervisor uses `std` threads, so no slow disk, copy or worker can delay a heartbeat, and the daemon needs no new `tokio` feature:
-- one supervisor thread: start-up work of 10.3, the feed, 10.2;
+- one short thread for the start-up work of 10.3;
+- one supervisor thread: the feed, 10.2, and every 60 s the attempts that stayed open (10.3);
+- one short thread per read of the process table (10.6), at most one at a time for each table;
 - one thread per attempt, alive as long as its worker (04 §14.4 needs that for part C);
 - three helpers per attempt: readers of stdout and stderr, and a writer of stdin, because a worker that reads nothing must not stop the clocks;
 - one short thread for the adapter check, and one for `stop_all` (10.6);
@@ -624,7 +628,7 @@ pub enum Refused {
 - Full, worker alive: the attempt keeps its events in memory, stops reading the pipe and tries again every 100 ms, while its clocks go on. Nothing is dropped.
 - Worker dead: what is left in memory and in the pipe is always written, also above the cap, so nothing is dropped and the attempt ends. From the worker's death at most 64 held events plus 256 KiB from the pipe are taken; more is `worker.crashed` (`protocol`). The reader hands over one event at a time, without a queue; that event counts as pipe. So one attempt leaves at most about 4.3 MiB. Above 80 percent of the cap, counted over all streams, no new execution is accepted, so the excess is at most that times `max_workers`. The percentage reported stays at most 100.
 - Only a disk that is really full can cut the stream of a dead worker. It then ends at the last event written, with one log line, and `finalWorkerSeq` is that number. The daemon goes on reading and checking what it cannot store (result: 10.6).
-- Full for the daemon's own events: try again every second. The slot stays used, and no new command is read from the feed. The start-up work does not wait like this (10.3).
+- Full for the daemon's own events, a line of `commands.log` or the first worker record: try again every second. The slot stays used; while the supervisor thread itself waits (`TASK_ACCEPTED`, `TASK_REJECTED` and their lines), no new command is read from the feed. `WORKER_STARTED` and the second worker record are tried again every 100 ms in the loop of the attempt, so its clocks run meanwhile. The start-up work does not wait like this (10.3).
 - Any write error other than `StorageFull` and `QuotaExceeded`, among them the closed or damaged own stream (`spool.rs:423`): one log line, and the daemon ends with exit 1. The service starts it again, with a new own stream, and 10.3 cleans up.
 - `Outbox` holds `Arc<Mutex<Spool>>` and a copy of `own`. The runtime thread never waits for the lock, since the daemon's own append holds it during its fsync:
   - `capacity()`, `Hello`, the heartbeat and `say_damage` read `Gauge` only.
@@ -638,7 +642,7 @@ pub enum Refused {
 
 `Hello` must come within 10 s with `ipc_version` 1 and the pid of the child. Then `Start`: the ids and times of the command, `workspace_path` filled in, and the two blocked targets: a path below a folder that does not exist, and a loopback port that was just closed. (Duty "prove that each target works outside the sandbox": without a sandbox there is nothing to prove, so it is built with the sandbox, in part C, before any profile is reported.)
 
-**Frames.** The reader accepts at most 64 KiB + 16 bytes per frame. For each event, in this order: `event_from_proto` as a worker event; number = previous + 1; stream, worker, node, run, fence, organization, workspace, project, correlation id, task; execution = the parent or a child announced before; the source (below); no daemon-only field or `policy.denied` (`host`, `port` and `denials` of `EXECUTION_PROGRESS` are daemon-only and refused; its token numbers never drive a limit); the first event is `EXECUTION_STARTED`, once, or `EXECUTION_FAILED` as the only event (the worker sends that when a check refuses the input or it cannot open its workspace); nothing after the end event; no logical path twice. Then redaction (10.7), then conversion again. Any failure: stop reading, kill the tree, `worker.crashed` (`protocol`). One exception: if redaction makes `EXECUTION_COMPLETED` larger than 64 KiB, its output becomes the reference of 03 §3.2 (`truncated`, `evidencePath` `result.json`, its announced `sha256`), as the worker does.
+**Frames.** The reader accepts at most 64 KiB + 16 bytes per frame. For each event, in this order: `event_from_proto` as a worker event; number = previous + 1; stream, worker, node, run, fence, organization, workspace, project, correlation id, task; execution = the parent or a child announced before; the source (below); no daemon-only field or `policy.denied` (`host`, `port` and `denials` of `EXECUTION_PROGRESS` are daemon-only and refused; its token numbers never drive a limit); the first event is `EXECUTION_STARTED`, once, or `EXECUTION_FAILED` as the only event (the worker sends that when a check refuses the input or it cannot open its workspace); nothing after the end event; no logical path twice; no `eventId` twice in this stream (the daemon compares only within the stream; other streams are the duty of ingest, section 14). `APPROVAL_REQUIRED` is refused until M5. Then redaction (10.7), then conversion again. Any failure: stop reading, kill the tree, `worker.crashed` (`protocol`). One exception: if redaction makes `EXECUTION_COMPLETED` larger than 64 KiB, its output becomes the reference of 03 §3.2 (`truncated`, `evidencePath` `result.json`, its announced `sha256`), as the worker does.
 
 Source: `EXECUTION_STARTED`, `EXECUTION_COMPLETED`, `EXECUTION_FAILED`, `EXECUTION_CANCELLED` and `EVIDENCE_CREATED` have source `worker`, this worker's id and the parent's execution. `AGENT_*` and `EXECUTION_PROGRESS` have source `agent` and their own execution as id. (The security review put `EXECUTION_PROGRESS` with `worker`; the accepted worker sends it as `agent`, `events.rs:258`, and 06 §2 wants that.) In `AGENT_DELEGATED` the parent is this execution, and the child id is new in this stream and not in `commands.log`.
 
@@ -649,13 +653,15 @@ An incomplete last frame of a worker that is dead is dropped and logged. It is n
 **Clocks.** Hard clock `wallClockSeconds` × 1000 + lease + grace + kill grace from the start: kill, `limit.wall_clock`. After a `Cancel`: grace + kill grace, then kill. After the end event or the end of stdout: 10 s, then kill (`hung`).
 
 **End.** In this order:
-1. Read stdout to its end. If the worker is dead and there is no end within 1 s, kill the tree and read on.
+1. Read stdout to its end. If the worker is dead and there is no end within 1 s, kill the tree and read on. If the pipe is still open 12 s after the death, a process outside the tree holds it: one log line, and the daemon stops reading.
 2. Kill the tree, also after a normal exit. If something survives, copy nothing: log it, leave the attempt open and treat it as in 10.3, every 60 s.
 3. Copy the announced evidence (10.7), `result.json` and the transcript first. Nothing of the attempt is alive, so no pipe waits for the copy and no kill clock runs.
 4. Write a held `EXECUTION_COMPLETED` as soon as its two files are copied; the other files follow.
 5. Decide the result by the table below. Line `ended`.
 6. `WORKER_EXITED` and, if needed, `EXECUTION_FAILED` (`causationId` = the first) in one append. Usage stays empty until the watchdog of part C.
 7. Line `closed`, delete the record, delete the workspace, free the slot.
+
+No room for the line `ended` or for the events of step 6: the workspace is deleted first, then the write is tried again every second. The workspace may be what fills the disk, and the evidence is copied by then. During a stop only `run/` goes, as always.
 
 | What happened (first match) | Daemon records |
 |---|---|
@@ -669,13 +675,29 @@ An incomplete last frame of a worker that is dead is dropped and logged. It is n
 | Exit 31 | `worker.crashed` (`exit`), `workerSpawned` false |
 | Other code, or a signal | `worker.crashed` (`exit` or `signal`) |
 
-**After a cut** (`StorageFull` of the disk, 10.5). The daemon goes on reading and checking what it cannot store. If the lost end event is `EXECUTION_FAILED`, the daemon's event takes its code instead of `spool.full`. Every daemon `EXECUTION_FAILED` after a cut says in `message`: `worker stream cut after <last written> of <last read>`.
+**After a cut** (`StorageFull` of the disk, 10.5). The daemon goes on reading and checking what it cannot store. If the lost end event is `EXECUTION_FAILED`, the daemon's event takes its code instead of `spool.full`, if it has the form of a code; the reason stays `stall`. Every daemon `EXECUTION_FAILED` after a cut says in `message`: `worker stream cut after <last written> of <last read>`.
 
 **A success without its evidence.** The daemon holds `EXECUTION_COMPLETED`, the only event it holds, in memory. It writes the event when `result.json` and `transcript.ndjson` were announced and copied, also when the worker then had to be killed because it did not exit. A broken rule after the event discards it (`protocol`). Without the two files the event is not written, its number does not count in `finalWorkerSeq`, and the daemon records its own failure. Price: if the daemon dies between reading the event and copying the two files, a finished run is recorded as `worker.orphaned`. This keeps the rule of 06 §4: the daemon writes `EXECUTION_FAILED` only when the worker's stream has no end event. No new code or field. `evidence.missing` is right because the usual cause is an agent that deleted `out/`; its class is not retried by default, while `worker.crashed` would be. After a failed or cancelled run the worker's own event stays, and missing files are only logged.
 
-**Killing the tree** (`tree.rs`). Until part C there is no sandbox that holds all processes, and the agent has its own group. The daemon takes the process table (Linux: `/proc`; macOS: `/bin/ps`, absolute path) and selects: the worker's group while the worker is not collected; every descendant of the worker; every process with exactly `WB_OUTPUT_DIR=<this attempt>/out` in its environment; every member of a group whose id is the pid of a selected process. After a restart nothing is selected by a group number alone; an old worker is matched by machine boot, pid and start time. SIGKILL goes to single pids of the daemon's own user, never to a group, and the start time is compared again right before each signal (Linux: through a pidfd). Then look again until nothing is left, at most 5 s. This also finds the agent of a worker that died before it knew its group. The daemon's own pid and group are never selected. Environments are compared in memory and never logged. Limit: a process that left the group and hides its environment (on macOS: system binaries) escapes. That is accepted for test builds only; 10C-09 closes it.
+**Killing the tree** (`tree.rs`). Until part C there is no sandbox that holds all processes, and the agent has its own group. The daemon takes the process table (Linux: `/proc`; macOS: `/bin/ps`, absolute path) and selects:
+- the worker, and its group while the worker is not collected;
+- every process with `WB_OUTPUT_DIR=<this attempt>/out` in its environment. On macOS `ps` rewrites bytes outside printable ASCII, so there the end of the path after the last such byte is compared, which always holds the folder of the attempt;
+- every process that an earlier look of this attempt selected (a root), by pid and start time;
+- every descendant of a selected process, and every member of a group whose id is the pid of a selected process. Within one kill, a selected group stays selected while it has a member, also after its leader is gone.
 
-**Stopping the daemon.** `serve` calls `stop_all` once, right after `attempts` returned, for every result: a signal (exit 0), `node_disabled` (3), enroll again (4), identity changed or any other failure (1). The exit code stays as today. `stop_all` runs on its own thread; `serve` waits for it or for the next signal, which ends the daemon at once. For that, `run` hands `serve` the signals themselves, not a future that is used up by the first one. Without workers nothing takes longer than today.
+A living worker is stopped in this order:
+1. One look at the table. What it selects becomes a root for every later look: once the worker is dead, nothing else names a child that left its group and its environment. This look holds the kill back for at most 1 s; without a table in that time the daemon goes on.
+2. SIGKILL to the worker alone, whatever the look gave. It needs no table and no start time, because the pid of a child that is not collected cannot be reused.
+3. The kill of the tree: look, kill what is selected, look again after 50 ms. It ends when two looks in a row select nothing and no process changed while its environment was read. What it selects becomes a root too.
+4. While the worker still lives, all of this again, 1 s after the last kill ended.
+
+A worker that is already dead (it ended by itself, or a recovery) has only step 3. A recovery finds the worker by its record.
+
+The table is read on a helper thread. A read that does not return is waited for again and not started twice, and each `ps` is ended after 5 s. If step 3 gets no table within 5 s, the kill counts as failed and the attempt stays open.
+
+Rules for all of it: After a restart nothing is selected by a group number alone; an old worker is matched by machine boot, pid and start time. SIGKILL goes to single pids of the daemon's own user, never to a group, and the start time is compared again right before each signal (Linux: through a pidfd). The limit of step 3 is 5 s, checked between two looks. One look can itself wait 5 s, so a kill can take about 10 s when the table is slow, and on macOS longer, because the start time before each signal is one more `ps`. This also finds the agent of a worker that died before it knew its group. The daemon's own pid is never selected, and never anything by the number of the daemon's own group; a marked process or a descendant that moved into that group is selected one by one. Known gap: a child that no look saw, because it left group and environment and lost its parent before the first look, is not found. That includes every worker that ends by itself, since no look comes before its death. Environments are compared in memory and never logged. Limit: a process that left the group and hides its environment (on macOS: system binaries) escapes. That is accepted for test builds only; 10C-09 closes it.
+
+**Stopping the daemon.** `serve` calls `stop_all` once, right after `attempts` returned, for every result: a signal (exit 0), `node_disabled` (3), enroll again (4), identity changed or any other failure (1). The exit code stays as today. `stop_all` runs on its own thread; `serve` waits for it or for the next signal, which ends the daemon at once. For that, `run` hands `serve` the signals themselves, not a future that is used up by the first one. After `node_disabled` and enroll again, one deletion pass of at most 30 s follows on the same thread (section 13); it deletes nothing while an attempt has not ended. Without workers and old workspaces nothing takes longer than today.
 
 A stop has an upper limit, `STOP_LIMIT`, 60 s, whatever the command asked for:
 
@@ -770,7 +792,7 @@ The product worker gets no test switch. `crates/wb-acceptance/examples/fake_work
 - Owner: backend-engineer. Tier: critical. securityReview: true (process start, environment, frame checks, kill).
 - Files, all new in `crates/wb-daemon/src/supervisor/`: `mod.rs`, `admit.rs`, `journal.rs` (10.3), `attempt.rs`, `frames.rs`, `tree.rs`.
 - Do 10.2, 10.3, 10.4, 10.6. `admit`, `frames` and the result table are pure functions with their own unit tests.
-- Unit tests: each row of 10.2 and of the result table; a crash between any two writes of 10.2, 10.3 and 10.6: no event twice under two ids, none missing; an open attempt of another node; a start with the daemon's own bytes at the cap returns, and the attempt is closed once room is made, with one `ended` line and each event once; a line of `commands.log` that fails halfway is cut back; an end event behind damage gives `worker.orphaned`; the start returns while old workspaces are still there, `run/` of a recovered attempt and its `.part-*` files are gone by then; an entry that cannot be deleted does not starve the next one; a stop during a pass; the exact limit and one above it, with evidence and end event outside the count; `EXECUTION_FAILED` alone; a completed output that redaction makes too large; the rest of a dead worker at a full cap is stored whole; more than 256 KiB from the pipe after the death is `protocol`; a full disk cuts it, with a lost `EXECUTION_FAILED` and with a lost `EXECUTION_COMPLETED`, and the message names both numbers; a stop with a grace of one hour; a worker that never reads stdin; a blocked living worker that goes on when `ack` of an old daemon stream frees room, with every event stored once (real spool and real pipe; shown red once without the wake-up, which is the retry every 100 ms); a cut last frame; each source rule, and a child id that is taken; a binary replaced between two starts; the tree without the daemon's own group, with a reused pid, and with another machine boot.
+- Unit tests: each row of 10.2 and of the result table; a crash between any two writes of 10.2, 10.3 and 10.6: no event twice under two ids, none missing; an open attempt of another node; a start with the daemon's own bytes at the cap returns, and the attempt is closed once room is made, with one `ended` line and each event once; a line of `commands.log` that fails halfway is cut back; an end event behind damage gives `worker.orphaned`; the start returns while old workspaces are still there, `run/` of a recovered attempt and its `.part-*` files are gone by then; an entry that cannot be deleted does not starve the next one; a stop during a pass; the exact limit and one above it, with evidence and end event outside the count; `EXECUTION_FAILED` alone; a completed output that redaction makes too large; the rest of a dead worker at a full cap is stored whole; more than 256 KiB from the pipe after the death is `protocol`; a full disk cuts it, with a lost `EXECUTION_FAILED` and with a lost `EXECUTION_COMPLETED`, and the message names both numbers; a stop with a grace of one hour; a worker that never reads stdin; a blocked living worker that goes on when `ack` of an old daemon stream frees room, with every event stored once (real spool and real pipe; shown red once without the wake-up, which is the retry every 100 ms); a cut last frame; each source rule, and a child id that is taken; a binary replaced between two starts; the tree without the daemon itself and its group, but with a marked process and a descendant in that group, with a reused pid, and with another machine boot.
 - Covers (product side): 10B-01, 03, 04, 05, 08, 09, 11, 14, 15, 16.
 
 **B-04 Workspace and evidence**

@@ -418,7 +418,7 @@ pub struct Stand {
     pub table_hangs: AtomicBool,
     /// Kills of a worker alone that reached it.
     pub worker_kills: AtomicU32,
-    /// The limit of each deletion of a `run/`.
+    /// The limit of each deletion of a `run/` or of a leftover.
     pub runs: Mutex<Vec<Instant>>,
 }
 
@@ -486,6 +486,7 @@ impl Parts for Fake {
     }
 
     fn delete_leftover(&self, work: &Path, name: &OsStr, until: Instant) -> io::Result<()> {
+        lock(&self.0.runs).push(until);
         let name = name.to_str().unwrap();
         lock(&self.0.log).push(format!("enter {name}"));
         while self.0.sweep_hangs.load(Ordering::SeqCst) {
@@ -497,7 +498,11 @@ impl Parts for Fake {
             thread::sleep(until.saturating_duration_since(Instant::now()));
             return Err(io::ErrorKind::TimedOut.into());
         }
-        fs::remove_dir_all(work.join(name))
+        // As the real one: a folder that is gone is deleted.
+        match fs::remove_dir_all(work.join(name)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
     }
 
     fn delete_run_of(&self, work: &Path, name: &str, until: Instant) -> io::Result<()> {

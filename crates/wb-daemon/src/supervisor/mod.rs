@@ -788,10 +788,12 @@ impl Shared {
         let written = self.write_end(&open);
         // No room: the workspace may be what fills the disk. Its processes are dead.
         if written.as_ref().is_err_and(full) {
-            let until = Instant::now() + self.timing.sweep_budget;
+            // The same budget: at the start, one for all the open attempts.
             let name = OsString::from(entry.name());
-            if let Err(e) = self.parts.delete_leftover(&work, &name, until) {
+            if let Err(e) = self.parts.delete_leftover(&work, &name, prompts_until) {
                 log!("cannot delete a workspace: {e}");
+                // The sweep goes on with it: its processes are dead.
+                lock(&self.dead).push_back(name);
             }
         }
         written?;
