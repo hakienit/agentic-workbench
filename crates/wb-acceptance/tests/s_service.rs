@@ -1342,6 +1342,31 @@ async fn s_wb010_c09_after_a_killed_daemon_nothing_is_left_at_a_stop() {
     }
 }
 
+/// What was really seen, in the log of the job also for a test that passes: a direct write to
+/// stderr is not captured by the test harness. No key or token is ever in one.
+fn fact(line: std::fmt::Arguments) {
+    let _ = std::io::Write::write_fmt(
+        &mut std::io::stderr(),
+        format_args!("fact s_wb010: {line}\n"),
+    );
+}
+
+/// The `cgroup` part of the newest report that names `isolation/process`.
+fn claimed_cgroup(node: &Node) -> Value {
+    use wb_proto::pb::daemon_message::Body;
+    let received = node.plane.as_ref().expect("the control plane").received();
+    let newest = received.iter().rev().find_map(|m| {
+        let all = match &m.body {
+            Some(Body::Hello(hello)) => &hello.capabilities,
+            Some(Body::CapabilityReport(report)) => &report.capabilities,
+            _ => return None,
+        };
+        all.iter().find(|c| c.key == "isolation/process")
+    });
+    let value = &newest.expect("`process` in a report").value;
+    serde_json::to_value(value).expect("JSON")["cgroup"].clone()
+}
+
 /// Section 6, job S: the smallest limits that a policy can give.
 #[cfg_attr(
     target_os = "linux",
@@ -1382,13 +1407,15 @@ async fn s_wb010_one_process_and_64_mib_run_and_never_end_with_71() {
         assert_eq!(process(), before, "{unit:?}: not the same process");
 
         // A cgroup was really used. Without one the watchdog takes over in silence, and a broken
-        // `Delegate=yes` would pass everything above. Looked at while a worker runs, with a memory
-        // limit that no default has.
+        // `Delegate=yes` would pass everything above. Looked at while a worker runs, with limits
+        // that neither a default nor the fixture has.
         let (mark, _sweep) = new_mark();
         let mut staying = installed
             .node
             .command(agent(json!(["try", "detach", mark, "hang"])));
         staying.snapshot.limits.memory_mb = 512;
+        staying.snapshot.limits.max_processes = 100;
+        staying.snapshot.limits.cpu_cores = 3;
         installed.offer(&staying);
         wait(unit, "the child of the agent", || async {
             !marked(&mark).is_empty()
@@ -1398,10 +1425,14 @@ async fn s_wb010_one_process_and_64_mib_run_and_never_end_with_71() {
         let leaf = Path::new("/sys/fs/cgroup")
             .join(prop(unit, "ControlGroup").trim_start_matches('/'))
             .join(format!("worker-{}", worker.worker_id));
-        let read = |file: &str| {
-            std::fs::read_to_string(leaf.join(file))
-                .unwrap_or_else(|e| panic!("{unit:?}: {}: {e}", leaf.join(file).display()))
+        // The leaf belongs to the daemon's user and is closed to others: `sudo` reads it.
+        let cat = |args: &[&str]| {
+            let out = sudo(args).stdout;
+            String::from_utf8_lossy(&out).trim().to_owned()
         };
+        let read = |file: &str| cat(&["cat", text(&leaf.join(file))]);
+        let owned = cat(&["stat", "-c", "%U %a", text(&leaf)]);
+        fact(format_args!("{unit:?}: leaf {} is {owned}", leaf.display()));
         assert!(
             procs()
                 .iter()
@@ -1409,11 +1440,62 @@ async fn s_wb010_one_process_and_64_mib_run_and_never_end_with_71() {
             "{unit:?}: {} is not the outer process",
             worker.pid
         );
-        let members = read("cgroup.procs");
-        assert!(
-            members.lines().any(|l| l == worker.pid.to_string()),
-            "{unit:?}: the worker is not in its cgroup: {members:?}"
-        );
-        assert_eq!(read("memory.max").trim(), "536870912", "{unit:?}");
+
+        // The processes: the outer one, process 1 of the launcher and the detached child.
+        let members: Vec<u32> = read("cgroup.procs")
+            .lines()
+            .map(|l| l.parse().expect("a pid"))
+            .collect();
+        let first: Vec<u32> = procs()
+            .iter()
+            .filter(|p| p.parent == worker.pid)
+            .map(|p| p.pid)
+            .collect();
+        let child: Vec<u32> = marked(&mark).iter().map(|p| p.pid).collect();
+        fact(format_args!(
+            "{unit:?}: cgroup.procs {members:?}; outer {}; below it {first:?}; detached {child:?}",
+            worker.pid
+        ));
+        assert!(!first.is_empty() && !child.is_empty(), "{unit:?}");
+        for pid in [worker.pid].iter().chain(&first).chain(&child) {
+            assert!(
+                members.contains(pid),
+                "{unit:?}: {pid} is not in the cgroup"
+            );
+        }
+
+        // The limits. 160 is our own part of `pids.max`.
+        let claimed = claimed_cgroup(&installed.node);
+        let files = cat(&["ls", text(&leaf)]);
+        let cpu = files.lines().any(|f| f == "cpu.max");
+        let cpu_max = cpu.then(|| read("cpu.max"));
+        let (memory_max, pids_max) = (read("memory.max"), read("pids.max"));
+        fact(format_args!(
+            "{unit:?}: claimed {claimed}; memory.max {memory_max}; pids.max {pids_max}; \
+             cpu.max {cpu_max:?}"
+        ));
+        assert_eq!(memory_max, "536870912", "{unit:?}");
+        assert_eq!(pids_max, "260", "{unit:?}");
+        assert_eq!(claimed["processes"], true, "{unit:?}");
+        assert_eq!(claimed["cpu"], cpu, "{unit:?}: the report and the leaf");
+        // Whether a user unit gets the `cpu` controller is open (section 9 of the design).
+        assert!(cpu || unit == Unit::User, "{unit:?}: no cpu.max");
+        if let Some(cpu_max) = cpu_max {
+            assert_eq!(cpu_max, "300000 100000", "{unit:?}");
+        }
+
+        // The end of the leaf: the outer process dies, everything with it, and the daemon
+        // removes the folder. `try_exists`: a refused look is no proof that it is gone.
+        sudo(&["kill", "-9", &worker.pid.to_string()]);
+        let (ended, _) = installed.closed(&staying).await;
+        let there = leaf.try_exists().expect("a look at the leaf");
+        fact(format_args!(
+            "{unit:?}: after the kill: {:?}; leaf there: {there}; detached alive: {}",
+            ended.failure(),
+            marked(&mark).len()
+        ));
+        assert!(ended.failure().is_some(), "{unit:?}: a killed worker");
+        assert!(marked(&mark).is_empty(), "{unit:?}: the child lives");
+        assert!(!there, "{unit:?}: the leaf is still there");
     }
 }

@@ -88,26 +88,8 @@ async fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
 /// What a failed wait for a report leaves in the log of the job: the files die with the runner.
 /// The log of a daemon holds no key and no token; a line that could is left out all the same.
 async fn evidence(node: &Node) -> String {
-    let log = node.run.as_ref().map(|run| run.log_path().to_path_buf());
-    let log = log
-        .map(|path| std::fs::read_to_string(path).unwrap_or_default())
-        .unwrap_or_default();
-    let lines: Vec<&str> = log
-        .lines()
-        .filter(|line| {
-            let line = line.to_lowercase();
-            ![
-                "token",
-                "private key",
-                "-----begin",
-                "api_key",
-                "authorization",
-            ]
-            .iter()
-            .any(|word| line.contains(word))
-        })
-        .collect();
-    let last = lines[lines.len().saturating_sub(40)..].join("\n");
+    let last = node.run.as_ref().map(|run| log_tail(run.log_path()));
+    let last = last.unwrap_or_default();
     let status = node.d.status().await;
     let status: Vec<String> = String::from_utf8_lossy(&status.stdout)
         .lines()
@@ -117,9 +99,8 @@ async fn evidence(node: &Node) -> String {
     format!(
         "reports that reached the plane (none: no connection): {:?}\n\
          status (no `{CAPABILITY}` line: no reason was written): {status:?}\n\
-         --- last lines of the daemon's log ({} in all) ---\n{last}",
-        node.reports(),
-        lines.len()
+         --- last lines of the daemon's log ---\n{last}",
+        node.reports()
     )
 }
 
@@ -699,17 +680,19 @@ async fn t10c05_there_is_no_network_without_the_proxy() {
         assert_eq!(errno(&mut without, &action).await, 0, "control: {host}");
         assert!(connected(&listening), "control: {host}");
     }
-    // The metadata address has NO control. What listens there is the cloud metadata service of the
-    // machine: the test does not own it and must not call it from outside a sandbox, and whether it
-    // answers is a matter of the host, so a control would prove nothing or be flaky. That the
-    // refusal is the sandbox's work is shown by the three addresses above.
+    // The metadata service of the cloud machine is not the test's: the `tcp` step opens a
+    // connection and closes it, sends nothing and reads nothing. A machine where the control does
+    // not connect fails the test.
     let action = [json!("tcp"), json!("169.254.169.254:80")];
-    let got = errno(&mut node, &action).await;
-    // Without a control only one answer says that there is no way there: a time-out or a
-    // refused connection could be a host that has no such service.
     assert_eq!(
-        got, ENETUNREACH,
-        "the metadata address (no control, see above)"
+        errno(&mut without, &action).await,
+        0,
+        "control: no connection to the metadata address"
+    );
+    assert_eq!(
+        errno(&mut node, &action).await,
+        ENETUNREACH,
+        "the metadata address"
     );
 }
 
@@ -764,9 +747,16 @@ async fn t10c06_no_socket_of_the_host_or_of_another_execution_answers() {
         .into_iter()
         .find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_socket()))
         .expect("the proxy socket of the first execution");
-    symlink(&socket, node.repo().join("other.sock")).expect("a link");
+    for repo in [without.repo(), node.repo()] {
+        symlink(&socket, repo.join("other.sock")).expect("a link");
+    }
     let action = [json!("unix"), json!("other.sock")];
-    assert_ne!(errno(&mut node, &action).await, 0, "the other proxy socket");
+    // Outside first, the same link to the same socket: it leads to a listening socket, so "not
+    // found" inside is the sandbox's answer and not that of a broken link.
+    let outside = errno(&mut without, &action).await;
+    assert_eq!(outside, 0, "control: the other proxy socket");
+    let inside = errno(&mut node, &action).await;
+    assert_eq!(inside, ENOENT, "the other proxy socket");
     std::fs::remove_dir_all(dir).expect("rm");
 }
 
@@ -928,6 +918,111 @@ async fn t10c09_a_detached_child_dies_before_anything_is_read_or_deleted() {
             target.pid,
             ended.failure()
         ));
+    }
+
+    // Part B left to part C the child that detached itself and cleared its environment: the search
+    // of the daemon by environment has nothing to find it by. In the profile the end of the pid
+    // namespace kills it, whether the worker is killed or ends by itself.
+    for (sandboxed, how) in [
+        (true, "kill of the outer process"),
+        (true, "kill of process 1"),
+        (true, "end of the worker"),
+        (false, "kill of the worker"),
+        (false, "end of the worker"),
+    ] {
+        // Without the profile a run needs the switch that skips the isolation, and that allows the
+        // fake agent only. So the misbehaving worker of the tests makes the same detached child.
+        let mut node = if sandboxed {
+            sandbox_with(&probe_agent(), &[]).await
+        } else {
+            let mut node = prepared(&fake_agent(), Some("granted")).await;
+            node.d.program = control_daemon();
+            node.start_fake(&[]);
+            node
+        };
+        let (mark, _sweep) = new_mark();
+        let mut command = node.command(String::new());
+        let step = json!(["orphan", mark]);
+        command.prompt = if sandboxed {
+            format!("wb-probe: {}", json!([step, ["wait", "../tmp/go"]]))
+        } else {
+            let agent = probe_agent();
+            let go = node.workspace(&command).join("tmp/go");
+            let steps = json!([
+                [
+                    "run",
+                    "/usr/bin/python3",
+                    "-I",
+                    agent,
+                    "--step",
+                    step.to_string()
+                ],
+                ["wait", go],
+                ["exit", 0],
+            ]);
+            format!("wb-fake-worker: {steps}")
+        };
+        node.dispatch(&command);
+        let worker = node.started(&command).await.worker_id;
+        // Its argv[0] is the mark; it is there once the child has its new program.
+        let left = || {
+            procs()
+                .into_iter()
+                .filter(|p| p.args.first() == Some(&mark))
+        };
+        wait_for("the detached child", || left().next().is_some()).await;
+        let child = left().next().expect("the detached child").pid;
+        // No assertion message with the content: an environment may hold a token.
+        match std::fs::read(format!("/proc/{child}/environ")) {
+            Ok(environ) => assert!(environ.is_empty(), "{how}: the child has an environment"),
+            // It got an empty one at its start all the same.
+            Err(e) => fact(format_args!("{how}: the environment cannot be read: {e}")),
+        }
+        if how == "end of the worker" {
+            put(&node.workspace(&command).join("tmp/go"), "");
+        } else {
+            let daemon = node
+                .run
+                .as_ref()
+                .and_then(support::daemon::Running::pid)
+                .expect("a pid");
+            let target = procs()
+                .into_iter()
+                .find(|p| match how {
+                    "kill of process 1" => is_worker(p, &worker) && p.inner == 1,
+                    "kill of the outer process" => is_launcher(p, &worker) && p.parent == daemon,
+                    _ => p.parent == daemon && p.args.contains(&worker),
+                })
+                .unwrap_or_else(|| panic!("no process for the {how} {worker}"));
+            kill_9(target.pid);
+        }
+        let ended = node.closed(&command).await;
+        assert_eq!(
+            ended.failure().is_none(),
+            // The misbehaving worker ends without a result: a failure in every case.
+            sandboxed && how == "end of the worker",
+            "{how}: {:?}",
+            ended.failure()
+        );
+        if sandboxed {
+            gone(&mark).await;
+            fact(format_args!(
+                "cleared environment, {how}: the child is gone, failure {:?}",
+                ended.failure()
+            ));
+        } else {
+            // What the daemon alone does; the attempt is over, so its search is over too.
+            let found = if left().next().is_some() {
+                "misses"
+            } else {
+                "finds"
+            };
+            fact(format_args!(
+                "control without the profile, {how}: the daemon {found} the child"
+            ));
+            left().for_each(|p| kill_9(p.pid));
+            gone(&mark).await;
+        }
     }
 
     // The worker ends by itself; then the order, at the two stops.
@@ -1468,6 +1563,34 @@ fn denied_steps(base: &str, child: bool) -> Vec<Value> {
     .collect()
 }
 
+/// The control of `denied_steps`: the same actions where the entry is not in the policy, each of
+/// which succeeds. The renames go back, so that the child can do the same after the agent. Below
+/// `readOnly` (`bases`) only the reads can succeed. `create` of `secret.txt` is not among them.
+fn allowed_steps(bases: &[String]) -> Vec<Value> {
+    let mut steps = Vec::new();
+    for child in [false, true] {
+        let who = if child { "child" } else { "agent" };
+        let copy = [
+            json!(["read", "secret.txt"]),
+            json!(["write", "secret.txt"]),
+            json!(["link", "secret.txt", format!("linked-{who}")]),
+            json!(["rename", "secret.txt", "moved"]),
+            json!(["rename", "moved", "secret.txt"]),
+            json!(["read", "keys"]),
+            json!(["read", "keys/k"]),
+            json!(["create", format!("keys/new-{who}")]),
+            json!(["link", "keys/k", format!("k-linked-{who}")]),
+            json!(["rename", "keys", "keys2"]),
+            json!(["rename", "keys2", "keys"]),
+        ];
+        let below = bases.iter().filter(|b| !b.is_empty()).flat_map(|base| {
+            ["secret.txt", "keys", "keys/k"].map(|name| json!(["read", format!("{base}{name}")]))
+        });
+        steps.extend(copy.into_iter().chain(below).map(|step| by(step, child)));
+    }
+    steps
+}
+
 fn by(step: Value, child: bool) -> Value {
     let Value::Array(mut step) = step else {
         unreachable!("a step is a list")
@@ -1628,13 +1751,35 @@ async fn t10c19_a_denied_path_stays_closed() {
                 };
                 // A read of a denied place is refused by the mask; nothing else may merely miss
                 // it. (`create` of a file that is there fails anyway, with EEXIST.)
-                if i < denied && op == "read" {
+                let new_name = op == "create"
+                    && step
+                        .as_array()
+                        .and_then(|s| s.last())
+                        .and_then(Value::as_str)
+                        .is_some_and(|path| path.ends_with("keys/new"));
+                // The name is new, so only the deny can answer: not `EEXIST`.
+                if i < denied && (op == "read" || new_name) {
                     assert_eq!(*errno, EACCES, "{case}: {step}");
                 } else if i < denied {
                     assert_ne!(*errno, ENOENT, "{case}: {step}");
                 }
             }
             assert_eq!(got.len(), steps.len(), "{case}");
+
+            // Control: the same profile and `readOnly`, the entry not in the policy.
+            let steps = allowed_steps(&bases);
+            let (got, _) = probe(
+                &mut node,
+                &steps,
+                steps.len(),
+                |c| c.snapshot.filesystem.read_only = vec![text(&read_only).to_owned()],
+                || {},
+            )
+            .await;
+            assert_eq!(got.len(), steps.len(), "{case}: control");
+            for (step, errno) in steps.iter().zip(&got) {
+                assert_eq!(*errno, 0, "{case}: control without the entry: {step}");
+            }
         }
     }
 
@@ -1827,7 +1972,10 @@ fn the_probe_agent_reports_error_numbers() {
             .expect("an answer");
         String::from_utf8_lossy(&head[..n]).into_owned()
     });
+    let mark = format!("wbmark-{}", Uuid::now_v7().simple());
+    let _sweep = SweepArg(mark.clone());
     let steps = json!([
+        ["orphan", mark],
         ["proxy", "h.test:1"],
         ["read", at("a")],
         ["child", "read", at("none")],
@@ -1847,7 +1995,28 @@ fn the_probe_agent_reports_error_numbers() {
     assert!(out.status.success());
     let report = std::fs::read(dir.join("probe.json")).expect("probe.json");
     let report: Value = serde_json::from_slice(&report).expect("JSON");
-    assert_eq!(report["probe"], json!([403, 0, 2, 17, 0, 0]));
+    assert_eq!(report["probe"], json!([0, 403, 0, 2, 17, 0, 0]));
+    // `orphan` outlives the agent. `ps`, and a kill by pid: this test also runs without `/proc`.
+    let end = Instant::now() + SOON;
+    let child = loop {
+        let ps = Command::new("/bin/ps")
+            .args(["-A", "-o", "pid=,args="])
+            .output()
+            .expect("ps");
+        let all = String::from_utf8_lossy(&ps.stdout).into_owned();
+        let found = all.lines().find_map(|l| {
+            let (pid, args) = l.trim().split_once(' ')?;
+            args.trim()
+                .starts_with(&mark)
+                .then(|| pid.parse::<u32>().ok())?
+        });
+        if let Some(pid) = found {
+            break pid;
+        }
+        assert!(Instant::now() < end, "no detached child");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    kill_9(child);
     let request = answering.join().expect("the proxy of this test");
     assert!(
         request.starts_with("CONNECT h.test:1 HTTP/1.1\r\n"),

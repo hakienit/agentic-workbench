@@ -477,9 +477,8 @@ pub(super) mod tests {
     #[test]
     fn an_entry_without_a_usable_place_is_refused() {
         // Not in the temporary folder: on Linux that lies below `/tmp`, which no entry may touch.
-        let program = std::env::current_exe().unwrap().canonicalize().unwrap();
-        let folder = format!("wb-places-{}", std::process::id());
-        let root = program.parent().unwrap().join(folder);
+        let tmp = TempDir::beside_the_tests();
+        let root = tmp.path().canonicalize().unwrap();
         for file in ["repo/a/secret", "repo/.claude/x", "ro/key", "other/y"] {
             let path = root.join(file);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -531,7 +530,6 @@ pub(super) mod tests {
         }
         // Nothing is moved: the place stays.
         assert_eq!(judged("/work/repo/.claude/x", RepoAgentConfig::Allow), None);
-        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// What the launcher would not take refuses the execution, as a policy that cannot be met.
@@ -787,8 +785,8 @@ pub(super) mod tests {
         use testing::{Order, order};
         // Not a temporary folder: on Linux that lies below `/tmp`, which no entry may touch.
         let program = std::env::current_exe().unwrap().canonicalize().unwrap();
-        let folder = format!("wb-admitted-{}", std::process::id());
-        let root = program.parent().unwrap().join(folder);
+        let tmp = TempDir::beside_the_tests();
+        let root = tmp.path().canonicalize().unwrap();
         for file in ["repo/secret", "ref/secret"] {
             let path = root.join(file);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -819,6 +817,5 @@ pub(super) mod tests {
             let checked = crate::sandbox::check(launch.as_ref().expect(&spelling), &program);
             assert_eq!(checked, Ok(()), "{spelling}");
         }
-        std::fs::remove_dir_all(&root).unwrap();
     }
 }

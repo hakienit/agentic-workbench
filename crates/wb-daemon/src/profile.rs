@@ -277,7 +277,10 @@ struct Last {
 /// A reason that can go away without a change of the machine: a probe that ran out of time, a
 /// repaired `grants.toml` (1.5).
 fn passes(reason: Option<&str>) -> bool {
-    matches!(reason, Some("probe_failed" | "grants_not_valid"))
+    matches!(
+        reason,
+        Some("probe_failed" | "probe_timeout" | "grants_not_valid")
+    )
 }
 
 /// Not `eprintln!`: it panics when the reader of stderr is gone.
@@ -572,12 +575,13 @@ mod tests {
     const PASSED: Result<Proven, &'static str> = Ok(Proven { landlock_abi: 4 });
 
     #[test]
-    fn after_two_reasons_the_probe_alone_comes_again_after_a_minute() {
+    fn after_three_reasons_the_probe_alone_comes_again_after_a_minute() {
         for (outcome, pause) in [
             (Err("probe_failed"), MINUTE),
             (Err("grants_not_valid"), MINUTE),
             (Err("user_namespaces_refused"), EVERY),
-            (Err("probe_timeout"), EVERY),
+            (Err("probe_timeout"), MINUTE),
+            (Err("landlock_too_old"), EVERY),
             (PASSED, EVERY),
         ] {
             let tmp = TempDir::new();

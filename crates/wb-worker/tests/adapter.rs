@@ -105,6 +105,14 @@ fn dump(run: &Run, out: &Outcome) -> (Vec<String>, Map<String, Value>) {
     )
 }
 
+/// On Linux the worker makes itself unreadable, for its own user too. The worker whose variables
+/// are read stays readable: the same start, without that one step of the hardening.
+const READABLE: &[&str] = if cfg!(all(target_os = "linux", feature = "failpoints")) {
+    &["--failpoint-keep-dumpable"]
+} else {
+    &[]
+};
+
 /// The variables of a running process, as the system shows them.
 fn environment_of(pid: u32) -> String {
     let bytes = if cfg!(target_os = "linux") {
@@ -131,8 +139,18 @@ fn t10a04_the_agent_gets_none_of_the_variables_that_are_not_on_the_list() {
         // On the list: passed on.
         ("ANTHROPIC_BASE_URL", "http://127.0.0.1:9"),
     ];
+    // The worker as it is: nobody reads what it holds.
+    if cfg!(target_os = "linux") {
+        let mut hardened = Worker::spawn(&planted);
+        hardened.hello();
+        let read = std::fs::read(format!("/proc/{}/environ", hardened.pid()));
+        assert!(
+            matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied),
+            "the variables of a worker can be read (or the tests run as root)"
+        );
+    }
     let run = Run::new(&json!(["dump"]));
-    let mut worker = Worker::spawn(&planted);
+    let mut worker = Worker::spawn_with(READABLE, &planted);
     worker.hello();
     // The control: the running worker has them. It waits for `Start` here.
     let seen = environment_of(worker.pid());

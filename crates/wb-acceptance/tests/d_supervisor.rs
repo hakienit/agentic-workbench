@@ -1030,6 +1030,8 @@ async fn t10b14_a_restart_kills_the_old_worker_and_records_it_as_orphaned() {
         assert!(old.iter().all(|p| alive(*p)), "{name}: alive before");
         // Control of the search for leftovers below: it does find the worker.
         assert!(pids_naming(&node.data()).contains(&worker.pid), "{name}");
+        let ids = [worker.worker_id.clone()];
+        assert!(worker_pids(&ids).contains(&worker.pid), "{name}: by its id");
         node.kill().await;
         if fake {
             assert!(alive(worker.pid), "{name}: alive until the restart");
@@ -1040,6 +1042,7 @@ async fn t10b14_a_restart_kills_the_old_worker_and_records_it_as_orphaned() {
         let daemon = node.run.as_ref().unwrap().pid().expect("the daemon");
         let left: Vec<u32> = pids_naming(&node.data())
             .into_iter()
+            .chain(worker_pids(&ids))
             .filter(|p| *p != daemon)
             .collect();
         assert!(left.is_empty(), "{name}: {left:?}");
@@ -1182,6 +1185,13 @@ async fn t10b16_a_disabled_node_cancels_every_worker_with_node_shutdown() {
             .iter()
             .all(|(_, worker)| named.contains(&worker.pid))
     );
+    // Also by id: the server acknowledges, so the streams of ended workers can be gone.
+    let ids: Vec<String> = running.iter().map(|(_, w)| w.worker_id.clone()).collect();
+    let by_id = worker_pids(&ids);
+    assert!(
+        running.iter().all(|(_, w)| by_id.contains(&w.pid)),
+        "the workers by their ids"
+    );
     assert!(running.iter().all(|(d, _)| node.workspace(d).is_dir()));
     let url = format!("{API}/nodes/{}/disable", node.id);
     let answer = send(&w.admin, "POST", &url, None).await;
@@ -1204,6 +1214,7 @@ async fn t10b16_a_disabled_node_cancels_every_worker_with_node_shutdown() {
         assert!(!node.workspace(d).exists(), "the workspace is left");
     }
     assert!(pids_naming(&node.data()).is_empty());
+    assert!(worker_pids(&ids).is_empty(), "a worker is left");
     w.server.finish().await;
 }
 

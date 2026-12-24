@@ -1,8 +1,8 @@
 //! The proxy of one attempt and the evidence of it (WB-010 part C, section 5).
 //!
 //! The attempt calls [`Egress::start`] with a fresh `run/` before the worker starts,
-//! [`Egress::tick`] from its loop at least every second and once more before it copies the
-//! evidence, and [`Egress::finish`] after that copy. The report of the proxy only puts into a
+//! [`Egress::tick`] from its loop at least every second, [`Egress::stop`] when the tree is dead and
+//! before it copies the evidence, and [`Egress::finish`] after that copy. The report of the proxy only puts into a
 //! bounded queue, or into the one place of the latest denial; the lines and the events are written
 //! on the thread of the attempt.
 
@@ -11,13 +11,14 @@ use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use wb_domain::policy::Network;
 use wb_domain::redact::Redactor;
 use wb_proto::pb;
 
 use super::journal::{self, Entry};
-use super::{Shared, Space, lock};
+use super::{RETRY_FULL, Shared, Space, lock};
 use crate::egress::{Denied, Proxy, Report};
 
 /// Log lines that wait for a tick. In 10 s the proxy sends at most some 200 of them.
@@ -38,12 +39,12 @@ struct Told {
     lost: Arc<AtomicU64>,
     /// The latest denial, not read yet. It has its own place: no flood of lines drops it.
     latest: Arc<Mutex<Option<Denied>>>,
-    /// The refusals so far, as the proxy last reported them.
-    count: u32,
     /// The refusals that the events in the spool cover.
     sent: u32,
     /// The latest denial whose event is not in the spool.
     due: Option<Denied>,
+    /// A full spool is not asked again before this.
+    send_again: Instant,
 }
 
 /// A limit of 0 allows no denial at all: the first one reaches it.
@@ -86,9 +87,9 @@ impl Egress {
             reports,
             lost,
             latest,
-            count: 0,
             sent: 0,
             due: None,
+            send_again: Instant::now(),
         };
         Ok(Egress {
             proxy,
@@ -106,23 +107,32 @@ impl Egress {
         reached(self.proxy.count(), self.max_denials)
     }
 
+    /// For a worker whose tree is dead, in place of the last [`Egress::tick`] and before the copy of
+    /// the evidence: stops the proxy and then does what `tick` does. No refusal counts after it, so
+    /// this answer is final. A request that nobody read by then was never decided.
+    #[must_use]
+    pub fn stop(&mut self, shared: &Shared) -> bool {
+        self.proxy.stop();
+        self.tick(shared)
+    }
+
     /// Stops the proxy, writes what is left and appends the last event, so that it stands before
     /// `WORKER_EXITED`: call it after the evidence is copied and before the attempt is concluded.
-    /// Call [`Egress::tick`] once more before that copy: it stores the held success, and a `true`
-    /// from here comes too late to take it back.
+    /// Call [`Egress::stop`] before that copy, which stores the held success: it says whether the
+    /// limit is reached.
     /// A full spool is waited out; `space` is then deleted first, as at the end of an attempt,
-    /// since its files may be what fills the disk. `true` as for `tick`, also when no tick saw it.
-    #[must_use]
-    pub fn finish(self, shared: &Shared, space: &mut Option<Box<dyn Space>>) -> bool {
+    /// since its files may be what fills the disk.
+    pub fn finish(self, shared: &Shared, space: &mut Option<Box<dyn Space>>) {
         let Egress {
-            proxy,
+            mut proxy,
             mut told,
-            max_denials,
+            ..
         } = self;
-        let seen = proxy.count();
         proxy.stop();
         told.write();
         let name = told.entry.name();
+        // The last try: it waits for room and not for the pause.
+        told.send_again = Instant::now();
         told.tell(|events| {
             if !shared.try_daemon_append(events.clone()) {
                 if let Some(space) = space.take() {
@@ -132,7 +142,6 @@ impl Egress {
             }
             true
         });
-        reached(seen.max(told.count), max_denials)
     }
 }
 
@@ -144,7 +153,6 @@ impl Told {
             log!("{}", line(&report, &self.entry));
         }
         if let Some(denied) = lock(&self.latest).take() {
-            self.count = denied.count;
             self.due = Some(denied);
         }
         let lost = self.lost.swap(0, Ordering::SeqCst);
@@ -155,14 +163,20 @@ impl Told {
     }
 
     /// The event carries the refusals since the last one in the spool. `append` is false while the
-    /// spool is full: the denial stays due, and the next event covers it.
+    /// spool is full: the denial stays due, the next event covers it, and the next try waits
+    /// `RETRY_FULL`.
     fn tell(&mut self, append: impl FnOnce(Vec<pb::PlatformEvent>) -> bool) {
+        if Instant::now() < self.send_again {
+            return;
+        }
         if let Some(denied) = &self.due {
             let new = denied.count.saturating_sub(self.sent);
             let event = journal::policy_denied(&self.entry, &denied.host, denied.port, new);
             if append(vec![event]) {
                 self.sent = denied.count;
                 self.due = None;
+            } else {
+                self.send_again = Instant::now() + RETRY_FULL;
             }
         }
     }
@@ -215,7 +229,7 @@ mod tests {
     use super::super::testing::{Node, Options, entry};
     use super::super::{RETRY_FULL, lock};
     use super::*;
-    use crate::egress::{Rest, SOCKET};
+    use crate::egress::{Rest, SOCKET, unanswered};
     use crate::identity::testing::TempDir;
 
     fn start(max_denials: u64) -> (TempDir, Egress) {
@@ -275,7 +289,7 @@ mod tests {
         assert!(egress.tick(&node.shared), "the third");
         // Those of the window that is open come with the end, as one event.
         assert_eq!(denials(&node).len(), 1);
-        assert!(egress.finish(&node.shared, &mut None));
+        egress.finish(&node.shared, &mut None);
         assert_eq!(
             denials(&node),
             [denied("a.example", 1, 1), denied("c.example", 3, 2)]
@@ -283,18 +297,14 @@ mod tests {
     }
 
     #[test]
-    fn the_end_says_that_the_limit_was_reached_also_without_a_tick() {
+    fn a_stop_says_that_the_limit_was_reached_also_without_a_tick() {
         let node = Node::new();
         for (max, refusals, over) in [(0, 0, false), (0, 1, true), (2, 1, false), (2, 2, true)] {
-            let (run, egress) = start(max);
+            let (run, mut egress) = start(max);
             for _ in 0..refusals {
                 refused(&run, "a.example:1");
             }
-            assert_eq!(
-                egress.finish(&node.shared, &mut None),
-                over,
-                "{max} {refusals}"
-            );
+            assert_eq!(egress.stop(&node.shared), over, "{max} {refusals}");
         }
         assert!(!reached(0, 0) && reached(1, 0) && !reached(19, 20) && reached(20, 20));
     }
@@ -307,6 +317,7 @@ mod tests {
         egress.told.write();
         egress.told.tell(|_| false);
         assert!(egress.told.due.is_some());
+        egress.told.send_again = Instant::now();
         egress
             .told
             .tell(|events| node.shared.try_daemon_append(events));
@@ -330,12 +341,51 @@ mod tests {
         egress.told.tell(append);
         egress.told.due = due("b.example", 2, 5);
         egress.told.tell(|_| false);
+        egress.told.send_again = Instant::now();
         egress.told.due = due("c.example", 3, 9);
         egress.told.tell(append);
         assert_eq!(
             denials(&node),
             [denied("a.example", 1, 2), denied("c.example", 3, 7)]
         );
+    }
+
+    #[test]
+    fn a_full_spool_is_asked_again_after_a_pause_and_at_the_end_at_once() {
+        let node = Node::new();
+        let (run, mut egress) = start(20);
+        refused(&run, "a.example:1");
+        egress.told.write();
+        let mut tries = 0;
+        let mut full = |_| {
+            tries += 1;
+            false
+        };
+        egress.told.tell(&mut full);
+        egress.told.tell(&mut full);
+        egress.told.send_again = Instant::now();
+        egress.told.tell(&mut full);
+        assert_eq!(tries, 2);
+        egress.finish(&node.shared, &mut None);
+        assert_eq!(denials(&node), [denied("a.example", 1, 1)]);
+    }
+
+    /// After the stop nothing answers and nothing counts, so the answer of `stop` is final.
+    #[test]
+    fn after_a_stop_the_socket_takes_nobody_and_the_count_is_final() {
+        let node = Node::new();
+        for (max, over) in [(1, true), (2, false)] {
+            let (run, mut egress) = start(max);
+            refused(&run, "a.example:1");
+            assert_eq!(egress.stop(&node.shared), over);
+            assert!(unanswered(&run.path().join(SOCKET)));
+            assert_eq!(egress.proxy.count(), 1);
+            let events = denials(&node).len();
+            egress.finish(&node.shared, &mut None);
+            assert_eq!(denials(&node).len(), events);
+        }
+        let one = denied("a.example", 1, 1);
+        assert_eq!(denials(&node), [one.clone(), one]);
     }
 
     /// The order of the end: the workspace goes first, then the daemon waits for room.
@@ -365,7 +415,7 @@ mod tests {
                 thread::sleep(RETRY_FULL);
                 lock(&node.spool).ack(node.old.0, node.old.1);
             });
-            assert!(!egress.finish(&node.shared, &mut space));
+            egress.finish(&node.shared, &mut space);
         });
         assert!(space.is_none());
         let found: Vec<_> = node.daemon_events();

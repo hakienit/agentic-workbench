@@ -159,7 +159,8 @@ fn start<'a>(
         let places = &request.places;
         // Before the copy (step 2 of 1.1).
         let deny = Deny {
-            files: deny::denied_files(&places.hosts).map_err(|e| unsandboxed(&e))?,
+            files: deny::denied_files(&places.hosts, entry.execution)
+                .map_err(|e| unsandboxed(&e))?,
             places: places.copy.clone(),
         };
         let copied = space.copy_repo(repo, held, &deny, &stopped).and_then(|()| {
@@ -646,7 +647,9 @@ impl Run<'_> {
 
     /// Writes what the proxy reported, and stops the worker at `maxPolicyDenials`.
     fn watched_proxy(&mut self) {
-        if self.tick_proxy() && self.over_denials() && self.dead.is_none() {
+        // A dead worker waits for the tick of `finish`, which comes after what a limit did: the
+        // kernel's kill is not to be told as a violation.
+        if self.tick_proxy() && self.dead.is_none() && self.over_denials() {
             self.frames = None;
             self.stop_worker();
         }
@@ -981,8 +984,13 @@ impl Run<'_> {
         let status = self.child.wait();
         let status = status.unwrap_or_else(|e| fatal("cannot collect the worker", &e));
         self.end_limits();
-        // The tree is gone, so the count is final: before the success that is held gets written.
-        if self.tick_proxy() {
+        // The tree is gone: the proxy stops, so the count is final before the success that is held
+        // gets written.
+        if self
+            .egress
+            .as_mut()
+            .is_some_and(|egress| egress.stop(shared))
+        {
             self.over_denials();
         }
         if !self.evidence(space.as_ref()) {
@@ -994,12 +1002,9 @@ impl Run<'_> {
         }
         let name = self.entry.name();
         let mut space = Some(space);
-        // The proxy stops; the last count stands before `WORKER_EXITED`.
-        if let Some(egress) = self.egress.take()
-            && egress.finish(shared, &mut space)
-            && !self.facts.end_stored
-        {
-            self.over_denials();
+        // Writes the last `policy.denied`, so that it stands before `WORKER_EXITED`.
+        if let Some(egress) = self.egress.take() {
+            egress.finish(shared, &mut space);
         }
         self.conclude(status, &mut space);
         if let Some(space) = space {
@@ -1638,16 +1643,10 @@ mod tests {
         );
         assert!(!node.tmp.path().join("started").exists());
         assert!(node.stand.withdrawn.lock().unwrap().is_empty());
-        // The proxy ran already: its socket is there, and nobody listens any more.
-        let name = super::super::testing::entry(1).name();
-        let socket = node
-            .tmp
-            .path()
-            .join("work")
-            .join(name)
-            .join("run/proxy.sock");
-        let refused = std::os::unix::net::UnixStream::connect(socket).unwrap_err();
-        assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
+        // The proxy ran already: its socket is there, and nobody answers any more.
+        let socket = socket(&node);
+        assert!(socket.exists());
+        assert!(!answers(&socket));
     }
 
     #[test]
@@ -1666,6 +1665,45 @@ mod tests {
         assert!(began.elapsed() >= Duration::from_secs(4));
     }
 
+    /// The proxy's socket of the first attempt.
+    fn socket(node: &Node) -> std::path::PathBuf {
+        let name = super::super::testing::entry(1).name();
+        node.tmp
+            .path()
+            .join("work")
+            .join(name)
+            .join("run/proxy.sock")
+    }
+
+    /// Whether a proxy answers there. A connect alone may tell nothing: a child that another test
+    /// spawns may hold a closed listener for a moment (not proven).
+    fn answers(socket: &std::path::Path) -> bool {
+        std::os::unix::net::UnixStream::connect(socket)
+            .and_then(|mut proxy| {
+                proxy.set_read_timeout(Some(Duration::from_secs(2)))?;
+                io::Write::write_all(&mut proxy, b"CONNECT a.example:443 HTTP/1.1\r\n\r\n")?;
+                io::Read::read_exact(&mut proxy, &mut [0])
+            })
+            .is_ok()
+    }
+
+    /// Section 5: the proxy stops when the tree is dead, so nothing counts while the files are
+    /// copied.
+    #[test]
+    fn the_proxy_is_stopped_before_the_files_are_copied() {
+        let node = launched("hello(1); start(); events('run'); exit 0;");
+        node.file("run", &frames(&success(&mut Events::new())));
+        let (socket, asked) = (socket(&node), Arc::new(Mutex::new(Vec::new())));
+        let answered = Arc::clone(&asked);
+        *lock(&node.stand.on_collect) = Some(Box::new(move || {
+            lock(&answered).push((socket.exists(), answers(&socket)));
+        }));
+        node.dispatch(command(1));
+        node.wait();
+        let asked = lock(&asked);
+        assert_eq!(asked.first(), Some(&(true, false)), "{:?}", node.told());
+    }
+
     /// One refused connection through the socket in `run/`, as the relay makes it. The path of the
     /// socket is long, so the script goes into the folder.
     const REFUSED: &str = "use Socket;
@@ -1673,7 +1711,11 @@ mod tests {
         socket(my $to, PF_UNIX, SOCK_STREAM, 0) or die;
         connect($to, sockaddr_un('proxy.sock')) or die \"connect: $!\";
         syswrite($to, \"CONNECT refused.example:443 HTTP/1.1\\r\\n\\r\\n\") or die;
-        sysread($to, my $answer, 100) or die;
+        my $answer = '';
+        while (index($answer, \"\\r\\n\\r\\n\") < 0) {
+            sysread($to, $answer, 100, length $answer) or last;
+        }
+        length $answer or die;
         spit(\"$dir/answer\", $answer);
         close $to;";
 
@@ -1707,6 +1749,32 @@ mod tests {
             .collect();
         assert_eq!(found.len(), 1, "{found:?}");
         found[0]
+    }
+
+    /// The kernel killed the worker at its memory limit, and the refusal that reaches
+    /// `maxPolicyDenials` arrives when it is dead: the limit of the kernel is the reason.
+    #[test]
+    fn a_refusal_after_a_kill_at_a_limit_leaves_the_limit_as_the_reason() {
+        // A child keeps stdout open, so the loop still turns when the refusal comes.
+        let node = limited(&format!(
+            "join_with_child(); hello(1); start();
+             my $parent = $$;
+             if (!fork()) {{
+                 select(undef, undef, undef, 0.01) while getppid() == $parent;
+                 select(undef, undef, undef, 0.5);
+                 {REFUSED}
+                 exit 0;
+             }}
+             {OOM} kill 'KILL', $$;"
+        ));
+        let order = Order {
+            limit: Some(("maxPolicyDenials", 1)),
+            ..Order::default()
+        };
+        node.dispatch(super::super::testing::order(1, &order));
+        node.wait();
+        assert_eq!(node.told().last().unwrap(), "failed limit.memory - true");
+        assert_eq!(denied(&node).1, Some(1));
     }
 
     #[test]

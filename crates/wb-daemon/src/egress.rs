@@ -13,7 +13,7 @@
 //! - A request without a readable target is answered 400: not counted and not reported.
 //! - `Proxy::count()` is the exact number of refusals so far, also of those without a line of their
 //!   own. It never waits: the caller compares it with `maxPolicyDenials` and kills the worker.
-//! - `Proxy::stop()` closes the socket and every connection. What was not reported yet, also the
+//! - `Proxy::stop()` closes the socket and every connection; the count is final after it. What was not reported yet, also the
 //!   line of each connection that is still open, is reported before it returns, so the last count is
 //!   written before `WORKER_EXITED`. No report comes after it. Drop does the same.
 //!
@@ -404,13 +404,11 @@ impl Proxy {
         self.shared.count.load(Ordering::SeqCst)
     }
 
-    pub fn stop(self) {
-        drop(self);
-    }
-}
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
+    /// Closes the socket and every connection, and reports what is due. After the return nothing is
+    /// accepted and `count()` does not grow: a connection thread that decides late counts nothing.
+    /// A second call does nothing. A connect can still succeed for a moment: a child that the daemon
+    /// starts just then holds the listener until its exec, and nothing answers there.
+    pub fn stop(&mut self) {
         {
             let mut open = lock(&self.shared.open);
             open.stopped = true;
@@ -439,6 +437,12 @@ impl Drop for Proxy {
         if let Some(held) = groups.close() {
             self.shared.send(held);
         }
+    }
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -576,11 +580,10 @@ fn admit(shared: &Arc<Shared>, client: UnixStream) {
     });
 }
 
+/// In one write, so that a client that reads once has the whole answer.
 fn answer(mut client: &UnixStream, status: &str) -> io::Result<()> {
-    write!(
-        client,
-        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-    )
+    let head = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    client.write_all(head.as_bytes())
 }
 
 fn serve(conn: &Conn, client: &UnixStream, place: &Arc<Place>) -> io::Result<()> {
@@ -1079,6 +1082,20 @@ fn may_connect(ip: IpAddr, private: bool, own: &dyn Fn(IpAddr) -> Option<bool>) 
             }
         }
     }
+}
+
+/// Whether nothing at `socket` answers a request. Not "the connect fails": see [`Proxy::stop`], and
+/// the other tests of this binary start children all the time. A `shutdown` before the close would
+/// not help: macOS refuses it for a listener.
+#[cfg(test)]
+pub(crate) fn unanswered(socket: &std::path::Path) -> bool {
+    let Ok(mut stream) = UnixStream::connect(socket) else {
+        return true;
+    };
+    // It fails when the other end is gone, and then the read does not block either.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let sent = stream.write_all(b"CONNECT a.example:443 HTTP/1.1\r\n\r\n");
+    sent.is_err() || !matches!(stream.read(&mut [0]), Ok(1))
 }
 
 #[cfg(test)]
@@ -1652,7 +1669,7 @@ mod tests {
                 denied("93.184.216.34", 443, 5)
             ]
         );
-        assert!(UnixStream::connect(&fixture.socket).is_err());
+        assert!(unanswered(&fixture.socket));
     }
 
     /// The event is grouped, the log is not: a target in the middle of a window is in it.
@@ -1710,6 +1727,38 @@ mod tests {
             host: "private.example".into(),
             port: 443
         }));
+    }
+
+    /// The tree is dead while its request is still being decided: once `stop` is back, nothing
+    /// answers and that decision counts nothing.
+    #[test]
+    fn a_decision_that_comes_after_the_stop_counts_nothing() {
+        let (entered, inside) = mpsc::channel();
+        let (release, held) = mpsc::channel::<()>();
+        let held = Mutex::new(held);
+        let private = names(move |_| {
+            let _ = entered.send(());
+            let _ = lock(&held).recv();
+            vec!["10.0.0.1"]
+        });
+        let mut fixture = Fixture::new(rules(&[("a.example", &[443])]), private, echo());
+        let mut stream = fixture.connect();
+        stream
+            .write_all(b"CONNECT a.example:443 HTTP/1.1\r\n\r\n")
+            .unwrap();
+        inside.recv_timeout(Duration::from_secs(5)).unwrap();
+        let proxy = fixture.proxy.as_mut().unwrap();
+        proxy.stop();
+        assert!(unanswered(&fixture.socket));
+        release.send(()).unwrap();
+        // The threads of the connection hold its place until they are done.
+        let until = Instant::now() + Duration::from_secs(5);
+        while proxy.shared.places.load(Ordering::SeqCst) > 0 {
+            assert!(Instant::now() < until);
+            thread::sleep(TICK);
+        }
+        assert_eq!(proxy.count(), 0);
+        assert!(lock(&fixture.reports).is_empty());
     }
 
     #[test]
@@ -2162,7 +2211,7 @@ mod tests {
         let reports: Arc<Mutex<Vec<Report>>> = Arc::default();
         let record = Arc::clone(&reports);
         let report = move |report| lock(&record).push(report);
-        let proxy = Proxy::start(&run, allow, redactor(), report).unwrap();
+        let mut proxy = Proxy::start(&run, allow, redactor(), report).unwrap();
         let mut stream = UnixStream::connect(tmp.path().join(SOCKET)).unwrap();
         stream
             .write_all(b"CONNECT localhost:443 HTTP/1.1\r\n\r\n")

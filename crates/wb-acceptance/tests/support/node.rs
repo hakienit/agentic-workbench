@@ -45,6 +45,28 @@ pub fn fake_worker() -> PathBuf {
     path
 }
 
+/// The last lines of a daemon's log, for the log of the job: the files die with the runner. The log
+/// of a daemon holds no key and no token; a line that could is left out all the same.
+pub fn log_tail(log: &Path) -> String {
+    let log = std::fs::read_to_string(log).unwrap_or_default();
+    let lines: Vec<&str> = log
+        .lines()
+        .filter(|line| {
+            let line = line.to_lowercase();
+            ![
+                "token",
+                "private key",
+                "-----begin",
+                "api_key",
+                "authorization",
+            ]
+            .iter()
+            .any(|word| line.contains(word))
+        })
+        .collect();
+    lines[lines.len().saturating_sub(40)..].join("\n")
+}
+
 /// `wb-worker` or `wb-fake-agent` next to the daemon.
 pub fn beside_the_daemon(name: &str) -> PathBuf {
     let daemon = bin().canonicalize().expect("the daemon");
@@ -359,13 +381,19 @@ impl Node {
                 return value;
             }
             let run = self.run.as_mut().expect("a daemon");
-            let log = run.log_path().display().to_string();
+            let log = run.log_path().to_path_buf();
             if let Some(end) = run.exited() {
-                panic!("the daemon ended ({end}) while waiting for {what}; its log: {log}");
+                let tail = log_tail(&log);
+                panic!(
+                    "the daemon ended ({end}) while waiting for {what}; its log: {}\n{tail}",
+                    log.display()
+                );
             }
             assert!(
                 Instant::now() < deadline,
-                "not within {limit:?}: {what}; the log of the daemon: {log}"
+                "not within {limit:?}: {what}; the log of the daemon: {}\n{}",
+                log.display(),
+                log_tail(&log)
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

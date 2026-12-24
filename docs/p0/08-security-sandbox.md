@@ -300,7 +300,7 @@ ngược lại isolation = container
 
 Mã lỗi và lớp retry của từng hàng thuộc mục `09-error-handling-observability.md`.
 
-Bổ sung 2026-12-25 (WB-010 phần C): với cgroup, `maxProcesses` là `pids.max`, nên nó đếm cả thread. Chạm mức đó thì `fork` bị từ chối và agent nhận lỗi; execution không kết thúc vì vậy. Watchdog (khi không có cgroup) đếm tiến trình và kill khi vượt. `maxProcesses` là phần của agent: daemon cộng thêm phần của launcher và worker (160 cho `pids.max`, 1 cho watchdog). Watchdog còn có trần cho tổng số thread của attempt: 4096, hoặc `maxProcesses` + 160 nếu lớn hơn; vượt là `limit.processes`. `memoryMb` dưới 64 bị từ chối với `policy_unsatisfiable`.
+Bổ sung 2026-12-25 (WB-010 phần C): với cgroup, `maxProcesses` là `pids.max`, nên nó đếm cả thread. Chạm mức đó thì `fork` bị từ chối và agent nhận lỗi; execution không kết thúc vì vậy. Watchdog (khi không có cgroup) đếm tiến trình và kill khi vượt. `maxProcesses` là phần của agent: daemon cộng thêm phần của launcher và worker (160 cho `pids.max`, 1 cho watchdog). Watchdog còn có trần cho tổng số thread của attempt: 4096, hoặc `maxProcesses` + 160 nếu lớn hơn; vượt là `limit.processes`. `memoryMb` dưới 64, `maxProcesses` bằng 0 hoặc `cpuCores` bằng 0 bị từ chối với `policy_unsatisfiable`.
 
 ## 6. Hồ sơ cô lập theo OS
 

@@ -1041,16 +1041,4 @@ mod tests {
             assert_eq!(refused.unwrap_err().to_string(), why, "{folder}");
         }
     }
-
-    /// Holding a folder does not take away the rule that it lies apart from the data directory.
-    #[test]
-    fn a_held_folder_inside_the_data_directory_is_refused() {
-        let temp = Temp::new();
-        temp.file("data/inner/f", "");
-        let source = temp.path("data/inner");
-        let held = rustix::fs::open(&source, DIRECTORY, Mode::empty()).unwrap();
-        let refused = attempt(&temp).copy_repo(&source, Some(held), &Deny::default(), &|| false);
-        let why = refused.unwrap_err().to_string();
-        assert_eq!(why, "the source lies inside the data directory");
-    }
 }

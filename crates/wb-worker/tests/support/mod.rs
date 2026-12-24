@@ -650,9 +650,15 @@ pub struct Worker {
 impl Worker {
     /// `extra` is added to the environment, or replaces a variable of it.
     pub fn spawn(extra: &[(&str, &str)]) -> Worker {
+        Worker::spawn_with(&[], extra)
+    }
+
+    /// The same start with `switches` after the usual ones.
+    pub fn spawn_with(switches: &[&str], extra: &[(&str, &str)]) -> Worker {
         let mut child = Command::new(WORKER)
             .arg("run")
             .args(SWITCHES)
+            .args(switches)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("LANG", "C.UTF-8")

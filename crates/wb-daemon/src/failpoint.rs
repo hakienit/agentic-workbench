@@ -389,12 +389,22 @@ fn wait_in(dir: &Path, at: Stop) {
     }
 }
 
+/// The switches of the worker, as its `failpoints` build knows them. Read them through `black_box`:
+/// an optimized build would else handle them as numbers, and the search of a release build for the
+/// names (scripts/switch-texts.sh) would not find them even where they are.
+#[cfg(feature = "failpoints")]
+pub const WORKER_SWITCHES: [&str; 3] = [
+    "--failpoint-skip-self-check",
+    "--failpoint-keep-dumpable",
+    "--failpoint-no-filter",
+];
+
 /// What the daemon tells the worker after `run --id <id>` when it starts it without the sandbox:
 /// the worker then leaves out the checks of it. A normal build never does that.
 pub fn worker_switches(isolation_off: bool) -> &'static [&'static str] {
     #[cfg(feature = "failpoints")]
     if isolation_off {
-        return &["--failpoint-skip-self-check"];
+        return &std::hint::black_box(&WORKER_SWITCHES)[..1];
     }
     let _ = isolation_off;
     &[]
@@ -406,12 +416,9 @@ pub fn worker_switches(isolation_off: bool) -> &'static [&'static str] {
 pub fn only_worker_switches(rest: &[&[u8]]) -> bool {
     #[cfg(feature = "failpoints")]
     {
-        const KNOWN: [&[u8]; 3] = [
-            b"--failpoint-skip-self-check",
-            b"--failpoint-keep-dumpable",
-            b"--failpoint-no-filter",
-        ];
-        rest.iter().all(|arg| KNOWN.contains(arg))
+        let known = std::hint::black_box(&WORKER_SWITCHES);
+        rest.iter()
+            .all(|arg| known.iter().any(|name| name.as_bytes() == *arg))
     }
     #[cfg(not(feature = "failpoints"))]
     {

@@ -446,6 +446,8 @@ pub struct Stand {
     /// A subtree and a process list in folders; unset: there is none.
     pub cgroups: OnceLock<Cgroups>,
     pub proc: OnceLock<PathBuf>,
+    /// Runs at each file of the evidence that is copied.
+    pub on_collect: Mutex<Option<Box<dyn FnMut() + Send>>>,
     /// Runs before each kill of a tree.
     pub on_kill: Mutex<Option<Box<dyn FnMut() + Send>>>,
     /// Kills of a worker alone that reached it.
@@ -483,6 +485,7 @@ impl Default for Stand {
             cgroups: OnceLock::new(),
             proc: OnceLock::new(),
             on_kill: Mutex::default(),
+            on_collect: Mutex::default(),
             worker_kills: 0.into(),
             runs: Mutex::default(),
         }
@@ -761,6 +764,9 @@ impl Copier for Folder {
     ) -> Result<(), Refused> {
         let path = &declared.logical_path;
         lock(&self.1.log).push(format!("collect {path}"));
+        if let Some(hook) = lock(&self.1.on_collect).as_mut() {
+            hook();
+        }
         let answer = lock(&self.1.refuse).get(path.as_str()).copied();
         match answer {
             Some("stopped") => {

@@ -5,6 +5,7 @@
 # process; `["wait", path]` waits for a file that the test makes. The result is `out/probe.json`,
 # a list of error numbers, 0 for success (`["proxy", "host:port"]` gives the HTTP status). A step that
 # could not be made ends the agent with an error and no report, so it never counts as a refusal.
+# `["orphan", mark]` leaves a detached child without an environment, named `mark` (10C-09).
 import json
 import os
 import socket
@@ -38,6 +39,19 @@ def act(op, path, to=None):
         os.rename(path, to)
     elif op == "link":
         os.link(path, to)
+    elif op == "orphan":
+        # Own session, double fork, no environment: only its argv[0], the mark in `path`, names it.
+        if os.fork() == 0:
+            try:
+                os.setsid()
+                if os.fork() == 0:
+                    null = os.open(os.devnull, os.O_RDWR)
+                    for fd in (0, 1, 2):
+                        os.dup2(null, fd)
+                    os.execve("/bin/sleep", [path, "600"], {})
+            finally:
+                os._exit(0)
+        os.wait()
     elif op == "proxy":
         # `path` is `host:port`; the result is the status of the proxy, not an error number.
         address = os.environ["HTTP_PROXY"].split("://", 1)[-1].strip("/")

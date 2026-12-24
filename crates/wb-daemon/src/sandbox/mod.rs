@@ -329,12 +329,16 @@ impl Launch {
         #[allow(unused_mut, reason = "only a test build adds a switch")]
         let mut arguments = vec![mode, "--id", &self.id];
         #[cfg(feature = "failpoints")]
-        for (fault, switch) in [
-            (Faults::WORKER_KEEP_DUMPABLE, "--failpoint-keep-dumpable"),
-            (Faults::WORKER_NO_FILTER, "--failpoint-no-filter"),
-        ] {
-            if self.faults.has(fault) {
-                arguments.push(switch);
+        {
+            let [_, keep_dumpable, no_filter] =
+                *std::hint::black_box(&crate::failpoint::WORKER_SWITCHES);
+            for (fault, switch) in [
+                (Faults::WORKER_KEEP_DUMPABLE, keep_dumpable),
+                (Faults::WORKER_NO_FILTER, no_filter),
+            ] {
+                if self.faults.has(fault) {
+                    arguments.push(switch);
+                }
             }
         }
         arguments

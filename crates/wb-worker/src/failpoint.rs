@@ -17,19 +17,28 @@ pub struct Switches {
 /// What may follow `run` and its id. `None`: an argument that is unknown, or given twice.
 #[cfg(feature = "failpoints")]
 pub fn switches(args: &[Option<&str>]) -> Option<Switches> {
-    let mut found = Switches::default();
+    // The names stay in an optimized build as texts: the search of a release build for them
+    // (scripts/switch-texts.sh) proves their absence only if it finds them where they are. Without
+    // `black_box` they are compared as numbers.
+    const NAMES: [&str; 3] = [
+        "--failpoint-skip-self-check",
+        "--failpoint-keep-dumpable",
+        "--failpoint-no-filter",
+    ];
+    let names = std::hint::black_box(&NAMES);
+    let mut given = [false; 3];
     for arg in args {
-        let switch = match (*arg)? {
-            "--failpoint-skip-self-check" => &mut found.skip_self_check,
-            "--failpoint-keep-dumpable" => &mut found.keep_dumpable,
-            "--failpoint-no-filter" => &mut found.no_own_filter,
-            _ => return None,
-        };
-        if std::mem::replace(switch, true) {
+        let at = names.iter().position(|name| Some(*name) == *arg)?;
+        if std::mem::replace(&mut given[at], true) {
             return None;
         }
     }
-    Some(found)
+    let [skip_self_check, keep_dumpable, no_own_filter] = given;
+    Some(Switches {
+        skip_self_check,
+        keep_dumpable,
+        no_own_filter,
+    })
 }
 
 /// A normal build knows no switch.

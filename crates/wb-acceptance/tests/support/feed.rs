@@ -397,13 +397,44 @@ fn started_by_a_test(command: &str) -> bool {
         || name.starts_with("wb-fake-agent")
 }
 
-/// Such processes that name `needle` in their command line or environment. A process of another
-/// program that merely names the path (an editor, a shell of the developer) is never taken.
+/// Whether this is `<worker> run --id <id> ...` for one of these ids. The daemon calls a worker of
+/// Linux `wb-sandbox-worker`, also without a sandbox.
+fn worker_of(command: &str, ids: &[String]) -> bool {
+    let mut words = command.split(' ');
+    let program = words.next().unwrap_or_default();
+    let name = program.rsplit('/').next().unwrap_or_default();
+    ["wb-sandbox-worker", "wb-worker", "fake_worker"].contains(&name)
+        && words.next() == Some("run")
+        && words.next() == Some("--id")
+        && words.next().is_some_and(|id| ids.iter().any(|i| i == id))
+}
+
+/// The workers of these ids. A worker of Linux is not dumpable: nobody reads its environment, so
+/// the data directory does not name it. Its arguments do, by its id.
+pub fn worker_pids(ids: &[String]) -> Vec<u32> {
+    processes()
+        .into_iter()
+        .filter(|p| worker_of(&p.text, ids))
+        .map(|p| p.pid)
+        .collect()
+}
+
+/// Processes of the test that has the data directory `needle`: those that name it in their command
+/// line or environment, and the workers of the streams in its spool. A process of another program
+/// that merely names the path (an editor, a shell of the developer) is never taken. A stream that
+/// the server has acknowledged can be gone: a test that searches for a worker that has ended names
+/// it with [`worker_pids`] as well.
 pub fn pids_naming(needle: &Path) -> Vec<u32> {
+    let ids: Vec<String> = streams(needle)
+        .into_iter()
+        .filter_map(|s| Some(s.meta?["workerId"].as_str()?.to_owned()))
+        .collect();
     let needle = needle.to_str().expect("UTF-8 path");
     processes()
         .into_iter()
-        .filter(|p| started_by_a_test(&p.text) && p.text.contains(needle))
+        .filter(|p| {
+            (started_by_a_test(&p.text) && p.text.contains(needle)) || worker_of(&p.text, &ids)
+        })
         .map(|p| p.pid)
         .collect()
 }
@@ -413,7 +444,7 @@ pub fn alive(pid: u32) -> bool {
     processes().iter().any(|p| p.pid == pid)
 }
 
-/// SIGKILL, only if the process names `needle`: a test signals nothing that it did not start.
+/// SIGKILL, only if [`pids_naming`] has the process: a test signals nothing that it did not start.
 /// SIGKILL by the builtin of the shell: the CI image has no `/bin/kill`.
 fn kill(pid: u32) {
     let _ = std::process::Command::new("/bin/sh")

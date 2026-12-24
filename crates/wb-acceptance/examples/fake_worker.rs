@@ -430,6 +430,16 @@ fn run() {
                 let child = own_group(&["sleeper", "child"], false, stdout);
                 std::fs::write(text(1), child.to_string()).expect("the pid file");
             }
+            // Runs a program to its end (10C-09): stdout is the pipe to the daemon.
+            "run" => {
+                let args = step.as_array().expect("a step")[2..].iter();
+                let done = Command::new(text(1))
+                    .args(args.map(|a| a.as_str().expect("a string")))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .status();
+                assert!(done.expect("a program").success(), "{}", text(1));
+            }
             "sleep" => std::thread::sleep(MAX_SLEEP),
             "exit" => exit(i32::try_from(step[1].as_i64().expect("a code")).expect("i32")),
             "abort" => std::process::abort(),

@@ -9,6 +9,7 @@ use std::io;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 
+use uuid::Uuid;
 use wb_domain::policy::Filesystem;
 
 use crate::workspace::{Inode, second_name};
@@ -90,10 +91,13 @@ fn gone(e: &io::Error) -> bool {
 
 /// Device and inode of the target of every entry that exists, also of an entry without a place,
 /// and of everything inside a denied folder, also on other devices (3.3).
-pub fn denied_files(hosts: &[PathBuf]) -> io::Result<HashSet<Inode>> {
+pub fn denied_files(hosts: &[PathBuf], execution: Uuid) -> io::Result<HashSet<Inode>> {
     let (files, closed) = denied_files_up_to(hosts, NAMES_MAX)?;
     if closed > 0 {
-        log!("{closed} denied entries cannot be looked at: second names of these are not found");
+        log!(
+            "execution={execution}: {closed} denied entries cannot be looked at: \
+             second names of these are not found"
+        );
     }
     Ok(files)
 }
@@ -390,7 +394,7 @@ mod tests {
             root.join("missing"),
             root.join("file/below-a-file"),
         ];
-        let files = denied_files(&hosts).unwrap();
+        let files = denied_files(&hosts, Uuid::nil()).unwrap();
         for name in ["file", "dir", "dir/a", "dir/a/b", "dir/out"] {
             assert!(files.contains(&of(name)), "{name}");
         }
@@ -408,7 +412,7 @@ mod tests {
         make(&root, &["dir/a"]);
         let dir = root.join("dir");
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
-        let files = denied_files(std::slice::from_ref(&dir)).unwrap();
+        let files = denied_files(std::slice::from_ref(&dir), Uuid::nil()).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         // Root lists it all the same.
         assert!((1..=2).contains(&files.len()), "{files:?}");
@@ -449,7 +453,7 @@ mod tests {
         let read_only = [root.join("ro")];
         let walked = |places: &BTreeSet<PathBuf>, hosts: &[&str]| {
             let hosts: Vec<PathBuf> = hosts.iter().map(|h| root.join(h)).collect();
-            let files = denied_files(&hosts).unwrap();
+            let files = denied_files(&hosts, Uuid::nil()).unwrap();
             walk(&read_only, &repo, places, &files)
         };
         // At its place, and inside a denied folder.

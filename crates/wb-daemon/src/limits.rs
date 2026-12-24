@@ -570,15 +570,18 @@ mod tests {
         for other in ["other", "worker-notes"] {
             fs::create_dir(unit.join(other)).unwrap();
         }
-        // Stand for leaves with processes in them: they cannot be removed.
-        let busy: Vec<PathBuf> = (0..8).map(|_| unit.join(leaf_name())).collect();
+        // Stand for leaves with processes in them: they cannot be removed. So many that one wait for
+        // each takes at least `GONE_WITHIN` times their number, far above what one wait for all
+        // takes on a loaded machine.
+        let busy: Vec<PathBuf> = (0..100).map(|_| unit.join(leaf_name())).collect();
         for leaf in &busy {
             put(leaf, "held", "");
         }
         let began = Instant::now();
         start(&root).unwrap();
         // One wait for all of them, not one for each.
-        assert!(began.elapsed() < GONE_WITHIN * 7, "{:?}", began.elapsed());
+        let one_for_each = GONE_WITHIN * u32::try_from(busy.len()).unwrap();
+        assert!(began.elapsed() < one_for_each / 2, "{:?}", began.elapsed());
         assert!(!empty.exists());
         for leaf in &busy {
             assert_eq!(get(leaf.join("cgroup.kill")), "1");
