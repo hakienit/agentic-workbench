@@ -3,10 +3,12 @@
 import { RouterProvider as AriaRouterProvider } from "@workbench/ui";
 import { useEffect, type ReactNode } from "react";
 import { BrowserRouter, Route, Routes, useHref, useNavigate } from "react-router";
+import { sessionGeneration } from "./api/client";
 import { toFailure } from "./api/errors";
 import { Layout } from "./components/layout";
 import { ErrorState, LoadingState } from "./components/states";
 import { LoginPage } from "./pages/login";
+import { NodesPage } from "./pages/nodes";
 import { NotFoundPage } from "./pages/not-found";
 import { OrganizationPage } from "./pages/organization";
 import { OrganizationsPage } from "./pages/organizations";
@@ -34,11 +36,13 @@ function RouterBridge({ children }: { children: ReactNode }) {
  * Nothing under it renders before GET /me answered. A 401 is handled once, by the client's
  * middleware (cache cleared, login page with `next`); here it only keeps the loading state.
  */
-function RequireSession() {
+export function RequireSession() {
   const me = useMe();
   if (me.data) {
     return (
-      <MeContext.Provider value={me.data}>
+      // Keyed by user and session: all state under the guard (dialogs, forms) ends with either. A new
+      // answer of /me can follow a session change with no render in between that would unmount it.
+      <MeContext.Provider key={`${me.data.id}:${sessionGeneration()}`} value={me.data}>
         <Layout />
       </MeContext.Provider>
     );
@@ -78,6 +82,7 @@ export function App() {
             />
             <Route path="projects/:projectId" element={<ProjectPage tab="details" />} />
             <Route path="projects/:projectId/members" element={<ProjectPage tab="members" />} />
+            <Route path="nodes" element={<NodesPage />} />
             <Route path="users" element={<UsersPage />} />
             <Route path="*" element={<NotFoundPage />} />
           </Route>

@@ -39,6 +39,11 @@ export function Layout() {
                     {messages.nav.organizations}
                   </Link>
                 </li>
+                <li>
+                  <Link href="/nodes" aria-current={pathname === "/nodes" ? "page" : undefined}>
+                    {messages.nav.nodes}
+                  </Link>
+                </li>
                 {/* PM-10 (a): hidden by what GET /me says; the server still decides (403). */}
                 {me.isInstallationAdmin && (
                   <li>

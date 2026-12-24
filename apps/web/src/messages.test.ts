@@ -48,6 +48,7 @@ describe("message catalogue", () => {
         "project",
         "members",
         "users",
+        "nodes",
         "field",
         "state",
         "done",

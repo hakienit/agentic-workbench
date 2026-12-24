@@ -15,9 +15,30 @@ const LOGIN = "/login";
 export const queryClient = new QueryClient({
   defaultOptions: {
     // No retries: a 4xx never improves, and the states of a list region must show at once (5A-53).
-    queries: { retry: false, staleTime: 30_000, refetchOnWindowFocus: false },
+    // A reconnect is not user input: it must not keep an idle session alive (8E-11).
+    queries: {
+      retry: false,
+      staleTime: 30_000,
+      refetchOnWindowFocus: false,
+      refetchOnReconnect: false,
+    },
   },
 });
+
+/**
+ * The one way the data of a session is dropped: 401, sign-in, sign-out, another tab. Not
+ * `queryClient.clear()`: it tells no mounted observer, so a session guard that has not rendered in
+ * between keeps the old user. A watched query is emptied in place and asks for nothing by itself; an
+ * unwatched one is removed, because its key holds ids.
+ */
+function dropSessionData(): void {
+  const cache = queryClient.getQueryCache();
+  for (const query of cache.getAll()) {
+    if (query.getObserversCount() > 0) query.reset();
+    else cache.remove(query);
+  }
+  queryClient.getMutationCache().clear();
+}
 
 /**
  * Router state of the login page after a 401 on a signed-in session (5A-27). It is kept in
@@ -85,9 +106,9 @@ let signingOut = false;
 
 setUnauthorizedHandler(() => {
   if (signingOut) return;
-  // Read before clear(): "ended" only when a user was signed in (5A-24 shows no such text to a visitor).
+  // Read before the drop: "ended" only when a user was signed in (5A-24 shows no such text to a visitor).
   const ended = queryClient.getQueryData(ME_KEY) !== undefined;
-  queryClient.clear();
+  dropSessionData();
   const { pathname, search } = window.location;
   // Parallel 401s: the first one already moved to the login page; do not nest `next`.
   if (pathname === LOGIN) return;
@@ -131,7 +152,7 @@ function tell(type: SessionMessage): void {
  * this tab too). Everything this tab holds belongs to the old session: drop it.
  * - `signed-out`: go to the login page, keeping the current page as `next`.
  * - `signed-in`: the cookie is valid now, so do not show a login form. Navigate to the page the tab
- *   is on (replace) so the session guard asks /me again; a tab already on /login follows its `next`.
+ *   is on (replace); a tab already on /login follows its `next`.
  * The channel never delivers a tab's own posts. Returns the cleanup.
  */
 export function listenForSessionChanges(): () => void {
@@ -141,9 +162,11 @@ export function listenForSessionChanges(): () => void {
     const type = (event.data as { type?: unknown } | null)?.type;
     if (type !== "signed-in" && type !== "signed-out") return;
     startNewSessionGeneration();
-    queryClient.clear();
+    dropSessionData();
     const { pathname, search } = window.location;
     if (type === "signed-in") {
+      // The mounted guard and page ask again, with the new cookie. A sign-out asks for nothing.
+      void queryClient.refetchQueries({ type: "active" });
       // A "Sign out again" on this tab would end the new session of the other tab.
       setSignOutFailed(false);
       go(
@@ -164,7 +187,7 @@ export async function signIn(email: string, password: string, next: string | nul
   // Nothing of an earlier user may stay in the cache (5A-30), and a late answer of an older
   // request must not touch the new session.
   startNewSessionGeneration();
-  queryClient.clear();
+  dropSessionData();
   queryClient.setQueryData(ME_KEY, me);
   setSignOutFailed(false);
   tell("signed-in");
@@ -204,7 +227,7 @@ export async function signOut(): Promise<void> {
   const outcome = await requestLogout();
   // Whatever the outcome, this tab never shows the old user's data again (5A-28, 5A-30).
   startNewSessionGeneration();
-  queryClient.clear();
+  dropSessionData();
   tell("signed-out");
   setSignOutFailed(outcome === "failed");
   go(LOGIN);

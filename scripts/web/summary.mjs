@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // 5A-10: one summary line over the Vitest and Playwright JSON reports. WB-005 tasks 2.2.
+// WB-008 E-02 adds a line for the browser criteria 8E of step E1, under the same rule.
 //
 //   node scripts/web/summary.mjs --vitest <json> --playwright <json>
 //
@@ -32,7 +33,13 @@ const EXPECTED_PLAYWRIGHT = [...range(20, 63), ...range(65, 68), "5A-70"].filter
 // switch stays for a deliberate, named exception. No criterion leaves the expected list: each still has
 // chromium (and firefox) tests. The line below says which proof is missing.
 const NO_WEBKIT = process.env.WB_NO_WEBKIT === "1";
-const ID = /^(5A-\d\d|3A-37)(?!\d)/;
+// WB-008 step E1. 8E-39 and 8E-24 to 8E-35, 8E-45 to 8E-54 come with step E2 (task E-04).
+// 8E-44 is the seed scan step of scripts/check-web.sh (an ignored cargo test), not in a report.
+const EXPECTED_8E = [
+  ...Array.from({ length: 23 }, (_, i) => `8E-${String(i + 1).padStart(2, "0")}`),
+  ...[36, 37, 38, 40, 41, 42, 43].map((n) => `8E-${n}`),
+];
+const ID = /^(5A-\d\d|8E-\d\d|3A-37)(?!\d)/;
 
 function die(message) {
   console.error(`summary: ${message}`);
@@ -100,6 +107,7 @@ if (!values.vitest || !values.playwright) {
 const byId = new Map();
 const projectPassed = new Map();
 let passingTests = 0;
+let passing8E = 0;
 const tests = [
   ...vitestTests(readReport(values.vitest, "vitest")),
   ...playwrightTests(readReport(values.playwright, "playwright")),
@@ -113,7 +121,8 @@ for (const test of tests) {
   const entry = byId.get(id) ?? { passed: 0, failed: [], skipped: [] };
   if (test.outcome === "passed") {
     entry.passed++;
-    passingTests++;
+    if (id.startsWith("8E-")) passing8E++;
+    else passingTests++;
   } else if (test.outcome === "failed") {
     entry.failed.push(`${test.title} (${test.detail})`);
   } else {
@@ -127,6 +136,9 @@ const counts = (id) => byId.get(id)?.passed > 0 && byId.get(id).failed.length ==
 const covered = expected.filter(counts).length;
 console.log(
   `5A (web) ${covered}/${expected.length} criteria with a passing test and no failing test, ${passingTests} passing tests`,
+);
+console.log(
+  `8E (web) ${EXPECTED_8E.filter(counts).length}/${EXPECTED_8E.length} criteria with a passing test and no failing test, ${passing8E} passing tests`,
 );
 if (NO_CHROME) {
   console.log(
@@ -146,7 +158,9 @@ for (const [id, entry] of byId) {
 }
 const failing = [...byId].filter(([, entry]) => entry.failed.length > 0).map(([id]) => id);
 // 3A-37 (WB-003) is a browser criterion with no cargo test: required here, outside the 5A count.
-const missing = [...expected, "3A-37"].filter((id) => !failing.includes(id) && !counts(id));
+const missing = [...expected, ...EXPECTED_8E, "3A-37"].filter(
+  (id) => !failing.includes(id) && !counts(id),
+);
 // Every required browser project must have run at least one passing test (a project that never
 // ran, or ran only failing tests, is not covered by the other engines).
 const requiredProjects = [

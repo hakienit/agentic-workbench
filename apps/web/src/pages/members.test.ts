@@ -1,14 +1,9 @@
 // F-05 unit tests of the pure helpers of the Members tab. The criteria tests are QA's (e2e).
 import { describe, expect, it } from "vitest";
 import { ApiFailure } from "../api/client";
+import { actionFailureText } from "../api/errors";
 import { messages } from "../messages";
-import {
-  actionFailureText,
-  memberLabel,
-  removeConfirmText,
-  replaceMember,
-  withoutMember,
-} from "./members";
+import { memberLabel, removeConfirmText, replaceMember, withoutMember } from "./members";
 
 const member = (userId: string, role: "admin" | "viewer" = "viewer") => ({
   userId,

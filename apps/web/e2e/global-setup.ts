@@ -15,6 +15,8 @@
 //   (the two servers share one database, so one CA, so one key), heartbeat 1000, lease 3, backoff
 //   4000. The key file lies in a private temporary directory, outside `target/e2e`, so that the
 //   seed scan of that directory can hold the key as a seed (line 2 of `seeds.txt`).
+// - WB-008 E-02: nodes.spec.ts seeds `online` node rows that no daemon keeps alive, so both
+//   servers (one database, two sweepers) get heartbeat 60000 and lease 10 instead: ten minutes.
 import { spawn, spawnSync, type ChildProcess, type SpawnSyncReturns } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
@@ -236,8 +238,8 @@ async function startServer(
       WB_NODE_GATEWAY_URL: `https://127.0.0.1:${String(nodePort)}`,
       WB_GRPC_ADDR: `127.0.0.1:${String(nodePort)}`,
       WB_MASTER_KEY_FILE: masterKeyFile,
-      WB_HEARTBEAT_MS: "1000",
-      WB_LEASE_HEARTBEATS: "3",
+      WB_HEARTBEAT_MS: "60000",
+      WB_LEASE_HEARTBEATS: "10",
       WB_RECONNECT_BACKOFF_MAX_MS: "4000",
     },
     stdio: ["ignore", out, err],
@@ -403,6 +405,12 @@ export default async function globalSetup(): Promise<void> {
     process.env["WB_E2E_ADMIN_EMAIL"] = ADMIN_EMAIL;
     process.env["WB_E2E_ADMIN_PASSWORD"] = password;
     process.env["WB_E2E_SEEDS"] = seeds;
+    // For support/api.ts: node rows by SQL, a second admin, the real daemon (WB-008 E-02).
+    // The URL holds a password, so it travels in the environment only.
+    process.env["WB_E2E_DATABASE_URL"] = pg.appUrl.href;
+    process.env["WB_E2E_PG_BIN"] = pg.bin;
+    process.env["WB_E2E_DAEMON_BIN"] =
+      process.env["WB_DAEMON_BIN"] || path.join(path.dirname(bin), "wb-daemon");
   } catch (error) {
     await shutdown({ dump: false }).catch(() => undefined);
     throw error;
