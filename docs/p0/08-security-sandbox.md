@@ -193,6 +193,24 @@ Tập ký tự (WB-001 §10, D28; thu hẹp để fail closed, nới về sau l�
 
 Subagent dùng chung snapshot của parent (G-13); không có snapshot riêng, nên không vượt quyền parent.
 
+**Phép chiếu snapshot sang `tools` và `permissions` của `AgentExecutionInput`** (chốt 2026-12-24, WB-010 phần A; kiểu ở 03 §3.3). Control plane tính nó ở E2 (M4), worker kiểm input không rộng hơn nó. Phép chiếu là hàm thuần của riêng snapshot; mọi `effect` là `allow` trừ khi ghi khác:
+
+| Trường của snapshot | Phần tử của phép chiếu |
+|---|---|
+| `tools` | mỗi tên trong `allow` mà không trong `deny`: một `ToolDefinition` và một `tool`, `use`. Bỏ `agent.delegate` khi `subagents.allowed = false`; bỏ `shell.exec` khi `shell.mode = deny` (mục 5). `approval = required` chỉ cho `shell.exec` khi `shell.mode = approval` |
+| `shell` | mỗi argv trong `allow`: một `shell`, `execute`, `target` là các từ nối bằng đúng một dấu cách, nghĩa là cả lệnh chính xác, không phải tiền tố. Bỏ argv có từ chứa dấu cách, vì `["echo", "a b"]` không phải `echo a b`. Không có gì khi `mode = deny`. Với `approval` (M5) lệnh ngoài danh sách là `ask`; cách viết `target` của nó chốt ở M5 |
+| `network` | mỗi cặp host và cổng: một `network`, `connect`, `target` là `host:cổng`. `host` chép nguyên văn, kể cả `*.`. Không bao giờ có host thiếu cổng, vì nó đọc được là mọi cổng |
+| `filesystem.workspace` | `filesystem` `read` và `write`, `target` là `**` |
+| `filesystem.readOnly` | mỗi phần tử: `filesystem`, `read`, `target` là đường dẫn đó. Bỏ phần tử bằng hoặc nằm dưới một phần tử của `deny` |
+| `filesystem.deny` | mỗi phần tử: `filesystem` `read` và `write` với `effect = deny`, kể cả khi nó có vẻ không liên quan |
+| `secrets` | không có gì (P0: luôn rỗng) |
+
+`target` của filesystem: đường dẫn tuyệt đối đọc theo nghĩa đen và gồm mọi thứ bên dưới; đường dẫn tương đối tính từ gốc workspace của attempt, chỉ nó mới có `*`, `**`, `?`, và không có đoạn `..`.
+
+`filesystem.deny` có thể trỏ vào trong workspace, hoặc bằng hay nằm trên nó: phần tử là đường dẫn tuyệt đối bất kỳ, và trên Linux workspace là `/work` (mục 6.1). Control plane không biết gốc workspace nên không so được; worker so (`docs/specs/WB-010-tasks.md` 2.3). Các cờ `allowIpLiterals`, `allowPrivateRanges`, `allowPlainHttp` và `limits` không có trong phép chiếu; nơi cưỡng chế đọc chúng từ snapshot. Phép chiếu không phải ranh giới: sandbox và proxy luôn đọc snapshot.
+
+Giới hạn của `filesystem.deny` (rà soát bảo mật 2026-12-24): nó chặn một đường dẫn, không chặn một nội dung. File đã được git theo dõi vẫn đọc được qua `.git` của bản sao workspace, kể cả các phiên bản cũ. Secret nằm trong repo phải được gỡ khỏi repo và đổi giá trị; `deny` không thay việc đó. Sandbox cưỡng chế `deny` từ phần C của WB-010; trước đó chưa có gì cưỡng chế nó.
+
 **`secrets` trong P0 và sau P0** (SR-04). P0 không có loại secret nào được inject vào sandbox: key nhà cung cấp đi qua relay (ADR-0016) và token git chỉ dùng ngoài sandbox (mục 9a), nên mảng `secrets` luôn rỗng và Validating từ chối phần tử bất kỳ. Khi mở mảng này sau P0, luật lúc đóng băng là: mỗi `ref` là id (không theo tên), thuộc chính project của execution hoặc được chia sẻ tường minh cho nó, có mục đích inject hợp lệ, nằm trong trần của organization; `model_api_key` và `git_token` không bao giờ được inject qua `secrets`. `FetchSecret` kiểm lại cùng luật.
 
 ## 4. Policy Engine đánh giá
@@ -272,7 +290,7 @@ ngược lại isolation = container
 | `limits.wallClockSeconds` | worker, rồi daemon | worker tự dừng ở `timeout_ms`; đồng hồ cứng của daemon ngoài sandbox ở `wallClockSeconds + lease + grace + kill_grace` kill cây tiến trình (04 §12) | cứng (daemon) | `limit.wall_clock` |
 | `limits.memoryMb`, `maxProcesses`, `cpuCores` | cgroup v2 hoặc container; nếu không có thì watchdog daemon lấy mẫu mỗi 2 s (`cpuCores` không ép được khi không có cgroup hay container, gồm mọi node macOS `process`; mục 16) | cứng (cgroup, container) hoặc gần cứng (watchdog; fork bomb vượt được trong 2 s, mục 16) | `limit.memory`, `limit.processes` |
 | `limits.maxFileBytes` | `RLIMIT_FSIZE` | kernel | cứng | EFBIG cho agent |
-| `limits.toolCallTimeoutSeconds` | worker | tool call không có kết quả quá hạn thì SIGINT agent, quá `cancel.grace_ms` thì kill; attempt kết thúc `EXECUTION_FAILED tool.timeout`. Khác nguồn ("timeout, huỷ và báo cáo" cho từng tool): CLI headless không có cách huỷ riêng một tool call (D-15, PM duyệt 2026-12-14: ĐX-61) | phát hiện | `tool.timeout` |
+| `limits.toolCallTimeoutSeconds` | worker | tool call không có kết quả quá hạn thì SIGINT agent, quá `cancel.grace_ms` thì kill; attempt kết thúc `EXECUTION_FAILED tool.timeout`. Khác nguồn ("timeout, huỷ và báo cáo" cho từng tool): CLI headless không có cách huỷ riêng một tool call (D-15, PM duyệt 2026-12-14: ĐX-61; PM duyệt ngoại lệ cho lời gọi delegate 2026-12-24, lần 42). Lời gọi delegate đã bắt đầu không phải tool call (06 §4): nó chỉ chịu `wallClockSeconds`, còn mỗi tool call của con vẫn chịu giới hạn này (2026-12-24) | phát hiện | `tool.timeout` |
 | `limits.maxEventBytes`, `maxEvents`, `maxArtifactBytes` | daemon, rồi control plane đếm lại (mục 06 §5.1) | đếm byte và số event trước khi spool hoặc upload; control plane đếm lại khi ingest và upload | cứng ở control plane; ở daemon chỉ đúng với daemon trung thực | `limit.output` |
 | `limits.maxPolicyDenials` | daemon | đếm denial của proxy và worker | cứng với daemon trung thực (proxy nằm trong daemon; node độc hại thì đã nằm ngoài mọi ranh giới của node) | `policy.violation` |
 

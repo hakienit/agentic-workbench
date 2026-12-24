@@ -277,6 +277,13 @@ Câu trả lời này KHÔNG duyệt:
 - DUYỆT: đẩy bước E2 của WB-008 lên một nhánh thử kèm pull request nháp, khi kiểm trên máy đã xanh.
 - KHÔNG duyệt: nghiệm thu E2; commit mã E2 hay mã WB-010 lên `main`; push mã WB-010; đóng M0; phát hành.
 
+**Duyệt lần 42 (2026-12-24): đóng M0, tiêu chí cấm thư mục, giới hạn lệnh cho agent con.** EM nêu ba câu trả lời "thêm ba tiêu chí cấm thư mục", "đồng ý bỏ giới hạn lệnh cho agent con" và "đóng M0", đều khuyên đồng ý; PM trả lời nguyên văn: "cả 3".
+- DUYỆT: đóng M0, chấp nhận bốn điểm: phần còn lại của B-01 và B-03 làm trong M3, B-02 chưa làm; R3 vẫn là rủi ro đã biết; bài thử luật `Ask` rộng chạy trước phần E của WB-010; token chỉ báo theo từng execution (R4 đã xảy ra).
+- DUYỆT: thêm 10C-19, 10C-20, 10C-21 vào WB-010 (tổng 71 tiêu chí).
+- DUYỆT: khi subagent đã bắt đầu, lời gọi delegate chỉ chịu giới hạn của cả lần chạy; tool bên trong subagent vẫn có giới hạn riêng. Thu hẹp ĐX-61 (D-15). EM đã nêu cái giá: subagent treo hoặc tốn token tới hết giờ của lần chạy, mặc định 1 giờ, chưa có trần số subagent.
+- EM sẽ trình trước phần E: trần chi tiêu mỗi lần chạy và trần số subagent.
+- KHÔNG duyệt: nghiệm thu E2; đóng M2; commit hay push mã WB-010; phát hành.
+
 ## Khoảng trống
 
 **G-01. "12 component" nhưng digest liệt kê 16.** Đã giải quyết bằng văn bản gốc (source-details.md §1): 12 là bảng trách nhiệm (API Gateway, Project Service, Workflow Orchestrator, Task Dispatcher, Agent Registry, Policy Engine, Workflow Backend, Event Store, Message Transport, Node Daemon, Worker Runtime, Framework Adapter). Artifact Storage và 3 nhóm adapter còn lại (LLM Provider, Tool, Testing) không được đếm. Cách đọc trước đây của kiến trúc sư (4 nhóm Extensibility là extension point) bị thay. P0 vẫn cần Artifact Storage cho AC-13: là module `artifacts` của `wb-server`, không phải component thứ 13.

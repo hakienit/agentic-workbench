@@ -7,25 +7,29 @@
       "id": "R1",
       "spike": "SP-03 Linux differs from macOS",
       "fallback": "ADR-0014 fallback: a third listener only for Enroll; docs/p0/01 section 5.3 gets a row; compose publishes another port",
-      "effect": "C1: not stated whether Enroll stays in NodeGateway or moves to another service"
+      "effect": "C1: not stated whether Enroll stays in NodeGateway or moves to another service",
+      "note": "2026-12-24: did not occur. SP-03 on Linux x86_64 gave the macOS result (50 checks, 0 failed)"
     },
     {
       "id": "R2",
       "spike": "SP-02 question 1: no stable delegate id",
       "fallback": "AGENT_DELEGATED is tied by order of appearance; AC-08 asserts less",
-      "effect": "C1, C3: payload shape of AGENT_DELEGATED: not stated"
+      "effect": "C1, C3: payload shape of AGENT_DELEGATED: not stated",
+      "note": "did not occur; option (a) approved by the PM on 2026-12-15 as an additive change of C1 and C3"
     },
     {
       "id": "R3",
       "spike": "SP-02 question 7: no approval gate inside the run and fallback A fails",
       "fallback": "ĐX-09 (PM approved, conditional): add a WorkflowTask-level approval step before dispatch (docs/p0/05 section 7); design unwritten (PH-02)",
-      "effect": "C2: new transition and state in the WorkflowTask table; the guard of T2 would change; whether this is additive: not stated"
+      "effect": "C2: new transition and state in the WorkflowTask table; the guard of T2 would change; whether this is additive: not stated",
+      "note": "2026-12-24: did not occur so far, not excluded. A broad Ask rule such as \"Bash\" was never tried, and fallback A was never built. The condition stays valid after M0 is closed"
     },
     {
       "id": "R4",
       "spike": "SP-02 question 5: no usage per subagent",
       "fallback": "attribution = ParentTotalOnly",
-      "effect": "not stated whether C3 carries this field (it is named in the adapter spec, C7)"
+      "effect": "not stated whether C3 carries this field (it is named in the adapter spec, C7)",
+      "note": "2026-12-24, corrected the same day: occurred. The sum over a child's messages is wrong in both subagent recordings, so there is no correct usage per subagent. The fallback is used. C3 already has the value parent_total_only, so no contract changes"
     }
   ],
   "contracts": [

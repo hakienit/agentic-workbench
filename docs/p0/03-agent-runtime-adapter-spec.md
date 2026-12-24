@@ -123,7 +123,7 @@ Luật:
 - Snapshot là nguồn quyền duy nhất khi áp; sandbox, proxy và cổng shell đọc snapshot. Phép chiếu không bao giờ mở rộng quyền (WB-001 §10, D30):
   - `policySnapshotId` và `credentialMode` của input phải bằng `id` và `credential.mode` của snapshot đi kèm. Chuyển đổi proto kiểm việc này.
   - `authorization.policySnapshotId` của command, nếu có, cũng phải bằng `id` của snapshot.
-  - Worker runtime kiểm `tools` và `permissions` là tập con của snapshot trước `validate`. Ticket worker (M2) làm việc này.
+  - Worker runtime kiểm `tools` và `permissions` là tập con của snapshot trước `validate`. Bảng của phép chiếu ở mục 08 §3 (2026-12-24); luật kiểm của worker ở `docs/specs/WB-010-tasks.md` 2.3.
 - `context` chứa tham chiếu project (ví dụ `repo.path`, `repo.commit`, `project.name`). Adapter đưa `context` vào prompt trong khối có nhãn "dữ liệu"; không bao giờ ghép làm chỉ thị hệ thống.
 - `agent_definition` là thêm mới: source chỉ có `agentDefinitionId`, mà adapter cần nội dung định nghĩa (model, subagent, schema output) và worker không truy cập control plane. Phương án thay là để daemon gửi định nghĩa trong IPC rồi adapter đọc qua context; cách đó giấu một đầu vào thật khỏi hợp đồng, nên không chọn.
 
@@ -167,7 +167,7 @@ Tên chuẩn là từ vựng đóng của platform. Adapter giữ bảng ánh x�
 ```rust
 pub struct Permission {
     pub resource: ResourceKind, // Filesystem | Network | Shell | Tool | Secret
-    pub target: String,         // glob đường dẫn tương đối workspace, host, tiền tố lệnh, tên tool chuẩn, tên SecretRef
+    pub target: String,         // đường dẫn (tương đối workspace, hoặc tuyệt đối), host:cổng, lệnh chính xác, tên tool chuẩn, tên SecretRef; cách viết: mục 08 §3, phép chiếu
     pub access: Access,         // Read | Write | Execute | Connect | Use
     pub effect: Effect,         // Allow | Deny | Ask
 }
@@ -327,7 +327,7 @@ Có hai loại tool, cưỡng chế khác nhau. Không được nói "worker ch�
 **Loại 1: tool có sẵn của framework** (Claude Code: đọc file, ghi file, Bash, fetch web, Task).
 - Cưỡng chế chính: sandbox (filesystem, mạng qua egress proxy) và giới hạn tài nguyên. Mục 08 sở hữu.
 - Cấu hình tĩnh: adapter dịch `tools` và `permissions` thành cấu hình cho phép và cấm của framework lúc spawn. Đây là lớp giảm nhiễu, không phải ranh giới.
-- Quan sát: mỗi tool call thấy trong luồng giao thức thành đúng một `AGENT_TOOL_CALL`, phát khi biết kết quả (payload theo mục 06: tên, trích tham số và kết quả, quyết định, thời lượng). Tool call chưa có kết quả khi agent dừng được phát lúc kết thúc với kết quả `interrupted`.
+- Quan sát: mỗi tool call thấy trong luồng giao thức thành đúng một `AGENT_TOOL_CALL`, phát khi biết kết quả (payload theo mục 06: tên, trích tham số và kết quả, quyết định, thời lượng). Tool call chưa có kết quả khi agent dừng được phát lúc kết thúc với kết quả `interrupted`. Ngoại lệ (2026-12-24): lời gọi delegate đã có `system/task_started` được ghi bằng `AGENT_DELEGATED`, không có thêm `AGENT_TOOL_CALL`; lời gọi delegate không có `task_started` (bị từ chối, lỗi, dở dang) có một `AGENT_TOOL_CALL` như mọi tool khác.
 - Tripwire (sửa 2026-12-24, WB-010, đã qua rà soát bảo mật): nếu worker thấy một tool call mà policy cấm, worker chờ lời từ chối của chính CLI cho đúng lời gọi đó, tối đa 2 s. Có từ chối: ghi `denied`, agent chạy tiếp. Tool đã chạy hoặc hết 2 s: kill process group của agent, Output `Failed` với `PolicyViolation`. Lời từ chối chỉ nhận qua trường có cấu trúc (`system/permission_denied`, hoặc `tool_result_meta[].permission_decision.decision = reject`), không bao giờ qua văn bản. Kill ngay khi `system/init` có tool hoặc server MCP mà worker không khai, hoặc khi delegate sai luật (mục 7). Chi tiết: `docs/specs/WB-010-tasks.md` 2.8. Tripwire phát hiện sau khi agent đã gửi yêu cầu; nó không thay sandbox.
 
 **Loại 2: tool của platform** (tên `platform.*`).
@@ -370,7 +370,8 @@ Bản ghi `AgentExecution` con (D-07):
 
 Usage theo subagent:
 - `ResourceUsage` của parent là tổng của cả execution (gồm subagent). Với Claude Code (SP-02 câu 5, sửa câu cũ "lấy từ báo cáo cuối"): `result.usage` của CLI **chỉ là của parent**; `result.modelUsage` là parent cộng mọi subagent, theo từng mô hình. Vì vậy `models` của parent lấy từ `result.modelUsage`, không từ `result.usage`.
-- Usage của con chỉ ghi khi biết tổng cộng dồn của riêng con; khi đó `attribution = Exact`. Claude Code có số gắn `tool_use_id` của delegate (`tool_use_result.usage`, `task_notification.usage`), nhưng đó là **ảnh chụp của request API cuối của con**, không phải tổng. Tổng của con có được bằng cách cộng `message.usage` của các message mang `parent_tool_use_id` của con (riêng `output_tokens` trong message đang stream là số một phần; đối chiếu `output_tokens` với `modelUsage` chưa xong). Luật: `Exact` chỉ khi tổng được cộng từ message của con; nếu không, usage của con để trống và parent ghi `attribution = ParentTotalOnly` với tổng chung từ `modelUsage`. Con chạy nền không có `tool_use_result.usage`. Không đổi trường nào của `ResourceUsage` (R4 không kích hoạt).
+- Usage của con chỉ ghi khi biết tổng cộng dồn của riêng con; khi đó `attribution = Exact`. Claude Code có số gắn `tool_use_id` của delegate (`tool_use_result.usage`, `task_notification.usage`), nhưng đó là **ảnh chụp của request API cuối của con**, không phải tổng. Tổng của con có được bằng cách cộng `message.usage` của các message mang `parent_tool_use_id` của con (riêng `output_tokens` trong message đang stream là số một phần; đối chiếu `output_tokens` với `modelUsage` chưa xong). Con chạy nền không có `tool_use_result.usage`. Không đổi trường nào của `ResourceUsage`.
+- **Sửa 2026-12-24 (WB-010 phần A): `claude-code` không bao giờ báo `Exact` khi có subagent.** Tổng cộng từ message của con là sai trong cả hai bản ghi. Output token của con theo `modelUsage` trừ `usage` của mọi `result`: `subagent` 596 - 257 = 339, message của con chỉ cộng được 16; `subagent-forward-text` 422 - 273 - 3 = 146, message chỉ cộng được 18. Hai nguyên nhân: `message.usage.output_tokens` là số lúc bắt đầu stream, và không có `--forward-subagent-text` thì request cuối của con không có message nào. Luật thay thế: có ít nhất một `AGENT_DELEGATED` thì usage của con để trống và parent ghi `ParentTotalOnly` với `models` từ `modelUsage`; không có delegate thì parent ghi `Exact`; `result` không có `modelUsage` (hoặc không có `result`) thì `models` rỗng và `Unavailable`. `modelUsage` là số cộng dồn: lấy của `result` cuối, không cộng các `result`. Vì vậy R4 **đã xảy ra**, đường lùi của nó được dùng, hợp đồng không đổi (`docs/p0/contracts/change-procedure.md`).
 
 ## 8. Cancellation và timeout
 
@@ -451,22 +452,25 @@ Cột "Nguồn" ghi chi tiết nào research hoặc SP-02 (`claude` 2.1.346, `do
 
 | Message của stream-json | Event platform | Nguồn |
 |---|---|---|
-| `system` subtype `init` | `AGENT_STARTED` (`claude_code_version`, `model`, `tools`, `capabilities`); kiểm `capabilities` cần thiết, thiếu thì `RuntimeUnavailable`. `system/init` thứ hai trong cùng luồng (đánh thức sau con chạy nền) được nhận, không phát lại `AGENT_STARTED` | research §4; SP-02 3.1 |
+| `system` subtype `init` | `AGENT_STARTED` (`claude_code_version`, `model`, `tools`, `capabilities`). `capabilities` chỉ được chép, không kiểm (sửa 2026-12-24: không chuỗi nào trong bản ghi là thứ adapter dùng). `system/init` thứ hai trong cùng luồng (đánh thức sau con chạy nền) được nhận, không phát lại `AGENT_STARTED` | research §4; SP-02 3.1 |
 | message assistant có khối `tool_use` | chưa phát event; adapter ghi nhớ lời gọi (`id`, `name`, input cắt và băm); tripwire kiểm ở đây | SP-02 3.1 |
 | `tool_use` tên `Agent` (`init.tools` ghi `Task`), ngay sau là `system/task_started` | `AGENT_DELEGATED` + `AGENT_STARTED` cho con; `delegationRef` = `tool_use.id`; tripwire nếu `spawn_depth >= 2` (mục 7) | SP-02 3.1, 3.6 |
 | message có `parent_tool_use_id` khác `null` | event gắn `executionId` của con có `delegationRef` đó | SP-02 3.1 |
 | message user có khối `tool_result` | một `AGENT_TOOL_CALL` (tham số, trích kết quả, thời lượng, quyết định từ `tool_result_meta[].permission_decision`); với delegate: `AGENT_COMPLETED` của con (`system/task_notification` mang `status`) | SP-02 3.1 |
 | `system/permission_denied` | quyết định `denied` của `AGENT_TOOL_CALL` tương ứng | SP-02 5 |
-| hết một lượt assistant | không có message "hết lượt" riêng; `EXECUTION_PROGRESS kind = turn` (gộp, tối đa một event mỗi 2 s) tính theo message `assistant` | SP-02 3.1 |
+| hết một lượt assistant | không có message "hết lượt" riêng; `EXECUTION_PROGRESS kind = turn` (gộp, tối đa một event mỗi 2 s) tính theo message `assistant`. Chốt 2026-12-24: một lượt là một `message.id` mới của parent; phát khi lượt mới tới và đã qua ít nhất 2 s từ `AGENT_STARTED` của parent hoặc từ event `turn` trước, không dùng timer; chỉ mang `turns` và `toolCalls`, không mang token vì `message.usage` là số một phần; chỉ đứng giữa `AGENT_STARTED` và `AGENT_COMPLETED` của parent | SP-02 3.1 |
 | `result` với `is_error:false` | `AGENT_COMPLETED` của parent; `result`, `structured_output`, `num_turns`, `total_cost_usd`, usage (mục 7) vào Output. Khi còn con chạy nền (`system/background_tasks_changed.tasks` không rỗng), `result` đầu không phải kết thúc: luồng có hai `result` | SP-02 3.1 |
 | `result` với `is_error:true` | theo bảng dịch mục 9 (không dựa vào `subtype`) | SP-02 5 |
+| parent kết thúc, mọi cách (chốt 2026-12-24) | đúng một `AGENT_COMPLETED` của parent khi `AGENT_STARTED` của nó đã phát, kể cả lỗi, huỷ, tripwire và crash của CLI; `status` và `usage` bằng Output của adapter; là event cuối của adapter. Chưa có `AGENT_STARTED` thì không phát. Con chưa xong không có `AGENT_COMPLETED` (mục 7) | |
 | loại khác (`rate_limit_event`, `system/thinking_tokens`, `system/status`, `system/hook_*`, `tool_progress`, `system/ui_invalidate`, `system/task_progress`, `system/task_updated`) | bỏ qua, đếm | luật mục 4.4; SP-02 3.1 |
-| tiến trình thoát, không có `result` | sau tín hiệu dừng của worker: Cancelled (mục 8); ngược lại `FrameworkCrashed`. Cờ không tồn tại: thoát 1, stderr `error: unknown option`, ra `RuntimeUnavailable` | SP-02 3.8, 5 |
+| tiến trình thoát, không có `result` | sau tín hiệu dừng của worker: Cancelled (mục 8); ngược lại `FrameworkCrashed`. Cờ không tồn tại: thoát 1, stderr `error: unknown option`; cũng ra `FrameworkCrashed` (sửa 2026-12-24: adapter không nhận stderr) | SP-02 3.8, 5 |
+
+**Mức tin cậy (rà soát bảo mật 2026-12-24).** Mọi event `AGENT_*` là lời khai của agent, không phải bằng chứng: mã do một lệnh được phép khởi động có thể ghi vào stdout của CLI, nên làm giả được message, kể cả lời từ chối, kết quả tool và `result`. Tripwire và quyết định trong `AGENT_TOOL_CALL` phát hiện sai lệch của một CLI trung thực; chúng không chặn được mã thù địch. Chỉ sandbox và egress proxy là ranh giới (mục 08 §5). Không quyết định nào về quyền được dựa vào các event này.
 
 ### 11.4 Health check và phiên bản
 
 - `health_check` chạy `claude --version` trong cùng hồ sơ cô lập, không mạng. Không chạy mô hình, không đọc credential.
-- Khác ADR-0001 điểm 4 một chút (đề xuất của kiến trúc sư): ADR-0001 cho `healthCheck` đọc `capabilities` của `system/init`. Muốn có `system/init` phải bắt đầu một phiên thật. Vì vậy `capabilities` được kiểm ở đầu mỗi `execute`; thiếu thì thất bại sớm với `RuntimeUnavailable`.
+- Khác ADR-0001 điểm 4 một chút (đề xuất của kiến trúc sư): ADR-0001 cho `healthCheck` đọc `capabilities` của `system/init`. Muốn có `system/init` phải bắt đầu một phiên thật. Sửa 2026-12-24 (WB-010): bản đầu không kiểm `capabilities` của CLI; phiên bản đã ghim và tripwire trên `init.tools`, `init.mcp_servers` thay việc đó. `AdapterHealth.capabilities` của `claude-code` không có `Subagents` khi chỉ có `api-key`, vì `--bare` không có tool delegate (mục 11.2); chỉ thêm khi một lần chạy thật chứng minh, hoặc khi có `cli-login`. Từ M4, dispatcher chỉ giao định nghĩa có subagent cho node báo `Subagents`.
 - Trạng thái đăng nhập `cli-login` không được kiểm trước, vì platform không đọc credential (ADR-0007). Chưa đăng nhập thì lần chạy đầu thất bại với `CredentialUnavailable`, không retry, UI bảo chủ node đăng nhập CLI.
 - Adapter khai báo phiên bản tối thiểu (chốt khi S-03a đạt; ứng viên là 2.1.346, phiên bản SP-02 đã chạy và có bản ghi). Dưới mức đó: `Unavailable`. Mới hơn bản ghi contract test cao nhất: `Degraded`.
 
@@ -552,5 +556,5 @@ Hộp thời gian đề xuất: 5 ngày công một kỹ sư, sau khi adapter `c
 1. Thêm `agent_definition` vào `AgentExecutionInput` (mục 3.1): khác biệt D-09, PM duyệt 2026-12-14 (ĐX-01 trong `00-gaps.md`).
 2. Cách làm cổng duyệt lệnh shell với `claude-code` (mục 6): sau SP-02, duyệt trong luồng chạy được cho lệnh mà CLI leo thang (giữ 930 s); còn mở một điều kiện: luật `Ask` rộng (ví dụ `"Bash"`) có đưa mọi lệnh tới cổng không. Đạt thì chốt duyệt trong luồng; không đạt thì đường lùi A (R3).
 3. Chế độ `api-key` có chứng minh được AC-08 không (mục 11.2): SP-02 thấy, theo danh sách tool gửi đi, `--bare` không gửi tool delegate, nên điều kiện của ĐX-10 được quan sát; AC-08 chứng minh bằng `cli-login` trên node cá nhân. Với `api-key` **chưa chốt** tới khi có API key thử xác nhận bằng phản hồi của mô hình.
-4. Usage theo subagent (mục 7): đã chốt luật (`Exact` chỉ khi cộng từ message của con; nếu không `ParentTotalOnly`); việc đối chiếu `output_tokens` còn lại thuộc bộ dịch.
+4. Usage theo subagent (mục 7): đã đóng 2026-12-24. Đối chiếu `output_tokens` cho thấy tổng cộng từ message của con là sai, nên `claude-code` luôn dùng `ParentTotalOnly` khi có subagent (R4 đã xảy ra, không đổi hợp đồng).
 5. Hai trường tuỳ chọn `subagentName`, `delegationRef` của `AGENT_DELEGATED` (R2, mục 7): đã đóng, PM duyệt 2026-12-15 ("Duyệt R2: thêm subagentName và delegationRef"); hình dạng ở 06 §4.
