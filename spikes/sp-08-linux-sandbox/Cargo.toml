@@ -1,0 +1,17 @@
+# Throwaway spike SP-08. Not a workspace member, not product code.
+[workspace]
+
+[package]
+name = "sp-08-linux-sandbox"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "probe"
+path = "src/main.rs"
+
+[dependencies]
+landlock = "=0.4.8"
+libc = "=0.2.192"
+seccompiler = "=0.5.0"

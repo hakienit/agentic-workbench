@@ -1,0 +1,41 @@
+# Spike SP-08, Linux sandbox (throwaway; docs/p0/10 §4; approved by the PM on 2026-12-24).
+# It lives on the branch wip/sp-08-linux-sandbox only. NEVER MERGE THIS FILE TO main.
+# It runs directly on the hosted runner, as the runner user. sudo is used by the bubblewrap
+# installation and by the second pass of run.sh (each command is printed). No secret, no cache, no
+# artifact: the result is in the job log and in the step summary. A red run with findings is normal.
+name: sp-08
+
+on:
+  push:
+    branches: [wip/sp-08-linux-sandbox]
+
+permissions:
+  contents: read
+
+jobs:
+  sandbox:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends 'bubblewrap=0.9.0-*'
+      - name: Install the pinned toolchain
+        run: rustup toolchain install 1.99.0 --profile minimal --component rustfmt,clippy
+      # To a file, not a pipe: a container helper process that outlives the script cannot hang the step.
+      - name: Run the spike
+        timeout-minutes: 10
+        run: spikes/sp-08-linux-sandbox/run.sh --second-pass >"$RUNNER_TEMP/sp-08.txt" 2>&1
+      - name: Show the result
+        if: always()
+        run: |
+          cat "$RUNNER_TEMP/sp-08.txt"
+          {
+            echo '```text'
+            cat "$RUNNER_TEMP/sp-08.txt"
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
