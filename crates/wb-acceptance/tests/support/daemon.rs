@@ -24,7 +24,8 @@ fn next_id() -> u32 {
     N.fetch_add(1, Ordering::SeqCst)
 }
 
-fn bin() -> PathBuf {
+/// The daemon under test; `wb-worker` and `wb-fake-agent` are next to it.
+pub fn bin() -> PathBuf {
     let path = std::env::var_os("WB_DAEMON_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -66,11 +67,22 @@ impl Running {
             .unwrap_or_else(|e| panic!("cannot read {}: {e}", self.log.display()))
     }
 
-    /// SIGTERM, by the `kill` command (2.15: no new dependency). `wait` gives the exit code.
+    /// The end of the process, if it has ended. Does not wait.
+    pub fn exited(&mut self) -> Option<std::process::ExitStatus> {
+        self.child.try_wait().expect("wait for wb-daemon")
+    }
+
+    /// The file that receives stdout and stderr.
+    pub fn log_path(&self) -> &Path {
+        &self.log
+    }
+
+    /// SIGTERM, by the `kill` of the shell (2.15: no new dependency; the image of the Linux job has
+    /// no `/bin/kill`). `wait` gives the exit code.
     pub fn terminate(&self) {
         let pid = self.pid().expect("a running wb-daemon").to_string();
-        let sent = std::process::Command::new("kill")
-            .args(["-TERM", &pid])
+        let sent = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("kill -TERM {pid}")])
             .status()
             .expect("cannot run kill");
         assert!(sent.success(), "kill -TERM {pid} failed");
@@ -223,11 +235,27 @@ impl Daemon {
     /// its environment. What it writes goes to the log directory as it is written, so
     /// `assert_clean_logs` and `Server::finish` read it. Dropping the handle kills the process.
     pub fn run(&self, vars: &[(&str, &str)]) -> Running {
+        self.run_holding(vars, None)
+    }
+
+    /// As `run`. With `held`, the daemon also starts with that file as descriptor 9, inheritable.
+    pub fn run_holding(&self, vars: &[(&str, &str)], held: Option<&Path>) -> Running {
         self.seed_key();
         let log = self.log_dir.join(format!("daemon-{}.log", next_id()));
         let out = std::fs::File::create(&log)
             .unwrap_or_else(|e| panic!("cannot create {}: {e}", log.display()));
-        let child = tokio::process::Command::new(bin())
+        let mut command = match held {
+            None => tokio::process::Command::new(bin()),
+            // `exec` keeps the pid.
+            Some(file) => {
+                let mut sh = tokio::process::Command::new("/bin/sh");
+                sh.args(["-c", "exec 9<\"$0\"; exec \"$@\""])
+                    .arg(file)
+                    .arg(bin());
+                sh
+            }
+        };
+        let child = command
             .args(["run", "--data-dir", self.dir_arg()])
             .env_clear()
             .env("HOME", self.root.join("home"))

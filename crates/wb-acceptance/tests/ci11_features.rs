@@ -330,3 +330,39 @@ fn ci11_wb008_control_a_failpoints_build_of_the_daemon_is_flagged() {
         "the workspace listing does not flag the daemon: {v:?}"
     );
 }
+
+// ---- WB-010 10B-02 --------------------------------------------------------------------------
+
+/// `cargo check --release -p <package> --features failpoints` in a target directory of its own,
+/// so that it waits for no other build. Gives what cargo wrote on stderr after a failure.
+fn release_with_failpoints_fails(package: &str) -> String {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let out = Command::new(env!("CARGO"))
+        .args(["check", "--release", "--locked", "-p", package])
+        .args(["--features", "failpoints", "--target-dir"])
+        .arg(root.join("target").join("wb-release-check"))
+        .current_dir(root)
+        .env("CARGO_TERM_COLOR", "never")
+        .output()
+        .expect("spawn cargo");
+    assert!(
+        !out.status.success(),
+        "a release build of {package} with failpoints compiles"
+    );
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// The feature that holds every test switch cannot be in a release build of the daemon, and the
+/// worker has none. The search of the release binaries for the switches is in
+/// `scripts/check-extra.sh` (B-06).
+#[test]
+fn t10b02_a_release_build_of_daemon_or_worker_with_failpoints_does_not_compile() {
+    let daemon = release_with_failpoints_fails("wb-daemon");
+    let guard = "the failpoints feature is for debug and test builds only";
+    assert!(daemon.contains(guard), "another failure: {daemon}");
+    let worker = release_with_failpoints_fails("wb-worker");
+    assert!(
+        worker.contains("does not contain this feature: failpoints"),
+        "another failure: {worker}"
+    );
+}

@@ -12,6 +12,7 @@
 //!   (the CA of the server included: the test holds its master key), raw TLS probes and the two
 //!   sides of a `Connect` stream.
 //! - `relay` (WB-008 2.15): a TCP relay that cuts, stalls or half closes connections.
+//! - `feed` (WB-010 10.1): the test feed, the files of a worker's run and processes.
 //!
 //! Every test calls `server.finish().await` at its end. Test names start with the criterion id.
 #![allow(
@@ -25,6 +26,7 @@ pub mod db;
 
 pub mod client;
 pub mod daemon;
+pub mod feed;
 pub mod node_client;
 pub mod relay;
 pub mod scan;

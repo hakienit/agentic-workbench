@@ -102,12 +102,13 @@ Each entry names the contract, why it is additive, the hash it changes, and who 
    - As built (read by the solution-architect on 2026-12-24 in both proto files, `command.rs` and `lib.rs`): names, types and numbers match this entry. `command.rs` also gained a unit test for the three ids. The solution-architect had no shell to diff the files. The EM reports 12 proto lines added and none removed, and `proto_check` 28 of 28 against the old baseline before the single re-bless. The baseline is binary and was not read.
    - Reviewed by: the solution-architect against 06, 04 (C1) and 02, 05, 09 (C2): 06 §2.1, §7.2, §9 and 04 §4.2, §9.4 are updated; 02, 05 and 09 need no change. The security-reviewer for `sandbox_check_address` and for the code of A-01: accepted on 2026-12-24 (EM report). The code-reviewer for the diff: pending. The architect decides (additive, not forced by R1 to R4), and the EM informs the PM.
    - Not changed: C3, C4, C5, C6.
-7. **C2, WB-010 part B (shared redaction).** Status: recorded on 2026-12-24, not built. Task B-01 of `docs/specs/WB-010-tasks.md`. Content:
+7. **C2, WB-010 part B (shared redaction).** Status: recorded and built on 2026-12-24 by B-01 of `docs/specs/WB-010-tasks.md`; hash copied the same day; not merged. Content:
    - One line `pub mod redact;` in `crates/wb-domain/src/lib.rs`. The new file `redact.rs` moves there from `wb-worker` and is outside the C2 file list: it holds rules of 08 §9, not a contract type.
    - Reason: worker and daemon must redact by the same rules, and neither may depend on the other (02 §3). A copy would put security code in two places.
    - Additive under the C2 rule: a new module; no existing type, value or transition changes. No new dependency of `wb-domain`.
-   - Hash it changes: C2 only. Planned red window: from the merge of B-01 until the solution-architect copies the C2 hash from the output of the freeze test. If another hash differs, stop.
-   - Reviewed by: the solution-architect against 02, 05, 09 (no text change needed); the security-reviewer for the module; the code-reviewer for the diff.
+   - Hash it changes: C2 only. Planned red window: from the merge of B-01 until the solution-architect copies the C2 hash from the output of the freeze test. If another hash differs, stop. On 2026-12-24 the EM gave the C2 value only; the solution-architect copied it and did not recompute it. The live freeze test on the updated record is still to be run by the EM.
+   - As built (read by the solution-architect on 2026-12-24): `lib.rs` holds the module lines known before plus `pub mod redact;`, and nothing else. `redact.rs` uses only the standard library and `serde_json`, which `wb-domain` already had. The solution-architect had no shell to diff the files.
+   - Reviewed by: the solution-architect against 02, 05, 09 (no text change needed): done on 2026-12-24. The security-reviewer for the module and the code-reviewer for the diff: finished and accepted (EM report, 2026-12-24).
    - Not changed: C1, C3, C4, C5, C6.
 
 ## Review by the owning section

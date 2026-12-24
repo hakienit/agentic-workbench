@@ -18,8 +18,11 @@ tokio-rustls.workspace = true
 rustix = { workspace = true, features = ["fs", "process", "system"] }
 sha2.workspace = true
 base64.workspace = true
+# `evidence.rs`: JSON is rewritten as it is parsed, without a tree.
+serde.workspace = true
 serde_json.workspace = true
 uuid = { workspace = true, features = ["v7"] }
+time.workspace = true
 rpassword.workspace = true
 
 [dev-dependencies]

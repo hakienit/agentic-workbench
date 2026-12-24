@@ -93,6 +93,9 @@ pub fn start_checks(data: &Path) -> Result<(), Failure> {
         data.join(IDENTITY_NEW),
         data.join(IDENTITY_OLD),
         data.join("spool"),
+        data.join("work"),
+        data.join("workers"),
+        data.join("artifacts"),
     ] {
         check_dir(&path, euid)?;
     }
@@ -201,8 +204,18 @@ fn locked(result: rustix::io::Result<()>) -> io::Result<bool> {
     }
 }
 
+/// A held `flock`, released by name on drop. Closing is not enough: a child that another thread
+/// starts holds a duplicate of the descriptor until its `exec`, and with it the lock.
+pub struct Lock(File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
+    }
+}
+
 /// `None`: somebody else holds it.
-fn try_lock(data: &Path, name: &str) -> io::Result<Option<File>> {
+fn try_lock(data: &Path, name: &str) -> io::Result<Option<Lock>> {
     let file = OpenOptions::new()
         .write(true)
         .create(true)
@@ -210,14 +223,14 @@ fn try_lock(data: &Path, name: &str) -> io::Result<Option<File>> {
         .mode(0o600)
         .open(data.join(name))?;
     let lock = rustix::fs::FlockOperation::NonBlockingLockExclusive;
-    Ok(locked(rustix::fs::flock(&file, lock))?.then_some(file))
+    Ok(locked(rustix::fs::flock(&file, lock))?.then(|| Lock(file)))
 }
 
 fn lock_failed(data: &Path, name: &str, error: &io::Error) -> Failure {
     Failure::Failed(format!("{}: cannot lock {name}: {error}", data.display()))
 }
 
-fn lock_or(data: &Path, name: &str, busy: &str) -> Result<File, Failure> {
+fn lock_or(data: &Path, name: &str, busy: &str) -> Result<Lock, Failure> {
     try_lock(data, name)
         .map_err(|e| lock_failed(data, name, &e))?
         .ok_or_else(|| Failure::Failed(format!("{}: {busy}", data.display())))
@@ -225,7 +238,7 @@ fn lock_or(data: &Path, name: &str, busy: &str) -> Result<File, Failure> {
 
 /// "One daemon": `run` holds it for its whole life. `enroll` never takes it, and a process that
 /// needs both locks takes this one first.
-pub fn lock_run(data: &Path) -> Result<File, Failure> {
+pub fn lock_run(data: &Path) -> Result<Lock, Failure> {
     // `status` holds it for the moment in which it tests it.
     for _ in 1..5 {
         if let Some(lock) = try_lock(data, "lock").map_err(|e| lock_failed(data, "lock", &e))? {
@@ -244,8 +257,13 @@ pub fn lock_run(data: &Path) -> Result<File, Failure> {
 /// shared lock ends here, so two `status` at once do not see each other.
 pub fn daemon_process(data: &Path) -> &'static str {
     let lock = rustix::fs::FlockOperation::NonBlockingLockShared;
-    let free =
-        File::open(data.join("lock")).and_then(|file| locked(rustix::fs::flock(&file, lock)));
+    let free = File::open(data.join("lock")).and_then(|file| {
+        let free = locked(rustix::fs::flock(&file, lock))?;
+        if free {
+            drop(Lock(file));
+        }
+        Ok(free)
+    });
     match free {
         Ok(true) => "not running",
         Ok(false) => "running",
@@ -254,9 +272,9 @@ pub fn daemon_process(data: &Path) -> &'static str {
     }
 }
 
-/// Guards every read-then-write of the identity directories; held until the returned file is
+/// Guards every read-then-write of the identity directories; held until the returned lock is
 /// dropped. Not the `lock` of `run`: an `enroll --force` beside a running daemon stays possible.
-pub fn lock_enroll(data: &Path) -> Result<File, Failure> {
+pub fn lock_enroll(data: &Path) -> Result<Lock, Failure> {
     lock_or(
         data,
         "enroll.lock",
@@ -350,8 +368,18 @@ pub mod testing {
 
     impl TempDir {
         pub fn new() -> Self {
+            Self::under(&std::env::temp_dir())
+        }
+
+        /// Next to the test binary: on Linux everyone can write the temporary directory, and no
+        /// program may be under it.
+        pub fn beside_the_tests() -> Self {
+            Self::under(std::env::current_exe().unwrap().parent().unwrap())
+        }
+
+        fn under(parent: &Path) -> Self {
             static NEXT: AtomicU32 = AtomicU32::new(0);
-            let path = std::env::temp_dir().join(format!(
+            let path = parent.join(format!(
                 "wb-daemon-test-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
@@ -573,6 +601,23 @@ mod tests {
         }
     }
 
+    /// The duplicate stands for a child between its start and its `exec`.
+    #[test]
+    fn a_dropped_lock_is_free_while_a_duplicate_of_its_descriptor_is_open() {
+        let tmp = TempDir::new();
+        let data = tmp.path();
+        let run = lock_run(data).ok().unwrap();
+        let child = run.0.try_clone().unwrap();
+        drop(run);
+        assert_eq!(daemon_process(data), "not running");
+        drop(child);
+        let enroll = lock_enroll(data).ok().unwrap();
+        let child = enroll.0.try_clone().unwrap();
+        drop(enroll);
+        assert!(lock_enroll(data).is_ok());
+        drop(child);
+    }
+
     #[test]
     fn status_tells_whether_the_lock_is_held_and_run_waits_for_a_moment() {
         let tmp = TempDir::new();
@@ -601,6 +646,23 @@ mod tests {
         fs::remove_file(data.join("lock")).unwrap();
         std::os::unix::fs::symlink("lock", data.join("lock")).unwrap();
         assert_eq!(daemon_process(data), "unknown");
+    }
+
+    #[test]
+    fn a_folder_of_the_supervisor_that_is_a_link_or_open_to_others_stops_the_start() {
+        for name in ["work", "workers", "artifacts"] {
+            let tmp = TempDir::new();
+            let data = tmp.path();
+            let folder = data.join(name);
+            fs::create_dir(&folder).unwrap();
+            for (mode, ok) in [(0o700, true), (0o750, false), (0o701, false)] {
+                fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+                assert_eq!(start_checks(data).is_ok(), ok, "{name} {mode:o}");
+            }
+            fs::remove_dir(&folder).unwrap();
+            std::os::unix::fs::symlink("elsewhere", &folder).unwrap();
+            assert!(start_checks(data).is_err(), "{name}");
+        }
     }
 
     #[test]

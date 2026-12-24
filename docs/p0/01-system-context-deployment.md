@@ -369,14 +369,14 @@ Tạo admin đầu tiên (đã duyệt Q-22; căn chỉnh 2026-12-15 theo WB-003
 
 ### 9.2 `wb-daemon` (file `daemon.toml` trong thư mục dữ liệu của daemon)
 
-Ghi chú 2026-12-24 (WB-009): `daemon.toml` chưa tồn tại, daemon chưa đọc khoá nào dưới đây; bảng là thiết kế cho các ticket sau. Hiện cấu hình chỉ có `--data-dir`, biến `WB_DAEMON_DATA_DIR` và những gì `enroll` ghi lại. System unit phải ghi rõ `--data-dir /var/lib/wb-daemon`, và `enroll` dùng cùng thư mục đó, vì systemd được cho là đặt `HOME` cho user của unit nên mặc định dưới đây không áp dụng (chưa kiểm).
+Ghi chú 2026-12-24 (WB-009, sửa cùng ngày theo WB-010 phần B): từ phần B daemon đọc `daemon.toml` nếu có, và chỉ hai khoá: `max_workers` và `[adapters.<frameworkId>] binary`. Các khoá khác trong bảng là thiết kế cho các ticket sau. Ngoài file này, cấu hình chỉ có `--data-dir`, biến `WB_DAEMON_DATA_DIR` và những gì `enroll` ghi lại. System unit phải ghi rõ `--data-dir /var/lib/wb-daemon`, và `enroll` dùng cùng thư mục đó, vì systemd được cho là đặt `HOME` cho user của unit nên mặc định dưới đây không áp dụng (chưa kiểm).
 
 | Khoá | Ý nghĩa |
 |---|---|
 | `control_plane.url` | Lấy từ token lúc enroll |
 | `upstream_proxy` | URL proxy công ty (tuỳ chọn). Dùng cho đường B2, và làm upstream của egress proxy |
 | `max_workers` | Số worker đồng thời; được báo lên làm capacity. 1 đến 64, mặc định 1. Đọc từ WB-010 phần B |
-| `[adapters.<frameworkId>] binary` | Đường dẫn tuyệt đối của CLI agent (PH-03, ĐX-45). Không đặt thì adapter đó được báo `unavailable`; daemon không tự tìm. Đọc từ WB-010 phần B. Phần B chỉ đọc khoá này và `max_workers`; khoá khác làm daemon từ chối khởi động |
+| `[adapters.<frameworkId>] binary` | Đường dẫn tuyệt đối của CLI agent (PH-03, ĐX-45). Không đặt thì daemon không báo adapter đó và không tự tìm. Đọc từ WB-010 phần B. Phần B chỉ đọc khoá này và `max_workers`; khoá khác làm daemon từ chối khởi động |
 | `isolation.allowed` | Tập con của các hồ sơ mà node đáp ứng. Chỉ thu hẹp được |
 | `container.socket` | Socket của Docker hoặc Podman (tuỳ chọn) |
 | `container.images` | Bảng `frameworkId` sang tham chiếu image cho hồ sơ `container` (`02-component-module-boundary.md` mục 8.1). Image nên ghim bằng digest |
@@ -391,7 +391,7 @@ Một số phiên bản `MAJOR.MINOR.PATCH` chung cho `wb-server`, `wb-daemon`, 
 Luật lệch phiên bản. Đây là cách chứng minh AP-10: control plane và node nâng cấp độc lập trong một khoảng cho phép.
 - `wb-server` ở phiên bản `N.M` nhận daemon cùng `MAJOR` và có `MINOR` là `M` hoặc `M-1`. Daemon ngoài khoảng này bị từ chối ngay ở handshake, kèm lý do, và UI hiện lý do đó.
 - Handshake mang phiên bản binary và phiên bản schema của giao thức. Quy tắc phiên bản schema: `06-event-protocol.md`.
-- `wb-worker` luôn cùng phiên bản với daemon spawn nó. Hai binary đi chung một archive; image `container` dùng tag bằng phiên bản daemon. Daemon kiểm phiên bản worker lúc khởi động.
+- `wb-worker` luôn cùng phiên bản với daemon spawn nó. Hai binary đi chung một archive; image `container` dùng tag bằng phiên bản daemon. Daemon kiểm phiên bản worker lúc khởi động. (Ghi chú 2026-12-24: WB-010 phần B chưa làm bước kiểm này; daemon chỉ kiểm `ipc_version` trong `Hello` của mỗi worker.)
 
 Thứ tự nâng cấp:
 1. Sao lưu bộ ba (mục 8).

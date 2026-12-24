@@ -1,13 +1,18 @@
 //! The spool of the daemon (docs/specs/WB-008-tasks.md 2.14, docs/p0/04 section 10): a directory per
 //! stream with append-only segments. An event counts only after its `fsync` and is deleted only
 //! after its acknowledgement. A file that is damaged or not ours is kept. Everything is
-//! synchronous, on the one thread of the daemon.
+//! synchronous. The daemon's streams are behind a mutex that the session shares with the
+//! supervisor; the stream of a worker is written by its own thread without that lock, and the
+//! `Gauge` counts the bytes of both (docs/specs/WB-010-tasks.md 10.5).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek as _, SeekFrom, Write as _};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use rustix::fs::OFlags;
 use uuid::Uuid;
@@ -28,6 +33,10 @@ const BATCH_EVENTS: usize = 500;
 const BATCH_BYTES: usize = 65_540;
 /// Entries of `Hello.spool_streams`.
 const DECLARED: usize = 1_000;
+/// One part of the cap in this many is kept for the daemon's own events.
+const RESERVE_PART: u64 = 64;
+/// The file that makes a stream directory a worker's.
+const META: &str = "meta";
 
 /// CRC-32 (IEEE), bit by bit: no crate for it is in the tree.
 fn crc32(parts: [&[u8]; 2]) -> u32 {
@@ -297,20 +306,139 @@ impl Stream {
     }
 }
 
+/// How a write reaches the disk.
+#[derive(Clone, Copy, Default)]
+struct Disk {
+    /// Sleep before each `fsync`: zero in every normal build.
+    delay: Duration,
+    /// Tests fail an `fsync` of an append here.
+    #[cfg(test)]
+    before_sync: Option<fn(&Path) -> io::Result<()>>,
+}
+
+/// What goes into which segment: its first number, whether it is new, the bytes.
+type Plan = Vec<(u64, bool, Vec<u8>)>;
+
+/// The records of `events`, which carry their numbers, behind `tail`; and the bytes that they take.
+fn plan(
+    events: &[pb::PlatformEvent],
+    mut tail: Option<Segment>,
+    segment_max: u64,
+) -> io::Result<(Plan, u64)> {
+    let mut plan = Plan::new();
+    let mut total = 0;
+    for event in events {
+        let payload = event.encode_to_vec();
+        if payload.len() > RECORD_MAX {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        let len = u32::try_from(payload.len()).map_err(io::Error::other)?;
+        let len = len.to_le_bytes();
+        let crc = crc32([&len, &payload]).to_le_bytes();
+        let size = (HEADER + payload.len()) as u64;
+        total += size;
+        let segment = match tail {
+            Some(tail) if tail.size + size <= segment_max => {
+                if plan.is_empty() {
+                    plan.push((tail.first, false, Vec::new()));
+                }
+                tail
+            }
+            _ => {
+                plan.push((event.sequence, true, Vec::new()));
+                Segment {
+                    first: event.sequence,
+                    size: 0,
+                }
+            }
+        };
+        tail = Some(Segment {
+            size: segment.size + size,
+            ..segment
+        });
+        if let Some((_, _, bytes)) = plan.last_mut() {
+            bytes.extend_from_slice(&len);
+            bytes.extend_from_slice(&crc);
+            bytes.extend_from_slice(&payload);
+        }
+    }
+    Ok((plan, total))
+}
+
+/// Writes and `fsync`s segment by segment; after an error, cuts everything back. The flag: a cut
+/// failed, so bytes of this write may still be there.
+fn write_plan(dir: &Path, plan: &Plan, disk: Disk) -> (io::Result<()>, bool) {
+    let mut undo: Vec<(PathBuf, Option<u64>)> = Vec::new();
+    let result = plan.iter().try_for_each(|(first, new, bytes)| {
+        let path = dir.join(segment_name(*first));
+        let mut options = OpenOptions::new();
+        options.append(true);
+        let mut file = if *new {
+            let file = open_plain(&path, options.create_new(true).mode(0o600))?;
+            undo.push((path, None));
+            file
+        } else {
+            let file = open_segment(&path, &mut options)?;
+            undo.push((path, Some(file.metadata()?.len())));
+            file
+        };
+        file.write_all(bytes)?;
+        #[cfg(test)]
+        if let (Some(fail), Some((path, _))) = (disk.before_sync, undo.last()) {
+            fail(path)?;
+        }
+        if !disk.delay.is_zero() {
+            std::thread::sleep(disk.delay);
+        }
+        file.sync_all()?;
+        if *new {
+            identity::sync_dir(dir)?;
+        }
+        Ok(())
+    });
+    let mut cut_failed = false;
+    if result.is_err() {
+        for (path, len) in undo.into_iter().rev() {
+            let cut = match len {
+                // The directory too, or a power cut can bring the segment back.
+                None => fs::remove_file(&path).and_then(|()| identity::sync_dir(dir)),
+                Some(len) => open_segment(&path, OpenOptions::new().write(true))
+                    .and_then(|file| file.set_len(len).and_then(|()| file.sync_all())),
+            };
+            cut_failed |= cut.is_err();
+        }
+    }
+    (result, cut_failed)
+}
+
+/// The segments after `plan` was written.
+fn add_segments(segments: &mut VecDeque<Segment>, plan: Plan) {
+    for (first, new, bytes) in plan {
+        let size = bytes.len() as u64;
+        match segments.back_mut() {
+            Some(tail) if !new => tail.size += size,
+            _ => segments.push_back(Segment { first, size }),
+        }
+    }
+}
+
+fn size_of(segments: &VecDeque<Segment>) -> u64 {
+    segments.iter().fold(0, |sum, s| sum.saturating_add(s.size))
+}
+
 pub struct Spool {
     data: PathBuf,
     dir: PathBuf,
     node_id: Uuid,
     /// The stream of this process: its boot id.
     own: Uuid,
-    cap: u64,
+    /// Shared with the worker streams; holds the cap.
+    gauge: Arc<Gauge>,
     segment_max: u64,
     streams: BTreeMap<Uuid, Stream>,
     /// A failed write could not be cut back: no more events in this process.
     closed: bool,
-    /// Tests fail an `fsync` of an append here.
-    #[cfg(test)]
-    before_sync: Option<fn(&Path) -> io::Result<()>>,
+    disk: Disk,
 }
 
 /// `spool/node_id` names the node of the streams. A spool of another node is moved aside and kept.
@@ -381,12 +509,11 @@ impl Spool {
             dir,
             node_id,
             own,
-            cap,
+            gauge: Arc::new(Gauge::new(cap)),
             segment_max: SEGMENT_MAX,
             streams: BTreeMap::new(),
             closed: false,
-            #[cfg(test)]
-            before_sync: None,
+            disk: Disk::default(),
         };
         spool
             .load()
@@ -405,6 +532,21 @@ impl Spool {
             };
             let dir = self.dir.join(&name);
             let stream = Stream::load(&dir, &id.to_string());
+            if stream.damaged {
+                self.gauge.set_damaged();
+            }
+            // A worker's stream is counted and left alone: never declared, sent or removed here.
+            // Only a missing `meta` means a daemon stream: any other error ends the start. A plain
+            // file in place of a stream holds no `meta`: it is damage, and never declared or sent.
+            let worker = match identity::present(&dir.join(META)) {
+                Err(e) if e.kind() == io::ErrorKind::NotADirectory => false,
+                looked => looked?,
+            };
+            if worker {
+                self.gauge.add_worker(size_of(&stream.segments));
+                continue;
+            }
+            self.gauge.add_daemon(size_of(&stream.segments));
             let drained = stream.acked == stream.last && !stream.damaged;
             self.streams.insert(id, stream);
             // An old boot with nothing left to send: an empty directory, or one empty segment.
@@ -427,111 +569,41 @@ impl Spool {
             return Ok(());
         }
         let last = stream.map_or(0, |s| s.last);
-        let mut tail = stream.and_then(|s| s.segments.back().copied());
-        // What goes into which segment.
-        let mut plan: Vec<(u64, bool, Vec<u8>)> = Vec::new();
-        let mut total = 0;
+        let tail = stream.and_then(|s| s.segments.back().copied());
         for (sequence, event) in (last + 1..).zip(&mut events) {
             event.stream_id.clone_from(&own);
             event.sequence = sequence;
-            let payload = event.encode_to_vec();
-            if payload.len() > RECORD_MAX {
-                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        let (plan, total) = plan(&events, tail, self.segment_max)?;
+        self.gauge.take_daemon(total)?;
+        let written = self.make_spool().and_then(|()| {
+            let dir = self.dir.join(&own);
+            make_dir(&self.dir, &dir)?;
+            let (written, cut_failed) = write_plan(&dir, &plan, self.disk);
+            self.closed |= cut_failed;
+            written
+        });
+        if let Err(e) = written {
+            // What could not be cut back stays counted.
+            if !self.closed {
+                self.gauge.give_daemon(total);
             }
-            let len = u32::try_from(payload.len()).map_err(io::Error::other)?;
-            let len = len.to_le_bytes();
-            let crc = crc32([&len, &payload]).to_le_bytes();
-            let size = (HEADER + payload.len()) as u64;
-            total += size;
-            let segment = match tail {
-                Some(tail) if tail.size + size <= self.segment_max => {
-                    if plan.is_empty() {
-                        plan.push((tail.first, false, Vec::new()));
-                    }
-                    tail
-                }
-                _ => {
-                    plan.push((sequence, true, Vec::new()));
-                    Segment {
-                        first: sequence,
-                        size: 0,
-                    }
-                }
-            };
-            tail = Some(Segment {
-                size: segment.size + size,
-                ..segment
-            });
-            if let Some((_, _, bytes)) = plan.last_mut() {
-                bytes.extend_from_slice(&len);
-                bytes.extend_from_slice(&crc);
-                bytes.extend_from_slice(&payload);
-            }
+            return Err(e);
         }
-        if self.used().saturating_add(total) > self.cap {
-            return Err(io::Error::from(io::ErrorKind::StorageFull));
-        }
-
-        make_dir(&self.data, &self.dir)?;
-        // Before the first stream directory.
-        if !identity::present(&self.dir.join("node_id"))? {
-            identity::write_file(&self.dir, "node_id", self.node_id.to_string().as_bytes())?;
-        }
-        let dir = self.dir.join(&own);
-        make_dir(&self.dir, &dir)?;
-        self.write(&dir, &plan)?;
 
         let stream = self.streams.entry(self.own).or_default();
         stream.last = last + events.len() as u64;
-        for (first, new, bytes) in plan {
-            let size = bytes.len() as u64;
-            match stream.segments.back_mut() {
-                Some(tail) if !new => tail.size += size,
-                _ => stream.segments.push_back(Segment { first, size }),
-            }
-        }
+        add_segments(&mut stream.segments, plan);
         Ok(())
     }
 
-    /// Writes and `fsync`s segment by segment; after an error, cuts everything back.
-    fn write(&mut self, dir: &Path, plan: &[(u64, bool, Vec<u8>)]) -> io::Result<()> {
-        let mut undo: Vec<(PathBuf, Option<u64>)> = Vec::new();
-        let result = plan.iter().try_for_each(|(first, new, bytes)| {
-            let path = dir.join(segment_name(*first));
-            let mut options = OpenOptions::new();
-            options.append(true);
-            let mut file = if *new {
-                let file = open_plain(&path, options.create_new(true).mode(0o600))?;
-                undo.push((path, None));
-                file
-            } else {
-                let file = open_segment(&path, &mut options)?;
-                undo.push((path, Some(file.metadata()?.len())));
-                file
-            };
-            file.write_all(bytes)?;
-            #[cfg(test)]
-            if let (Some(fail), Some((path, _))) = (self.before_sync, undo.last()) {
-                fail(path)?;
-            }
-            file.sync_all()?;
-            if *new {
-                identity::sync_dir(dir)?;
-            }
-            Ok(())
-        });
-        if result.is_err() {
-            for (path, len) in undo.into_iter().rev() {
-                let cut = match len {
-                    // The directory too, or a power cut can bring the segment back.
-                    None => fs::remove_file(&path).and_then(|()| identity::sync_dir(dir)),
-                    Some(len) => open_segment(&path, OpenOptions::new().write(true))
-                        .and_then(|file| file.set_len(len).and_then(|()| file.sync_all())),
-                };
-                self.closed |= cut.is_err();
-            }
+    /// `spool/` and `spool/node_id`, which stands before the first stream directory.
+    fn make_spool(&self) -> io::Result<()> {
+        make_dir(&self.data, &self.dir)?;
+        if !identity::present(&self.dir.join("node_id"))? {
+            identity::write_file(&self.dir, "node_id", self.node_id.to_string().as_bytes())?;
         }
-        result
+        Ok(())
     }
 
     /// The next events of `stream` after the acknowledged number, within the limits of a batch.
@@ -548,6 +620,7 @@ impl Spool {
         let read = stream.read(&self.dir.join(&name), &name, &mut events);
         if read.is_err() || events.is_empty() {
             stream.damaged = true;
+            self.gauge.set_damaged();
             stream.last = events.last().map_or(stream.acked, |e| e.sequence);
         }
         events
@@ -573,11 +646,13 @@ impl Spool {
             let path = dir.join(segment_name(segment.first));
             if !intact(&path, &name, segment.first, end) {
                 stream.damaged = true;
+                self.gauge.set_damaged();
                 break;
             }
             if fs::remove_file(&path).is_err() {
                 break;
             }
+            self.gauge.give_daemon(segment.size);
             stream.segments.pop_front();
             stream.cursor = None;
             // The directory too: after a power cut a later segment must not be gone alone.
@@ -619,30 +694,302 @@ impl Spool {
             .all(|s| s.acked >= s.last && !s.damaged)
     }
 
-    pub fn damaged(&self) -> bool {
-        self.streams.values().any(|s| s.damaged)
-    }
-
     /// Events of the stream were lost here: nothing of it is deleted any more.
     pub fn mark_damaged(&mut self, id: Uuid) {
         if let Some(stream) = self.streams.get_mut(&id) {
             stream.damaged = true;
+            self.gauge.set_damaged();
         }
     }
 
-    fn used(&self) -> u64 {
-        let segments = self.streams.values().flat_map(|s| &s.segments);
-        segments.fold(0, |sum, s| sum.saturating_add(s.size))
+    /// The count that this spool and its worker streams share.
+    pub fn gauge(&self) -> Arc<Gauge> {
+        Arc::clone(&self.gauge)
     }
 
+    /// Sleep before each `fsync`, of the worker streams made from here on too.
+    pub fn set_sync_delay(&mut self, delay: Duration) {
+        self.disk.delay = delay;
+    }
+
+    /// The last valid record of a worker's stream: its number, and whether it ends the execution.
+    /// (0, false) without a stream or a record. Reads only.
+    pub fn worker_end(&self, stream: Uuid) -> io::Result<(u64, bool)> {
+        use pb::platform_event::Payload;
+
+        let id = stream.to_string();
+        let dir = self.dir.join(&id);
+        if !identity::present(&dir)? {
+            return Ok((0, false));
+        }
+        let mut firsts = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            firsts.extend(entry?.file_name().to_str().and_then(segment_first));
+        }
+        // Newest first: a crash can leave the newest segment without a record.
+        firsts.sort_unstable_by(|a, b| b.cmp(a));
+        for first in firsts {
+            let mut last = None;
+            each_record(&dir, &id, first, |event| last = Some(event))?;
+            if let Some(event) = last {
+                let ends = matches!(
+                    event.payload,
+                    Some(
+                        Payload::ExecutionCompleted(_)
+                            | Payload::ExecutionFailed(_)
+                            | Payload::ExecutionCancelled(_)
+                    )
+                );
+                return Ok((event.sequence, ends));
+            }
+        }
+        Ok((0, false))
+    }
+
+    /// Which of these event ids the daemon streams hold. For the start only: it reads them all.
+    pub fn held(&self, events: &[Uuid]) -> io::Result<BTreeSet<Uuid>> {
+        let wanted: BTreeMap<String, Uuid> =
+            events.iter().map(|id| (id.to_string(), *id)).collect();
+        let mut held = BTreeSet::new();
+        for (id, stream) in &self.streams {
+            let name = id.to_string();
+            let dir = self.dir.join(&name);
+            for segment in &stream.segments {
+                each_record(&dir, &name, segment.first, |event| {
+                    held.extend(wanted.get(&event.event_id));
+                })?;
+            }
+        }
+        Ok(held)
+    }
+}
+
+/// Calls `take` for each valid record of a segment, up to its end or its first bad one. A segment
+/// that is not ours or not plain has none.
+fn each_record(
+    dir: &Path,
+    stream: &str,
+    first: u64,
+    mut take: impl FnMut(Box<pb::PlatformEvent>),
+) -> io::Result<()> {
+    let path = dir.join(segment_name(first));
+    let file = match open_segment(&path, OpenOptions::new().read(true)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut reader = BufReader::new(file);
+    let mut next = first;
+    while let Record::Event(event, _) = read_record(&mut reader, stream, next)? {
+        take(event);
+        next += 1;
+    }
+    Ok(())
+}
+
+/// The one place that counts used bytes, for the daemon's and the workers' streams
+/// (docs/specs/WB-010-tasks.md 10.5). The percentage and `high` are over both counts. Its lock is
+/// held only to read or change the two numbers, never over a read or a write of a file, so the
+/// session asks it at any time.
+pub struct Gauge {
+    cap: u64,
+    /// Bytes of the daemon streams, and of the worker streams.
+    used: Mutex<(u64, u64)>,
+    damaged: AtomicBool,
+}
+
+impl Gauge {
+    fn new(cap: u64) -> Gauge {
+        Gauge {
+            cap,
+            used: Mutex::default(),
+            damaged: AtomicBool::new(false),
+        }
+    }
+
+    fn used(&self) -> MutexGuard<'_, (u64, u64)> {
+        self.used.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What living workers may fill together with everything else.
+    fn workers_limit(&self) -> u64 {
+        self.cap - self.cap / RESERVE_PART
+    }
+
+    /// The daemon's own events: room while their bytes alone stay within the cap. Workers, living
+    /// or dead, never stop them (10.5).
+    fn take_daemon(&self, bytes: u64) -> io::Result<()> {
+        let mut used = self.used();
+        if used.0.saturating_add(bytes) > self.cap {
+            return Err(io::Error::from(io::ErrorKind::StorageFull));
+        }
+        used.0 = used.0.saturating_add(bytes);
+        Ok(())
+    }
+
+    /// A worker's events. `capped`: the worker lives, so all bytes stay within cap minus reserve.
+    fn take_worker(&self, bytes: u64, capped: bool) -> io::Result<()> {
+        let mut used = self.used();
+        let all = used.0.saturating_add(used.1).saturating_add(bytes);
+        if capped && all > self.workers_limit() {
+            return Err(io::Error::from(io::ErrorKind::StorageFull));
+        }
+        used.1 = used.1.saturating_add(bytes);
+        Ok(())
+    }
+
+    fn add_daemon(&self, bytes: u64) {
+        let mut used = self.used();
+        used.0 = used.0.saturating_add(bytes);
+    }
+
+    fn give_daemon(&self, bytes: u64) {
+        let mut used = self.used();
+        used.0 = used.0.saturating_sub(bytes);
+    }
+
+    fn add_worker(&self, bytes: u64) {
+        let mut used = self.used();
+        used.1 = used.1.saturating_add(bytes);
+    }
+
+    fn give_worker(&self, bytes: u64) {
+        let mut used = self.used();
+        used.1 = used.1.saturating_sub(bytes);
+    }
+
+    fn set_damaged(&self) {
+        self.damaged.store(true, Ordering::Relaxed);
+    }
+
+    fn total(&self) -> u64 {
+        let used = self.used();
+        used.0.saturating_add(used.1)
+    }
+
+    /// At most 100.
     pub fn used_percent(&self) -> u32 {
-        let percent = u128::from(self.used()) * 100 / u128::from(self.cap.max(1));
+        let percent = u128::from(self.total()) * 100 / u128::from(self.cap.max(1));
         u32::try_from(percent.min(100)).unwrap_or(100)
     }
 
     /// Above 80 percent of the cap.
     pub fn high(&self) -> bool {
-        u128::from(self.used()) * 100 > u128::from(self.cap) * 80
+        u128::from(self.total()) * 100 > u128::from(self.cap) * 80
+    }
+
+    /// A stream is damaged: it is kept and not sent.
+    pub fn damaged(&self) -> bool {
+        self.damaged.load(Ordering::Relaxed)
+    }
+}
+
+/// `<parent>/<id>` with its `meta`, in one rename. A failure leaves nothing of it behind.
+fn make_stream_dir(parent: &Path, id: &str, meta: &[u8]) -> io::Result<()> {
+    // No UUID, so `load` does not see it before the rename.
+    let new = parent.join(format!(".{id}.new"));
+    DirBuilder::new().mode(0o700).create(&new)?;
+    let dir = parent.join(id);
+    let renamed = identity::write_file(&new, META, meta).and_then(|()| fs::rename(&new, &dir));
+    if let Err(e) = renamed {
+        let _ = fs::remove_dir_all(&new);
+        return Err(e);
+    }
+    // A stream that may not last is taken back, so that the next try can make it.
+    identity::sync_dir(parent).inspect_err(|_| {
+        let _ = fs::remove_dir_all(&dir);
+    })
+}
+
+/// The stream of one worker.
+pub struct WorkerStream {
+    dir: PathBuf,
+    /// The stream id, which each of its events carries.
+    id: String,
+    gauge: Arc<Gauge>,
+    segments: VecDeque<Segment>,
+    segment_max: u64,
+    last: u64,
+    /// A failed write could not be cut back: no more events.
+    closed: bool,
+    disk: Disk,
+}
+
+impl WorkerStream {
+    /// Directory and `meta` appear in one rename.
+    pub fn create(spool: &Mutex<Spool>, stream: Uuid, worker: Uuid) -> io::Result<WorkerStream> {
+        let spool = spool.lock().unwrap_or_else(PoisonError::into_inner);
+        let id = stream.to_string();
+        let dir = spool.dir.join(&id);
+        // A rename onto an empty directory would replace it.
+        if stream == spool.own || identity::present(&dir)? {
+            return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+        }
+        spool.make_spool()?;
+        let meta = serde_json::json!({
+            "kind": "worker",
+            "workerId": worker.to_string(),
+            "lastSeq": 0,
+            "ackedSeq": 0,
+        });
+        make_stream_dir(&spool.dir, &id, meta.to_string().as_bytes())?;
+        Ok(WorkerStream {
+            dir,
+            id,
+            gauge: spool.gauge(),
+            segments: VecDeque::new(),
+            segment_max: spool.segment_max,
+            last: 0,
+            closed: false,
+            disk: spool.disk,
+        })
+    }
+
+    /// All or nothing, one fsync, without the lock of `Spool`: it takes its bytes from `Gauge`.
+    /// `StorageFull` when the room of living workers is used up.
+    pub fn append(&mut self, events: &[pb::PlatformEvent]) -> io::Result<()> {
+        self.write(events, true)
+    }
+
+    /// The same without the cap. Only after the worker is dead.
+    pub fn append_rest(&mut self, events: &[pb::PlatformEvent]) -> io::Result<()> {
+        self.write(events, false)
+    }
+
+    /// The events must carry this stream and the next numbers: anything else would read back as
+    /// damage.
+    fn write(&mut self, events: &[pb::PlatformEvent], capped: bool) -> io::Result<()> {
+        if self.closed {
+            return Err(damage());
+        }
+        if events.is_empty() {
+            return Ok(());
+        }
+        let numbered = (self.last + 1..)
+            .zip(events)
+            .all(|(sequence, e)| e.sequence == sequence && e.stream_id == self.id);
+        if !numbered {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        let tail = self.segments.back().copied();
+        let (plan, total) = plan(events, tail, self.segment_max)?;
+        self.gauge.take_worker(total, capped)?;
+        let (written, cut_failed) = write_plan(&self.dir, &plan, self.disk);
+        self.closed |= cut_failed;
+        if let Err(e) = written {
+            if !cut_failed {
+                self.gauge.give_worker(total);
+            }
+            return Err(e);
+        }
+        self.last += events.len() as u64;
+        add_segments(&mut self.segments, plan);
+        Ok(())
+    }
+
+    /// The number of the last written event.
+    pub fn last(&self) -> u64 {
+        self.last
     }
 }
 
@@ -801,14 +1148,14 @@ mod tests {
             let mut spool = open(data, NEXT);
             assert_eq!(spool.declared(), [(A, 2)], "case {case}");
             assert_eq!(numbers(&spool.batch(A)), [1, 2], "case {case}");
-            assert!(!spool.damaged(), "case {case}");
+            assert!(!spool.gauge().damaged(), "case {case}");
             assert_eq!(fs::read(&path).unwrap(), whole[..two], "case {case}");
-            assert_eq!(spool.used(), two as u64, "case {case}");
+            assert_eq!(spool.gauge().total(), two as u64, "case {case}");
         }
         // Cut inside the first record: nothing is left, and no directory.
         fs::write(&path, &whole[..5]).unwrap();
         let spool = open(data, NEXT);
-        assert!(spool.declared().is_empty() && spool.all_stored() && !spool.damaged());
+        assert!(spool.declared().is_empty() && spool.all_stored() && !spool.gauge().damaged());
         assert!(!dir(data, A).exists());
     }
 
@@ -849,7 +1196,7 @@ mod tests {
             }
             fs::write(&path, &bytes).unwrap();
             let mut spool = open(&data, NEXT);
-            assert!(spool.damaged(), "{case}");
+            assert!(spool.gauge().damaged(), "{case}");
             assert_eq!(readable(&mut spool, A), [1], "{case}");
             spool.ack(A, 1);
             assert!(!spool.all_stored(), "{case}");
@@ -883,7 +1230,10 @@ mod tests {
                 fs::write(&path, &bytes).unwrap();
             }
             let mut spool = open(&data, NEXT);
-            assert!(!spool.damaged(), "{case}: only the last segment is read");
+            assert!(
+                !spool.gauge().damaged(),
+                "{case}: only the last segment is read"
+            );
             assert_eq!(spool.declared(), [(A, 4)], "{case}");
             let sent = numbers(&spool.batch(A));
             if case == "longer" {
@@ -892,7 +1242,7 @@ mod tests {
                 assert_eq!(sent, [1], "{case}");
             }
             spool.ack(A, *sent.last().unwrap());
-            assert!(spool.damaged(), "{case}");
+            assert!(spool.gauge().damaged(), "{case}");
             assert!(spool.batch(A).is_empty(), "{case}");
             assert!(!spool.all_stored(), "{case}");
             if case != "missing" {
@@ -925,7 +1275,7 @@ mod tests {
         // Never more than is written.
         spool.ack(A, 99);
         assert!(!dir(data, A).exists());
-        assert!(spool.all_stored() && !spool.damaged());
+        assert!(spool.all_stored() && !spool.gauge().damaged());
     }
 
     /// The process of the stream that is being written keeps its numbers.
@@ -955,7 +1305,7 @@ mod tests {
             let mut spool = open(&data, NEXT);
             let from = [1, 3, 5, 6][deleted];
             assert_eq!(readable(&mut spool, A), (from..=5).collect::<Vec<_>>());
-            assert!(!spool.damaged(), "{deleted}");
+            assert!(!spool.gauge().damaged(), "{deleted}");
             assert_eq!(dir(&data, A).exists(), deleted < 3, "{deleted}");
         }
     }
@@ -986,9 +1336,9 @@ mod tests {
         let mut left: Vec<String> = foreign.iter().map(|n| (*n).to_owned()).collect();
         left.sort();
         assert_eq!(names(&dir(data, A)), left);
-        assert!(spool.all_stored() && !spool.damaged());
+        assert!(spool.all_stored() && !spool.gauge().damaged());
         let spool = open(data, NEXT);
-        assert!(spool.declared().is_empty() && spool.all_stored() && !spool.damaged());
+        assert!(spool.declared().is_empty() && spool.all_stored() && !spool.gauge().damaged());
         assert_eq!(names(&dir(data, A)), left);
         assert!(upper.exists() && data.join("spool/marker").exists());
     }
@@ -1025,7 +1375,10 @@ mod tests {
                 let mut spool = open(&data, NEXT);
                 let sent = readable(&mut spool, A);
                 assert_eq!(sent, (1..number).collect::<Vec<_>>(), "{case} {last}");
-                assert!(spool.damaged() && !spool.all_stored(), "{case} {last}");
+                assert!(
+                    spool.gauge().damaged() && !spool.all_stored(),
+                    "{case} {last}"
+                );
                 spool.ack(A, 3);
                 assert!(fs::symlink_metadata(&path).is_ok(), "{case} {last}");
                 if case == "link" {
@@ -1045,7 +1398,7 @@ mod tests {
         let mut spool = open(data, NEXT);
         spool.ack(A, 3);
         assert_eq!(names(&dir(data, A)), [2, 3].map(segment_name));
-        assert!(spool.damaged());
+        assert!(spool.gauge().damaged());
     }
 
     #[test]
@@ -1074,7 +1427,7 @@ mod tests {
             assert!(spool.declared().is_empty(), "{case}");
             assert!(spool.batch(A).is_empty(), "{case}");
             spool.ack(A, 9);
-            assert!(spool.damaged() && !spool.all_stored(), "{case}");
+            assert!(spool.gauge().damaged() && !spool.all_stored(), "{case}");
             let kept = if case == "open" {
                 dir(&data, A)
             } else {
@@ -1190,7 +1543,10 @@ mod tests {
         let mut spool = Spool::open(data, NODE, B, 5 * record_len()).ok().unwrap().0;
         spool.segment_max = 2 * record_len();
         spool.append(vec![event(8), event(8)]).unwrap();
-        assert_eq!((spool.used_percent(), spool.high()), (80, false));
+        assert_eq!(
+            (spool.gauge().used_percent(), spool.gauge().high()),
+            (80, false)
+        );
         let before = tree(data);
         // One fits, two do not.
         let full = spool.append(vec![event(8), event(8)]).unwrap_err();
@@ -1198,7 +1554,10 @@ mod tests {
         assert_eq!(tree(data), before);
         assert_eq!(spool.position(B), (2, 0));
         spool.append(vec![event(8)]).unwrap();
-        assert_eq!((spool.used_percent(), spool.high()), (100, true));
+        assert_eq!(
+            (spool.gauge().used_percent(), spool.gauge().high()),
+            (100, true)
+        );
         assert!(spool.append(vec![event(8)]).is_err());
         // Sending and deleting go on, and make room.
         assert_eq!(numbers(&spool.batch(A)), [1, 2]);
@@ -1235,7 +1594,7 @@ mod tests {
         spool.append(vec![event(8), event(8)]).unwrap();
         fs::write(segment(data, A, 1), b"not a record at all").unwrap();
         spool.ack(A, 1);
-        assert!(spool.damaged());
+        assert!(spool.gauge().damaged());
         let before = tree(data);
         assert!(spool.append(vec![event(8)]).is_err());
         assert_eq!(tree(data), before);
@@ -1260,7 +1619,7 @@ mod tests {
         spool.append(vec![event(8)]).unwrap();
         let before = fs::read(segment(data, A, 1)).unwrap();
         // Of the second segment of the call: the first one is written and durable by then.
-        spool.before_sync = Some(|path| {
+        spool.disk.before_sync = Some(|path| {
             if path.ends_with(segment_name(3)) {
                 Err(io::Error::other("injected"))
             } else {
@@ -1271,7 +1630,7 @@ mod tests {
         assert_eq!(spool.position(A), (1, 0));
         assert_eq!(fs::read(segment(data, A, 1)).unwrap(), before);
         assert!(!segment(data, A, 3).exists());
-        spool.before_sync = None;
+        spool.disk.before_sync = None;
         spool.append(vec![event(8), event(8)]).unwrap();
         assert_eq!(readable(&mut spool, A), [1, 2, 3]);
     }
@@ -1284,12 +1643,12 @@ mod tests {
         let mut spool = writer(data, A, 10);
         spool.append(vec![event(8)]).unwrap();
         // The segment turns read-only under the write, then `fsync` fails.
-        spool.before_sync = Some(|path| {
+        spool.disk.before_sync = Some(|path| {
             fs::set_permissions(path, fs::Permissions::from_mode(0o400))?;
             Err(io::Error::other("injected"))
         });
         assert!(spool.append(vec![event(8)]).is_err());
-        spool.before_sync = None;
+        spool.disk.before_sync = None;
         let path = segment(data, A, 1);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let left = fs::read(&path).unwrap();
@@ -1320,13 +1679,13 @@ mod tests {
         let mut spool = writer(data, A, 1);
         spool.append(vec![event(8)]).unwrap();
         // The directory can be written and not opened: `remove_file` works, its `fsync` not.
-        spool.before_sync = Some(|path| {
+        spool.disk.before_sync = Some(|path| {
             let mode = fs::Permissions::from_mode(0o300);
             fs::set_permissions(path.parent().unwrap(), mode)?;
             Err(io::Error::other("injected"))
         });
         assert!(spool.append(vec![event(8)]).is_err());
-        spool.before_sync = None;
+        spool.disk.before_sync = None;
         fs::set_permissions(dir(data, A), fs::Permissions::from_mode(0o700)).unwrap();
         assert!(!segment(data, A, 2).exists());
         assert!(spool.append(vec![event(8)]).is_err());
@@ -1343,10 +1702,10 @@ mod tests {
         spool.ack(A, 1);
         mode(0o700).unwrap();
         assert_eq!(names(&dir(data, A)), [2, 3].map(segment_name));
-        assert_eq!(spool.used(), 2 * record_len());
+        assert_eq!(spool.gauge().total(), 2 * record_len());
         spool.ack(A, 2);
         assert_eq!(names(&dir(data, A)), [segment_name(3)]);
-        assert!(!spool.damaged());
+        assert!(!spool.gauge().damaged());
     }
 
     /// `count` old streams of one event each, written without `append` and its `fsync`s.
@@ -1387,7 +1746,7 @@ mod tests {
             spool.declared().iter().map(|d| d.0.as_u128()).collect()
         };
         assert_eq!(declared(&spool), (1..=1_000).collect::<Vec<_>>());
-        assert!(!spool.damaged());
+        assert!(!spool.gauge().damaged());
         // The last one follows when there is room.
         spool.ack(Uuid::from_u128(1), 1);
         assert_eq!(declared(&spool), (2..=1_001).collect::<Vec<_>>());
@@ -1493,11 +1852,342 @@ mod tests {
             drop(lines);
 
             let mut spool = open(tmp.path(), NEXT);
-            assert!(!spool.damaged(), "round {round}");
+            assert!(!spool.gauge().damaged(), "round {round}");
             let all = readable(&mut spool, A);
             let last = *all.last().unwrap();
             assert!(last >= committed, "round {round}: {last} < {committed}");
             assert_eq!(all, (1..=last).collect::<Vec<_>>(), "round {round}");
         }
+    }
+
+    const WORKER: Uuid = Uuid::from_u128(0x7);
+    const W1: Uuid = Uuid::from_u128(0x71);
+    const W2: Uuid = Uuid::from_u128(0x72);
+
+    /// The next `count` events of a worker's stream, as the worker numbers them.
+    fn numbered(stream: &WorkerStream, count: u64, bytes: usize) -> Vec<pb::PlatformEvent> {
+        (stream.last() + 1..=stream.last() + count)
+            .map(|sequence| {
+                let mut event = event(bytes);
+                event.stream_id.clone_from(&stream.id);
+                event.sequence = sequence;
+                event
+            })
+            .collect()
+    }
+
+    fn shared(data: &Path, cap: u64) -> Mutex<Spool> {
+        Mutex::new(Spool::open(data, NODE, A, cap).ok().unwrap().0)
+    }
+
+    fn bytes_on_disk(data: &Path) -> u64 {
+        tree(data)
+            .iter()
+            .filter(|(path, _)| path.extension().is_some_and(|e| e == "seg"))
+            .map(|(_, bytes)| bytes.len() as u64)
+            .sum()
+    }
+
+    #[test]
+    fn a_worker_stream_appears_with_its_meta_and_takes_only_its_next_numbers() {
+        let tmp = TempDir::new();
+        let data = tmp.path();
+        let spool = shared(data, u64::MAX);
+        let mut stream = WorkerStream::create(&spool, W1, WORKER).unwrap();
+        let meta: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir(data, W1).join("meta")).unwrap()).unwrap();
+        assert_eq!(
+            meta,
+            serde_json::json!({"kind": "worker", "workerId": WORKER.to_string(),
+                "lastSeq": 0, "ackedSeq": 0})
+        );
+        assert_eq!(names(&dir(data, W1)), ["meta"]);
+        assert!(names(&data.join("spool")).contains(&"node_id".to_owned()));
+        for taken in [W1, A] {
+            let again = WorkerStream::create(&spool, taken, WORKER).err().unwrap();
+            assert_eq!(again.kind(), io::ErrorKind::AlreadyExists, "{taken}");
+        }
+
+        stream.append(&numbered(&stream, 2, 8)).unwrap();
+        stream.append(&[]).unwrap();
+        assert_eq!(stream.last(), 2);
+        let before = tree(data);
+        let mut gap = numbered(&stream, 2, 8);
+        gap.remove(0);
+        let mut foreign = numbered(&stream, 1, 8);
+        foreign[0].stream_id = W2.to_string();
+        let large = numbered(&stream, 1, RECORD_MAX);
+        for bad in [gap, foreign, large] {
+            let why = stream.append_rest(&bad).unwrap_err();
+            assert_eq!(why.kind(), io::ErrorKind::InvalidInput);
+        }
+        assert_eq!(tree(data), before);
+        assert_eq!(spool.lock().unwrap().gauge().total(), bytes_on_disk(data));
+
+        // More than one segment.
+        stream.segment_max = 1;
+        stream.append(&numbered(&stream, 2, 8)).unwrap();
+        assert_eq!(names(&dir(data, W1)).len(), 4);
+        assert_eq!(spool.lock().unwrap().worker_end(W1).unwrap(), (4, false));
+    }
+
+    #[test]
+    fn a_failed_write_of_a_worker_stream_is_cut_back_and_gives_its_bytes_back() {
+        let tmp = TempDir::new();
+        let data = tmp.path();
+        let spool = shared(data, u64::MAX);
+        let mut stream = WorkerStream::create(&spool, W1, WORKER).unwrap();
+        stream.append(&numbered(&stream, 1, 8)).unwrap();
+        let (before, counted) = (tree(data), spool.lock().unwrap().gauge().total());
+        stream.disk.before_sync = Some(|_| Err(io::ErrorKind::QuotaExceeded.into()));
+        let why = stream.append(&numbered(&stream, 1, 8)).unwrap_err();
+        assert_eq!(why.kind(), io::ErrorKind::QuotaExceeded);
+        assert_eq!((stream.last(), tree(data)), (1, before));
+        assert_eq!(spool.lock().unwrap().gauge().total(), counted);
+        stream.disk.before_sync = None;
+        stream.append(&numbered(&stream, 1, 8)).unwrap();
+        assert_eq!(stream.last(), 2);
+    }
+
+    #[test]
+    fn living_workers_together_stop_at_the_cap_minus_the_reserve() {
+        let tmp = TempDir::new();
+        let cap = 64 * 1024;
+        let spool = shared(tmp.path(), cap);
+        let limit = cap - cap / 64;
+        let streams = [W1, W2].map(|id| WorkerStream::create(&spool, id, WORKER).unwrap());
+        let filled: Vec<WorkerStream> = std::thread::scope(|scope| {
+            let threads = streams.map(|mut stream| {
+                scope.spawn(move || {
+                    for _ in 0..1_000 {
+                        let next = numbered(&stream, 1, 500);
+                        if let Err(e) = stream.append(&next) {
+                            assert_eq!(e.kind(), io::ErrorKind::StorageFull);
+                            return stream;
+                        }
+                    }
+                    panic!("no bound");
+                })
+            });
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        let gauge = spool.lock().unwrap().gauge();
+        assert_eq!(gauge.total(), bytes_on_disk(tmp.path()));
+        // Full, and not by one record more: a record is above 500 bytes and below 600.
+        assert!(
+            gauge.total() <= limit && gauge.total() > limit - 600,
+            "{}",
+            gauge.total()
+        );
+        assert!(filled.iter().all(|s| s.last() > 0));
+    }
+
+    /// The case of 10.5: an own backlog, living workers at their limit, dying workers above it.
+    #[test]
+    fn neither_living_nor_dead_workers_stop_the_daemons_events() {
+        let tmp = TempDir::new();
+        let data = tmp.path();
+        let cap = 64 * 1024;
+        let spool = shared(data, cap);
+        // The backlog of the daemon's own stream.
+        let own = 6;
+        for _ in 0..own {
+            spool.lock().unwrap().append(vec![event(1_000)]).unwrap();
+        }
+        let mut stream = WorkerStream::create(&spool, W1, WORKER).unwrap();
+        let rest = numbered(&stream, 40, 2_000);
+        assert_eq!(
+            stream.append(&rest).unwrap_err().kind(),
+            io::ErrorKind::StorageFull
+        );
+        stream.append_rest(&rest).unwrap();
+        let gauge = spool.lock().unwrap().gauge();
+        assert!(gauge.total() > cap && gauge.high());
+        assert_eq!(gauge.used_percent(), 100);
+
+        // The daemon appends until its own bytes alone are at the cap: also after a restart.
+        let fill = |spool: &mut Spool| {
+            let mut appended = 0;
+            while spool.append(vec![event(1_000)]).is_ok() {
+                appended += 1;
+                assert!(appended < 100, "no bound");
+            }
+            appended
+        };
+        let first = fill(&mut spool.lock().unwrap());
+        // Far more than the reserve of one 64th.
+        assert!(first > 20, "{first}");
+        let restarted = |own| Spool::open(data, NODE, own, cap).ok().unwrap().0;
+        let mut again = restarted(B);
+        assert!(again.gauge().high());
+        assert_eq!(again.gauge().total(), bytes_on_disk(data));
+        // The events of the old boot are its "own bytes" too: the cap is used up.
+        assert_eq!(fill(&mut again), 0);
+        // Sent and deleted: room again.
+        let used = again.gauge().total();
+        again.ack(A, own + first);
+        assert!(again.gauge().total() < used);
+        assert_eq!(again.gauge().total(), bytes_on_disk(data));
+        assert_eq!(fill(&mut again), own + first);
+
+        // A living worker finds no room.
+        let again = Mutex::new(again);
+        let mut other = WorkerStream::create(&again, W2, WORKER).unwrap();
+        assert!(other.append(&numbered(&other, 1, 8)).is_err());
+    }
+
+    #[test]
+    fn a_worker_stream_is_counted_and_otherwise_left_alone() {
+        let tmp = TempDir::new();
+        let data = tmp.path();
+        write(data, B, 1, 10);
+        let spool = shared(data, u64::MAX);
+        let mut stream = WorkerStream::create(&spool, W1, WORKER).unwrap();
+        stream.append(&numbered(&stream, 3, 8)).unwrap();
+        WorkerStream::create(&spool, W2, WORKER).unwrap();
+        // What a crash in `create` leaves.
+        fs::create_dir(data.join("spool/.left.new")).unwrap();
+
+        let mut spool = open(data, NEXT);
+        assert_eq!(spool.declared(), [(B, 1)]);
+        assert!(spool.batch(W1).is_empty());
+        assert_eq!(spool.position(W1), (0, 0));
+        assert_eq!(spool.gauge().total(), bytes_on_disk(data));
+        spool.ack(B, 1);
+        assert!(spool.all_stored() && !spool.gauge().damaged());
+        // The empty one is still there, and the full one.
+        assert_eq!(names(&dir(data, W2)), ["meta"]);
+        assert_eq!(names(&dir(data, W1)).len(), 2);
+
+        // Damage in a worker's stream shows in the health.
+        let path = segment(data, W1, 1);
+        let mut bytes = fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&path, &bytes).unwrap();
+        let spool = open(data, NEXT);
+        assert!(spool.gauge().damaged());
+        assert_eq!(spool.worker_end(W1).unwrap(), (2, false));
+    }
+
+    #[test]
+    fn the_end_of_a_worker_stream_is_its_last_valid_record() {
+        use pb::platform_event::Payload;
+
+        let tmp = TempDir::new();
+        let data = tmp.path();
+        let spool = shared(data, u64::MAX);
+        let end = |id| spool.lock().unwrap().worker_end(id).unwrap();
+        assert_eq!(end(W1), (0, false), "no stream");
+        let mut stream = WorkerStream::create(&spool, W1, WORKER).unwrap();
+        assert_eq!(end(W1), (0, false), "no record");
+        for (payload, ends) in [
+            (Payload::ExecutionCompleted(Default::default()), true),
+            (Payload::ExecutionFailed(Default::default()), true),
+            (Payload::ExecutionCancelled(Default::default()), true),
+            (Payload::ExecutionStarted(Default::default()), false),
+        ] {
+            let mut next = numbered(&stream, 1, 8);
+            next[0].payload = Some(payload.clone());
+            stream.append(&next).unwrap();
+            assert_eq!(end(W1), (stream.last(), ends), "{payload:?}");
+        }
+        // A crash can leave a newer segment with nothing or half a record in it.
+        let empty = segment(data, W1, 5);
+        fs::write(&empty, [1, 2, 3]).unwrap();
+        fs::set_permissions(&empty, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(end(W1), (4, false));
+        assert_eq!(fs::read(&empty).unwrap(), [1, 2, 3], "it only reads");
+    }
+
+    #[test]
+    fn held_names_the_events_of_the_daemon_streams_and_no_others() {
+        let tmp = TempDir::new();
+        let data = tmp.path();
+        let id = |n: u128| Uuid::from_u128(0xe000 + n);
+        let with_id = |n: u128| pb::PlatformEvent {
+            event_id: id(n).to_string(),
+            ..event(8)
+        };
+        let mut old = writer(data, B, 1);
+        old.append(vec![with_id(1), with_id(2)]).unwrap();
+        let spool = shared(data, u64::MAX);
+        spool.lock().unwrap().append(vec![with_id(3)]).unwrap();
+        let mut stream = WorkerStream::create(&spool, W1, WORKER).unwrap();
+        let mut next = numbered(&stream, 1, 8);
+        next[0].event_id = id(4).to_string();
+        stream.append(&next).unwrap();
+        let all = [id(1), id(2), id(3), id(4), id(5)];
+        let held = spool.lock().unwrap().held(&all).unwrap();
+        assert_eq!(held, BTreeSet::from([id(1), id(2), id(3)]));
+    }
+
+    #[test]
+    fn the_delay_of_a_test_build_comes_before_each_fsync() {
+        let tmp = TempDir::new();
+        let mut spool = open(tmp.path(), A);
+        spool.set_sync_delay(Duration::from_millis(300));
+        let started = std::time::Instant::now();
+        spool.append(vec![event(8)]).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        let spool = Mutex::new(spool);
+        let mut stream = WorkerStream::create(&spool, W1, WORKER).unwrap();
+        let started = std::time::Instant::now();
+        stream.append(&numbered(&stream, 1, 8)).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(300));
+    }
+
+    /// A worker stream that cannot be told from a daemon stream would be declared and sent.
+    #[test]
+    fn an_entry_whose_meta_cannot_be_looked_at_ends_the_start() {
+        let tmp = TempDir::new();
+        let data = tmp.path();
+        write(data, B, 1, 10);
+        let entry = dir(data, W1);
+        fs::create_dir(&entry).unwrap();
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o000)).unwrap();
+        let why = match Spool::open(data, NODE, NEXT, u64::MAX) {
+            Err(Failure::Failed(why)) => why,
+            _ => panic!("the start went on"),
+        };
+        assert!(why.contains("cannot read spool/"), "{why}");
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn a_stream_that_cannot_be_made_leaves_nothing_behind() {
+        let tmp = TempDir::new();
+        let parent = tmp.path();
+        // The rename cannot replace a file.
+        fs::write(parent.join("taken"), "").unwrap();
+        assert!(make_stream_dir(parent, "taken", b"{}").is_err());
+        assert_eq!(names(parent), ["taken"]);
+        // What is there under the id already is not taken back.
+        fs::create_dir(parent.join("full")).unwrap();
+        fs::write(parent.join("full/kept"), "").unwrap();
+        assert!(make_stream_dir(parent, "full", b"{}").is_err());
+        assert_eq!(names(&parent.join("full")), ["kept"]);
+        fs::remove_dir_all(parent.join("full")).unwrap();
+        // The last sync fails: a folder that cannot be read cannot be opened for it.
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o300)).unwrap();
+        let unsynced = make_stream_dir(parent, "unsynced", b"{}");
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(unsynced.is_err());
+        assert_eq!(names(parent), ["taken"]);
+        make_stream_dir(parent, "free", b"{}").unwrap();
+        assert_eq!(names(&parent.join("free")), ["meta"]);
+    }
+
+    #[test]
+    fn the_counts_saturate() {
+        let gauge = Gauge::new(u64::MAX);
+        gauge.add_worker(u64::MAX);
+        gauge.add_worker(1);
+        gauge.add_daemon(u64::MAX);
+        assert_eq!((gauge.total(), gauge.used_percent()), (u64::MAX, 100));
+        assert!(gauge.high());
+        gauge.take_worker(1, false).unwrap();
+        gauge.give_daemon(u64::MAX);
+        gauge.give_daemon(1);
+        assert_eq!(gauge.total(), u64::MAX);
     }
 }

@@ -308,6 +308,20 @@ Câu trả lời này KHÔNG duyệt:
 - Sau: cùng lượng dữ liệu với trần lớn chạy tới hết, đúng số thứ tự cuối; ở trần nhỏ, khi worker bị chặn đã bị dừng, các event daemon còn giữ nối tiếp trong spool không có lỗ hổng.
 - Phần không chứng minh được ở M3: "worker còn sống, đang bị chặn, chạy tiếp khi có chỗ". Ghi là CHƯA CHẠY, tới M4; ở M3 chỉ có bài kiểm nhỏ của B-03 với spool và pipe thật.
 
+**Quyết định thay PM (advisor) 2 (2026-12-24): nhánh thử sớm cho phần B của WB-010.** Đẩy cây hiện tại lên một nhánh thử có pull request nháp để mã Linux được biên dịch và chạy lần đầu, trong khi kỹ sư còn sửa bài kiểm.
+- Đây chỉ là lần chạy sơ bộ, không phải bằng chứng nghiệm thu: cây còn thay đổi. Trước khi nghiệm thu phải chạy lại đủ các job trên cây cuối cùng.
+- Không đưa vào nhánh: ghi chú bàn giao, workflow SP-08, mã spike.
+
+**Quyết định thay PM (advisor) 3 (2026-12-25): một dòng `unsafe` trong daemon và một dòng trong worker.** Dòng này chỉ đánh dấu các descriptor được thừa hưởng để chúng không lọt sang tiến trình con. Không có hàm an toàn nào nhận số descriptor thô. Cả hai crate cấm `unsafe` ở mọi chỗ khác.
+
+**Quyết định thay PM (advisor) 4 (2026-12-25): các lựa chọn của phần C (`WB-010-tasks-c.md` mục 12).** Chọn phương án (a) cho cả tám điểm, kèm điều kiện của security-reviewer. Hai điểm PM cần biết:
+- Điểm 5: địa chỉ loopback, link-local và metadata luôn bị từ chối, chặt hơn 08 §3.
+- Điểm 6 (chép nguyên thư mục, không chạy git) chỉ áp dụng cho phần C. Cách loại các file git bỏ qua như `.env` do PM quyết, trước phần E và trước khi M4 giao việc.
+
+**Quyết định thay PM (advisor) 5 (2026-12-25): chấp nhận phần B của WB-010.** Bằng chứng ở `WB-010.md`, mục "Part B, results": chín job xanh trên cây cuối, 18/18 tiêu chí trên Linux và macOS, security-reviewer và code-reviewer chấp nhận bản cuối.
+- NOT RUN: một ý của 10B-12, tới hạn ở M4.
+- PM có thể đảo quyết định này. Mã chưa chạy worker nào ngoài bài kiểm.
+
 ## Khoảng trống
 
 **G-01. "12 component" nhưng digest liệt kê 16.** Đã giải quyết bằng văn bản gốc (source-details.md §1): 12 là bảng trách nhiệm (API Gateway, Project Service, Workflow Orchestrator, Task Dispatcher, Agent Registry, Policy Engine, Workflow Backend, Event Store, Message Transport, Node Daemon, Worker Runtime, Framework Adapter). Artifact Storage và 3 nhóm adapter còn lại (LLM Provider, Tool, Testing) không được đếm. Cách đọc trước đây của kiến trúc sư (4 nhóm Extensibility là extension point) bị thay. P0 vẫn cần Artifact Storage cho AC-13: là module `artifacts` của `wb-server`, không phải component thứ 13.
