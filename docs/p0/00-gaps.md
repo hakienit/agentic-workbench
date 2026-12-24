@@ -230,6 +230,26 @@ Câu trả lời này KHÔNG duyệt:
 - Hệ quả: bắt đầu phần D.
 - KHÔNG duyệt: nghiệm thu hay push mã của phần D trở đi; phát hành; đóng M0 hay M2.
 
+**Duyệt lần 33 (2026-12-24): quota stream boot không khoá kết nối, WB-008 phần D.** EM nêu hai lựa chọn và khuyên chọn bỏ khoá; PM trả lời nguyên văn: "đồng ý bỏ khoá một giờ".
+- DUYỆT: sửa ADR-0015 điểm 9. Quota 20 stream boot mới mỗi giờ không bao giờ từ chối `Hello`; nó chỉ áp ở batch, bằng `Rejected (stream_quota)`, và dữ liệu chờ trong spool của máy. Chỉ trần placeholder còn từ chối `Hello`, và chỉ khi node không có phiên mở.
+- Lý do: khoá kết nối giúp kẻ giữ bản sao chứng chỉ chặn máy thật, nên bản sao không bị phát hiện.
+- KHÔNG duyệt: nghiệm thu, commit hay push mã của phần D, kể cả lên nhánh thử; phát hành; đóng M0 hay M2.
+
+**Duyệt lần 34 (2026-12-24): nhánh thử cho phần D của WB-008.** EM xin phép trước; PM trả lời nguyên văn: "cho phép nhánh thử phần D".
+- DUYỆT: đẩy phần D lên một nhánh thử trong kho riêng, kèm pull request nháp, để chạy CI Linux và macOS.
+- KHÔNG duyệt: nghiệm thu phần D; commit lên `main`; phát hành; đóng M0 hay M2.
+
+**Duyệt lần 35 (2026-12-24): mở kho public và đổi email tác giả.** GitHub không chạy việc nào cho nhánh thử phần D vì thanh toán lỗi hoặc hết hạn mức. PM trả lời nguyên văn: "public repo đi", rồi, sau khi EM nêu những gì sẽ lộ: "đổi hết author, sao lại […], dùng email github của anh chứ, đổi local git của repo luôn".
+- DUYỆT: viết lại lịch sử, chỉ đổi email tác giả của mọi commit sang địa chỉ ẩn của GitHub; đổi cấu hình git của riêng kho này; kho `hakienit/agentic-workbench` là public.
+- Cách làm: pull request cũ giữ commit cũ và không xoá được, nên kho cũ đổi tên thành `agentic-workbench-private`, vẫn private; kho public được tạo mới. Mã commit trong các mục "results" của phần B và C, và số của pull request 1 đến 5, thuộc kho cũ.
+- KHÔNG duyệt: nghiệm thu phần D; commit phần D lên `main`; thêm người; phát hành; đóng M0 hay M2. Kho chưa có giấy phép: PM chưa quyết định.
+
+**Duyệt lần 36 (2026-12-24): nghiệm thu phần D của WB-008 và kế hoạch tiếp theo.** EM gửi kết quả, các giới hạn và kế hoạch năm bước; PM trả lời nguyên văn: "chấp nhận phần D và duyệt kế hoạch".
+- DUYỆT: nghiệm thu phần D của WB-008 (8D-01 đến 8D-11, và 8C-26); commit và push lên `main`; đóng pull request nháp và xoá nhánh thử.
+- DUYỆT kế hoạch: (1) đóng phần D; (2) màn hình quản lý máy, E1 rồi E2; (3) viết đặc tả M3 song song với E1; (4) viết đặc tả ticket trả nợ trước M3: cài daemon thành dịch vụ, giới hạn thời gian cơ sở dữ liệu, lệnh khẩn cấp xoá bí mật bị lọt; (5) lập danh sách những gì cần PM cấp để đóng M0.
+- EM đã nêu rõ trước khi PM trả lời: chưa chứng minh được dữ liệu còn nguyên khi mất điện; sự kiện thật từ M3 phải che bí mật trước khi ghi ra đĩa; trước M4 còn hai lỗ hổng phải xử lý (khoá placeholder lặp lại, PH-04).
+- KHÔNG duyệt: viết mã của M3 và của ticket trả nợ (chờ PM duyệt đặc tả); nghiệm thu E1, E2; phát hành; đóng M0 hay M2.
+
 ## Khoảng trống
 
 **G-01. "12 component" nhưng digest liệt kê 16.** Đã giải quyết bằng văn bản gốc (source-details.md §1): 12 là bảng trách nhiệm (API Gateway, Project Service, Workflow Orchestrator, Task Dispatcher, Agent Registry, Policy Engine, Workflow Backend, Event Store, Message Transport, Node Daemon, Worker Runtime, Framework Adapter). Artifact Storage và 3 nhóm adapter còn lại (LLM Provider, Tool, Testing) không được đếm. Cách đọc trước đây của kiến trúc sư (4 nhóm Extensibility là extension point) bị thay. P0 vẫn cần Artifact Storage cho AC-13: là module `artifacts` của `wb-server`, không phải component thứ 13.

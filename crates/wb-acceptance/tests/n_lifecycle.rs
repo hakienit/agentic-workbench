@@ -11,6 +11,7 @@ mod n_common;
 mod support;
 
 use std::net::TcpListener;
+use std::os::unix::fs::DirBuilderExt;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use b_common::*;
@@ -613,7 +614,11 @@ async fn t8c08_a_disabled_daemon_stops_and_keeps_its_spool() {
     let (d, id) = enrolled_daemon(&w, &token).await;
     // The spool arrives in part D: a marker file stands for it.
     let spool = d.data_dir.join("spool").join("marker");
-    std::fs::create_dir_all(spool.parent().expect("a parent")).expect("spool/");
+    // Mode 0700: the start checks of part D refuse a `spool/` that is open to others (2.14).
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(spool.parent().expect("a parent"))
+        .expect("spool/");
     std::fs::write(&spool, "unacknowledged").expect("a marker");
     let mut running = d.run(&[]);
     connected(&running, 1).await;

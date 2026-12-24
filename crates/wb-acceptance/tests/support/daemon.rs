@@ -247,6 +247,52 @@ impl Daemon {
             .await
     }
 
+    /// Every segment below `spool/` as `<stream>/<file>`, with its length, sorted (2.14).
+    pub fn spool_files(&self) -> Vec<(String, u64)> {
+        let mut found = Vec::new();
+        let Ok(streams) = std::fs::read_dir(self.data_dir.join("spool")) else {
+            return found;
+        };
+        for stream in streams.flatten() {
+            let Ok(files) = std::fs::read_dir(stream.path()) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let name = format!(
+                    "{}/{}",
+                    stream.file_name().to_string_lossy(),
+                    file.file_name().to_string_lossy()
+                );
+                // A segment can be deleted between the listing and here.
+                if let (true, Ok(meta)) = (name.ends_with(".seg"), file.metadata()) {
+                    found.push((name, meta.len()));
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// Cuts the last segment in the middle of its last record: each record is `len` and `crc`,
+    /// both u32 little-endian, then `len` bytes (2.14). The daemon must not run.
+    pub fn tear_last_record(&self) {
+        let (name, _) = self.spool_files().pop().expect("a segment");
+        let path = self.data_dir.join("spool").join(name);
+        let bytes = std::fs::read(&path).expect("the segment");
+        let (mut at, mut last) = (0, 0);
+        while at + 4 <= bytes.len() {
+            last = at;
+            let len = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
+            at += 8 + len as usize;
+        }
+        assert_eq!(at, bytes.len(), "the segment is not whole records");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_len((last + (at - last) / 2) as u64))
+            .expect("cut the segment");
+    }
+
     /// The stored file `identity/<name>`.
     pub fn identity(&self, name: &str) -> PathBuf {
         self.data_dir.join("identity").join(name)

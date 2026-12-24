@@ -5,6 +5,7 @@ mod failpoint;
 mod identity;
 mod renew;
 mod session;
+mod spool;
 mod state;
 
 use std::ffi::OsString;

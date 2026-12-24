@@ -542,8 +542,9 @@ Bảng `AuditRecord` (G-08, mục 07 sở hữu cột), tách khỏi event log: 
 | `node.cert_reuse`, `node.duplicate_session` | phát hiện dùng lại (§10); node bị vô hiệu, `disabled_by` rỗng | `node` | `{"certSerial": s}` |
 | `node.enroll_refused`, `node.enroll_throttled` | `Enroll` bị từ chối, bị giới hạn tần suất; đích rỗng, `denied` | `system` | `{"reason": r}` |
 | `secret.denied` | `FetchSecret` bị từ chối, `denied` | `node` | `{"reason": r}` |
-| `event.quarantined`, `event.stream_owner` | ingest từ chối (06 §5), `denied` | `node` | `{"count": n, "reason": r}` |
-| `node.quarantine_flood` | node vượt quota placeholder (06 §5.1), `denied` | `node` | `{"count": n}` |
+| `event.quarantined`, `event.integrity` | ingest từ chối (06 §5), `denied`; có `client_ip` | `node` | `{"count": n, "reason": r, "certSerial": s}` |
+| `event.stream_owner` | stream hay `bootId` không thuộc node (06 §5), `denied` | `node` | `{"count": n, "reason": r}` |
+| `node.quarantine_flood` | node chạm trần placeholder (06 §5.1), `denied`; có `client_ip` | `node` | `{"count": n, "certSerial": s}` |
 | `node.cert_refused` | serial không khớp serial hiện tại hay serial trước, hoặc là serial trước sau khi serial mới đã dùng mà không làm node bị vô hiệu (§10), `denied` | `node` | `{"certSerial": s}` |
 
 Các bản ghi `denied` phía gRPC chỉ ghi lần đầu của mỗi cửa sổ 60 giây theo (địa chỉ hoặc node, hành động); các lần sau chỉ đếm bằng metric.

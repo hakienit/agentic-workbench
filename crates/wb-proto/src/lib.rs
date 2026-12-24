@@ -4,6 +4,9 @@
 
 pub mod convert;
 
+/// Encode and decode of the `pb` types, for crates without `prost` of their own.
+pub use prost::Message;
+
 #[allow(clippy::all, clippy::pedantic, clippy::nursery)]
 pub mod pb {
     include!(concat!(env!("OUT_DIR"), "/workbench.node.v1.rs"));

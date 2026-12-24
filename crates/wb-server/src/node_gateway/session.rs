@@ -23,6 +23,7 @@ use wb_store::StoreError;
 use wb_store::audit::NewAudit;
 use wb_store::db::Tx;
 
+use crate::node_gateway::ingest;
 use crate::node_gateway::pki::{CERTIFICATE_EXPIRED, NodeIdentity};
 use crate::node_gateway::{Gateway, NodeConnInfo, address_key, append_node_event};
 
@@ -31,6 +32,14 @@ use crate::node_gateway::{Gateway, NodeConnInfo, address_key, append_node_event}
 const PLACES: usize = 4;
 /// The same for `Enroll`, apart from them: its callers have no certificate.
 const ENROLL_PLACES: usize = 4;
+/// Batches that are ingested at once (2.18); apart from the others, and waited for in turn.
+const INGEST_PLACES: usize = 4;
+/// Batches of one node that store no new event, in one minute, over all its sessions.
+const IDLE_BATCHES: u32 = 1200;
+/// Old daemon streams that one `Hello` may name.
+const MAX_SPOOL_STREAMS: usize = 1000;
+/// Messages that may wait for the client; with fewer than 2 free before a read, the session ends.
+const ANSWERS: usize = 8;
 /// The limit of the work of a task that holds a place. Without it, a database that does not answer
 /// keeps the place until the operating system gives up on the connection.
 const TASK_LIMIT_MS: u64 = 20_000;
@@ -173,6 +182,10 @@ pub struct Live {
     pub places: Arc<Semaphore>,
     /// Held by each task of `Enroll` (`enroll.rs`).
     pub enroll_places: Arc<Semaphore>,
+    pub ingest_places: Arc<Semaphore>,
+    /// `IDLE_BATCHES` per node.
+    // ponytail: never removed, one small entry per node that this process has seen.
+    idle: Mutex<HashMap<Uuid, Window>>,
     /// `TASK_LIMIT_MS`; only the tests change it.
     pub task_limit_ms: AtomicU64,
     /// All open sessions, per node.
@@ -190,6 +203,8 @@ impl Live {
             budget: Budget::new(heartbeat_ms),
             places: Arc::new(Semaphore::new(PLACES)),
             enroll_places: Arc::new(Semaphore::new(ENROLL_PLACES)),
+            ingest_places: Arc::new(Semaphore::new(INGEST_PLACES)),
+            idle: Mutex::default(),
             task_limit_ms: AtomicU64::new(TASK_LIMIT_MS),
             sessions: Mutex::default(),
             locks: Mutex::default(),
@@ -230,6 +245,19 @@ impl Live {
         let sessions = self.sessions();
         let mut of_node = sessions.get(&node).into_iter().flatten();
         of_node.any(|e| e.tell.borrow().marked.is_some())
+    }
+
+    /// Counts a batch of the node that stored nothing new; `false` above the limit.
+    fn idle_batch(&self, node: Uuid) -> bool {
+        let now = Instant::now();
+        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        let window = idle.entry(node).or_insert_with(|| Window::new(now));
+        window.take(IDLE_BATCHES, now)
+    }
+
+    /// The node has an open session, marked or not.
+    fn has_session(&self, node: Uuid) -> bool {
+        self.sessions().get(&node).is_some_and(|of| !of.is_empty())
     }
 
     /// The session is open: in the map.
@@ -527,6 +555,22 @@ impl Gateway {
         status
     }
 
+    /// The answer to a verdict other than `Accepted` where it disables nothing.
+    pub(super) async fn refuse_verdict(
+        &self,
+        node: &NodeIdentity,
+        accept: wb_store::nodes::NodeAccept,
+        conn: &NodeConnInfo,
+    ) -> Status {
+        match accept.verdict {
+            wb_store::nodes::AcceptVerdict::SupersededAfterUse => {
+                self.refuse_previous(node, accept.organization_id, conn)
+                    .await
+            }
+            _ => self.refuse(node, accept, conn).await,
+        }
+    }
+
     /// The previous certificate after use where it disables nothing: a heartbeat, a report, a
     /// recheck (2.17 point 7), or what was held back (rule (d)). `unavailable`, not
     /// `certificate_superseded`, which would stop a real daemon before its next `Hello` decides.
@@ -674,7 +718,10 @@ enum Op {
         daemon_version: String,
         capacity: (i32, i32),
         capabilities: Vec<(String, Value)>,
+        /// The old daemon streams it named.
+        spool: HashSet<Uuid>,
     },
+    Events(ingest::Batch),
     Heartbeat {
         capacity: Option<(i32, i32)>,
     },
@@ -746,9 +793,25 @@ fn capacity(c: &pb::Capacity) -> (i32, i32) {
     (clamp(c.max_workers), clamp(c.running_workers))
 }
 
+/// The daemon streams of `Hello.spool_streams`; entries of another kind are ignored.
+fn spool(list: Vec<pb::StreamPosition>) -> Option<HashSet<Uuid>> {
+    if list.len() > MAX_SPOOL_STREAMS {
+        return None;
+    }
+    list.into_iter()
+        .filter(|s| s.kind == pb::StreamKind::Daemon as i32)
+        .map(|s| Uuid::parse_str(&s.stream_id).ok())
+        .collect()
+}
+
 /// Checks one message without the database and takes it apart. `first`: only `Hello` may come, and
 /// after it no other `Hello`.
-fn read(message: pb::DaemonMessage, first: bool, server: (u64, u64)) -> Result<Op, Bad> {
+fn read(
+    message: pb::DaemonMessage,
+    first: bool,
+    server: (u64, u64),
+    node_id: Uuid,
+) -> Result<Op, Bad> {
     match (message.body, first) {
         (Some(Daemon::Hello(hello)), true) => {
             if hello.protocol_version != PROTOCOL_VERSION {
@@ -762,6 +825,7 @@ fn read(message: pb::DaemonMessage, first: bool, server: (u64, u64)) -> Result<O
                 boot_id: Uuid::parse_str(&hello.boot_id).map_err(|_| Bad::Violation)?,
                 capacity: capacity(&hello.capacity.ok_or(Bad::Violation)?),
                 capabilities: capabilities(hello.capabilities).ok_or(Bad::Violation)?,
+                spool: spool(hello.spool_streams).ok_or(Bad::Violation)?,
                 daemon_version: hello.binary_version,
             })
         }
@@ -771,7 +835,10 @@ fn read(message: pb::DaemonMessage, first: bool, server: (u64, u64)) -> Result<O
         (Some(Daemon::CapabilityReport(report)), false) => capabilities(report.capabilities)
             .map(Op::Capabilities)
             .ok_or(Bad::Violation),
-        // `EventBatch` and `CommandReceipt` come with part D and M4.
+        (Some(Daemon::EventBatch(batch)), false) => ingest::read(batch, node_id)
+            .map(Op::Events)
+            .ok_or(Bad::Violation),
+        // `CommandReceipt` comes with M4.
         _ => Err(Bad::Violation),
     }
 }
@@ -804,6 +871,7 @@ impl End {
             "node_disabled" => "node_disabled",
             "certificate_expired" => CERTIFICATE_EXPIRED,
             "certificate_superseded" => "certificate_superseded",
+            "quarantine_flood" => "quarantine_flood",
             _ => "unavailable",
         };
         End::with(status, reason)
@@ -827,8 +895,8 @@ pub async fn connect(
         .clone()
         .admit(node.clone(), conn.clone(), Call::Connect)
         .await?;
-    // Room for `Welcome` and the last status, so that the session never waits for the client.
-    let (tx, rx) = mpsc::channel(2);
+    // The session never waits for the client: see `ANSWERS`.
+    let (tx, rx) = mpsc::channel(ANSWERS);
     tokio::spawn(async move {
         let mut session = None;
         let end = drive(&gw, &node, &conn, inbound, &tx, &mut session).await;
@@ -896,6 +964,7 @@ async fn drive(
     // What the map tells this session, and its own message budget, once it is in the map.
     let mut told: Option<watch::Receiver<Told>> = None;
     let mut window: Option<Window> = None;
+    let mut streams: Option<ingest::Streams> = None;
     let mut rechecked = 0;
     let mut heard = Instant::now();
     loop {
@@ -926,6 +995,11 @@ async fn drive(
             Some(at) => at + interval * 3,
             None => heard + lease,
         };
+        if tx.capacity() < 2 {
+            // It holds what waits for it, so it does not keep its connection.
+            conn.close_soon();
+            return End::refused(gw.refuse_unavailable(node.node_id, "not_reading", ""));
+        }
         let next = tokio::select! {
             biased;
             () = wait_told(&mut told, |t| *t != state) => continue,
@@ -969,7 +1043,7 @@ async fn drive(
             return duplicate(gw, node, conn).await;
         }
         // The message is taken apart here, before anything waits again.
-        let op = match read(message, session.is_none(), server) {
+        let op = match read(message, session.is_none(), server, node.node_id) {
             Ok(op) => op,
             Err(Bad::Violation) => return End::violation(),
             Err(Bad::Upgrade) => {
@@ -979,16 +1053,60 @@ async fn drive(
                 );
             }
         };
-        let within = match &mut window {
-            Some(window) => window
+        // A batch does not count in the budget (2.18): one at a time and 4 places bound it.
+        let within = match (&op, &mut window) {
+            (Op::Events(_), _) => Ok(()),
+            (_, Some(window)) => window
                 .take(gw.live.budget.limit, heard)
                 .then_some(())
                 .ok_or_else(|| gw.refuse_unavailable(node.node_id, "budget", "")),
-            None => gw.within_budget(node, conn),
+            (_, None) => gw.within_budget(node, conn),
         };
         if let Err(status) = within {
             return End::refused(status);
         }
+        let op = match (op, &streams) {
+            (Op::Events(batch), Some(streams)) => {
+                // Also the wait for a place ends on a stop, a gone client, a mark or an end. A
+                // transaction that is cut rolls back; without an answer the daemon sends again.
+                let answered = tokio::select! {
+                    biased;
+                    () = wait_told(&mut told, |t| t.ended || t.marked.is_some()) => continue,
+                    () = &mut stopped => {
+                        return End::with(unavailable_status(), "server_stopping");
+                    }
+                    () = tx.closed() => return End { reason: "closed", status: None },
+                    answered = gw
+                        .live
+                        .within_limit(ingest::store(gw, node, conn, streams, batch)) => answered,
+                };
+                let answered = match answered {
+                    None => return End::with(gw.past_limit(node.node_id), "time_limit"),
+                    Some(Err(status)) => return End::refused(status),
+                    Some(Ok(answered)) => answered,
+                };
+                heard = Instant::now();
+                if let Some(reply) = answered.reply
+                    && tx.try_send(Ok(reply)).is_err()
+                {
+                    return End {
+                        reason: "closed",
+                        status: None,
+                    };
+                }
+                if answered.flood {
+                    conn.close_soon();
+                    return End::refused(Status::resource_exhausted("quarantine_flood"));
+                }
+                // The window is of the node; a marked session never ends because of it.
+                let marked = told.as_ref().is_some_and(|t| t.borrow().marked.is_some());
+                if answered.stored == 0 && !gw.live.idle_batch(node.node_id) && !marked {
+                    return End::refused(gw.refuse_unavailable(node.node_id, "budget", ""));
+                }
+                continue;
+            }
+            (op, _) => op,
+        };
         // The limit is around the whole message, with the wait for the node lock (2.17).
         let handled = tokio::select! {
             biased;
@@ -1007,6 +1125,7 @@ async fn drive(
             let session_id = hello.registered.session_id;
             told = Some(hello.told);
             window = Some(Window::new(Instant::now()));
+            streams = Some(hello.streams);
             *session = Some(hello.registered);
             tracing::info!(
                 kind = "node_session_started",
@@ -1031,6 +1150,7 @@ struct Accepted {
     told: watch::Receiver<Told>,
     now: time::OffsetDateTime,
     daemon_version: String,
+    streams: ingest::Streams,
 }
 
 /// One message. A `Hello` holds the node lock over its transaction and the map entry together, so
@@ -1044,6 +1164,7 @@ async fn handle(
     let Op::Hello {
         boot_id,
         ref daemon_version,
+        ref spool,
         ..
     } = op
     else {
@@ -1051,6 +1172,10 @@ async fn handle(
         return Ok(None);
     };
     let daemon_version = daemon_version.clone();
+    let streams = ingest::Streams {
+        own: boot_id,
+        declared: spool.clone(),
+    };
     let lock = gw.live.node_lock(node.node_id);
     let mut held = lock.lock().await;
     let (now, first_use) = apply(gw, node, conn, op, Some(&mut held)).await?;
@@ -1065,6 +1190,7 @@ async fn handle(
         told,
         now,
         daemon_version,
+        streams,
     }))
 }
 
@@ -1081,10 +1207,7 @@ async fn recheck_session(gw: &Gateway, node: &NodeIdentity, conn: &NodeConnInfo)
             Err(e) => Some(gw.refuse_unavailable(node.node_id, "database", &e.to_string())),
             Ok(accept) => match accept.verdict {
                 wb_store::nodes::AcceptVerdict::Accepted => None,
-                wb_store::nodes::AcceptVerdict::SupersededAfterUse => {
-                    Some(gw.refuse_previous(node, accept.organization_id, conn).await)
-                }
-                _ => Some(gw.refuse(node, accept, conn).await),
+                _ => Some(gw.refuse_verdict(node, accept, conn).await),
             },
         }
     };
@@ -1183,12 +1306,7 @@ async fn apply(
         }
         drop(tx);
         drop(db);
-        return Err(match accept.verdict {
-            wb_store::nodes::AcceptVerdict::SupersededAfterUse => {
-                gw.refuse_previous(node, accept.organization_id, conn).await
-            }
-            _ => gw.refuse(node, accept, conn).await,
-        });
+        return Err(gw.refuse_verdict(node, accept, conn).await);
     }
     // A late `Hello` of a dead process: a live one of another process is on a newer connection.
     // Before anything is stored. Not for the first use of the current certificate.
@@ -1212,6 +1330,31 @@ async fn apply(
         );
         return Err(unavailable_status());
     }
+    if let Op::Hello { boot_id, .. } = &op {
+        if wb_store::events::get_stream_id_taken(&tx, *boot_id, node.node_id)
+            .await
+            .map_err(failed)?
+        {
+            let organization = accept.organization_id.unwrap_or_default();
+            let details = json!({ "count": 1, "reason": "boot_id_taken" });
+            let rec = ingest::refusal(node, organization, conn, "event.stream_owner", details);
+            gw.commit_refusal(tx, node.node_id, "event.stream_owner", &rec)
+                .await
+                .map_err(failed)?;
+            return Err(violation_status());
+        }
+        // Never while a session is open (2.18): else a copy could fill the hour and stay, and the
+        // returning daemon would be refused before anything is marked.
+        if !gw.live.has_session(node.node_id)
+            && wb_store::events::count_quarantined(&tx, node.node_id)
+                .await
+                .map_err(failed)?
+                >= ingest::PLACEHOLDERS_PER_HOUR
+        {
+            conn.close_soon();
+            return Err(Status::resource_exhausted("quarantine_flood"));
+        }
+    }
     let mut now = time::OffsetDateTime::UNIX_EPOCH;
     let mut back = false;
     let mut first_use = false;
@@ -1221,6 +1364,7 @@ async fn apply(
             daemon_version,
             capacity,
             capabilities,
+            spool: _,
         } => {
             now = wb_store::nodes::update_node_hello(
                 &tx,
@@ -1254,6 +1398,8 @@ async fn apply(
                 .await
                 .map_err(failed)?;
         }
+        // `drive` sends it to `ingest::store`.
+        Op::Events(_) => return Err(violation_status()),
     }
     wb_store::db::commit(tx).await.map_err(failed)?;
     if back {
@@ -1679,7 +1825,7 @@ mod tests {
     #[test]
     fn the_first_message_is_a_hello_and_only_the_first() {
         let server = (0, 1);
-        let read = |m, first| read(m, first, server);
+        let read = |m, first| read(m, first, server, Uuid::nil());
         assert!(matches!(read(hello(), true), Ok(Op::Hello { .. })));
         assert_eq!(read(hello(), false), Err(Bad::Violation));
         assert_eq!(read(heartbeat(None), true), Err(Bad::Violation));
@@ -3702,5 +3848,1147 @@ mod tests {
         );
         count_is(&node, DISABLED, 1).await;
         node.stop().await;
+    }
+
+    /// Part D: ingest of the daemon streams (2.18).
+    mod part_d {
+        use std::collections::HashSet;
+
+        use wb_proto::Message;
+
+        use super::*;
+        use crate::node_gateway::ingest::tests::{event, events, valid};
+
+        /// Captures the lines of this thread. With one subscriber alive, `tracing` decides whether
+        /// a line is wanted from the thread that reaches it first, which can be another test
+        /// without one; a second subscriber that stays alive ends that.
+        fn captured() -> (
+            Capture,
+            tracing::Dispatch,
+            tracing::subscriber::DefaultGuard,
+        ) {
+            let logs = Capture::default();
+            let second = tracing::Dispatch::new(Capture::default());
+            let guard = tracing::subscriber::set_default(logs.clone());
+            (logs, second, guard)
+        }
+
+        fn batch(events: Vec<pb::PlatformEvent>) -> pb::DaemonMessage {
+            message(Daemon::EventBatch(pb::EventBatch { events }))
+        }
+
+        /// `n` events of `stream` from `from`, with claimed ids made here.
+        fn of(stream: Uuid, from: u64, n: u64) -> pb::DaemonMessage {
+            batch(events(stream, from, n))
+        }
+
+        fn declaring(boot: Uuid, streams: &[Uuid]) -> pb::DaemonMessage {
+            let mut hello = hello_with("0.1.0", Vec::new());
+            hello.boot_id = boot.to_string();
+            hello.spool_streams = streams
+                .iter()
+                .map(|s| pb::StreamPosition {
+                    stream_id: s.to_string(),
+                    kind: pb::StreamKind::Daemon as i32,
+                    last_seq: 0,
+                })
+                .collect();
+            message(Daemon::Hello(hello))
+        }
+
+        async fn declared_session(channel: &Channel, boot: Uuid, streams: &[Uuid]) -> Peer {
+            let mut peer = open(channel).await.expect("connect");
+            peer.send(declaring(boot, streams)).await;
+            peer.welcome().await;
+            peer
+        }
+
+        async fn reply(peer: &mut Peer) -> Control {
+            let next = peer.next().await.expect("an answer");
+            next.and_then(|m| m.body).expect("a body")
+        }
+
+        async fn acked(peer: &mut Peer, stream: Uuid, seq: u64) {
+            let want = Control::EventAck(pb::EventAck {
+                stream_id: stream.to_string(),
+                acked_seq: seq,
+            });
+            assert_eq!(reply(peer).await, want);
+        }
+
+        async fn rewound(peer: &mut Peer, stream: Uuid, from: u64) {
+            let want = Control::StreamRewind(pb::StreamRewind {
+                stream_id: stream.to_string(),
+                from_seq: from,
+            });
+            assert_eq!(reply(peer).await, want);
+        }
+
+        /// The `retry_after_ms` of a `Rejected`.
+        async fn rejected(peer: &mut Peer, stream: Uuid, seq: u64, reason: &str) -> Option<u64> {
+            match reply(peer).await {
+                Control::Rejected(r) => {
+                    assert_eq!(
+                        (r.stream_id, r.seq, r.reason.as_str()),
+                        (stream.to_string(), seq, reason)
+                    );
+                    r.retry_after_ms
+                }
+                other => panic!("not rejected: {other:?}"),
+            }
+        }
+
+        async fn flood_ends(peer: &mut Peer) {
+            is(
+                peer.refused().await,
+                Code::ResourceExhausted,
+                "quarantine_flood",
+            );
+        }
+
+        fn rows(stream: Uuid) -> String {
+            format!("SELECT count(*) FROM platform_event WHERE stream_id = '{stream}'")
+        }
+
+        fn streams(stream: Uuid, last_seq: u64) -> String {
+            format!(
+                "SELECT count(*) FROM event_stream
+                 WHERE stream_id = '{stream}' AND kind = 'daemon' AND last_seq = {last_seq}"
+            )
+        }
+
+        fn any_stream(stream: Uuid) -> String {
+            format!("SELECT count(*) FROM event_stream WHERE stream_id = '{stream}'")
+        }
+
+        /// A daemon stream of `d` with `n` placeholders, made `age` minutes ago.
+        async fn seed(node: &Node, d: &Node_, n: u64, age: u32) -> Uuid {
+            let stream = Uuid::now_v7();
+            let (id, org) = (d.id, d.org);
+            node.db
+                .run(&format!(
+                    "WITH s AS (
+                         INSERT INTO event_stream (stream_id, kind, organization_id, node_id,
+                                                   last_seq, created_at)
+                         VALUES ('{stream}', 'daemon', '{org}', '{id}', {n},
+                                 now() - interval '{age} minutes')
+                         RETURNING stream_id)
+                     INSERT INTO platform_event (stream_id, seq, event_id, event_type,
+                         schema_version, organization_id, node_id, source_type, source_id,
+                         correlation_id, occurred_at, payload, disposition, recorded_at)
+                     SELECT s.stream_id, g, gen_random_uuid(), 'UNKNOWN', 1, '{org}', '{id}',
+                            'daemon', '{id}', gen_random_uuid(), now(), '{{}}'::jsonb,
+                            'quarantined', now() - interval '{age} minutes'
+                     FROM s, generate_series(1, {n}) g"
+                ))
+                .await;
+            stream
+        }
+
+        /// `n` empty daemon streams of `d`.
+        async fn seed_streams(node: &Node, d: &Node_, n: u32) {
+            node.db
+                .run(&format!(
+                    "INSERT INTO event_stream (stream_id, kind, organization_id, node_id)
+                     SELECT gen_random_uuid(), 'daemon', '{}', '{}' FROM generate_series(1, {n})",
+                    d.org, d.id
+                ))
+                .await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_batch_is_stored_as_placeholders_and_acked_after_the_commit() {
+            let node = start_with(Limits::default(), &SLOW).await;
+            let d = enrolled(&node).await;
+            let channel = channel(&node, &d).await;
+            let boot = Uuid::now_v7();
+            let mut peer = session_as(&channel, boot).await;
+            assert_eq!(node.db.count(&any_stream(boot)).await, 0, "no row at Hello");
+
+            let content = valid(d.id, boot, 1, "content.of.the.sender.example");
+            let claimed = content.event_id.clone();
+            let held = node.db.sql().await;
+            held.batch_execute(&format!("BEGIN; {LOCK_AUDIT}"))
+                .await
+                .expect("lock");
+            peer.send(batch(vec![content, event(boot, 2), event(boot, 3)]))
+                .await;
+            count_is(&node, WAITING, 1).await;
+            let early = tokio::time::timeout(Duration::from_millis(500), peer.from.message()).await;
+            assert!(early.is_err(), "no answer before the commit: {early:?}");
+            held.batch_execute("COMMIT").await.expect("unlock");
+            acked(&mut peer, boot, 3).await;
+
+            let placeholder = format!(
+                "{} AND disposition = 'quarantined' AND node_id = '{id}' AND organization_id = '{}'
+                 AND source_type = 'daemon' AND source_id = '{id}' AND schema_version = 1
+                 AND workspace_id IS NULL AND project_id IS NULL AND workflow_run_id IS NULL
+                 AND task_id IS NULL AND execution_id IS NULL AND worker_id IS NULL
+                 AND fence IS NULL AND causation_id IS NULL AND event_id::text <> payload->>'claimedEventId'
+                 AND (payload->>'bytes')::int > 0 AND length(payload->>'sha256') = 64",
+                rows(boot),
+                d.org,
+                id = d.id,
+            );
+            assert_eq!(node.db.count(&placeholder).await, 3);
+            let first = format!(
+                "{} AND seq = 1 AND event_type = 'EXECUTION_PROGRESS'
+                 AND payload->>'eventType' = 'EXECUTION_PROGRESS'
+                 AND payload->>'reason' = 'not_dispatched' AND payload->>'claimedEventId' = '{claimed}'",
+                rows(boot)
+            );
+            assert_eq!(node.db.count(&first).await, 1);
+            let second = format!(
+                "{} AND seq = 2 AND event_type = 'UNKNOWN' AND payload->>'reason' = 'invalid'",
+                rows(boot)
+            );
+            assert_eq!(node.db.count(&second).await, 1);
+            assert_eq!(node.db.count(&streams(boot, 3)).await, 1);
+            let leaked = "SELECT (SELECT count(*) FROM platform_event p
+                                  WHERE p::text LIKE '%content.of.the%')
+                               + (SELECT count(*) FROM audit_record a
+                                  WHERE a::text LIKE '%content.of.the%')";
+            assert_eq!(node.db.count(leaked).await, 0);
+
+            // The record of the first batch of the window; the second batch writes none.
+            peer.send(of(boot, 4, 1)).await;
+            acked(&mut peer, boot, 4).await;
+            let record = format!(
+                "{} AND organization_id = '{}' AND actor_type = 'node' AND outcome = 'denied'
+                 AND target_id = '{}' AND client_ip IS NOT NULL AND details->>'count' = '3'
+                 AND details->>'reason' = 'invalid' AND details->>'certSerial' = '{}'",
+                audits("event.quarantined"),
+                d.org,
+                d.id,
+                d.serial
+            );
+            assert_eq!(node.db.count(&record).await, 1);
+            assert_eq!(node.db.count(&audits("event.quarantined")).await, 1);
+            node.stop().await;
+        }
+
+        /// 8D-04, and the integrity record of a different event under a stored number.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_batch_sent_again_adds_no_row_and_another_event_id_is_audited() {
+            let node = start_with(Limits::default(), &SLOW).await;
+            let d = enrolled(&node).await;
+            let channel = channel(&node, &d).await;
+            let boot = Uuid::now_v7();
+            let mut peer = session_as(&channel, boot).await;
+            let first = events(boot, 1, 3);
+            let mut upper = first.clone();
+            for e in &mut upper {
+                e.stream_id = e.stream_id.to_uppercase();
+            }
+            // The answer holds the parsed id, never the received text.
+            peer.send(batch(upper)).await;
+            acked(&mut peer, boot, 3).await;
+            peer.send(batch(first.clone())).await;
+            acked(&mut peer, boot, 3).await;
+            assert_eq!(node.db.count(&rows(boot)).await, 3);
+            assert_eq!(node.db.count(&audits("event.integrity")).await, 0);
+
+            // Overlapping: 2 and 3 are stored, 4 is new.
+            let mut overlap = first[1..].to_vec();
+            overlap.push(event(boot, 4));
+            peer.send(batch(overlap)).await;
+            acked(&mut peer, boot, 4).await;
+            assert_eq!(node.db.count(&rows(boot)).await, 4);
+            assert_eq!(node.db.count(&audits("event.integrity")).await, 0);
+
+            // Numbers 2 and 3 under other event ids: acknowledged, not stored, audited.
+            peer.send(of(boot, 2, 2)).await;
+            acked(&mut peer, boot, 4).await;
+            assert_eq!(node.db.count(&rows(boot)).await, 4);
+            let record = format!(
+                "{} AND details->>'count' = '2' AND details->>'certSerial' = '{}'
+                 AND client_ip IS NOT NULL",
+                audits("event.integrity"),
+                d.serial
+            );
+            assert_eq!(node.db.count(&record).await, 1);
+            node.stop().await;
+        }
+
+        /// 8D-05.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_gap_asks_for_the_next_number_and_stores_nothing() {
+            let node = start_with(Limits::default(), &SLOW).await;
+            let d = enrolled(&node).await;
+            let channel = channel(&node, &d).await;
+            let boot = Uuid::now_v7();
+            let mut peer = session_as(&channel, boot).await;
+            peer.send(of(boot, 5, 1)).await;
+            rewound(&mut peer, boot, 1).await;
+            assert_eq!(
+                node.db.count(&any_stream(boot)).await,
+                0,
+                "no row for a gap on a new stream"
+            );
+            peer.send(of(boot, 1, 2)).await;
+            acked(&mut peer, boot, 2).await;
+            peer.send(of(boot, 4, 2)).await;
+            rewound(&mut peer, boot, 3).await;
+            assert_eq!(node.db.count(&rows(boot)).await, 2);
+            assert_eq!(node.db.count(&streams(boot, 2)).await, 1);
+            node.stop().await;
+        }
+
+        /// 8D-06.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn another_node_cannot_touch_a_stream() {
+            let node = start_with(Limits::default(), &SLOW).await;
+            let a = enrolled(&node).await;
+            let b = enrolled(&node).await;
+            let (of_a, of_b) = (channel(&node, &a).await, channel(&node, &b).await);
+            let boot_a = Uuid::now_v7();
+            let mut peer_a = session_as(&of_a, boot_a).await;
+            peer_a.send(of(boot_a, 1, 2)).await;
+            acked(&mut peer_a, boot_a, 2).await;
+
+            // B names it as its own boot id.
+            let mut intruder = open(&of_b).await.expect("connect");
+            intruder.send(hello_of(boot_a)).await;
+            is(
+                intruder.refused().await,
+                Code::InvalidArgument,
+                "protocol_violation",
+            );
+            let record = format!(
+                "{} AND target_id = '{}' AND details->>'reason' = 'boot_id_taken'",
+                audits("event.stream_owner"),
+                b.id
+            );
+            assert_eq!(node.db.count(&record).await, 1);
+
+            // B declares it, then sends on it and on a stream it did not declare.
+            let undeclared = Uuid::now_v7();
+            let fresh = channel(&node, &b).await;
+            let mut peer_b = declared_session(&fresh, Uuid::now_v7(), &[boot_a]).await;
+            peer_b.send(of(boot_a, 3, 1)).await;
+            assert_eq!(rejected(&mut peer_b, boot_a, 3, "stream_owner").await, None);
+            peer_b.send(of(undeclared, 1, 1)).await;
+            rejected(&mut peer_b, undeclared, 1, "stream_owner").await;
+            assert_eq!(node.db.count(&any_stream(undeclared)).await, 0);
+            // The stream of a node is no daemon stream.
+            peer_b.send(of(a.id, 1, 1)).await;
+            rejected(&mut peer_b, a.id, 1, "stream_owner").await;
+
+            assert_eq!(node.db.count(&rows(boot_a)).await, 2);
+            assert_eq!(node.db.count(&streams(boot_a, 2)).await, 1);
+            let owned = format!(
+                "SELECT count(*) FROM event_stream WHERE stream_id = '{boot_a}' AND node_id = '{}'",
+                a.id
+            );
+            assert_eq!(node.db.count(&owned).await, 1);
+            // The session goes on.
+            peer_b.send(heartbeat(Some(capacity_of(7, 0)))).await;
+            let beat = format!(
+                "SELECT count(*) FROM execution_node WHERE id = '{}' AND capacity_total = 7",
+                b.id
+            );
+            count_is(&node, &beat, 1).await;
+
+            // The boot id of another node that has no event yet is taken too.
+            let c = enrolled(&node).await;
+            let boot_c = Uuid::now_v7();
+            let of_c = channel(&node, &c).await;
+            let _c = session_as(&of_c, boot_c).await;
+            let again = channel(&node, &b).await;
+            let mut intruder = open(&again).await.expect("connect");
+            intruder.send(hello_of(boot_c)).await;
+            is(
+                intruder.refused().await,
+                Code::InvalidArgument,
+                "protocol_violation",
+            );
+            // Declared, it still gets no row: C has said `Hello` with it.
+            let again = channel(&node, &b).await;
+            let mut peer_b = declared_session(&again, Uuid::now_v7(), &[boot_c]).await;
+            peer_b.send(of(boot_c, 1, 1)).await;
+            rejected(&mut peer_b, boot_c, 1, "stream_owner").await;
+            assert_eq!(node.db.count(&any_stream(boot_c)).await, 0);
+            node.stop().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_batch_or_a_hello_that_breaks_the_form_is_a_violation() {
+            let node = start_with(Limits::default(), &SLOW).await;
+            let d = enrolled(&node).await;
+            let boot = Uuid::now_v7();
+            let mut nameless = event(boot, 1);
+            nameless.stream_id = "not-a-uuid".to_owned();
+            let cases = [
+                events(boot, 1, 501),
+                Vec::new(),
+                vec![event(boot, 1), event(Uuid::now_v7(), 2)],
+                vec![event(boot, 1), event(boot, 3)],
+                vec![event(boot, 0)],
+                vec![event(boot, i64::MAX as u64 + 1)],
+                vec![nameless],
+            ];
+            for case in cases {
+                let mut peer = session_as(&channel(&node, &d).await, boot).await;
+                peer.send(batch(case)).await;
+                is(
+                    peer.refused().await,
+                    Code::InvalidArgument,
+                    "protocol_violation",
+                );
+            }
+            assert_eq!(node.db.count(&any_stream(boot)).await, 0);
+
+            // `Hello.spool_streams`: too many, and no UUID.
+            let many: Vec<_> = (0..1001).map(|_| Uuid::now_v7()).collect();
+            let mut not_uuid = declaring(boot, &[boot]);
+            let Some(Daemon::Hello(hello)) = &mut not_uuid.body else {
+                unreachable!()
+            };
+            hello.spool_streams[0].stream_id = "x".to_owned();
+            for bad in [declaring(boot, &many), not_uuid.clone()] {
+                let mut peer = open(&channel(&node, &d).await).await.expect("connect");
+                peer.send(bad).await;
+                is(
+                    peer.refused().await,
+                    Code::InvalidArgument,
+                    "protocol_violation",
+                );
+            }
+            // 1,000 are taken, and an entry of another kind is ignored.
+            let mut other_kind = not_uuid;
+            let Some(Daemon::Hello(hello)) = &mut other_kind.body else {
+                unreachable!()
+            };
+            hello.spool_streams[0].kind = pb::StreamKind::Worker as i32;
+            for good in [declaring(boot, &many[..1000]), other_kind] {
+                let mut peer = open(&channel(&node, &d).await).await.expect("connect");
+                peer.send(good).await;
+                peer.welcome().await;
+            }
+            node.stop().await;
+        }
+
+        /// The message cap: one event of 65,536 bytes and its 8 bytes of wrappers.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn one_event_of_64_kib_passes_and_a_byte_more_does_not() {
+            let node = start_with(Limits::default(), &SLOW).await;
+            let d = enrolled(&node).await;
+            let channel = channel(&node, &d).await;
+            let boot = Uuid::now_v7();
+            let sized = |seq, bytes: usize| {
+                let mut e = event(boot, seq);
+                e.correlation_id = "c".repeat(bytes - e.encoded_len() - 8);
+                let short = bytes - e.encoded_len();
+                e.correlation_id.push_str(&"c".repeat(short));
+                assert_eq!(e.encoded_len(), bytes);
+                batch(vec![e])
+            };
+            assert_eq!(sized(1, 65_536).encoded_len(), 65_544);
+            let mut peer = session_as(&channel, boot).await;
+            peer.send(sized(1, 65_536)).await;
+            acked(&mut peer, boot, 1).await;
+            assert_eq!(sized(2, 65_537).encoded_len(), 65_545);
+            peer.send(sized(2, 65_537)).await;
+            is(
+                peer.refused().await,
+                Code::InvalidArgument,
+                "protocol_violation",
+            );
+            assert_eq!(node.db.count(&rows(boot)).await, 1);
+            node.stop().await;
+        }
+
+        #[test]
+        fn idle_batches_are_counted_per_node_up_to_1200_a_minute() {
+            let live = Live::new(60_000);
+            let (one, two) = (Uuid::now_v7(), Uuid::now_v7());
+            for _ in 0..1200 {
+                assert!(live.idle_batch(one));
+            }
+            assert!(!live.idle_batch(one), "the 1,201st");
+            assert!(live.idle_batch(two), "another node");
+        }
+
+        /// A batch is not in the budget of the session (22 a minute here). A batch that stores
+        /// nothing new counts for the node, over its sessions.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn batches_without_a_new_event_are_limited_per_node_not_per_session() {
+            let node = start_with(Limits::default(), &SLOW).await;
+            let d = enrolled(&node).await;
+            let boot = Uuid::now_v7();
+            let mut peer = session_as(&channel(&node, &d).await, boot).await;
+            for seq in 1..=30 {
+                peer.send(of(boot, seq, 1)).await;
+                acked(&mut peer, boot, seq).await;
+            }
+            // All but two of the minute of this node.
+            for _ in 0..1198 {
+                assert!(node.gw.live.idle_batch(d.id));
+            }
+            let again = events(boot, 1, 1);
+            peer.send(batch(again.clone())).await;
+            acked(&mut peer, boot, 30).await;
+            drop(peer);
+
+            let mut peer = session_as(&channel(&node, &d).await, boot).await;
+            peer.send(batch(again.clone())).await;
+            acked(&mut peer, boot, 30).await;
+            // Still a new event: not counted.
+            peer.send(of(boot, 31, 1)).await;
+            acked(&mut peer, boot, 31).await;
+            peer.send(batch(again)).await;
+            acked(&mut peer, boot, 31).await;
+            is(peer.refused().await, Code::Unavailable, "unavailable");
+            node.stop().await;
+        }
+
+        #[tokio::test]
+        async fn a_client_that_does_not_read_its_answers_is_ended() {
+            let (logs, _second, _log) = captured();
+            let one_per_address = Limits {
+                per_address: 1,
+                ..Limits::default()
+            };
+            let node = start_with(one_per_address, &SLOW).await;
+            let d = enrolled(&node).await;
+            // A client with a window of 1 KiB, so that a few answers that it does not read fill it.
+            // It has a runtime of its own: dropping that is what closes its connection.
+            let tls = tonic::transport::ClientTlsConfig::new()
+                .ca_certificate(tonic::transport::Certificate::from_pem(node.gw.ca.pem()))
+                .identity(tonic::transport::Identity::from_pem(&d.cert, &d.key));
+            let narrow =
+                tonic::transport::Endpoint::from_shared(format!("https://127.0.0.1:{}", node.port))
+                    .expect("url")
+                    .tls_config(tls)
+                    .expect("tls")
+                    .initial_stream_window_size(1024);
+            let client = tokio::runtime::Runtime::new().expect("runtime");
+            client.spawn(async move {
+                // The connection of the enrollment can still hold the one place.
+                let narrow = loop {
+                    match narrow.connect().await {
+                        Ok(channel) => break channel,
+                        Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                    }
+                };
+                let peer = session_as(&narrow, Uuid::now_v7()).await;
+                let foreign = batch(events(Uuid::now_v7(), 1, 1));
+                let Peer { to, from: _unread } = peer;
+                while to.send(foreign.clone()).await.is_ok() {}
+                std::future::pending::<()>().await;
+            });
+            let ended = || {
+                logs.of_kind("node_session_ended").len() == 1
+                    && logs
+                        .of_kind("node_session_refused")
+                        .iter()
+                        .any(|e| e.iter().any(|(k, v)| k == "cause" && v == "not_reading"))
+            };
+            until("ended for not reading", || async { ended() }).await;
+            // The one place of the address is free again, while the client is still there.
+            until("the place is given back", || async {
+                let identity = Some((d.cert.as_str(), d.key.as_str()));
+                node.try_channel(identity).await.is_some()
+            })
+            .await;
+            client.shutdown_background();
+            node.stop().await;
+        }
+
+        /// 2.18 (e).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn ingest_never_takes_more_than_its_places() {
+            let node = start_with(Limits::default(), &SLOW).await;
+            let d = enrolled(&node).await;
+            let other = enrolled(&node).await;
+            let boot = Uuid::now_v7();
+            let mut peer = session_as(&channel(&node, &d).await, boot).await;
+            let beating = session(&channel(&node, &other).await).await;
+            let places = node.gw.live.ingest_places.clone();
+            let held = places.clone().acquire_many_owned(4).await.expect("places");
+            assert_eq!(places.available_permits(), 0, "there are 4");
+            // All connections of the pool but one.
+            let mut taken = Vec::new();
+            for _ in 0..7 {
+                taken.push(node.db.app.client().await.expect("connection"));
+            }
+            peer.send(of(boot, 1, 1)).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(node.db.count(&rows(boot)).await, 0);
+            // The last connection is free: the batch that waits holds none.
+            beating.send(heartbeat(Some(capacity_of(7, 0)))).await;
+            let beat = format!(
+                "SELECT count(*) FROM execution_node WHERE id = '{}' AND capacity_total = 7",
+                other.id
+            );
+            count_is(&node, &beat, 1).await;
+            drop(held);
+            acked(&mut peer, boot, 1).await;
+            drop(taken);
+            node.stop().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_wait_for_a_place_ends_with_a_stop_a_gone_client_or_a_newer_session() {
+            let node = start_with(Limits::default(), &SLOW).await;
+            let d = enrolled(&node).await;
+            let boot = Uuid::now_v7();
+            let _held = node
+                .gw
+                .live
+                .ingest_places
+                .clone()
+                .acquire_many_owned(4)
+                .await
+                .expect("places");
+            let ended = |n| open_streams(&node, n);
+
+            let mut old = session_as(&channel(&node, &d).await, boot).await;
+            old.send(of(boot, 1, 1)).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            // The same process again: the old session is ended while it waits.
+            let new = session_as(&channel(&node, &d).await, boot).await;
+            is(old.refused().await, Code::Aborted, "session_replaced");
+
+            new.send(of(boot, 1, 1)).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(ended(1));
+            let began = Instant::now();
+            drop(new);
+            until("the gone client", || async { ended(0) }).await;
+            assert!(
+                began.elapsed() < Duration::from_secs(5),
+                "not by the limit of 20 s"
+            );
+
+            let mut peer = session_as(&channel(&node, &d).await, boot).await;
+            peer.send(of(boot, 1, 1)).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let began = Instant::now();
+            node.gw.live.stop();
+            is(peer.refused().await, Code::Unavailable, "unavailable");
+            assert!(began.elapsed() < Duration::from_secs(5), "at once");
+            assert_eq!(node.db.count(&rows(boot)).await, 0);
+            node.stop().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_batch_that_is_cut_before_the_commit_is_stored_by_the_next_one() {
+            let node = start_with(Limits::default(), &SLOW).await;
+            let d = enrolled(&node).await;
+            let boot = Uuid::now_v7();
+            let sent = events(boot, 1, 3);
+            let peer = session_as(&channel(&node, &d).await, boot).await;
+            let held = node.db.sql().await;
+            held.batch_execute(&format!("BEGIN; {LOCK_AUDIT}"))
+                .await
+                .expect("lock");
+            peer.send(batch(sent.clone())).await;
+            count_is(&node, WAITING, 1).await;
+            drop(peer);
+            until("cut", || async { open_streams(&node, 0) }).await;
+            held.batch_execute("COMMIT").await.expect("unlock");
+            count_is(&node, WAITING, 0).await;
+            assert_eq!(node.db.count(&rows(boot)).await, 0, "rolled back");
+            assert_eq!(node.db.count(&any_stream(boot)).await, 0);
+
+            let mut peer = session_as(&channel(&node, &d).await, boot).await;
+            peer.send(batch(sent)).await;
+            acked(&mut peer, boot, 3).await;
+            assert_eq!(node.db.count(&rows(boot)).await, 3);
+            // The window of the record was given back by the cut transaction.
+            assert_eq!(node.db.count(&audits("event.quarantined")).await, 1);
+            node.stop().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_reconnect_during_a_batch_stores_it_once() {
+            let node = start_with(Limits::default(), &SLOW).await;
+            let d = enrolled(&node).await;
+            let boot = Uuid::now_v7();
+            let sent = events(boot, 1, 3);
+            let old = session_as(&channel(&node, &d).await, boot).await;
+            let held = node.db.sql().await;
+            held.batch_execute(&format!("BEGIN; {LOCK_AUDIT}"))
+                .await
+                .expect("lock");
+            old.send(batch(sent.clone())).await;
+            count_is(&node, WAITING, 1).await;
+            let mut new = open(&channel(&node, &d).await).await.expect("connect");
+            new.send(hello_of(boot)).await;
+            count_is(&node, WAITING, 2).await;
+            held.batch_execute("COMMIT").await.expect("unlock");
+            new.welcome().await;
+            new.send(batch(sent)).await;
+            acked(&mut new, boot, 3).await;
+            assert_eq!(node.db.count(&rows(boot)).await, 3);
+            assert_eq!(node.db.count(&audits("event.integrity")).await, 0);
+            node.stop().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_disable_during_a_batch_ends_the_session_and_leaves_no_half_batch() {
+            let node = start_with(Limits::default(), &SLOW).await;
+            for batch_first in [true, false] {
+                let (org, caller) = node.db.org_and_user("viewer", false).await;
+                let secret = node.token(&caller, org, NodeKind::Personal, None).await;
+                let (key, answer) = enroll(&node, &secret).await.expect("enrolled");
+                let id: Uuid = answer.node_id.parse().expect("node id");
+                let daemon = node
+                    .channel(Some((&answer.client_certificate_pem, &key.serialize_pem())))
+                    .await;
+                let boot = Uuid::now_v7();
+                let mut peer = session_as(&daemon, boot).await;
+                let disable =
+                    || crate::node_gateway::admin::disable(node.gw.clone(), caller, id, true);
+                let held = node.db.sql().await;
+                let task = if batch_first {
+                    // The batch holds the row and waits to commit.
+                    held.batch_execute(&format!("BEGIN; {LOCK_AUDIT}"))
+                        .await
+                        .expect("lock");
+                    peer.send(of(boot, 1, 3)).await;
+                    count_is(&node, WAITING, 1).await;
+                    let task = tokio::spawn(disable());
+                    count_is(&node, WAITING, 2).await;
+                    task
+                } else {
+                    // The disable waits for the row in front of the batch.
+                    held.batch_execute(LOCK_ROW).await.expect("lock");
+                    let task = tokio::spawn(disable());
+                    count_is(&node, WAITING, 1).await;
+                    peer.send(of(boot, 1, 3)).await;
+                    count_is(&node, WAITING, 2).await;
+                    task
+                };
+                held.batch_execute("COMMIT").await.expect("unlock");
+                task.await.expect("task").expect("disabled");
+                if batch_first {
+                    acked(&mut peer, boot, 3).await;
+                }
+                is(
+                    peer.refused().await,
+                    Code::PermissionDenied,
+                    "node_disabled",
+                );
+                let whole = if batch_first { 3 } else { 0 };
+                assert_eq!(node.db.count(&rows(boot)).await, whole);
+                assert_eq!(
+                    node.db.count(&any_stream(boot)).await,
+                    i64::from(batch_first)
+                );
+            }
+            node.stop().await;
+        }
+
+        /// 2.17 point 3: a mark by another process drops the batch, also while it waits for a place.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_mark_by_another_process_drops_the_batch_without_an_answer() {
+            let node = start_with(Limits::default(), &SLOW).await;
+            let d = enrolled(&node).await;
+            let boot = Uuid::now_v7();
+            let mut old = session_as(&channel(&node, &d).await, boot).await;
+            let places = node.gw.live.ingest_places.clone();
+            let held = places.acquire_many_owned(4).await.expect("places");
+            old.send(of(boot, 1, 3)).await;
+            // Behind the batch, unread.
+            old.send(heartbeat(Some(capacity_of(9, 9)))).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _new = session_as(&channel(&node, &d).await, Uuid::now_v7()).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(held);
+            let answered = tokio::time::timeout(Duration::from_secs(1), old.from.message()).await;
+            assert!(answered.is_err(), "no answer: {answered:?}");
+            assert_eq!(node.db.count(&rows(boot)).await, 0);
+            let beat = format!(
+                "SELECT count(*) FROM execution_node WHERE id = '{}' AND capacity_total = 9",
+                d.id
+            );
+            assert_eq!(
+                node.db.count(&beat).await,
+                0,
+                "the early heartbeat is dropped"
+            );
+            assert_eq!(node.db.count(&audits("node.duplicate_session")).await, 0);
+            node.stop().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_batch_past_the_limit_stores_nothing_and_takes_no_place() {
+            let node = start_with(Limits::default(), &SLOW).await;
+            let d = enrolled(&node).await;
+            let boot = Uuid::now_v7();
+            let mut peer = session_as(&channel(&node, &d).await, boot).await;
+            let places = node.gw.live.ingest_places.clone();
+            let held = places.clone().acquire_many_owned(4).await.expect("places");
+            node.gw.live.task_limit_ms.store(500, Ordering::Relaxed);
+            peer.send(of(boot, 1, 3)).await;
+            is(peer.refused().await, Code::Unavailable, "unavailable");
+            drop(held);
+            // The waiter that was dropped takes none of them.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(places.available_permits(), 4);
+            assert_eq!(node.db.count(&rows(boot)).await, 0);
+            node.stop().await;
+        }
+
+        /// A record whose transaction did not commit is written by the next one.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_batch_whose_commit_fails_gives_its_audit_slots_back() {
+            let node = start_with(Limits::default(), &SLOW).await;
+            let d = enrolled(&node).await;
+            let boot = Uuid::now_v7();
+            let sent = events(boot, 1, 2);
+            node.db
+                .run(
+                    "CREATE FUNCTION no_commit() RETURNS trigger LANGUAGE plpgsql
+                     AS $$ BEGIN RAISE EXCEPTION 'no commit'; END $$",
+                )
+                .await;
+            node.db
+                .run(
+                    "CREATE CONSTRAINT TRIGGER no_commit AFTER INSERT ON platform_event
+                     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                     WHEN (NEW.disposition = 'quarantined') EXECUTE FUNCTION no_commit()",
+                )
+                .await;
+            let mut peer = session_as(&channel(&node, &d).await, boot).await;
+            peer.send(batch(sent.clone())).await;
+            is(peer.refused().await, Code::Unavailable, "unavailable");
+            assert_eq!(node.db.count(&rows(boot)).await, 0);
+            assert_eq!(node.db.count(&audits("event.quarantined")).await, 0);
+            node.db
+                .run("DROP TRIGGER no_commit ON platform_event")
+                .await;
+
+            let mut peer = session_as(&channel(&node, &d).await, boot).await;
+            peer.send(batch(sent)).await;
+            acked(&mut peer, boot, 2).await;
+            assert_eq!(node.db.count(&audits("event.quarantined")).await, 1);
+            node.stop().await;
+        }
+
+        /// The stream quota says nothing at `Hello` today: a second process is let in while a
+        /// session is open, and the copy is still found.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_full_stream_window_lets_a_second_process_in_and_the_copy_is_found() {
+            let node = start_with(Limits::default(), &TIMED).await;
+            let d = enrolled(&node).await;
+            let mut first = session(&channel(&node, &d).await).await;
+            seed_streams(&node, &d, 20).await;
+            let boot = Uuid::now_v7();
+            let mut second = session_as(&channel(&node, &d).await, boot).await;
+            assert_eq!(node.db.count(&any_stream(boot)).await, 0, "no row");
+            tokio::time::sleep(INTERVAL + Duration::from_millis(500)).await;
+            second.send(heartbeat(None)).await;
+            first.send(heartbeat(None)).await;
+            is(
+                first.refused().await,
+                Code::PermissionDenied,
+                "node_disabled",
+            );
+            is(
+                second.refused().await,
+                Code::PermissionDenied,
+                "node_disabled",
+            );
+            assert_eq!(node.db.count(&audits("node.duplicate_session")).await, 1);
+            node.stop().await;
+        }
+
+        /// Today, until the PM decides on a check at `Hello`: let in, refused at the batch.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_new_boot_id_in_a_full_stream_window_is_refused_at_its_batch() {
+            let node = start_with(Limits::default(), &SLOW).await;
+            let d = enrolled(&node).await;
+            seed_streams(&node, &d, 20).await;
+            let boot = Uuid::now_v7();
+            let mut peer = session_as(&channel(&node, &d).await, boot).await;
+            peer.send(of(boot, 1, 1)).await;
+            rejected(&mut peer, boot, 1, "stream_quota").await;
+            assert_eq!(node.db.count(&any_stream(boot)).await, 0);
+            node.stop().await;
+        }
+
+        /// 2.18 (f).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn two_nodes_that_claim_one_new_stream_get_one_row_and_one_stream_owner() {
+            let node = start_with(Limits::default(), &SLOW).await;
+            let a = enrolled(&node).await;
+            let b = enrolled(&node).await;
+            let stream = Uuid::now_v7();
+            let of_a = channel(&node, &a).await;
+            let of_b = channel(&node, &b).await;
+            let mut first = declared_session(&of_a, Uuid::now_v7(), &[stream]).await;
+            let mut second = declared_session(&of_b, Uuid::now_v7(), &[stream]).await;
+            // The first has made the row and waits to commit; the second waits for that row.
+            let held = node.db.sql().await;
+            held.batch_execute(&format!("BEGIN; {LOCK_AUDIT}"))
+                .await
+                .expect("lock");
+            first.send(of(stream, 1, 2)).await;
+            count_is(&node, WAITING, 1).await;
+            second.send(of(stream, 1, 2)).await;
+            count_is(&node, WAITING, 2).await;
+            held.batch_execute("COMMIT").await.expect("unlock");
+            acked(&mut first, stream, 2).await;
+            rejected(&mut second, stream, 1, "stream_owner").await;
+            assert_eq!(node.db.count(&rows(stream)).await, 2);
+            let owned = format!("{} AND node_id = '{}'", any_stream(stream), a.id);
+            assert_eq!(node.db.count(&owned).await, 1);
+            node.stop().await;
+        }
+
+        /// The store path itself, without the session layer that lets only one session of a node
+        /// work at a time.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn two_transactions_of_one_node_on_one_stream_store_each_number_once() {
+            let node = start_with(Limits::default(), &SLOW).await;
+            let d = enrolled(&node).await;
+            let stream = Uuid::now_v7();
+            let identity = NodeIdentity {
+                node_id: d.id,
+                serial: d.serial.clone(),
+                not_before: time::OffsetDateTime::now_utc(),
+                not_after: time::OffsetDateTime::now_utc() + time::Duration::days(1),
+            };
+            let conn = NodeConnInfo::new(None);
+            let named = ingest::Streams {
+                own: stream,
+                declared: HashSet::new(),
+            };
+            let one = events(stream, 1, 500);
+            let store = || {
+                let batch = ingest::read(
+                    pb::EventBatch {
+                        events: one.clone(),
+                    },
+                    d.id,
+                );
+                ingest::store(&node.gw, &identity, &conn, &named, batch.expect("form"))
+            };
+            let (a, b) = tokio::join!(store(), store());
+            let (a, b) = (a.expect("stored"), b.expect("stored"));
+            let all = pb::ControlMessage {
+                body: Some(Control::EventAck(pb::EventAck {
+                    stream_id: stream.to_string(),
+                    acked_seq: 500,
+                })),
+            };
+            assert_eq!([&a.reply, &b.reply], [&Some(all.clone()), &Some(all)]);
+            let mut stored = [a.stored, b.stored];
+            stored.sort_unstable();
+            assert_eq!(stored, [0, 500]);
+            assert_eq!(node.db.count(&rows(stream)).await, 500);
+            assert_eq!(node.db.count(&streams(stream, 500)).await, 1);
+            assert_eq!(node.db.count(&audits("event.integrity")).await, 0);
+            node.stop().await;
+        }
+
+        /// 8D-10.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn the_batch_that_fills_the_hour_is_acked_and_ends_the_session() {
+            let node = start_with(Limits::default(), &SLOW).await;
+            // Exactly to 1,000: acknowledged whole. Placeholders older than an hour do not count.
+            let d = enrolled(&node).await;
+            seed(&node, &d, 1000, 61).await;
+            let boot = Uuid::now_v7();
+            let mut peer = session_as(&channel(&node, &d).await, boot).await;
+            seed(&node, &d, 998, 59).await;
+            peer.send(of(boot, 1, 2)).await;
+            acked(&mut peer, boot, 2).await;
+            flood_ends(&mut peer).await;
+            let record = format!(
+                "{} AND target_id = '{}' AND client_ip IS NOT NULL AND details->>'count' = '1000'
+                 AND details->>'certSerial' = '{}'",
+                audits("node.quarantine_flood"),
+                d.id,
+                d.serial
+            );
+            assert_eq!(node.db.count(&record).await, 1);
+
+            // Across 1,000: stored and acknowledged up to the limit. `_open` stays for what follows.
+            let d = enrolled(&node).await;
+            let _open = session(&channel(&node, &d).await).await;
+            let boot = Uuid::now_v7();
+            let mut peer = session_as(&channel(&node, &d).await, boot).await;
+            let old = seed(&node, &d, 999, 1).await;
+            peer.send(of(boot, 1, 3)).await;
+            acked(&mut peer, boot, 1).await;
+            flood_ends(&mut peer).await;
+            assert_eq!(node.db.count(&rows(boot)).await, 1);
+            assert_eq!(node.db.count(&streams(boot, 1)).await, 1);
+
+            // A full hour and an open session: nothing of a new stream is stored, no row, no ack.
+            // A batch of stored numbers is acknowledged first.
+            let other = Uuid::now_v7();
+            let daemon = channel(&node, &d).await;
+            let mut peer = session_as(&daemon, other).await;
+            peer.send(of(other, 1, 1)).await;
+            flood_ends(&mut peer).await;
+            assert_eq!(node.db.count(&any_stream(other)).await, 0);
+            // The connection closes: a second `Connect` on the channel is the first of a new one.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            drop(open(&daemon).await.expect("a new connection"));
+            let mut peer = session_as(&channel(&node, &d).await, boot).await;
+            peer.send(of(boot, 1, 1)).await;
+            acked(&mut peer, boot, 1).await;
+            flood_ends(&mut peer).await;
+            assert_eq!(node.db.count(&rows(old)).await, 999);
+            // Three floods of this node in the window, one record.
+            let records = format!(
+                "{} AND target_id = '{}'",
+                audits("node.quarantine_flood"),
+                d.id
+            );
+            assert_eq!(node.db.count(&records).await, 1);
+            node.stop().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_full_hour_refuses_a_hello_only_while_no_session_is_open() {
+            let node = start_with(Limits::default(), &TIMED).await;
+            let d = enrolled(&node).await;
+            seed(&node, &d, 1000, 1).await;
+            let daemon = channel(&node, &d).await;
+            let mut peer = open(&daemon).await.expect("connect");
+            peer.send(hello()).await;
+            flood_ends(&mut peer).await;
+            assert_eq!(node.db.count(&audits("node.quarantine_flood")).await, 0);
+            let stored = format!(
+                "SELECT count(*) FROM execution_node WHERE id = '{}' AND last_boot_id IS NOT NULL",
+                d.id
+            );
+            assert_eq!(node.db.count(&stored).await, 0, "nothing stored");
+            // The connection is closed: a second `Connect` on the channel is the first of a new one.
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            drop(open(&daemon).await.expect("a new connection"));
+
+            // With an open session a second process is let in, and the copy is still found.
+            let d = enrolled(&node).await;
+            let thief = channel(&node, &d).await;
+            let first = session(&thief).await;
+            seed(&node, &d, 1000, 1).await;
+            let boot = Uuid::now_v7();
+            let mut second = session_as(&channel(&node, &d).await, boot).await;
+            assert_eq!(node.db.count(&any_stream(boot)).await, 0, "no row");
+            tokio::time::sleep(INTERVAL + Duration::from_millis(500)).await;
+            second.send(heartbeat(None)).await;
+            first.send(heartbeat(None)).await;
+            is(
+                second.refused().await,
+                Code::PermissionDenied,
+                "node_disabled",
+            );
+            assert_eq!(node.db.count(&audits("node.duplicate_session")).await, 1);
+            node.stop().await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_flooded_node_is_still_disabled_by_a_reused_certificate() {
+            let node = start_with(Limits::default(), &SLOW).await;
+            let d = enrolled(&node).await;
+            seed(&node, &d, 1000, 1).await;
+            used_after(&node).await;
+            let mut peer = open(&channel(&node, &d).await).await.expect("connect");
+            peer.send(hello()).await;
+            is(
+                peer.refused().await,
+                Code::PermissionDenied,
+                "node_disabled",
+            );
+            assert_eq!(node.db.count(&audits("node.cert_reuse")).await, 1);
+            node.stop().await;
+        }
+
+        /// 8D-11, at the batch.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn the_stream_quota_rejects_a_batch_and_keeps_the_other_streams_going() {
+            let node = start_with(Limits::default(), &SLOW).await;
+            let d = enrolled(&node).await;
+            seed_streams(&node, &d, 19).await;
+            let (boot, old) = (Uuid::now_v7(), Uuid::now_v7());
+            let daemon = channel(&node, &d).await;
+            let mut peer = declared_session(&daemon, boot, &[old]).await;
+            peer.send(of(boot, 1, 1)).await;
+            acked(&mut peer, boot, 1).await;
+            peer.send(of(old, 1, 1)).await;
+            let retry = rejected(&mut peer, old, 1, "stream_quota").await;
+            assert!(retry.is_some_and(|ms| (1..=3_600_000).contains(&ms)));
+            assert_eq!(node.db.count(&any_stream(old)).await, 0);
+            peer.send(of(boot, 2, 1)).await;
+            acked(&mut peer, boot, 2).await;
+            drop(peer);
+            // The same process is let in again.
+            let mut peer = declared_session(&channel(&node, &d).await, boot, &[old]).await;
+            peer.send(of(boot, 3, 1)).await;
+            acked(&mut peer, boot, 3).await;
+            // A stream that leaves the window frees its place.
+            node.db
+                .run(&format!(
+                    "UPDATE event_stream SET created_at = now() - interval '61 minutes'
+                     WHERE stream_id = '{boot}'"
+                ))
+                .await;
+            peer.send(of(old, 1, 1)).await;
+            acked(&mut peer, old, 1).await;
+            node.stop().await;
+        }
+
+        /// The boot id is in `stream_id` and `last_boot_id` only.
+        #[tokio::test]
+        async fn no_boot_id_reaches_a_log_a_payload_or_an_audit_record() {
+            let (logs, _second, _log) = captured();
+            let node = start_with(Limits::default(), &SLOW).await;
+            let d = enrolled(&node).await;
+            let b = enrolled(&node).await;
+            let (boot, old) = (Uuid::now_v7(), Uuid::now_v7());
+            let daemon = channel(&node, &d).await;
+            let mut peer = declared_session(&daemon, boot, &[old]).await;
+            seed(&node, &d, 997, 1).await;
+            peer.send(of(boot, 1, 1)).await;
+            acked(&mut peer, boot, 1).await;
+            peer.send(of(boot, 1, 1)).await;
+            acked(&mut peer, boot, 1).await;
+            let mut other =
+                declared_session(&channel(&node, &b).await, Uuid::now_v7(), &[boot]).await;
+            other.send(of(boot, 2, 1)).await;
+            rejected(&mut other, boot, 2, "stream_owner").await;
+            let again = channel(&node, &b).await;
+            let mut intruder = open(&again).await.expect("connect");
+            intruder.send(hello_of(boot)).await;
+            is(
+                intruder.refused().await,
+                Code::InvalidArgument,
+                "protocol_violation",
+            );
+            peer.send(of(old, 1, 5)).await;
+            acked(&mut peer, old, 2).await;
+            flood_ends(&mut peer).await;
+
+            for action in [
+                "event.quarantined",
+                "event.integrity",
+                "event.stream_owner",
+                "node.quarantine_flood",
+            ] {
+                assert!(node.db.count(&audits(action)).await >= 1, "{action}");
+            }
+            // The capture works: else the assertions below would prove nothing.
+            assert!(!logs.of_kind("node_session_started").is_empty());
+            assert!(!logs.of_kind("node_session_refused").is_empty());
+            let logged = format!("{:?}", logs.0.lock().expect("lines"));
+            for id in [boot, old] {
+                let id = id.to_string();
+                assert!(!logged.contains(&id), "a log line holds a stream id");
+                let found = format!(
+                    "SELECT (SELECT count(*) FROM audit_record a WHERE a::text LIKE '%{id}%')
+                          + (SELECT count(*) FROM platform_event p
+                             WHERE p.payload::text LIKE '%{id}%' OR p.source_id LIKE '%{id}%')"
+                );
+                assert_eq!(node.db.count(&found).await, 0);
+            }
+            node.stop().await;
+        }
     }
 }

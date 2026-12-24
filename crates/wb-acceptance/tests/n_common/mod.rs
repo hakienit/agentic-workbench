@@ -22,6 +22,8 @@ use std::sync::{Arc, Mutex};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
+use tokio::sync::watch;
+use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::server::TcpIncoming;
 use tonic::transport::{Identity, Server as TonicServer, ServerTlsConfig};
 use tonic::{Request, Response as TonicResponse, Status};
@@ -34,6 +36,7 @@ use x509_parser::prelude::FromDer as _;
 use crate::b_common::*;
 use crate::support::daemon::{Daemon, token_secret};
 use crate::support::node_client::{self as nc, ClientId, TestCa};
+use crate::support::relay::Relay;
 use crate::support::scan::{self, Seeds};
 use crate::support::server::{master_key_hex, workspace_root};
 use crate::support::{Client, Response, Server, ServerOpts};
@@ -53,6 +56,27 @@ pub async fn world_with(tweak: impl FnOnce(ServerOpts) -> ServerOpts) -> World {
 
 pub async fn world() -> World {
     world_with(|o| o).await
+}
+
+/// A world with the timings of the harness whose gateway URL names a relay, so every daemon of it
+/// goes through the relay.
+pub async fn relayed_world(extra: &[(&str, &str)]) -> (World, Relay) {
+    // A port that was free a moment ago; the relay needs it before the server starts.
+    let grpc = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .expect("a free port")
+        .port();
+    let relay = Relay::start(grpc).await;
+    let url = format!("https://127.0.0.1:{}", relay.port());
+    let w = crate::b_common::world_with(|o| {
+        extra.iter().fold(
+            o.env("WB_GRPC_ADDR", &format!("127.0.0.1:{grpc}"))
+                .env("WB_NODE_GATEWAY_URL", &url),
+            |o, (name, value)| o.env(name, value),
+        )
+    })
+    .await;
+    (w, relay)
 }
 
 /// A world in the local or the hosted configuration (as 3B-28 does).
@@ -348,6 +372,8 @@ struct Fake {
     ca: Arc<TestCa>,
     node_id: String,
     enrolls: Arc<AtomicUsize>,
+    received: Arc<Mutex<Vec<pb::DaemonMessage>>>,
+    answer: Arc<watch::Sender<bool>>,
 }
 
 /// The public key bits of a request.
@@ -396,11 +422,62 @@ impl NodeGateway for Fake {
         Err(Status::unimplemented(""))
     }
 
+    /// `Welcome` (heartbeat 1 s), records every message, and acknowledges each batch once
+    /// `FakePlane::acknowledge` was called; until then the batches wait.
     async fn connect(
         &self,
-        _: Request<tonic::Streaming<pb::DaemonMessage>>,
+        request: Request<tonic::Streaming<pb::DaemonMessage>>,
     ) -> Result<TonicResponse<Self::ConnectStream>, Status> {
-        Err(Status::unimplemented(""))
+        use pb::control_message::Body as Answer;
+        use pb::daemon_message::Body;
+        let mut incoming = request.into_inner();
+        let (send, answers) = tokio::sync::mpsc::channel(64);
+        let received = self.received.clone();
+        let mut answer = self.answer.subscribe();
+        tokio::spawn(async move {
+            let reply = |body| Ok::<_, Status>(pb::ControlMessage { body: Some(body) });
+            let mut waiting = Vec::new();
+            loop {
+                tokio::select! {
+                    message = incoming.message() => {
+                        let Ok(Some(message)) = message else { break };
+                        match &message.body {
+                            Some(Body::Hello(_)) => {
+                                let welcome = pb::Welcome {
+                                    session_id: uuid::Uuid::now_v7().to_string(),
+                                    accepted_protocol_version: 1,
+                                    heartbeat_interval_ms: 1_000,
+                                    lease_ms: 60_000,
+                                    reconnect_backoff_max_ms: 1_000,
+                                    event_ack_timeout_ms: 300_000,
+                                    max_in_flight_events: 500,
+                                    ..Default::default()
+                                };
+                                let _ = send.send(reply(Answer::Welcome(welcome))).await;
+                            }
+                            Some(Body::EventBatch(batch)) => {
+                                if let Some(last) = batch.events.last() {
+                                    waiting.push((last.stream_id.clone(), last.sequence));
+                                }
+                            }
+                            _ => {}
+                        }
+                        received.lock().unwrap().push(message);
+                    }
+                    Ok(()) = answer.changed() => {}
+                }
+                if *answer.borrow_and_update() {
+                    for (stream_id, acked_seq) in waiting.drain(..) {
+                        let ack = pb::EventAck {
+                            stream_id,
+                            acked_seq,
+                        };
+                        let _ = send.send(reply(Answer::EventAck(ack))).await;
+                    }
+                }
+            }
+        });
+        Ok(TonicResponse::new(Box::pin(ReceiverStream::new(answers))))
     }
 
     async fn upload_artifact(
@@ -421,6 +498,8 @@ impl NodeGateway for Fake {
 pub struct FakePlane {
     pub url: String,
     enrolls: Arc<AtomicUsize>,
+    received: Arc<Mutex<Vec<pb::DaemonMessage>>>,
+    answer: Arc<watch::Sender<bool>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -437,10 +516,14 @@ impl FakePlane {
             .expect("a port");
         let port = listener.local_addr().unwrap().port();
         let enrolls = Arc::new(AtomicUsize::new(0));
+        let received: Arc<Mutex<Vec<pb::DaemonMessage>>> = Arc::default();
+        let answer = Arc::new(watch::Sender::new(false));
         let fake = Fake {
             ca,
             node_id: node_id.to_string(),
             enrolls: enrolls.clone(),
+            received: received.clone(),
+            answer: answer.clone(),
         };
         let mut server = TonicServer::builder()
             .tls_config(ServerTlsConfig::new().identity(Identity::from_pem(chain_pem, key_pem)))
@@ -455,8 +538,20 @@ impl FakePlane {
         FakePlane {
             url: format!("https://127.0.0.1:{port}"),
             enrolls,
+            received,
+            answer,
             task,
         }
+    }
+
+    /// The messages of every `Connect`, in order.
+    pub fn received(&self) -> Vec<pb::DaemonMessage> {
+        self.received.lock().unwrap().clone()
+    }
+
+    /// From now on every batch is acknowledged, those that wait too.
+    pub fn acknowledge(&self) {
+        self.answer.send_replace(true);
     }
 
     pub fn enrolls(&self) -> usize {
