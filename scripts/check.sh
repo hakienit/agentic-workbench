@@ -101,19 +101,17 @@ i=9; while [ "$i" -le 19 ]; do
 done
 expected+=("5A=t5a69")
 # 8A to 8D (WB-008, tests t8aNN_ to t8dNN_ of crates/wb-acceptance): ids are expected only for a part that has
-# its tests, so a part that is not built yet is never a failure here. Parts a (A-06), b (B-03) and c (C-03) have
+# its tests, so a part that is not built yet is never a failure here. Parts a to d (A-06, B-03, C-03, D-03) have
 # them; each later part adds its letter. One id has one test: 8A has 38 ids, 8B 18, 8C 33, 8D 11
 # (docs/specs/WB-008-tasks.md section 4). The set is fixed here, never taken from the environment.
 # 8A-28 has no Rust test and is left out by name: scripts/stack-check.sh proves it (WB-008 task A-02).
 # The test of 8A-37 is its server half; the compose half is in stack-check.sh too.
-# 8C-26 is left out by name until part D: it needs the spool, and is accepted with it.
-wb8_parts="a b c"
+wb8_parts="a b c d"
 for part in $wb8_parts; do
   case "$part" in a) last=38 ;; b) last=18 ;; c) last=33 ;; d) last=11 ;; *) echo "check.sh: unknown WB-008 part '$part'" >&2; exit 1 ;; esac
   i=1; while [ "$i" -le "$last" ]; do
     case "$part$i" in
       a28) ;;  # 8A-28: stack-check.sh
-      c26) ;;  # 8C-26: part D
       *) expected+=("8$(echo "$part" | tr a-d A-D)=t8$part$(printf %02d "$i")") ;;
     esac
     i=$((i + 1))

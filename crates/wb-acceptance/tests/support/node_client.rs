@@ -406,6 +406,51 @@ pub async fn renew(channel: &Channel) -> Result<ClientId, Status> {
     })
 }
 
+/// An `EXECUTION_FAILED` of an execution that was never dispatched, number `seq` of the daemon
+/// stream `stream_id` of the node: valid by 06 section 2.1, so the server files it as
+/// `not_dispatched` (2.18). `message` is its content.
+pub fn event(node_id: &str, stream_id: &str, seq: u64, message: &str) -> pb::PlatformEvent {
+    let now = std::time::UNIX_EPOCH.elapsed().expect("a clock after 1970");
+    let id = || uuid::Uuid::now_v7().to_string();
+    let run = id();
+    let mut event = pb::PlatformEvent {
+        event_id: id(),
+        event_type: pb::EventType::ExecutionFailed as i32,
+        schema_version: 1,
+        organization_id: id(),
+        workspace_id: Some(id()),
+        project_id: Some(id()),
+        workflow_run_id: Some(run.clone()),
+        task_id: Some(id()),
+        execution_id: Some(id()),
+        node_id: Some(node_id.to_string()),
+        stream_id: stream_id.to_string(),
+        sequence: seq,
+        fence: Some(1),
+        occurred_at: Some(Default::default()),
+        source: Some(pb::EventSource {
+            r#type: "daemon".to_string(),
+            id: node_id.to_string(),
+        }),
+        correlation_id: run,
+        payload: Some(pb::platform_event::Payload::ExecutionFailed(
+            pb::ExecutionFailedPayload {
+                error: Some(pb::ErrorInfo {
+                    code: "daemon.test".to_string(),
+                    message: message.to_string(),
+                }),
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    };
+    // The type of the field is of a crate this one does not depend on.
+    if let Some(at) = &mut event.occurred_at {
+        at.seconds = now.as_secs() as i64;
+    }
+    event
+}
+
 // ---- raw TLS ----
 
 fn client_config(ca_pem: &str, id: Option<&ClientId>) -> ClientConfig {

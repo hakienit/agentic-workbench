@@ -64,7 +64,7 @@ fn check_dir_meta(is_dir: bool, uid: u32, mode: u32, euid: u32) -> Result<(), &'
 }
 
 /// A missing path passes: the caller creates it or does not need it.
-fn check_dir(path: &Path, euid: u32) -> Result<(), Failure> {
+pub fn check_dir(path: &Path, euid: u32) -> Result<(), Failure> {
     let failed = |why: String| Failure::Failed(format!("{}: {why}", path.display()));
     match fs::symlink_metadata(path) {
         Ok(m) => check_dir_meta(m.is_dir(), m.uid(), m.mode(), euid)
@@ -92,6 +92,7 @@ pub fn start_checks(data: &Path) -> Result<(), Failure> {
         data.join(IDENTITY),
         data.join(IDENTITY_NEW),
         data.join(IDENTITY_OLD),
+        data.join("spool"),
     ] {
         check_dir(&path, euid)?;
     }
@@ -102,7 +103,7 @@ pub fn start_checks(data: &Path) -> Result<(), Failure> {
     }
 }
 
-fn present(path: &Path) -> io::Result<bool> {
+pub fn present(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -145,7 +146,7 @@ fn remove_dir(path: &Path) -> io::Result<()> {
     }
 }
 
-fn sync_dir(path: &Path) -> io::Result<()> {
+pub fn sync_dir(path: &Path) -> io::Result<()> {
     File::open(path)?.sync_all()
 }
 
@@ -600,6 +601,21 @@ mod tests {
         fs::remove_file(data.join("lock")).unwrap();
         std::os::unix::fs::symlink("lock", data.join("lock")).unwrap();
         assert_eq!(daemon_process(data), "unknown");
+    }
+
+    #[test]
+    fn a_spool_that_is_a_link_or_open_to_others_stops_the_start() {
+        let tmp = TempDir::new();
+        let data = tmp.path();
+        let spool = data.join("spool");
+        fs::create_dir(&spool).unwrap();
+        for (mode, ok) in [(0o700, true), (0o750, false), (0o701, false)] {
+            fs::set_permissions(&spool, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(start_checks(data).is_ok(), ok, "{mode:o}");
+        }
+        fs::remove_dir(&spool).unwrap();
+        std::os::unix::fs::symlink("elsewhere", &spool).unwrap();
+        assert!(start_checks(data).is_err());
     }
 
     #[test]

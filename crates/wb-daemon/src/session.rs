@@ -2,6 +2,7 @@
 //! (docs/specs/WB-008-tasks.md 2.7, 2.11 and 2.12). Nothing that the peer says is printed or
 //! stored: a refusal is matched against the reasons of 2.7 and answered with a text of this file.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io::Write as _;
 use std::path::Path;
@@ -15,15 +16,16 @@ use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Identity};
 use tonic::{Code, Streaming};
 use uuid::Uuid;
-use wb_proto::pb::node_gateway_client::NodeGatewayClient;
+use wb_proto::pb::{self, node_gateway_client::NodeGatewayClient};
 use wb_proto::pb::{
-    Capability, Capacity, ControlMessage, DaemonMessage, Heartbeat, Hello, Welcome,
-    control_message, daemon_message,
+    Capability, Capacity, ControlMessage, DaemonMessage, EventBatch, Heartbeat, Hello,
+    StreamPosition, Welcome, control_message, daemon_message,
 };
 
 use crate::enroll::{self, CONNECT_LIMIT, MAX_MESSAGE};
 use crate::failpoint::{self, Env};
 use crate::renew::{self, Answer, Renewed};
+use crate::spool::Spool;
 use crate::state::{self, BACKOFF_MAX_MS, FILE_LIMIT, HEARTBEAT_MS, Loaded, Saved, within};
 use crate::{Failure, identity};
 
@@ -34,6 +36,19 @@ const CLOSE_LIMIT: Duration = Duration::from_secs(2);
 /// Until M3 reads `daemon.toml`.
 const MAX_WORKERS: u32 = 1;
 const PROTOCOL_VERSION: u32 = 1;
+/// Smallest, largest and default `eventAckTimeoutMs` of `Welcome` (2.18).
+const ACK_MS: (u64, u64, u64) = (1_000, 300_000, 30_000);
+/// The longest time for which a stream is not sent.
+const HOLD: Duration = Duration::from_secs(3_600);
+
+/// Tests wait for this one.
+const ALL_STORED: &str = "all events of the spool are stored";
+const DAMAGED: &str = "warning: a part of the spool is damaged; it is kept and not sent";
+const HELD_OWNER: &str = "events are held: the control plane does not take a stream of the spool";
+const HELD_QUOTA: &str = "events are held: the control plane limits new streams";
+const HELD_REFUSED: &str = "events are held: the control plane refused a batch";
+const HELD_BEHIND: &str = "events are held: the control plane asks for acknowledged events";
+const HELD_STUCK: &str = "events are held: the control plane makes no progress";
 
 /// An open stream: what goes out, what comes in, the `Welcome`, and the channel under it.
 type Open = (
@@ -43,8 +58,120 @@ type Open = (
     Channel,
 );
 
+/// The batch that has no answer yet; a session has at most one.
+struct Flight {
+    stream: Uuid,
+    /// Its first number: the acknowledged one plus 1.
+    first: u64,
+    deadline: Instant,
+}
+
+/// The spool and how its streams are sent (2.18). Kept across reconnects. No line that it prints
+/// holds a stream id, which is a boot id, or anything of an event.
+struct Outbox {
+    spool: Spool,
+    /// Not sent before this time.
+    held: BTreeMap<Uuid, Instant>,
+    /// Each of these lines is printed once per process.
+    printed: BTreeSet<&'static str>,
+}
+
+impl Outbox {
+    fn new(spool: Spool) -> Outbox {
+        Outbox {
+            spool,
+            held: BTreeMap::new(),
+            printed: BTreeSet::new(),
+        }
+    }
+
+    fn say_once(&mut self, log: &dyn Fn(&str), line: &'static str) {
+        if self.printed.insert(line) {
+            log(line);
+        }
+    }
+
+    fn say_damage(&mut self, log: &dyn Fn(&str)) {
+        if self.spool.damaged() {
+            self.say_once(log, DAMAGED);
+        }
+    }
+
+    /// The next batch: the old streams that `Hello` named, by age, then the own one.
+    fn next(&mut self, declared: &[(Uuid, u64)]) -> Option<(Uuid, Vec<pb::PlatformEvent>)> {
+        let now = Instant::now();
+        let own = self.spool.own();
+        for stream in declared.iter().map(|d| d.0).chain([own]) {
+            if self.held.get(&stream).is_some_and(|until| *until > now) {
+                continue;
+            }
+            let events = self.spool.batch(stream);
+            if !events.is_empty() {
+                return Some((stream, events));
+            }
+        }
+        None
+    }
+
+    fn hold(&mut self, log: &dyn Fn(&str), stream: Uuid, wait: Duration, line: &'static str) {
+        self.held.insert(stream, Instant::now() + wait);
+        self.say_once(log, line);
+    }
+
+    /// The answer to the batch in flight. `false`: it is not one, and the session is lost.
+    fn answered(
+        &mut self,
+        log: &dyn Fn(&str),
+        flight: &Flight,
+        answer: control_message::Body,
+    ) -> bool {
+        let stream = flight.stream;
+        let name = stream.to_string();
+        // The last number that can be sent.
+        let (last, _) = self.spool.position(stream);
+        match answer {
+            control_message::Body::EventAck(ack) if ack.stream_id == name => {
+                // More than can be read here: events were lost here, on any stream. Not a lost
+                // session, or one bad record would keep the node out until a restart.
+                if ack.acked_seq > last {
+                    // Before the `ack`, which then deletes nothing.
+                    self.spool.mark_damaged(stream);
+                }
+                if ack.acked_seq < flight.first {
+                    self.hold(log, stream, HOLD, HELD_STUCK);
+                } else {
+                    self.spool.ack(stream, ack.acked_seq);
+                }
+            }
+            // A server that has not stored what it acknowledged, or an answer that is not to be
+            // trusted: nothing is deleted on its word.
+            control_message::Body::StreamRewind(back) if back.stream_id == name => {
+                self.hold(log, stream, HOLD, HELD_BEHIND);
+            }
+            control_message::Body::Rejected(no) if no.stream_id == name => {
+                match no.reason.as_str() {
+                    "stream_quota" => {
+                        let ms = no.retry_after_ms.unwrap_or(u64::MAX).max(1_000);
+                        let wait = Duration::from_millis(ms).min(HOLD);
+                        self.hold(log, stream, wait, HELD_QUOTA);
+                    }
+                    "stream_owner" => self.hold(log, stream, HOLD, HELD_OWNER),
+                    _ => self.hold(log, stream, HOLD, HELD_REFUSED),
+                }
+            }
+            _ => return false,
+        }
+        self.say_damage(log);
+        if self.spool.all_stored() {
+            log(ALL_STORED);
+        }
+        true
+    }
+}
+
 /// What survives a session.
 struct Pace {
+    outbox: Outbox,
     /// Failed attempts since the last session that beat.
     failures: u32,
     /// The next check whether the certificate is due (2.11 step 2). A reconnect does not move it.
@@ -184,17 +311,29 @@ struct Node<'a> {
 }
 
 impl Node<'_> {
-    fn capacity(&self) -> Capacity {
+    fn capacity(&self, spool: &Spool) -> Capacity {
+        let high = spool.high();
         Capacity {
-            max_workers: MAX_WORKERS,
+            max_workers: if high { 0 } else { MAX_WORKERS },
+            spool_used_percent: spool.used_percent(),
             disk_free_bytes: rustix::fs::statvfs(self.data)
                 .map_or(0, |s| s.f_bavail.saturating_mul(s.f_frsize)),
-            health: "ok".to_owned(),
+            health: if high || spool.damaged() {
+                "degraded".to_owned()
+            } else {
+                "ok".to_owned()
+            },
+            // Damage has no reason word in 04 section 7.2.
+            health_reasons: if high {
+                vec!["spool_high".to_owned()]
+            } else {
+                Vec::new()
+            },
             ..Default::default()
         }
     }
 
-    fn hello(&self) -> DaemonMessage {
+    fn hello(&self, spool: &Spool, declared: &[(Uuid, u64)]) -> DaemonMessage {
         let capability = |key: &str, value: &str| Capability {
             key: key.to_owned(),
             value: serde_json::from_value(value.into()).ok(),
@@ -209,14 +348,22 @@ impl Node<'_> {
                     capability("host/arch", std::env::consts::ARCH),
                     capability("daemon/version", &self.version),
                 ],
-                capacity: Some(self.capacity()),
+                capacity: Some(self.capacity(spool)),
+                spool_streams: declared
+                    .iter()
+                    .map(|(stream, last)| StreamPosition {
+                        stream_id: stream.to_string(),
+                        kind: pb::StreamKind::Daemon.into(),
+                        last_seq: *last,
+                    })
+                    .collect(),
                 ..Default::default()
             })),
         }
     }
 
     /// A new connection, `Hello`, and the `Welcome` of the server.
-    async fn open(&self) -> Result<Open, End> {
+    async fn open(&self, hello: DaemonMessage) -> Result<Open, End> {
         let identity = Identity::from_pem(&self.identity.cert_pem, &self.identity.key_pem);
         let (interval, timeout) = self.keepalive;
         // A new channel for each attempt: a `Channel` that is kept reconnects on its own, past
@@ -240,7 +387,7 @@ impl Node<'_> {
         };
         let (outbound, requests) = mpsc::channel(4);
         // Queued before the call, so no client and server wait for each other (2.12).
-        if outbound.try_send(self.hello()).is_err() {
+        if outbound.try_send(hello).is_err() {
             return Err(lost("the connection was lost"));
         }
         let opened = tokio::time::timeout(WELCOME_LIMIT, async {
@@ -272,9 +419,11 @@ impl Node<'_> {
         pace: &mut Pace,
         mut stop: Pin<&mut impl Future<Output = ()>>,
     ) -> Option<End> {
+        let declared = pace.outbox.spool.declared();
+        let hello = self.hello(&pace.outbox.spool, &declared);
         let (outbound, mut inbound, welcome, channel) = tokio::select! {
             () = stop.as_mut() => return None,
-            opened = self.open() => match opened {
+            opened = self.open(hello) => match opened {
                 Ok(opened) => opened,
                 Err(end) => return Some(end),
             },
@@ -290,7 +439,30 @@ impl Node<'_> {
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         // A branch of this loop and no task of its own: it ends with the session, and its lock too.
         let mut renewal: InFlight<'_> = None;
+        let ack_limit = Duration::from_millis(within(Some(welcome.event_ack_timeout_ms), ACK_MS));
+        let mut flight: Option<Flight> = None;
         loop {
+            if flight.is_none()
+                && let Some((stream, events)) = pace.outbox.next(&declared)
+            {
+                let first = events[0].sequence;
+                let batch = daemon_message::Body::EventBatch(EventBatch { events });
+                // Full: at the next turn of the loop.
+                if outbound
+                    .try_send(DaemonMessage { body: Some(batch) })
+                    .is_ok()
+                {
+                    let deadline = Instant::now() + ack_limit;
+                    flight = Some(Flight {
+                        stream,
+                        first,
+                        deadline,
+                    });
+                }
+            }
+            // Damage can show only when a segment is read.
+            pace.outbox.say_damage(report.log);
+            let deadline = flight.as_ref().map_or_else(Instant::now, |f| f.deadline);
             tokio::select! {
                 // The answer of a renewal is taken before an end of the stream that is ready too.
                 biased;
@@ -349,7 +521,7 @@ impl Node<'_> {
                 _ = ticks.tick() => {
                     pace.failures = 0;
                     let body = daemon_message::Body::Heartbeat(Heartbeat {
-                        capacity: Some(self.capacity()),
+                        capacity: Some(self.capacity(&pace.outbox.spool)),
                         running: Vec::new(),
                     });
                     // Full: the transport is stalled, and the keepalive decides. Closed: the
@@ -357,15 +529,30 @@ impl Node<'_> {
                     let _ = outbound.try_send(DaemonMessage { body: Some(body) });
                 }
                 message = inbound.message() => {
+                    let end = match message {
+                        Err(status) => refused(status.code(), status.message()),
+                        Ok(Some(ControlMessage { body: Some(answer) })) => {
+                            if flight.take().is_some_and(|flight| {
+                                pace.outbox.answered(report.log, &flight, answer)
+                            }) {
+                                continue;
+                            }
+                            lost("the connection was lost")
+                        }
+                        // The end of the stream, an answer to nothing, or a message of M3.
+                        Ok(_) => lost("the connection was lost"),
+                    };
                     // A call that still runs is dropped, and made again in the next session.
                     if renewal.is_some() {
                         pace.renewal_at = Instant::now();
                     }
-                    return Some(match message {
-                        Err(status) => refused(status.code(), status.message()),
-                        // The end of the stream, or a message that part B does not know.
-                        Ok(_) => lost("the connection was lost"),
-                    });
+                    return Some(end);
+                }
+                () = tokio::time::sleep_until(deadline), if flight.is_some() => {
+                    if renewal.is_some() {
+                        pace.renewal_at = Instant::now();
+                    }
+                    return Some(lost("the control plane did not answer a batch in time"));
                 }
             }
         }
@@ -375,9 +562,11 @@ impl Node<'_> {
     async fn attempts(
         &mut self,
         report: &mut Report<'_>,
+        outbox: Outbox,
         mut stop: Pin<&mut impl Future<Output = ()>>,
     ) -> Option<Failure> {
         let mut pace = Pace {
+            outbox,
             failures: 0,
             renewal_at: Instant::now(),
             renewed: None,
@@ -476,13 +665,28 @@ async fn serve(
             .ok_or_else(|| failed("ca.pem is not a valid certificate".to_owned()))?;
         (state::load(data, &dir)?, ca)
     };
+    // One for each process; it also names the own stream of the spool.
+    let boot_id = Uuid::now_v7();
+    let (mut spool, moved) =
+        Spool::open(data, identity.node_id, boot_id, failpoint::spool_cap(env))?;
+    if let Some(line) = moved {
+        log(line);
+    }
+    if let Some((events, appended)) = failpoint::test_events(env, identity.node_id) {
+        spool
+            .append(events)
+            .map_err(|_| failed("the test events do not fit in the spool".to_owned()))?;
+        log(&appended);
+    }
+    let mut outbox = Outbox::new(spool);
+    outbox.say_damage(log);
     let mut node = Node {
         data,
         identity,
         ca,
         version: failpoint::daemon_version(env),
         keepalive: failpoint::keepalive(env),
-        boot_id: Uuid::now_v7(),
+        boot_id,
         renew_discard: failpoint::renew_discard(env),
     };
     let mut report = Report {
@@ -496,7 +700,10 @@ async fn serve(
     // A new `run` always connects (T-22); the server decides.
     report.set("connecting");
 
-    match node.attempts(&mut report, std::pin::pin!(stop)).await {
+    match node
+        .attempts(&mut report, outbox, std::pin::pin!(stop))
+        .await
+    {
         Some(Failure::ReenrollRequired) if replaced(data, &node.identity.pubkey_sha256).await => {
             Err(Failure::IdentityChanged)
         }
@@ -601,8 +808,12 @@ mod tests {
         issued: Vec<Vec<u8>>,
     }
 
+    /// What the fake says to an `EventBatch`; `None`: nothing.
+    type Answerer = Box<dyn FnMut(&[pb::PlatformEvent]) -> Option<control_message::Body> + Send>;
+
     #[derive(Clone)]
     struct Fake {
+        answer: Arc<Mutex<Answerer>>,
         ca: Arc<Ca>,
         steps: Arc<Mutex<VecDeque<Step>>>,
         renewals: Arc<Mutex<VecDeque<Renew>>>,
@@ -642,6 +853,7 @@ mod tests {
             };
             let (tx, rx) = mpsc::channel(8);
             let seen = self.seen.clone();
+            let answer = self.answer.clone();
             let cut = self.cut.clone();
             let mut inbound = request.into_inner();
             tokio::spawn(async move {
@@ -666,7 +878,19 @@ mod tests {
                         }
                     };
                     match message {
-                        Ok(Some(message)) => seen.lock().unwrap().messages.extend(message.body),
+                        Ok(Some(message)) => {
+                            let reply = match &message.body {
+                                Some(daemon_message::Body::EventBatch(batch)) => {
+                                    (answer.lock().unwrap())(&batch.events)
+                                }
+                                _ => None,
+                            };
+                            seen.lock().unwrap().messages.extend(message.body);
+                            if let Some(body) = reply {
+                                let message = pb::ControlMessage { body: Some(body) };
+                                let _ = tx.send(Ok(message)).await;
+                            }
+                        }
                         // Only a clean end of the request stream counts.
                         Ok(None) => break seen.lock().unwrap().closed += 1,
                         Err(_) => break,
@@ -776,6 +1000,7 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         let fake = Fake {
+            answer: Arc::new(Mutex::new(Box::new(|events| Some(ack_all(events))))),
             ca: ca.clone(),
             renewals: Arc::new(Mutex::new(renewals.into())),
             cut: Arc::default(),
@@ -1263,7 +1488,9 @@ mod tests {
                 warned: false,
                 log: &|_| {},
             };
+            let spool = Spool::open(tmp.path(), Uuid::from_u128(1), node.boot_id, u64::MAX);
             let mut pace = Pace {
+                outbox: Outbox::new(spool.ok().unwrap().0),
                 failures: 5,
                 renewal_at: Instant::now() + Duration::from_secs(3600),
                 renewed: None,
@@ -2008,5 +2235,513 @@ mod tests {
             "the new certificate was discarded (failpoint)"
         );
         assert_eq!(connects(&fake), 1);
+    }
+
+    /// Streams of old processes, in the order of their age.
+    const A: Uuid = Uuid::from_u128(0xa);
+    const B: Uuid = Uuid::from_u128(0xb);
+
+    impl Fake {
+        fn answer(
+            &self,
+            answer: impl FnMut(&[pb::PlatformEvent]) -> Option<control_message::Body> + Send + 'static,
+        ) {
+            *self.answer.lock().unwrap() = Box::new(answer);
+        }
+    }
+
+    fn ack(stream: impl ToString, acked_seq: u64) -> control_message::Body {
+        control_message::Body::EventAck(pb::EventAck {
+            stream_id: stream.to_string(),
+            acked_seq,
+        })
+    }
+
+    fn ack_all(events: &[pb::PlatformEvent]) -> control_message::Body {
+        let last = events.last().unwrap();
+        ack(&last.stream_id, last.sequence)
+    }
+
+    fn rewind(stream: Uuid, from_seq: u64) -> control_message::Body {
+        control_message::Body::StreamRewind(pb::StreamRewind {
+            stream_id: stream.to_string(),
+            from_seq,
+        })
+    }
+
+    fn rejected(stream: Uuid, reason: &str, retry_after_ms: Option<u64>) -> control_message::Body {
+        control_message::Body::Rejected(pb::Rejected {
+            stream_id: stream.to_string(),
+            seq: 1,
+            reason: reason.to_owned(),
+            retry_after_ms,
+        })
+    }
+
+    /// What an earlier process of the node `node` left: `count` events in `stream`.
+    fn left_by(data: &Path, node: u128, stream: Uuid, count: usize) {
+        let spool = Spool::open(data, Uuid::from_u128(node), stream, u64::MAX);
+        let events = vec![pb::PlatformEvent::default(); count];
+        spool.ok().unwrap().0.append(events).unwrap();
+    }
+
+    fn stream_dir(data: &Path, stream: Uuid) -> std::path::PathBuf {
+        data.join("spool").join(stream.to_string())
+    }
+
+    fn first_segment(data: &Path, stream: Uuid) -> Vec<u8> {
+        std::fs::read(stream_dir(data, stream).join("00000000000000000001.seg")).unwrap()
+    }
+
+    /// The stream, first and last number of every batch that the fake has read.
+    fn batches(fake: &Fake) -> Vec<(Uuid, u64, u64)> {
+        let seen = fake.seen.lock().unwrap();
+        let batch = |m: &daemon_message::Body| match m {
+            daemon_message::Body::EventBatch(b) => {
+                let (first, last) = (b.events.first()?, b.events.last()?);
+                let stream = Uuid::parse_str(&first.stream_id).ok()?;
+                Some((stream, first.sequence, last.sequence))
+            }
+            _ => None,
+        };
+        seen.messages.iter().filter_map(batch).collect()
+    }
+
+    /// The streams that each `Hello` named.
+    fn hellos(fake: &Fake) -> Vec<Vec<(String, i32, u64)>> {
+        let seen = fake.seen.lock().unwrap();
+        let named = |m: &daemon_message::Body| match m {
+            daemon_message::Body::Hello(h) => Some(
+                h.spool_streams
+                    .iter()
+                    .map(|s| (s.stream_id.clone(), s.kind, s.last_seq))
+                    .collect(),
+            ),
+            _ => None,
+        };
+        seen.messages.iter().filter_map(named).collect()
+    }
+
+    /// The capacity of each `Hello` and `Heartbeat`.
+    fn capacities(fake: &Fake) -> Vec<Capacity> {
+        let seen = fake.seen.lock().unwrap();
+        let capacity = |m: &daemon_message::Body| match m {
+            daemon_message::Body::Hello(h) => h.capacity.clone(),
+            daemon_message::Body::Heartbeat(h) => h.capacity.clone(),
+            _ => None,
+        };
+        seen.messages.iter().filter_map(capacity).collect()
+    }
+
+    /// An enrolled directory and a fake that welcomes every session.
+    fn spooling() -> (Arc<Ca>, TempDir, Fake) {
+        let ca = Arc::new(Ca::new());
+        let (port, fake) = listen(&ca, ca.chain(), vec![welcoming()]);
+        let tmp = TempDir::new();
+        enrolled(tmp.path(), &ca, port, 2999);
+        (ca, tmp, fake)
+    }
+
+    fn printed(part: &str) -> bool {
+        LINES.with_borrow(|lines| lines.iter().any(|l| l.contains(part)))
+    }
+
+    #[tokio::test]
+    async fn old_streams_are_sent_by_age_and_removed_when_acknowledged() {
+        let (_ca, tmp, fake) = spooling();
+        left_by(tmp.path(), 1, B, 600);
+        left_by(tmp.path(), 1, A, 3);
+        let ran = until(tmp.path(), || said(ALL_STORED) == 1 && beats(&fake) >= 1).await;
+        assert!(ran.result.is_ok(), "{:?}", ran.result);
+        assert_eq!(ran.lines, [CONNECTED, ALL_STORED]);
+        assert_eq!(batches(&fake), [(A, 1, 3), (B, 1, 500), (B, 501, 600)]);
+        let daemon = i32::from(pb::StreamKind::Daemon);
+        let named = [(A.to_string(), daemon, 3), (B.to_string(), daemon, 600)];
+        assert_eq!(hellos(&fake), [named]);
+        assert!(!stream_dir(tmp.path(), A).exists());
+        assert!(!stream_dir(tmp.path(), B).exists());
+    }
+
+    #[tokio::test]
+    async fn nothing_is_deleted_without_an_ack_and_an_unanswered_batch_is_sent_again() {
+        let ca = Arc::new(Ca::new());
+        let step = Step::Stream(
+            vec![control_message::Body::Welcome(pb::Welcome {
+                heartbeat_interval_ms: 1_000,
+                reconnect_backoff_max_ms: 1_000,
+                event_ack_timeout_ms: 1_000,
+                ..Default::default()
+            })],
+            None,
+        );
+        let (port, fake) = listen(&ca, ca.chain(), vec![step]);
+        let tmp = TempDir::new();
+        enrolled(tmp.path(), &ca, port, 2999);
+        left_by(tmp.path(), 1, A, 3);
+        let before = first_segment(tmp.path(), A);
+        fake.answer(|_| None);
+        let late = "the control plane did not answer a batch in time; next attempt in ";
+        let ran = until(tmp.path(), || printed(late) && said(CONNECTED) == 2).await;
+        assert!(ran.result.is_ok(), "{:?}", ran.result);
+        assert_eq!(first_segment(tmp.path(), A), before);
+        assert!(batches(&fake).iter().all(|b| *b == (A, 1, 3)));
+        assert!(!ran.lines.iter().any(|l| l == ALL_STORED));
+
+        fake.answer(|events| Some(ack_all(events)));
+        let ran = until(tmp.path(), || said(ALL_STORED) == 1).await;
+        assert!(ran.result.is_ok(), "{:?}", ran.result);
+        assert!(!stream_dir(tmp.path(), A).exists());
+    }
+
+    /// Each way to hold the stream `A`: it stays on disk, and `B` behind it is sent.
+    #[tokio::test]
+    async fn a_held_stream_does_not_stop_the_next_one() {
+        type Script = fn(usize, &[pb::PlatformEvent]) -> control_message::Body;
+        let cases: [(&str, &str, usize, Script); 6] = [
+            ("quota", HELD_QUOTA, 1, |_, _| {
+                rejected(A, "stream_quota", Some(u64::MAX))
+            }),
+            ("owner", HELD_OWNER, 1, |_, _| {
+                rejected(A, "stream_owner", None)
+            }),
+            ("unknown reason", HELD_REFUSED, 1, |_, _| {
+                rejected(A, "zz9", Some(1))
+            }),
+            ("rewind below", HELD_BEHIND, 2, |n, _| match n {
+                0 => ack(A, 2),
+                _ => rewind(A, 1),
+            }),
+            ("no progress", HELD_STUCK, 1, |_, _| ack(A, 0)),
+            ("damage", DAMAGED, 1, |_, events| ack_all(events)),
+        ];
+        for (case, line, sent, script) in cases {
+            let (_ca, tmp, fake) = spooling();
+            left_by(tmp.path(), 1, A, 3);
+            left_by(tmp.path(), 1, B, 3);
+            if case == "damage" {
+                // The last byte of the last record.
+                let path = stream_dir(tmp.path(), A).join("00000000000000000001.seg");
+                let mut bytes = first_segment(tmp.path(), A);
+                *bytes.last_mut().unwrap() ^= 1;
+                std::fs::write(path, bytes).unwrap();
+            }
+            let before = first_segment(tmp.path(), A);
+            let mut of_a = 0;
+            fake.answer(move |events| {
+                Some(if events[0].stream_id == A.to_string() {
+                    of_a += 1;
+                    script(of_a - 1, events)
+                } else {
+                    ack_all(events)
+                })
+            });
+            let gone = two_beats_after(&fake, || !stream_dir(tmp.path(), B).exists());
+            let ran = until(tmp.path(), gone).await;
+            assert!(ran.result.is_ok(), "{case}: {:?}", ran.result);
+            assert_eq!(first_segment(tmp.path(), A), before, "{case}");
+            let health = capacities(&fake).pop().unwrap();
+            let want = if case == "damage" { "degraded" } else { "ok" };
+            assert_eq!(health.health, want, "{case}");
+            assert!(health.health_reasons.is_empty(), "{case}");
+            let of_a = batches(&fake).iter().filter(|b| b.0 == A).count();
+            assert_eq!(of_a, sent, "{case}");
+            let held = ran.lines.iter().filter(|l| *l == line).count();
+            assert_eq!(held, 1, "{case}: {:?}", ran.lines);
+            assert_eq!(ran.lines.len(), 2, "{case}: {:?}", ran.lines);
+            let text = ran.lines.join("\n");
+            for secret in [A.to_string(), B.to_string(), "zz9".to_owned()] {
+                assert!(!text.contains(&secret), "{case}: {text}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_held_stream_is_sent_again_after_the_wait_that_the_server_names() {
+        let (_ca, tmp, fake) = spooling();
+        left_by(tmp.path(), 1, A, 3);
+        let times = Arc::new(Mutex::new(Vec::new()));
+        let at = times.clone();
+        fake.answer(move |events| {
+            let mut at = at.lock().unwrap();
+            at.push(std::time::Instant::now());
+            Some(match at.len() {
+                // Below the smallest wait of 1 s.
+                1 => rejected(A, "stream_quota", Some(0)),
+                _ => ack_all(events),
+            })
+        });
+        let ran = until(tmp.path(), || said(ALL_STORED) == 1).await;
+        assert!(ran.result.is_ok(), "{:?}", ran.result);
+        assert_eq!(ran.lines, [CONNECTED, HELD_QUOTA, ALL_STORED]);
+        let times = times.lock().unwrap();
+        assert!(times[1] - times[0] >= Duration::from_millis(1_000));
+    }
+
+    /// Also a number that would acknowledge a part or all of the batch: nothing is deleted.
+    #[tokio::test]
+    async fn a_rewind_holds_the_stream_and_deletes_nothing() {
+        for from in [0, 1, 3, 6, 7, u64::MAX] {
+            let (_ca, tmp, fake) = spooling();
+            left_by(tmp.path(), 1, A, 5);
+            left_by(tmp.path(), 1, B, 3);
+            let before = first_segment(tmp.path(), A);
+            fake.answer(move |events| {
+                Some(if events[0].stream_id == A.to_string() {
+                    rewind(A, from)
+                } else {
+                    ack_all(events)
+                })
+            });
+            let gone = two_beats_after(&fake, || !stream_dir(tmp.path(), B).exists());
+            let ran = until(tmp.path(), gone).await;
+            assert_eq!(ran.lines, [CONNECTED, HELD_BEHIND], "{from}");
+            assert_eq!(batches(&fake), [(A, 1, 5), (B, 1, 3)], "{from}");
+            assert_eq!(first_segment(tmp.path(), A), before, "{from}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_is_not_one_to_the_batch_ends_the_session_and_deletes_nothing() {
+        for answer in [
+            ack(B, 3),
+            rewind(B, 1),
+            rejected(B, "stream_owner", None),
+            welcome(1_000, 1_000),
+        ] {
+            let (_ca, tmp, fake) = spooling();
+            left_by(tmp.path(), 1, A, 3);
+            let before = first_segment(tmp.path(), A);
+            let case = format!("{answer:?}");
+            fake.answer(move |_| Some(answer.clone()));
+            let lost = "the connection was lost; next attempt in ";
+            let ran = until(tmp.path(), || printed(lost)).await;
+            assert!(ran.result.is_ok(), "{case}: {:?}", ran.result);
+            assert_eq!(first_segment(tmp.path(), A), before, "{case}");
+            // The next attempt can come before the stop: more lines, but of these two only.
+            assert_eq!(ran.lines[0], CONNECTED, "{case}");
+            assert!(ran.lines[1].starts_with(lost), "{case}: {:?}", ran.lines);
+            let other = |l: &String| l != CONNECTED && !l.starts_with(lost);
+            assert!(!ran.lines.iter().any(other), "{case}: {:?}", ran.lines);
+        }
+    }
+
+    /// The server holds number 3 of `A` and it cannot be read here: damaged, or cleanly gone.
+    #[tokio::test]
+    async fn an_ack_above_the_last_number_of_an_old_stream_is_damage() {
+        for case in ["damaged", "missing tail"] {
+            let (_ca, tmp, fake) = spooling();
+            left_by(tmp.path(), 1, A, 3);
+            left_by(tmp.path(), 1, B, 3);
+            let path = stream_dir(tmp.path(), A).join("00000000000000000001.seg");
+            let mut bytes = first_segment(tmp.path(), A);
+            if case == "damaged" {
+                *bytes.last_mut().unwrap() ^= 1;
+            } else {
+                // Three records of one length: the file ends after the second.
+                bytes.truncate(bytes.len() / 3 * 2);
+            }
+            std::fs::write(path, &bytes).unwrap();
+            fake.answer(|events| {
+                Some(if events[0].stream_id == A.to_string() {
+                    ack(A, 3)
+                } else {
+                    ack_all(events)
+                })
+            });
+            let gone = two_beats_after(&fake, || !stream_dir(tmp.path(), B).exists());
+            let ran = until(tmp.path(), gone).await;
+            // Damage in a record is known at the start, a missing tail only with the ack.
+            let want = if case == "damaged" {
+                [DAMAGED, CONNECTED]
+            } else {
+                [CONNECTED, DAMAGED]
+            };
+            assert_eq!(ran.lines, want, "{case}");
+            assert_eq!(batches(&fake), [(A, 1, 2), (B, 1, 3)], "{case}");
+            assert_eq!(first_segment(tmp.path(), A), bytes, "{case}");
+            let health = capacities(&fake).pop().unwrap().health;
+            assert_eq!(health, "degraded", "{case}");
+        }
+    }
+
+    /// The own stream too: the session goes on, the stream takes no more events, and the old
+    /// streams are still sent. Also when its damage was known before the answer.
+    #[test]
+    fn an_ack_above_the_last_number_of_the_own_stream_is_damage_too() {
+        for already in [false, true] {
+            let tmp = TempDir::new();
+            left_by(tmp.path(), 1, A, 1);
+            let (own, node) = (Uuid::from_u128(0xc), Uuid::from_u128(1));
+            let mut spool = Spool::open(tmp.path(), node, own, u64::MAX).ok().unwrap().0;
+            spool.append(vec![pb::PlatformEvent::default(); 2]).unwrap();
+            let path = stream_dir(tmp.path(), own).join("00000000000000000001.seg");
+            let mut bytes = first_segment(tmp.path(), own);
+            if already {
+                *bytes.last_mut().unwrap() ^= 1;
+                std::fs::write(&path, &bytes).unwrap();
+                assert_eq!(spool.batch(own).len(), 1);
+                assert!(spool.damaged());
+            }
+            let declared = spool.declared();
+            let mut outbox = Outbox::new(spool);
+            let flight = Flight {
+                stream: own,
+                first: 1,
+                deadline: Instant::now(),
+            };
+            assert!(outbox.answered(&|_| {}, &flight, ack(own, 3)), "{already}");
+            assert!(outbox.spool.damaged(), "{already}");
+            let readable = if already { 1 } else { 2 };
+            assert_eq!(outbox.spool.position(own), (readable, readable));
+            assert_eq!(first_segment(tmp.path(), own), bytes, "{already}");
+            let more = outbox.spool.append(vec![pb::PlatformEvent::default()]);
+            assert!(more.is_err(), "{already}");
+            assert_eq!(outbox.next(&declared).map(|(id, _)| id), Some(A));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_renewal_during_a_batch_sends_it_again() {
+        let ca = Arc::new(Ca::new());
+        let (port, fake) = server(&ca, vec![welcoming()], vec![Renew::Issue]);
+        let tmp = TempDir::new();
+        enrolled_due(tmp.path(), &ca, port);
+        left_by(tmp.path(), 1, A, 3);
+        // The first session never gets an answer: only the renewal ends it.
+        let seen = fake.seen.clone();
+        fake.answer(move |events| (seen.lock().unwrap().calls.len() > 1).then(|| ack_all(events)));
+        let ran = until(tmp.path(), || said(ALL_STORED) == 1).await;
+        assert!(ran.result.is_ok(), "{:?}", ran.result);
+        assert_eq!(
+            ran.lines,
+            [CONNECTED, renew::RENEWED, CONNECTED, ALL_STORED]
+        );
+        let named = [(A.to_string(), i32::from(pb::StreamKind::Daemon), 3)];
+        assert_eq!(hellos(&fake), [named.clone(), named]);
+        assert_eq!(batches(&fake).last(), Some(&(A, 1, 3)));
+        let ids = boot_ids(&fake);
+        assert_eq!(ids[0], ids[1]);
+    }
+
+    #[tokio::test]
+    async fn the_spool_of_another_node_is_moved_aside_at_the_start_and_not_sent() {
+        let (_ca, tmp, fake) = spooling();
+        left_by(tmp.path(), 9, A, 3);
+        let ran = until(tmp.path(), || beats(&fake) >= 1).await;
+        let moved = "the spool of another node was moved aside";
+        assert_eq!(ran.lines, [moved, CONNECTED]);
+        assert!(batches(&fake).is_empty());
+        assert_eq!(hellos(&fake), [Vec::new()]);
+        let aside = tmp.path().join(format!("spool-{}", Uuid::from_u128(9)));
+        assert!(aside.join(A.to_string()).exists());
+    }
+
+    /// The test variables of `failpoint.rs`; their names are built here, as its scan asks.
+    #[cfg(feature = "failpoints")]
+    fn hook(
+        events: &'static str,
+        cap: &'static str,
+    ) -> impl Fn(&str) -> Option<std::ffi::OsString> {
+        move |name: &str| {
+            let is = |end: &str| name.ends_with(end);
+            if is("EMIT_EVENTS") {
+                Some(events.into())
+            } else if is("SPOOL_CAP_BYTES") {
+                Some(cap.into())
+            } else {
+                None
+            }
+        }
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[tokio::test]
+    async fn the_test_hook_appends_daemon_events_before_the_first_connection() {
+        let (_ca, tmp, fake) = spooling();
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let keep = got.clone();
+        fake.answer(move |events| {
+            keep.lock().unwrap().extend_from_slice(events);
+            Some(ack_all(events))
+        });
+        let env = hook("3:10", "1000000");
+        let ran = until_with(tmp.path(), &env, || said(ALL_STORED) == 1).await;
+        let appended = "3 test events are in the spool";
+        assert_eq!(ran.lines, [appended, CONNECTED, ALL_STORED]);
+        assert!(hellos(&fake)[0].is_empty(), "the own stream is not named");
+        let events = got.lock().unwrap().clone();
+        assert_eq!(events.len(), 3);
+        for event in events {
+            assert_eq!(event.stream_id, boot_ids(&fake)[0]);
+            assert_eq!(Some(&event.correlation_id), event.workflow_run_id.as_ref());
+            assert_eq!(event.node_id, Some(Uuid::from_u128(1).to_string()));
+            assert_eq!(event.fence, Some(1));
+            let event =
+                wb_proto::convert::event_from_proto(event, wb_domain::event::StreamKind::Daemon)
+                    .unwrap();
+            let wb_domain::event::EventPayload::ExecutionFailed(failed) = event.payload() else {
+                panic!("{event:?}");
+            };
+            assert_eq!(failed.error.message.len(), 10);
+        }
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[tokio::test]
+    async fn test_events_that_do_not_fit_end_run() {
+        let (_ca, tmp, fake) = spooling();
+        let env = hook("3:10", "100");
+        let ran = until_with(tmp.path(), &env, || false).await;
+        assert!(
+            matches!(&ran.result, Err(Failure::Failed(m)) if m.ends_with("do not fit in the spool")),
+            "{:?}",
+            ran.result
+        );
+        assert_eq!(connects(&fake), 0);
+        assert!(!tmp.path().join("spool").exists());
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[tokio::test]
+    async fn a_spool_above_80_percent_says_so_and_takes_no_workers() {
+        for (cap, high) in [("200000", true), ("1000000", false)] {
+            let (_ca, tmp, fake) = spooling();
+            fake.answer(|_| None);
+            let env = hook("120:1000", cap);
+            let ran = until_with(tmp.path(), &env, || beats(&fake) >= 1).await;
+            assert!(ran.result.is_ok(), "{:?}", ran.result);
+            let capacities = capacities(&fake);
+            assert!(capacities.len() >= 2, "Hello and Heartbeat");
+            for capacity in capacities {
+                let want: (&str, &[&str], u32) = if high {
+                    ("degraded", &["spool_high"], 0)
+                } else {
+                    ("ok", &[], 1)
+                };
+                let got: Vec<&str> = capacity.health_reasons.iter().map(String::as_str).collect();
+                assert_eq!((&capacity.health[..], &got[..], capacity.max_workers), want);
+                let percent = capacity.spool_used_percent;
+                assert_eq!(percent > 80, high, "{percent}");
+                assert!(percent > 10, "{percent}");
+            }
+        }
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[tokio::test]
+    async fn the_own_stream_waits_for_the_quota_and_heartbeats_go_on() {
+        let (_ca, tmp, fake) = spooling();
+        fake.answer(|events| {
+            let own = Uuid::parse_str(&events[0].stream_id).unwrap();
+            Some(rejected(own, "stream_quota", Some(3_600_000)))
+        });
+        let env = hook("2", "1000000");
+        let held = two_beats_after(&fake, || said(HELD_QUOTA) == 1);
+        let ran = until_with(tmp.path(), &env, held).await;
+        assert!(ran.result.is_ok(), "{:?}", ran.result);
+        assert_eq!(batches(&fake).len(), 1);
+        assert_eq!(connects(&fake), 1);
+        let own = Uuid::parse_str(&boot_ids(&fake)[0]).unwrap();
+        assert!(!first_segment(tmp.path(), own).is_empty());
     }
 }

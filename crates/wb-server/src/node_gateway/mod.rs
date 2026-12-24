@@ -3,6 +3,7 @@
 
 pub mod admin;
 mod enroll;
+mod ingest;
 mod layer;
 mod pki;
 mod renew;
@@ -42,8 +43,10 @@ use crate::metrics::Metrics;
 /// `Enroll` calls per minute and address (/64 for IPv6), T-6.
 const ENROLL_PER_MINUTE: u32 = 10;
 /// Largest message of a stream (`Connect`, `UploadArtifact`; 2.13). `Enroll` has its own body cap
-/// in `layer`. Small, because a message can be far larger decoded than on the wire.
-const MAX_STREAM_MESSAGE: usize = 64 * 1024;
+/// in `layer`. Small, because a message can be far larger decoded than on the wire: one event of
+/// 64 KiB and the 8 bytes of its two wrappers (2.18). Nothing above that before the events are
+/// counted in the encoded bytes.
+const MAX_STREAM_MESSAGE: usize = 64 * 1024 + 8;
 /// How long after the first refusal a connection still runs, so that the answer reaches the client.
 const CLOSE_AFTER: Duration = Duration::from_secs(1);
 /// ADR-0002.

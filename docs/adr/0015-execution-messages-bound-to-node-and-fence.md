@@ -1,6 +1,8 @@
 # 0015: Message nêu execution chỉ được nhận khi cặp (execution, fence) đã được giao cho đúng node đó; event bị từ chối vẫn giữ seq liên tục
 
 Status: accepted (PM, 2026-12-14, ĐX-18; duyệt cùng ADR-0008). Sửa ADR-0005 điểm 6 (accepted, PM, 2026-12-15, ĐX-67) và ADR-0008 điểm 2 (accepted, ĐX-18); làm rõ câu "dùng fence của parent" ở ADR-0005 điểm 5. Review lần 2 (2026-12-14), trước khi PM duyệt: thêm điểm 8 (mọi id tham chiếu gắn với node phiên, N-2), điểm 9 (quota theo node là điều khiển luồng, cách ly chỉ cho nội dung, N-3 và H4), điểm 10 (`Rejected` trên stream worker kết thúc execution, M1), điểm 11 (stream của boot cũ, M2); điểm 6 thu hẹp "vượt quota" thành quota của attempt. Vẫn duyệt bằng cùng câu trả lời ĐX-18
+Ghi chú 2026-12-23 (WB-008 phần D, rà soát bảo mật): điểm 9 được thu hẹp. Quota stream boot và trần placeholder không từ chối `Hello` khi node đang có phiên mở, để bản sao chứng chỉ không dùng quota mà tránh luật hai phiên của ADR-0027; quota vẫn áp ở từng batch. Chi tiết: 06 §5.1. PM được báo cùng yêu cầu nghiệm thu phần D
+Sửa điểm 9 (accepted, PM, 2026-12-24, duyệt lần 33): quota stream boot không bao giờ từ chối `Hello`, vì `Hello` không tạo hàng nào; nó chỉ áp ở batch, bằng `Rejected (stream_quota)`. Chỉ trần placeholder từ chối `Hello`, và chỉ khi node không có phiên mở.
 Ticket: P0 Architecture Deep Dive, review lần 1 (SR-01, F-02, F-13), review lần 2 (N-2, N-3, H4, M1, M2)
 
 ## Context
