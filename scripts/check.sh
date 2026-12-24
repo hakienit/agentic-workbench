@@ -67,7 +67,7 @@ done
 step "cargo test --workspace"
 mkdir -p target
 test_out="$PWD/target/check-cargo-test.out"  # cargo test output only: no secrets (tests never print them)
-CARGO_TERM_COLOR=never cargo test --workspace 2>&1 | tee "$test_out"
+CARGO_TERM_COLOR=never cargo test --workspace --no-fail-fast 2>&1 | tee "$test_out"
 
 # 3C-09: show that the acceptance criteria ran, per group. Runs only after a green cargo test.
 # EXPECTED PREFIXES (edit here; one entry per line, "GROUP=key" or "GROUP=key:min"). A key is a

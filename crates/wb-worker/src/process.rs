@@ -541,8 +541,16 @@ pub(crate) mod tests {
 
     pub const SECOND: Duration = Duration::from_secs(1);
 
+    /// A zombie is dead: in a container without an init nobody reaps an orphan.
     pub fn alive(pid: &str) -> bool {
-        let pid = Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
+        let pid = pid.trim();
+        if cfg!(target_os = "linux") {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            return stat
+                .rsplit_once(") ")
+                .is_some_and(|(_, rest)| !rest.starts_with('Z'));
+        }
+        let pid = Pid::from_raw(pid.parse().unwrap()).unwrap();
         rustix::process::test_kill_process(pid).is_ok()
     }
 

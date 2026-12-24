@@ -118,6 +118,13 @@ pub fn poll<T>(what: &str, mut found: impl FnMut() -> Option<T>) -> T {
 
 /// A zombie is dead: it only waits for its parent to collect it.
 pub fn alive(pid: u32) -> bool {
+    if cfg!(target_os = "linux") {
+        // The image of the CI has no `ps`.
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        return stat
+            .rsplit_once(") ")
+            .is_some_and(|(_, rest)| !rest.starts_with('Z'));
+    }
     let out = Command::new("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
         .output()
@@ -144,8 +151,8 @@ impl Group {
 impl Drop for Group {
     fn drop(&mut self) {
         for pid in self.0.iter().filter(|pid| alive(**pid)) {
-            let _ = Command::new("/bin/kill")
-                .args(["-9", &pid.to_string()])
+            let _ = Command::new("/bin/sh")
+                .args(["-c", &format!("kill -9 {pid}")])
                 .status();
         }
     }
