@@ -93,6 +93,9 @@ pub struct Translator {
     limits: Limits,
     /// What has counted towards the limits so far.
     used: Limits,
+    /// Bytes of arguments and descriptions that calls still hold. They count towards the byte limit
+    /// until the call closes, and then only as the bytes of its event.
+    held: u64,
     execution: AgentExecutionId,
     since: Instant,
     actions: Vec<Action>,
@@ -165,6 +168,7 @@ impl Translator {
                 events: 0,
                 bytes: 0,
             },
+            held: 0,
             execution,
             since: now,
             actions: Vec::new(),
@@ -199,7 +203,9 @@ impl Translator {
         self.used.events = self.used.events.saturating_add(events);
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
         self.used.bytes = self.used.bytes.saturating_add(bytes);
-        if self.used.events > self.limits.events || self.used.bytes > self.limits.bytes {
+        if self.used.events > self.limits.events
+            || self.used.bytes.saturating_add(self.held) > self.limits.bytes
+        {
             self.refuse(
                 ErrorCode::LimitOutput,
                 "the run made more events than its limit allows",
@@ -400,6 +406,7 @@ impl Translator {
             description = text(&block["input"], "description").into();
             events::excerpt(&self.redactor, &mut description);
         }
+        self.held += (arguments.len() + description.len()) as u64;
         self.calls.push(Call {
             id: id.into(),
             execution,
@@ -496,6 +503,9 @@ impl Translator {
         call.open = false;
         call.deadline = None;
         let arguments = std::mem::take(&mut call.arguments);
+        let description = std::mem::take(&mut call.description);
+        // Before the event is counted, so that nothing counts twice.
+        self.held -= (arguments.len() + description.len()) as u64;
         let original = call
             .uncut
             .map(|arguments| u64::try_from(arguments + result.len()).unwrap_or(u64::MAX));
@@ -556,6 +566,10 @@ impl Translator {
             return;
         }
         self.calls[at].delegated = true;
+        // It gets no `AGENT_TOOL_CALL`: what was held for that is let go.
+        let call = &mut self.calls[at];
+        self.held -= (std::mem::take(&mut call.arguments).len()
+            + std::mem::take(&mut call.description).len()) as u64;
         // An accepted delegation has no limit of its own; every call of the child keeps one.
         self.calls[at].deadline = None;
         let child = AgentExecutionId::from_uuid(Uuid::now_v7());
@@ -1060,10 +1074,14 @@ mod tests {
         let now = Instant::now();
         let limit = Duration::from_secs(120);
         let mut translator = started(now);
-        translator.line(&call("d", "Agent", json!({})), now);
+        let input = json!({"description": "look", "prompt": "p"});
+        translator.line(&call("d", "Agent", input), now);
         assert_eq!(translator.deadline(), Some(now + limit));
+        assert!(translator.held > 0);
         translator.line(&delegation("d", "helper"), now);
         assert_eq!(translator.deadline(), None);
+        // No event will take the strings of this call, so nothing of them stays held.
+        assert_eq!(translator.held, 0);
         // A long child passes.
         translator.tick(now + limit * 10);
         assert!(translator.take().iter().all(|a| !matches!(a, Action::Stop)));
@@ -1644,6 +1662,7 @@ mod tests {
         translator.line(&result_of("r", Some("accept"), false), now);
         translator.line(&result_of("d", Some("accept"), false), now);
         assert!(translator.calls.iter().all(|c| c.arguments.is_empty()));
+        assert!(translator.calls.iter().all(|c| c.description.is_empty()));
     }
 
     fn turn(id: usize) -> Value {
@@ -1733,6 +1752,38 @@ mod tests {
         let over = within(8_000, &big(16_000));
         assert_eq!(over.code(), Some(ErrorCode::LimitOutput));
         assert!(over.killed);
+    }
+
+    #[test]
+    fn what_open_calls_hold_counts_towards_the_bytes_and_only_once() {
+        let limits = Limits {
+            events: 1000,
+            bytes: 20_000,
+        };
+        let big = |i: usize| {
+            let input = json!({"description": "d".repeat(3000), "prompt": "p".repeat(3000)});
+            call(&format!("c{i}"), "Agent", input)
+        };
+        let now = Instant::now();
+        let mut open = translator(rules(|_| {}), limits, now);
+        open.line(&init(), now);
+        for i in 0..50 {
+            open.line(&big(i), now);
+        }
+        assert!(open.calls.len() < 5, "{}", open.calls.len());
+        assert!(open.take().iter().any(|a| matches!(a, Action::Kill)));
+        let failure = open.failure.as_ref().map(|f| f.code);
+        assert_eq!(failure, Some(ErrorCode::LimitOutput));
+
+        // Answered one by one, the same limit holds two such calls: each is counted once.
+        let mut closed = translator(rules(|_| {}), limits, now);
+        closed.line(&init(), now);
+        for i in 0..2 {
+            closed.line(&big(i), now);
+            closed.line(&result_of(&format!("c{i}"), Some("accept"), false), now);
+        }
+        assert!(closed.failure.is_none());
+        assert_eq!(closed.held, 0);
     }
 
     #[test]

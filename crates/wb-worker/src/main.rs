@@ -6,7 +6,7 @@ mod artifacts;
 mod events;
 mod ipc;
 mod process;
-mod redact;
+use wb_domain::redact;
 mod run;
 mod self_check;
 

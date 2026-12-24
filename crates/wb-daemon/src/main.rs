@@ -1,12 +1,18 @@
 //! `wb-daemon`: `enroll`, `run` and `status` (docs/specs/WB-008-tasks.md 2.11).
 
+mod adapters;
+mod config;
 mod enroll;
+mod evidence;
 mod failpoint;
 mod identity;
 mod renew;
+mod safe_fs;
 mod session;
 mod spool;
 mod state;
+mod supervisor;
+mod workspace;
 
 use std::ffi::OsString;
 use std::future::Future;
@@ -27,6 +33,8 @@ pub enum Failure {
     Usage(Option<&'static str>),
     /// Exit 1.
     Failed(String),
+    /// Exit 2: `daemon.toml` is refused. The text names the line, never its content.
+    Config(String),
     /// Exit 3: the control plane says `node_disabled`.
     NodeDisabled,
     /// Exit 4: the certificate is expired or no longer accepted.
@@ -136,6 +144,7 @@ fn ending(failure: Failure) -> (u8, String) {
         Failure::Usage(None) => (2, USAGE.to_owned()),
         Failure::Usage(Some(reason)) => (2, format!("{USAGE}\nwb-daemon: {reason}\n")),
         Failure::Failed(message) => (1, format!("wb-daemon: {message}\n")),
+        Failure::Config(message) => (2, format!("wb-daemon: {message}\n")),
         Failure::NodeDisabled => (
             3,
             "wb-daemon: this node is disabled on the control plane\n".to_owned(),
@@ -169,7 +178,21 @@ fn outcome(args: &[OsString], result: Result<String, Failure>) -> (u8, String, S
     }
 }
 
+/// Exit 70 for a panic in any thread (WB-010 tasks 10.4). Only the place is printed, never the
+/// message: it can hold content of a worker.
+fn guard() {
+    std::panic::set_hook(Box::new(|info| {
+        let at = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_default();
+        let _ = writeln!(std::io::stderr(), "wb-daemon: internal error at {at}");
+        std::process::exit(70);
+    }));
+}
+
 fn main() -> ExitCode {
+    guard();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let result = execute(&args, &|name| std::env::var_os(name));
     let (code, out, error) = outcome(&args, result);
@@ -236,6 +259,7 @@ mod tests {
         for (failure, code) in [
             (Failure::Failed("x".to_owned()), 1),
             (Failure::Usage(None), 2),
+            (Failure::Config("x".to_owned()), 2),
             (Failure::NodeDisabled, 3),
             (Failure::ReenrollRequired, 4),
             (Failure::IdentityChanged, 4),
@@ -244,6 +268,32 @@ mod tests {
         }
         let changed = ending(Failure::IdentityChanged).1;
         assert_eq!(changed, "wb-daemon: identity changed, start again\n");
+    }
+
+    /// A run of its own: the hook ends the process.
+    #[test]
+    fn a_panic_in_any_thread_is_exit_70_with_the_place_only() {
+        const CHILD: &str = "DAEMON_PANIC_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            guard();
+            let _ = std::thread::spawn(|| panic!("content of a worker")).join();
+            std::process::exit(0);
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::a_panic_in_any_thread_is_exit_70_with_the_place_only",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&child.stderr);
+        assert_eq!(child.status.code(), Some(70), "{said}");
+        assert!(said.contains("wb-daemon: internal error at "), "{said}");
+        assert!(
+            said.contains("main.rs:") && !said.contains("content of a worker"),
+            "{said}"
+        );
     }
 
     #[test]

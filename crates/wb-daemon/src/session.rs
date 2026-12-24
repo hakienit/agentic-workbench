@@ -5,12 +5,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, MissedTickBehavior};
 use tonic::codegen::tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Identity};
@@ -18,23 +19,26 @@ use tonic::{Code, Streaming};
 use uuid::Uuid;
 use wb_proto::pb::{self, node_gateway_client::NodeGatewayClient};
 use wb_proto::pb::{
-    Capability, Capacity, ControlMessage, DaemonMessage, EventBatch, Heartbeat, Hello,
-    StreamPosition, Welcome, control_message, daemon_message,
+    Capability, CapabilityReport, Capacity, ControlMessage, DaemonMessage, EventBatch, Heartbeat,
+    Hello, StreamPosition, Welcome, control_message, daemon_message,
 };
 
+use crate::adapters::Adapters;
 use crate::enroll::{self, CONNECT_LIMIT, MAX_MESSAGE};
 use crate::failpoint::{self, Env};
 use crate::renew::{self, Answer, Renewed};
-use crate::spool::Spool;
+use crate::spool::{Gauge, Spool};
 use crate::state::{self, BACKOFF_MAX_MS, FILE_LIMIT, HEARTBEAT_MS, Loaded, Saved, within};
-use crate::{Failure, identity};
+use crate::supervisor::{Setup, Supervisor};
+use crate::{Failure, config, identity};
 
 /// The call and the `Welcome`.
 const WELCOME_LIMIT: Duration = Duration::from_secs(30);
 /// How long a stop waits for the server to end the stream.
 const CLOSE_LIMIT: Duration = Duration::from_secs(2);
-/// Until M3 reads `daemon.toml`.
-const MAX_WORKERS: u32 = 1;
+/// How soon the session looks again for what it could not take without waiting: the lock of the
+/// spool, or the end of the adapter check.
+const RETRY: Duration = Duration::from_millis(50);
 const PROTOCOL_VERSION: u32 = 1;
 /// Smallest, largest and default `eventAckTimeoutMs` of `Welcome` (2.18).
 const ACK_MS: (u64, u64, u64) = (1_000, 300_000, 30_000);
@@ -69,17 +73,44 @@ struct Flight {
 /// The spool and how its streams are sent (2.18). Kept across reconnects. No line that it prints
 /// holds a stream id, which is a boot id, or anything of an event.
 struct Outbox {
-    spool: Spool,
+    /// Shared with the supervisor, which holds it during an `fsync`: the session never waits.
+    spool: Arc<Mutex<Spool>>,
+    own: Uuid,
+    gauge: Arc<Gauge>,
+    /// The test feed is on: no event is sent (10.1).
+    muted: bool,
     /// Not sent before this time.
     held: BTreeMap<Uuid, Instant>,
     /// Each of these lines is printed once per process.
     printed: BTreeSet<&'static str>,
 }
 
+/// What there is to send now.
+enum Turn {
+    /// The spool is in use: later.
+    Busy,
+    Nothing,
+    Batch(Uuid, Vec<pb::PlatformEvent>),
+}
+
+/// `None`: another thread holds the lock.
+fn lock_if_free(spool: &Mutex<Spool>) -> Option<MutexGuard<'_, Spool>> {
+    match spool.try_lock() {
+        Ok(spool) => Some(spool),
+        // A panic ends the process (`guard` in `main.rs`).
+        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
 impl Outbox {
-    fn new(spool: Spool) -> Outbox {
+    /// Before the supervisor shares the spool.
+    fn new(spool: Spool, muted: bool) -> Outbox {
         Outbox {
-            spool,
+            own: spool.own(),
+            gauge: spool.gauge(),
+            spool: Arc::new(Mutex::new(spool)),
+            muted,
             held: BTreeMap::new(),
             printed: BTreeSet::new(),
         }
@@ -92,25 +123,35 @@ impl Outbox {
     }
 
     fn say_damage(&mut self, log: &dyn Fn(&str)) {
-        if self.spool.damaged() {
+        if self.gauge.damaged() {
             self.say_once(log, DAMAGED);
         }
     }
 
+    /// The old streams for `Hello`; `None`: the spool is in use.
+    fn declared(&self) -> Option<Vec<(Uuid, u64)>> {
+        lock_if_free(&self.spool).map(|spool| spool.declared())
+    }
+
     /// The next batch: the old streams that `Hello` named, by age, then the own one.
-    fn next(&mut self, declared: &[(Uuid, u64)]) -> Option<(Uuid, Vec<pb::PlatformEvent>)> {
+    fn next(&mut self, declared: &[(Uuid, u64)]) -> Turn {
+        if self.muted {
+            return Turn::Nothing;
+        }
+        let Some(mut spool) = lock_if_free(&self.spool) else {
+            return Turn::Busy;
+        };
         let now = Instant::now();
-        let own = self.spool.own();
-        for stream in declared.iter().map(|d| d.0).chain([own]) {
+        for stream in declared.iter().map(|d| d.0).chain([self.own]) {
             if self.held.get(&stream).is_some_and(|until| *until > now) {
                 continue;
             }
-            let events = self.spool.batch(stream);
+            let events = spool.batch(stream);
             if !events.is_empty() {
-                return Some((stream, events));
+                return Turn::Batch(stream, events);
             }
         }
-        None
+        Turn::Nothing
     }
 
     fn hold(&mut self, log: &dyn Fn(&str), stream: Uuid, wait: Duration, line: &'static str) {
@@ -118,55 +159,69 @@ impl Outbox {
         self.say_once(log, line);
     }
 
-    /// The answer to the batch in flight. `false`: it is not one, and the session is lost.
+    /// Takes the answer to the batch in flight, one that `answers` accepted. `false`: the spool is
+    /// in use, and nothing was done.
     fn answered(
         &mut self,
         log: &dyn Fn(&str),
         flight: &Flight,
-        answer: control_message::Body,
+        answer: &control_message::Body,
     ) -> bool {
         let stream = flight.stream;
-        let name = stream.to_string();
-        // The last number that can be sent.
-        let (last, _) = self.spool.position(stream);
+        let shared = Arc::clone(&self.spool);
+        let Some(mut spool) = lock_if_free(&shared) else {
+            return false;
+        };
         match answer {
-            control_message::Body::EventAck(ack) if ack.stream_id == name => {
+            control_message::Body::EventAck(ack) => {
+                // The last number that can be sent.
+                let (last, _) = spool.position(stream);
                 // More than can be read here: events were lost here, on any stream. Not a lost
                 // session, or one bad record would keep the node out until a restart.
                 if ack.acked_seq > last {
                     // Before the `ack`, which then deletes nothing.
-                    self.spool.mark_damaged(stream);
+                    spool.mark_damaged(stream);
                 }
                 if ack.acked_seq < flight.first {
                     self.hold(log, stream, HOLD, HELD_STUCK);
                 } else {
-                    self.spool.ack(stream, ack.acked_seq);
+                    spool.ack(stream, ack.acked_seq);
                 }
             }
             // A server that has not stored what it acknowledged, or an answer that is not to be
             // trusted: nothing is deleted on its word.
-            control_message::Body::StreamRewind(back) if back.stream_id == name => {
+            control_message::Body::StreamRewind(_) => {
                 self.hold(log, stream, HOLD, HELD_BEHIND);
             }
-            control_message::Body::Rejected(no) if no.stream_id == name => {
-                match no.reason.as_str() {
-                    "stream_quota" => {
-                        let ms = no.retry_after_ms.unwrap_or(u64::MAX).max(1_000);
-                        let wait = Duration::from_millis(ms).min(HOLD);
-                        self.hold(log, stream, wait, HELD_QUOTA);
-                    }
-                    "stream_owner" => self.hold(log, stream, HOLD, HELD_OWNER),
-                    _ => self.hold(log, stream, HOLD, HELD_REFUSED),
+            control_message::Body::Rejected(no) => match no.reason.as_str() {
+                "stream_quota" => {
+                    let ms = no.retry_after_ms.unwrap_or(u64::MAX).max(1_000);
+                    let wait = Duration::from_millis(ms).min(HOLD);
+                    self.hold(log, stream, wait, HELD_QUOTA);
                 }
-            }
-            _ => return false,
+                "stream_owner" => self.hold(log, stream, HOLD, HELD_OWNER),
+                _ => self.hold(log, stream, HOLD, HELD_REFUSED),
+            },
+            _ => {}
         }
         self.say_damage(log);
-        if self.spool.all_stored() {
+        if spool.all_stored() {
             log(ALL_STORED);
         }
         true
     }
+}
+
+/// Whether this is an answer to the batch in flight. Anything else, a command of the server among
+/// it, ends the session: nothing here starts work on a server's word before M4.
+fn answers(flight: &Flight, message: &control_message::Body) -> bool {
+    let stream = match message {
+        control_message::Body::EventAck(ack) => &ack.stream_id,
+        control_message::Body::StreamRewind(back) => &back.stream_id,
+        control_message::Body::Rejected(no) => &no.stream_id,
+        _ => return false,
+    };
+    *stream == flight.stream.to_string()
 }
 
 /// What survives a session.
@@ -297,6 +352,31 @@ impl Report<'_> {
     }
 }
 
+/// What `serve` needs of the supervisor; a test gives its own.
+pub trait Workers: Send + Sync + 'static {
+    /// Called on the runtime thread: it never waits.
+    fn running(&self) -> u32;
+    /// Blocks until every attempt is closed, at most `STOP_LIMIT`.
+    fn stop_all(&self, reason: &'static str);
+    /// The last deletion pass of a daemon that ends by itself (10.4). After `stop_all`; it blocks,
+    /// and a signal does not wait for it.
+    fn sweep_last(&self);
+}
+
+impl Workers for Supervisor {
+    fn running(&self) -> u32 {
+        Supervisor::running(self)
+    }
+
+    fn stop_all(&self, reason: &'static str) {
+        Supervisor::stop_all(self, reason);
+    }
+
+    fn sweep_last(&self) {
+        Supervisor::sweep_last(self);
+    }
+}
+
 /// What a session needs. Only a renewal changes it, and only the identity.
 struct Node<'a> {
     data: &'a Path,
@@ -308,17 +388,23 @@ struct Node<'a> {
     boot_id: Uuid,
     /// The failpoint `daemon.renew_discard`.
     renew_discard: Option<&'static str>,
+    /// The bytes of the spool, without its lock.
+    gauge: Arc<Gauge>,
+    max_workers: u32,
+    workers: Arc<dyn Workers>,
+    adapters: Arc<Adapters>,
 }
 
 impl Node<'_> {
-    fn capacity(&self, spool: &Spool) -> Capacity {
-        let high = spool.high();
+    fn capacity(&self) -> Capacity {
+        let high = self.gauge.high();
         Capacity {
-            max_workers: if high { 0 } else { MAX_WORKERS },
-            spool_used_percent: spool.used_percent(),
+            max_workers: if high { 0 } else { self.max_workers },
+            running_workers: self.workers.running(),
+            spool_used_percent: self.gauge.used_percent(),
             disk_free_bytes: rustix::fs::statvfs(self.data)
                 .map_or(0, |s| s.f_bavail.saturating_mul(s.f_frsize)),
-            health: if high || spool.damaged() {
+            health: if high || self.gauge.damaged() {
                 "degraded".to_owned()
             } else {
                 "ok".to_owned()
@@ -333,22 +419,29 @@ impl Node<'_> {
         }
     }
 
-    fn hello(&self, spool: &Spool, declared: &[(Uuid, u64)]) -> DaemonMessage {
+    /// The whole set: a report replaces the one before it.
+    fn capabilities(&self) -> Vec<Capability> {
         let capability = |key: &str, value: &str| Capability {
             key: key.to_owned(),
             value: serde_json::from_value(value.into()).ok(),
         };
+        let mut capabilities = vec![
+            capability("host/os", std::env::consts::OS),
+            capability("host/arch", std::env::consts::ARCH),
+            capability("daemon/version", &self.version),
+        ];
+        capabilities.extend(self.adapters.capabilities());
+        capabilities
+    }
+
+    fn hello(&self, declared: &[(Uuid, u64)]) -> DaemonMessage {
         DaemonMessage {
             body: Some(daemon_message::Body::Hello(Hello {
                 protocol_version: PROTOCOL_VERSION,
                 binary_version: self.version.clone(),
                 boot_id: self.boot_id.to_string(),
-                capabilities: vec![
-                    capability("host/os", std::env::consts::OS),
-                    capability("host/arch", std::env::consts::ARCH),
-                    capability("daemon/version", &self.version),
-                ],
-                capacity: Some(self.capacity(spool)),
+                capabilities: self.capabilities(),
+                capacity: Some(self.capacity()),
                 spool_streams: declared
                     .iter()
                     .map(|(stream, last)| StreamPosition {
@@ -419,8 +512,19 @@ impl Node<'_> {
         pace: &mut Pace,
         mut stop: Pin<&mut impl Future<Output = ()>>,
     ) -> Option<End> {
-        let declared = pace.outbox.spool.declared();
-        let hello = self.hello(&pace.outbox.spool, &declared);
+        let declared = loop {
+            if let Some(declared) = pace.outbox.declared() {
+                break declared;
+            }
+            tokio::select! {
+                () = stop.as_mut() => return None,
+                () = tokio::time::sleep(RETRY) => {}
+            }
+        };
+        // `Hello` does not wait for the adapter check: it carries what is known, and one report
+        // follows. Asked before `Hello` is made, so that no end of the check is missed.
+        let mut report_due = !self.adapters.checked();
+        let hello = self.hello(&declared);
         let (outbound, mut inbound, welcome, channel) = tokio::select! {
             () = stop.as_mut() => return None,
             opened = self.open(hello) => match opened {
@@ -441,10 +545,23 @@ impl Node<'_> {
         let mut renewal: InFlight<'_> = None;
         let ack_limit = Duration::from_millis(within(Some(welcome.event_ack_timeout_ms), ACK_MS));
         let mut flight: Option<Flight> = None;
+        // An answer that waits for the spool; no new batch leaves meanwhile.
+        let mut waiting: Option<(Flight, control_message::Body)> = None;
         loop {
-            if flight.is_none()
-                && let Some((stream, events)) = pace.outbox.next(&declared)
+            let mut busy = false;
+            if let Some((sent, answer)) = waiting.take()
+                && !pace.outbox.answered(report.log, &sent, &answer)
             {
+                waiting = Some((sent, answer));
+                busy = true;
+            }
+            let turn = if flight.is_none() && waiting.is_none() {
+                pace.outbox.next(&declared)
+            } else {
+                Turn::Nothing
+            };
+            busy |= matches!(turn, Turn::Busy);
+            if let Turn::Batch(stream, events) = turn {
                 let first = events[0].sequence;
                 let batch = daemon_message::Body::EventBatch(EventBatch { events });
                 // Full: at the next turn of the loop.
@@ -462,6 +579,17 @@ impl Node<'_> {
             }
             // Damage can show only when a segment is read.
             pace.outbox.say_damage(report.log);
+            if report_due && self.adapters.checked() {
+                // Without an adapter entry, `Hello` said all there is.
+                report_due = !self.adapters.capabilities().is_empty()
+                    && outbound
+                        .try_send(DaemonMessage {
+                            body: Some(daemon_message::Body::CapabilityReport(CapabilityReport {
+                                capabilities: self.capabilities(),
+                            })),
+                        })
+                        .is_err();
+            }
             let deadline = flight.as_ref().map_or_else(Instant::now, |f| f.deadline);
             tokio::select! {
                 // The answer of a renewal is taken before an end of the stream that is ready too.
@@ -521,7 +649,7 @@ impl Node<'_> {
                 _ = ticks.tick() => {
                     pace.failures = 0;
                     let body = daemon_message::Body::Heartbeat(Heartbeat {
-                        capacity: Some(self.capacity(&pace.outbox.spool)),
+                        capacity: Some(self.capacity()),
                         running: Vec::new(),
                     });
                     // Full: the transport is stalled, and the keepalive decides. Closed: the
@@ -532,14 +660,13 @@ impl Node<'_> {
                     let end = match message {
                         Err(status) => refused(status.code(), status.message()),
                         Ok(Some(ControlMessage { body: Some(answer) })) => {
-                            if flight.take().is_some_and(|flight| {
-                                pace.outbox.answered(report.log, &flight, answer)
-                            }) {
+                            if let Some(sent) = flight.take_if(|sent| answers(sent, &answer)) {
+                                waiting = Some((sent, answer));
                                 continue;
                             }
                             lost("the connection was lost")
                         }
-                        // The end of the stream, an answer to nothing, or a message of M3.
+                        // The end of the stream, an answer to nothing, or a message of M4.
                         Ok(_) => lost("the connection was lost"),
                     };
                     // A call that still runs is dropped, and made again in the next session.
@@ -548,6 +675,7 @@ impl Node<'_> {
                     }
                     return Some(end);
                 }
+                () = tokio::time::sleep(RETRY), if busy || report_due => {}
                 () = tokio::time::sleep_until(deadline), if flight.is_some() => {
                     if renewal.is_some() {
                         pace.renewal_at = Instant::now();
@@ -643,14 +771,57 @@ async fn replaced(data: &Path, in_use: &str) -> bool {
         .is_some_and(|stored| stored.pubkey_sha256 != in_use)
 }
 
-/// From the lock to the end, or until `stop`. The start checks are done.
+/// Every worker is told to stop, on a thread of its own, after every end of the sessions; with
+/// `by_itself` the last deletion pass follows on that thread. A second signal ends the wait, and
+/// with it the daemon (10.6): then the answer is `true`.
+async fn stop_workers(
+    workers: Arc<dyn Workers>,
+    reason: &'static str,
+    by_itself: bool,
+    signals: &mut mpsc::Receiver<()>,
+) -> bool {
+    let (done, stopped) = oneshot::channel();
+    std::thread::spawn(move || {
+        workers.stop_all(reason);
+        if by_itself {
+            workers.sweep_last();
+        }
+        let _ = done.send(());
+    });
+    tokio::select! {
+        _ = stopped => false,
+        _ = signals.recv() => true,
+    }
+}
+
+/// `wb-worker` next to the daemon's own file. Resolved first: a daemon that was started through a
+/// link does not look next to the link.
+fn worker_beside(exe: &Path) -> std::io::Result<PathBuf> {
+    Ok(std::fs::canonicalize(exe)?.with_file_name("wb-worker"))
+}
+
+/// `run` as the tests use it: the lock is free again when it returns.
+#[cfg(test)]
 async fn serve(
     data: &Path,
     env: Env<'_>,
-    stop: impl Future<Output = ()>,
+    signals: &mut mpsc::Receiver<()>,
     log: &dyn Fn(&str),
+    supervise: impl FnOnce(Setup) -> Result<Arc<dyn Workers>, Failure> + Send + 'static,
 ) -> Result<String, Failure> {
     let _lock = identity::lock_run(data)?;
+    serve_locked(data, env, signals, log, supervise).await
+}
+
+/// From the lock to the end, or until a signal. The start checks are done and the caller holds the
+/// lock of `run`. `supervise` starts the supervisor.
+async fn serve_locked(
+    data: &Path,
+    env: Env<'_>,
+    signals: &mut mpsc::Receiver<()>,
+    log: &dyn Fn(&str),
+    supervise: impl FnOnce(Setup) -> Result<Arc<dyn Workers>, Failure> + Send + 'static,
+) -> Result<String, Failure> {
     let failed = |why: String| Failure::Failed(format!("{}: {why}", data.display()));
     // Under `enroll.lock`, so that key and certificate come from one set.
     let (identity, ca) = {
@@ -665,6 +836,12 @@ async fn serve(
             .ok_or_else(|| failed("ca.pem is not a valid certificate".to_owned()))?;
         (state::load(data, &dir)?, ca)
     };
+    let config = config::read(data)?;
+    let binaries: Vec<PathBuf> = config.binaries.values().cloned().collect();
+    let feed = failpoint::feed(env, &binaries)?;
+    if let Some(line) = failpoint::skip_warning(feed.as_ref()) {
+        log(line);
+    }
     // One for each process; it also names the own stream of the spool.
     let boot_id = Uuid::now_v7();
     let (mut spool, moved) =
@@ -678,8 +855,49 @@ async fn serve(
             .map_err(|_| failed("the test events do not fit in the spool".to_owned()))?;
         log(&appended);
     }
-    let mut outbox = Outbox::new(spool);
+    spool.set_sync_delay(failpoint::disk_delay(env));
+    let mut outbox = Outbox::new(spool, feed.is_some());
     outbox.say_damage(log);
+    let mut worker = match failpoint::worker_bin(env) {
+        Some(worker) => worker,
+        None => std::env::current_exe()
+            .and_then(|exe| worker_beside(&exe))
+            .map_err(|e| failed(format!("cannot find wb-worker: {e}")))?,
+    };
+    // Without an adapter the worker is never started, and nothing of an installation changes.
+    if !config.binaries.is_empty()
+        && let Some(resolved) = config::program(&worker)?
+    {
+        worker = resolved;
+    }
+    let adapters = Adapters::new(worker.clone(), config.binaries).renamed(config.renamed);
+    let adapters = Arc::new(adapters);
+    let checked = Arc::clone(&adapters);
+    std::thread::spawn(move || checked.check());
+    let setup = Setup {
+        data: data.to_path_buf(),
+        node_id: identity.node_id,
+        boot_id,
+        max_workers: config.max_workers,
+        worker,
+        adapters: Arc::clone(&adapters),
+        spool: Arc::clone(&outbox.spool),
+        gauge: Arc::clone(&outbox.gauge),
+        feed,
+    };
+    // Returns after the work that a crash left; before the first connection. On its own thread, so
+    // that a stop signal is heard meanwhile: the next start does that work again (10.3).
+    let (started, supervisor) = oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = started.send(supervise(setup));
+    });
+    let workers = tokio::select! {
+        biased;
+        workers = supervisor => {
+            workers.map_err(|_| failed("the supervisor did not start".to_owned()))??
+        }
+        _ = signals.recv() => return Ok(String::new()),
+    };
     let mut node = Node {
         data,
         identity,
@@ -688,6 +906,10 @@ async fn serve(
         keepalive: failpoint::keepalive(env),
         boot_id,
         renew_discard: failpoint::renew_discard(env),
+        gauge: Arc::clone(&outbox.gauge),
+        max_workers: config.max_workers,
+        workers: Arc::clone(&workers),
+        adapters,
     };
     let mut report = Report {
         data,
@@ -700,11 +922,27 @@ async fn serve(
     // A new `run` always connects (T-22); the server decides.
     report.set("connecting");
 
-    match node
-        .attempts(&mut report, outbox, std::pin::pin!(stop))
-        .await
-    {
-        Some(Failure::ReenrollRequired) if replaced(data, &node.identity.pubkey_sha256).await => {
+    let ended = {
+        let stop = std::pin::pin!(async {
+            let _ = signals.recv().await;
+        });
+        node.attempts(&mut report, outbox, stop).await
+    };
+    let reason = match ended {
+        Some(Failure::NodeDisabled) => "disabled",
+        _ => "stopped",
+    };
+    // Not after a signal: `ended` is `None` then, and the next start deletes what is left.
+    let by_itself = matches!(
+        ended,
+        Some(Failure::NodeDisabled | Failure::ReenrollRequired)
+    );
+    let at_once = stop_workers(workers, reason, by_itself, signals).await;
+    match ended {
+        // After a signal that ended the wait, nothing waits for `enroll.lock` either.
+        Some(Failure::ReenrollRequired)
+            if !at_once && replaced(data, &node.identity.pubkey_sha256).await =>
+        {
             Err(Failure::IdentityChanged)
         }
         Some(failure) => Err(failure),
@@ -720,27 +958,39 @@ pub async fn run(data: &Path, env: Env<'_>) -> Result<String, Failure> {
     let failed = |e: std::io::Error| Failure::Failed(format!("cannot handle signals: {e}"));
     let mut terminate = signal(SignalKind::terminate()).map_err(failed)?;
     let mut interrupt = signal(SignalKind::interrupt()).map_err(failed)?;
-    let stop = async move {
-        tokio::select! {
-            _ = terminate.recv() => {}
-            _ = interrupt.recv() => {}
+    // The signals themselves: a second one ends the wait for the workers.
+    let (send, mut signals) = mpsc::channel(2);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = interrupt.recv() => {}
+            }
+            if send.send(()).await.is_err() {
+                break;
+            }
         }
-    };
+    });
     // Not `eprintln!`: it panics when the reader of stderr is gone.
     let log = |line: &str| {
         let _ = writeln!(std::io::stderr(), "wb-daemon: {line}");
     };
-    serve(data, env, stop, &log).await
+    let supervise = |setup| Supervisor::start(setup).map(|s| Arc::new(s) as Arc<dyn Workers>);
+    // Never dropped: threads of the supervisor can still write `commands.log` when this returns, so
+    // the lock lasts as long as the process. A second daemon could choose a second result.
+    std::mem::forget(identity::lock_run(data)?);
+    serve_locked(data, env, &mut signals, &log, supervise).await
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
     use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
 
     use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, PublicKeyData};
-    use tokio::sync::oneshot;
     use tonic::transport::server::TcpIncoming;
     use tonic::transport::{Certificate, Server, ServerTlsConfig};
     use tonic::{Request, Response, Status, Streaming};
@@ -752,6 +1002,7 @@ mod tests {
     use super::*;
     use crate::enroll::testing::{Ca, CsrKey, node_params, p256};
     use crate::identity::testing::TempDir;
+    use crate::spool::WorkerStream;
 
     fn now() -> i64 {
         ASN1Time::now().timestamp()
@@ -1100,23 +1351,83 @@ mod tests {
         until_with(data, &|_| None, done).await
     }
 
+    const LAST: &str = "sweep_last";
+
+    /// A supervisor that only records.
+    #[derive(Default)]
+    struct Idle {
+        running: AtomicU32,
+        stops: Mutex<Vec<&'static str>>,
+        /// `stop_all` does not return.
+        hang: AtomicBool,
+        /// `sweep_last` does not return.
+        hang_last: AtomicBool,
+        /// What `serve` handed over.
+        setup: Mutex<Option<Setup>>,
+    }
+
+    impl Workers for Idle {
+        fn running(&self) -> u32 {
+            self.running.load(Ordering::Relaxed)
+        }
+
+        fn stop_all(&self, reason: &'static str) {
+            self.stops.lock().unwrap().push(reason);
+            if self.hang.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        }
+
+        /// Recorded among the stops, so that the order shows.
+        fn sweep_last(&self) {
+            self.stops.lock().unwrap().push(LAST);
+            if self.hang_last.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        }
+    }
+
+    impl Idle {
+        fn stops(&self) -> Vec<&'static str> {
+            self.stops.lock().unwrap().clone()
+        }
+
+        /// The spool that the daemon shares with its supervisor.
+        fn spool(&self) -> Option<Arc<Mutex<Spool>>> {
+            let setup = self.setup.lock().unwrap();
+            setup.as_ref().map(|setup| Arc::clone(&setup.spool))
+        }
+    }
+
+    fn supervised(
+        idle: &Arc<Idle>,
+    ) -> impl FnOnce(Setup) -> Result<Arc<dyn Workers>, Failure> + use<> {
+        let idle = Arc::clone(idle);
+        move |setup| {
+            *idle.setup.lock().unwrap() = Some(setup);
+            Ok(idle as Arc<dyn Workers>)
+        }
+    }
+
     async fn until_with(data: &Path, env: Env<'_>, done: impl Fn() -> bool) -> Ran {
+        until_idle(data, env, &Arc::default(), done).await
+    }
+
+    async fn until_idle(
+        data: &Path,
+        env: Env<'_>,
+        idle: &Arc<Idle>,
+        done: impl Fn() -> bool,
+    ) -> Ran {
         LINES.take();
         let log = |line: &str| LINES.with_borrow_mut(|lines| lines.push(line.to_owned()));
-        let (stop, stopped) = oneshot::channel::<()>();
-        let serving = serve(
-            data,
-            env,
-            async {
-                let _ = stopped.await;
-            },
-            &log,
-        );
+        let (stop, mut signals) = mpsc::channel(2);
+        let serving = serve(data, env, &mut signals, &log, supervised(idle));
         let driver = async {
             while !done() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            let _ = stop.send(());
+            let _ = stop.send(()).await;
             std::future::pending::<()>().await;
         };
         let result = tokio::time::timeout(Duration::from_secs(20), async {
@@ -1285,18 +1596,22 @@ mod tests {
         let (port, fake) = listen(&ca, ca.chain(), vec![step]);
         let tmp = TempDir::new();
         enrolled(tmp.path(), &ca, port, 2999);
-        let (stop, stopped) = oneshot::channel::<()>();
+        let (stop, mut signals) = mpsc::channel::<()>(2);
         let data = tmp.path().to_owned();
         let daemon = tokio::task::spawn_blocking(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap();
-            let stop = async {
-                let _ = stopped.await;
-            };
+            let idle = Arc::default();
             runtime
-                .block_on(serve(&data, &|_| None, stop, &|_| {}))
+                .block_on(serve(
+                    &data,
+                    &|_| None,
+                    &mut signals,
+                    &|_| {},
+                    supervised(&idle),
+                ))
                 .is_ok()
         });
         for _ in 0..500 {
@@ -1306,7 +1621,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(state_file(tmp.path())["state"], "connected");
-        stop.send(()).unwrap();
+        stop.try_send(()).unwrap();
         assert!(daemon.await.unwrap());
         for _ in 0..100 {
             if fake.seen.lock().unwrap().closed == 1 {
@@ -1471,6 +1786,9 @@ mod tests {
             let identity = state::load(tmp.path(), &tmp.path().join("identity"))
                 .ok()
                 .unwrap();
+            let (own, node_id) = (Uuid::now_v7(), Uuid::from_u128(1));
+            let spool = Spool::open(tmp.path(), node_id, own, u64::MAX);
+            let outbox = Outbox::new(spool.ok().unwrap().0, false);
             let node = Node {
                 data: tmp.path(),
                 ca: ca.der.clone(),
@@ -1478,6 +1796,10 @@ mod tests {
                 keepalive: failpoint::keepalive(&|_| None),
                 boot_id: Uuid::now_v7(),
                 renew_discard: None,
+                gauge: Arc::clone(&outbox.gauge),
+                max_workers: 1,
+                workers: Arc::new(Idle::default()),
+                adapters: Arc::new(Adapters::new(PathBuf::new(), BTreeMap::new())),
                 identity,
             };
             let mut report = Report {
@@ -1488,9 +1810,9 @@ mod tests {
                 warned: false,
                 log: &|_| {},
             };
-            let spool = Spool::open(tmp.path(), Uuid::from_u128(1), node.boot_id, u64::MAX);
+            node.adapters.check();
             let mut pace = Pace {
-                outbox: Outbox::new(spool.ok().unwrap().0),
+                outbox,
                 failures: 5,
                 renewal_at: Instant::now() + Duration::from_secs(3600),
                 renewed: None,
@@ -2580,23 +2902,29 @@ mod tests {
                 *bytes.last_mut().unwrap() ^= 1;
                 std::fs::write(&path, &bytes).unwrap();
                 assert_eq!(spool.batch(own).len(), 1);
-                assert!(spool.damaged());
+                assert!(spool.gauge().damaged());
             }
             let declared = spool.declared();
-            let mut outbox = Outbox::new(spool);
+            let mut outbox = Outbox::new(spool, false);
             let flight = Flight {
                 stream: own,
                 first: 1,
                 deadline: Instant::now(),
             };
-            assert!(outbox.answered(&|_| {}, &flight, ack(own, 3)), "{already}");
-            assert!(outbox.spool.damaged(), "{already}");
+            assert!(outbox.answered(&|_| {}, &flight, &ack(own, 3)), "{already}");
+            assert!(outbox.gauge.damaged(), "{already}");
             let readable = if already { 1 } else { 2 };
-            assert_eq!(outbox.spool.position(own), (readable, readable));
-            assert_eq!(first_segment(tmp.path(), own), bytes, "{already}");
-            let more = outbox.spool.append(vec![pb::PlatformEvent::default()]);
-            assert!(more.is_err(), "{already}");
-            assert_eq!(outbox.next(&declared).map(|(id, _)| id), Some(A));
+            {
+                let mut spool = outbox.spool.lock().unwrap();
+                assert_eq!(spool.position(own), (readable, readable));
+                assert_eq!(first_segment(tmp.path(), own), bytes, "{already}");
+                let more = spool.append(vec![pb::PlatformEvent::default()]);
+                assert!(more.is_err(), "{already}");
+            }
+            let Turn::Batch(next, _) = outbox.next(&declared) else {
+                panic!("no batch");
+            };
+            assert_eq!(next, A);
         }
     }
 
@@ -2743,5 +3071,645 @@ mod tests {
         assert_eq!(connects(&fake), 1);
         let own = Uuid::parse_str(&boot_ids(&fake)[0]).unwrap();
         assert!(!first_segment(tmp.path(), own).is_empty());
+    }
+
+    fn command() -> control_message::Body {
+        control_message::Body::Command(pb::Command {
+            command_id: Uuid::from_u128(5).to_string(),
+            command_type: pb::CommandType::DispatchTask.into(),
+            payload: Some(pb::command::Payload::DispatchTask(Default::default())),
+            ..Default::default()
+        })
+    }
+
+    const LOST: &str = "the connection was lost; next attempt in ";
+
+    /// 10.1: only the test feed starts a worker. A command of the server ends the session, with a
+    /// batch in flight too.
+    #[tokio::test]
+    async fn a_dispatch_from_the_server_ends_the_session_and_nothing_starts() {
+        for in_flight in [false, true] {
+            let ca = Arc::new(Ca::new());
+            let mut send = vec![welcome(60_000, 1_000)];
+            if !in_flight {
+                send.push(command());
+            }
+            let (port, fake) = listen(&ca, ca.chain(), vec![Step::Stream(send, None)]);
+            let tmp = TempDir::new();
+            enrolled(tmp.path(), &ca, port, 2999);
+            if in_flight {
+                left_by(tmp.path(), 1, A, 1);
+                fake.answer(|_| Some(command()));
+            }
+            let idle = Arc::default();
+            let ran = until_idle(tmp.path(), &|_| None, &idle, || printed(LOST)).await;
+            assert!(ran.result.is_ok(), "{:?}", ran.result);
+            assert!(idle.setup.lock().unwrap().as_ref().unwrap().feed.is_none());
+            for folder in ["work", "workers"] {
+                assert!(!tmp.path().join(folder).exists(), "{folder}");
+            }
+            assert_eq!(stream_dir(tmp.path(), A).exists(), in_flight);
+        }
+    }
+
+    #[test]
+    fn only_an_answer_to_the_batch_in_flight_is_taken() {
+        let flight = Flight {
+            stream: A,
+            first: 1,
+            deadline: Instant::now(),
+        };
+        for own in [ack(A, 1), rewind(A, 1), rejected(A, "x", None)] {
+            assert!(answers(&flight, &own));
+        }
+        for other in [
+            ack(B, 1),
+            rewind(B, 1),
+            rejected(B, "x", None),
+            command(),
+            welcome(1, 1),
+        ] {
+            assert!(!answers(&flight, &other));
+        }
+    }
+
+    /// Holds the lock of the spool on its own thread until told, at most 10 s: a daemon that waited
+    /// for it would stand still, and the test would not hang for ever.
+    fn hold(spool: Arc<Mutex<Spool>>) -> std::sync::mpsc::Sender<()> {
+        let (release, released) = std::sync::mpsc::channel();
+        let (locked, ready) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _spool = spool.lock().unwrap();
+            let _ = locked.send(());
+            let _ = released.recv_timeout(Duration::from_secs(10));
+        });
+        ready.recv().unwrap();
+        release
+    }
+
+    /// `Hello` waits for the streams it names; the wait stops no stop signal.
+    #[tokio::test]
+    async fn a_stop_is_heard_while_hello_waits_for_the_spool() {
+        let (_ca, tmp, fake) = spooling();
+        let idle: Arc<Idle> = Arc::default();
+        let held = Arc::new(Mutex::new(None));
+        let holder = Arc::clone(&held);
+        LINES.take();
+        let (stop, mut signals) = mpsc::channel(2);
+        let start = supervised(&idle);
+        let supervise = move |setup: Setup| {
+            *holder.lock().unwrap() = Some(hold(Arc::clone(&setup.spool)));
+            start(setup)
+        };
+        let started = std::time::Instant::now();
+        let serving = serve(tmp.path(), &|_| None, &mut signals, &|_| {}, supervise);
+        let driver = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let _ = stop.send(()).await;
+            std::future::pending::<()>().await;
+        };
+        let result = tokio::select! {
+            result = serving => result,
+            () = driver => unreachable!(),
+        };
+        assert!(result.is_ok(), "{result:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(connects(&fake), 0, "no Hello without the streams");
+        assert_eq!(idle.stops(), ["stopped"]);
+    }
+
+    #[tokio::test]
+    async fn heartbeats_go_on_while_an_answer_waits_for_the_spool() {
+        let ca = Arc::new(Ca::new());
+        let step = Step::Stream(vec![welcome(1_000, 1_000)], None);
+        let (port, fake) = listen(&ca, ca.chain(), vec![step]);
+        let tmp = TempDir::new();
+        enrolled(tmp.path(), &ca, port, 2999);
+        // Two batches.
+        left_by(tmp.path(), 1, A, 600);
+        let idle: Arc<Idle> = Arc::default();
+        let holder = Arc::new(Mutex::new(None));
+        let (server_idle, server_holder) = (Arc::clone(&idle), Arc::clone(&holder));
+        fake.answer(move |events| {
+            // Before the first answer leaves.
+            if events[0].sequence == 1 {
+                *server_holder.lock().unwrap() = Some(hold(server_idle.spool().unwrap()));
+            }
+            Some(ack_all(events))
+        });
+        let seen = std::cell::Cell::new(None);
+        let done = || {
+            let held = holder.lock().unwrap().is_some();
+            if held && seen.get().is_none() {
+                seen.set(Some(beats(&fake)));
+            }
+            if held && seen.get().is_some_and(|n| beats(&fake) >= n + 2) {
+                // Still held: nothing more was sent, and nothing was deleted.
+                if let Some(release) = holder.lock().unwrap().take() {
+                    assert_eq!(batches(&fake), [(A, 1, 500)]);
+                    assert!(stream_dir(tmp.path(), A).exists());
+                    release.send(()).unwrap();
+                }
+            }
+            said(ALL_STORED) == 1
+        };
+        let started = std::time::Instant::now();
+        let ran = until_idle(tmp.path(), &|_| None, &idle, done).await;
+        assert!(ran.result.is_ok(), "{:?}", ran.result);
+        assert!(
+            started.elapsed() < Duration::from_secs(9),
+            "the release, not the limit"
+        );
+        assert_eq!(batches(&fake), [(A, 1, 500), (A, 501, 600)]);
+        assert_eq!(ran.lines, [CONNECTED, ALL_STORED]);
+    }
+
+    #[tokio::test]
+    async fn a_worker_stream_is_not_declared_and_not_sent() {
+        let (_ca, tmp, fake) = spooling();
+        left_by(tmp.path(), 1, A, 1);
+        let worker = Uuid::from_u128(0x71);
+        let spool = Spool::open(tmp.path(), Uuid::from_u128(1), B, u64::MAX);
+        let spool = Mutex::new(spool.ok().unwrap().0);
+        let mut stream = WorkerStream::create(&spool, worker, Uuid::from_u128(7)).unwrap();
+        let event = pb::PlatformEvent {
+            stream_id: worker.to_string(),
+            sequence: 1,
+            ..Default::default()
+        };
+        stream.append(&[event]).unwrap();
+        let ran = until(tmp.path(), two_beats_after(&fake, || said(ALL_STORED) == 1)).await;
+        assert!(ran.result.is_ok(), "{:?}", ran.result);
+        let daemon = i32::from(pb::StreamKind::Daemon);
+        assert_eq!(hellos(&fake), [[(A.to_string(), daemon, 1)]]);
+        assert_eq!(batches(&fake), [(A, 1, 1)]);
+        assert!(stream_dir(tmp.path(), worker).exists());
+    }
+
+    #[tokio::test]
+    async fn every_end_of_the_sessions_stops_the_workers_once() {
+        let refused = |code, reason| Step::Call(code, reason);
+        // Disabled, enroll again, and a signal: only the first two end by themselves.
+        for (step, calls) in [
+            (
+                refused(Code::PermissionDenied, "node_disabled"),
+                &["disabled", LAST][..],
+            ),
+            (
+                refused(Code::Unauthenticated, "certificate_superseded"),
+                &["stopped", LAST][..],
+            ),
+            (welcoming(), &["stopped"][..]),
+        ] {
+            let ca = Arc::new(Ca::new());
+            // A lost session first: it is no end.
+            let first = refused(Code::Unavailable, "unavailable");
+            let (port, fake) = listen(&ca, ca.chain(), vec![first, step]);
+            let tmp = TempDir::new();
+            enrolled(tmp.path(), &ca, port, 2999);
+            let idle = Arc::default();
+            let done = || said(CONNECTED) == 1 && beats(&fake) >= 1;
+            let ran = until_idle(tmp.path(), &|_| None, &idle, done).await;
+            assert_eq!(connects(&fake), 2, "{:?}", ran.result);
+            assert_eq!(idle.stops(), calls);
+        }
+    }
+
+    /// The real supervisor, not the stub: the last pass reaches it.
+    #[tokio::test]
+    async fn after_enroll_again_the_leftovers_are_gone() {
+        let ca = Arc::new(Ca::new());
+        let step = Step::Call(Code::Unauthenticated, "certificate_superseded");
+        let (port, _fake) = listen(&ca, ca.chain(), vec![step]);
+        let tmp = TempDir::new();
+        enrolled(tmp.path(), &ca, port, 2999);
+        let left = tmp.path().join("work/left-over");
+        let late = left.clone();
+        let supervise = move |setup| {
+            let supervisor = Supervisor::start(setup)?;
+            // Noted after the first pass of the sweep: only the last pass can take it now.
+            std::thread::sleep(Duration::from_millis(500));
+            std::fs::create_dir_all(&late).unwrap();
+            supervisor.leave("left-over");
+            Ok(Arc::new(supervisor) as Arc<dyn Workers>)
+        };
+        let (_stop, mut signals) = mpsc::channel(2);
+        let serving = serve(tmp.path(), &|_| None, &mut signals, &|_| {}, supervise);
+        let result = tokio::time::timeout(Duration::from_secs(20), serving)
+            .await
+            .expect("serve did not end");
+        assert!(
+            matches!(result, Err(Failure::ReenrollRequired)),
+            "{result:?}"
+        );
+        assert!(!left.exists(), "the last pass did not run");
+    }
+
+    #[tokio::test]
+    async fn a_signal_ends_the_wait_for_the_workers() {
+        // Once after the sessions ended by themselves, once after a first signal.
+        for by_signal in [false, true] {
+            let ca = Arc::new(Ca::new());
+            let step = if by_signal {
+                welcoming()
+            } else {
+                Step::Call(Code::PermissionDenied, "node_disabled")
+            };
+            let (port, fake) = listen(&ca, ca.chain(), vec![step]);
+            let tmp = TempDir::new();
+            enrolled(tmp.path(), &ca, port, 2999);
+            let idle: Arc<Idle> = Arc::default();
+            idle.hang.store(true, Ordering::Relaxed);
+            let (stop, mut signals) = mpsc::channel(2);
+            let serving = serve(
+                tmp.path(),
+                &|_| None,
+                &mut signals,
+                &|_| {},
+                supervised(&idle),
+            );
+            let driver = async {
+                if by_signal {
+                    while beats(&fake) == 0 {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    let _ = stop.send(()).await;
+                }
+                while idle.stops().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                // The wait is on: nothing ends it but the next signal.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let _ = stop.send(()).await;
+                std::future::pending::<()>().await;
+            };
+            let started = std::time::Instant::now();
+            let result = tokio::time::timeout(Duration::from_secs(20), async {
+                tokio::select! {
+                    result = serving => result,
+                    () = driver => unreachable!(),
+                }
+            })
+            .await
+            .expect("the signal did not end the wait");
+            assert!(started.elapsed() >= Duration::from_millis(300));
+            assert_eq!(result.is_ok(), by_signal, "the code stays: {result:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_signal_ends_the_last_deletion_pass() {
+        let ca = Arc::new(Ca::new());
+        let step = Step::Call(Code::PermissionDenied, "node_disabled");
+        let (port, _fake) = listen(&ca, ca.chain(), vec![step]);
+        let tmp = TempDir::new();
+        enrolled(tmp.path(), &ca, port, 2999);
+        let idle: Arc<Idle> = Arc::default();
+        idle.hang_last.store(true, Ordering::Relaxed);
+        let (stop, mut signals) = mpsc::channel(2);
+        let serving = serve(
+            tmp.path(),
+            &|_| None,
+            &mut signals,
+            &|_| {},
+            supervised(&idle),
+        );
+        let started = std::time::Instant::now();
+        let driver = async {
+            while !idle.stops().contains(&LAST) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // The daemon waits for the pass: nothing ends it but the signal.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = stop.send(()).await;
+            std::future::pending::<()>().await;
+        };
+        let result = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::select! {
+                result = serving => result,
+                () = driver => unreachable!(),
+            }
+        })
+        .await
+        .expect("the signal did not end the pass");
+        assert!(matches!(result, Err(Failure::NodeDisabled)), "{result:?}");
+        // Also against a pass on the runtime thread, which the timeout above cannot cut.
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    /// The start-up work kills what a crash left and deletes folders: it can take long.
+    #[tokio::test]
+    async fn a_signal_during_the_start_up_work_ends_the_daemon() {
+        let (_ca, tmp, fake) = spooling();
+        let (stop, mut signals) = mpsc::channel(2);
+        let (entered, started_up) = oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let supervise = move |_| {
+            let _ = entered.send(());
+            let _ = released.recv_timeout(Duration::from_secs(10));
+            Ok(Arc::new(Idle::default()) as Arc<dyn Workers>)
+        };
+        let started = std::time::Instant::now();
+        let serving = serve(tmp.path(), &|_| None, &mut signals, &|_| {}, supervise);
+        let driver = async {
+            let _ = started_up.await;
+            let _ = stop.send(()).await;
+            std::future::pending::<()>().await;
+        };
+        let result = tokio::select! {
+            result = serving => result,
+            () = driver => unreachable!(),
+        };
+        assert!(result.is_ok(), "{result:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(connects(&fake), 0);
+        drop(release);
+    }
+
+    #[tokio::test]
+    async fn a_signal_that_ends_the_wait_does_not_wait_for_enroll() {
+        let ca = Arc::new(Ca::new());
+        let step = Step::Call(Code::Unauthenticated, "certificate_superseded");
+        let (port, _fake) = listen(&ca, ca.chain(), vec![step]);
+        let tmp = TempDir::new();
+        enrolled(tmp.path(), &ca, port, 2999);
+        let idle: Arc<Idle> = Arc::default();
+        idle.hang.store(true, Ordering::Relaxed);
+        let (stop, mut signals) = mpsc::channel(2);
+        let serving = serve(
+            tmp.path(),
+            &|_| None,
+            &mut signals,
+            &|_| {},
+            supervised(&idle),
+        );
+        let signalled = std::cell::Cell::new(None);
+        let driver = async {
+            while idle.stops().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // As an `enroll` that runs now would.
+            let _enroll = identity::lock_enroll(tmp.path()).ok().unwrap();
+            signalled.set(Some(std::time::Instant::now()));
+            let _ = stop.send(()).await;
+            std::future::pending::<()>().await;
+        };
+        let result = tokio::select! {
+            result = serving => result,
+            () = driver => unreachable!(),
+        };
+        assert!(
+            matches!(result, Err(Failure::ReenrollRequired)),
+            "{result:?}"
+        );
+        assert!(signalled.get().unwrap().elapsed() < Duration::from_secs(2));
+    }
+
+    /// A process of its own: the lock stays with it, and so do its signal handlers.
+    #[test]
+    fn run_keeps_the_lock_until_the_process_ends() {
+        const CHILD: &str = "DAEMON_RUN_CHILD";
+        if let Some(data) = std::env::var_os(CHILD) {
+            let data = PathBuf::from(data);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let ran = runtime.block_on(run(&data, &|_| None));
+            assert!(ran.is_err(), "not enrolled");
+            assert_eq!(identity::daemon_process(&data), "running");
+            return;
+        }
+        let tmp = TempDir::new();
+        let name = std::thread::current().name().unwrap().to_owned();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name])
+            .env(CHILD, tmp.path())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && said.contains("1 passed"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn the_worker_is_looked_for_next_to_the_file_and_not_next_to_a_link() {
+        let tmp = TempDir::new();
+        let real = tmp.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("wb-daemon"), "").unwrap();
+        let link = tmp.path().join("wb-daemon");
+        std::os::unix::fs::symlink(real.join("wb-daemon"), &link).unwrap();
+        let beside = std::fs::canonicalize(&real).unwrap().join("wb-worker");
+        assert_eq!(worker_beside(&link).unwrap(), beside);
+    }
+
+    /// The worker and each agent binary: a program that others can change ends the start.
+    #[tokio::test]
+    async fn a_program_that_others_can_change_ends_the_start() {
+        let (_ca, tmp, fake) = spooling();
+        let open = tmp.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::fs::write(open.join("agent"), "").unwrap();
+        let toml = tmp.path().join("daemon.toml");
+        let configure = |binary: &Path| {
+            let text = format!("[adapters.fake-one]\nbinary = \"{}\"\n", binary.display());
+            std::fs::write(&toml, text).unwrap();
+            std::fs::set_permissions(&toml, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        let refused = |ran: &Ran| matches!(&ran.result, Err(Failure::Config(why)) if why.contains("others can change it"));
+        configure(&open.join("agent"));
+        let ran = until(tmp.path(), || false).await;
+        assert!(refused(&ran), "{:?}", ran.result);
+        // Only a test build can be given another worker.
+        #[cfg(feature = "failpoints")]
+        {
+            configure(Path::new("/bin/sh"));
+            let feed = tmp.path().join("feed");
+            std::fs::write(&feed, "").unwrap();
+            std::fs::set_permissions(&feed, std::fs::Permissions::from_mode(0o600)).unwrap();
+            // A worker that is not there yet, in a folder where anybody can put one.
+            let worker = open.join("wb-worker");
+            let env = |name: &str| {
+                if name.ends_with("TEST_FEED") {
+                    Some(feed.clone().into())
+                } else {
+                    name.ends_with("TEST_WORKER_BIN")
+                        .then(|| worker.clone().into())
+                }
+            };
+            let ran = until_with(tmp.path(), &env, || false).await;
+            assert!(refused(&ran), "{:?}", ran.result);
+        }
+        assert_eq!(connects(&fake), 0);
+    }
+
+    #[tokio::test]
+    async fn daemon_toml_and_the_supervisor_give_the_capacity() {
+        let (_ca, tmp, fake) = spooling();
+        let toml = tmp.path().join("daemon.toml");
+        std::fs::write(&toml, "max_workers = 3\n").unwrap();
+        std::fs::set_permissions(&toml, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let idle: Arc<Idle> = Arc::default();
+        idle.running.store(2, Ordering::Relaxed);
+        let done = || beats(&fake) >= 1;
+        let ran = until_idle(tmp.path(), &|_| None, &idle, done).await;
+        assert!(ran.result.is_ok(), "{:?}", ran.result);
+        for capacity in &capacities(&fake)[..2] {
+            assert_eq!((capacity.max_workers, capacity.running_workers), (3, 2));
+        }
+        {
+            let setup = idle.setup.lock().unwrap();
+            let setup = setup.as_ref().unwrap();
+            assert_eq!(setup.max_workers, 3);
+            assert_eq!(setup.worker.file_name().unwrap(), "wb-worker");
+            assert!(setup.worker.is_absolute() && setup.data == tmp.path());
+        }
+
+        // A refused file ends the start before any connection.
+        std::fs::write(&toml, "max_workers = 3\nx = 1\n").unwrap();
+        let before = connects(&fake);
+        let ran = until(tmp.path(), || false).await;
+        assert!(
+            matches!(&ran.result, Err(Failure::Config(why)) if why.contains("line 2")),
+            "{:?}",
+            ran.result
+        );
+        assert_eq!(connects(&fake), before);
+    }
+
+    /// The names of the capabilities of each report after `Hello`.
+    fn reports(fake: &Fake) -> Vec<Vec<String>> {
+        let seen = fake.seen.lock().unwrap();
+        let report = |m: &daemon_message::Body| match m {
+            daemon_message::Body::CapabilityReport(r) => Some(keys(&r.capabilities)),
+            _ => None,
+        };
+        seen.messages.iter().filter_map(report).collect()
+    }
+
+    fn keys(capabilities: &[Capability]) -> Vec<String> {
+        capabilities.iter().map(|c| c.key.clone()).collect()
+    }
+
+    fn hello_keys(fake: &Fake) -> Vec<String> {
+        let seen = fake.seen.lock().unwrap();
+        let hello = |m: &daemon_message::Body| match m {
+            daemon_message::Body::Hello(h) => Some(keys(&h.capabilities)),
+            _ => None,
+        };
+        seen.messages.iter().find_map(hello).unwrap()
+    }
+
+    const HOST: [&str; 3] = ["host/os", "host/arch", "daemon/version"];
+
+    /// `Hello` does not wait for the adapter check; one report follows when it ends.
+    #[tokio::test]
+    async fn an_adapter_is_reported_in_hello_or_in_one_report_after_it() {
+        let report = r#"{"adapters": [{"frameworkId": "fake-one", "implementation": "acp",
+            "status": "healthy", "protocol": "p", "credentialModes": [], "capabilities": [],
+            "checkedAt": "2026-12-24T10:00:00.000000Z", "repoConfigPaths": []}]}"#;
+        let all = [&HOST[..], &["adapter/fake-one"]].concat();
+        for early in [true, false] {
+            let (_ca, tmp, fake) = spooling();
+            let go = tmp.path().join("go");
+            let body = format!(
+                "while [ ! -e '{}' ]; do sleep 0.05; done\necho '{}'",
+                go.display(),
+                report.replace('\n', " ")
+            );
+            let worker = crate::adapters::testing::script(tmp.path(), &body);
+            let id = wb_domain::values::AgentFrameworkId::parse("fake-one").unwrap();
+            let binaries = BTreeMap::from([(id, PathBuf::from("/bin/agent"))]);
+            let adapters = Arc::new(Adapters::new(worker, binaries));
+            let checked = Arc::clone(&adapters);
+            let check = std::thread::spawn(move || checked.check());
+            if early {
+                std::fs::write(&go, "").unwrap();
+                while !adapters.checked() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            let spool = Spool::open(tmp.path(), Uuid::from_u128(1), Uuid::now_v7(), u64::MAX);
+            let outbox = Outbox::new(spool.ok().unwrap().0, false);
+            let identity = state::load(tmp.path(), &tmp.path().join("identity"))
+                .ok()
+                .unwrap();
+            let mut node = Node {
+                data: tmp.path(),
+                ca: _ca.der.clone(),
+                version: "0.1.0".to_owned(),
+                keepalive: failpoint::keepalive(&|_| None),
+                boot_id: Uuid::now_v7(),
+                renew_discard: None,
+                gauge: Arc::clone(&outbox.gauge),
+                max_workers: 1,
+                workers: Arc::new(Idle::default()),
+                adapters,
+                identity,
+            };
+            let mut report = Report {
+                data: tmp.path(),
+                pubkey_sha256: node.identity.pubkey_sha256.clone(),
+                now: state::read(tmp.path(), &node.identity.pubkey_sha256),
+                written: None,
+                warned: false,
+                log: &|_| {},
+            };
+            let done = std::pin::pin!(async {
+                while beats(&fake) < 1 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                std::fs::write(&go, "").unwrap();
+                let at = beats(&fake);
+                while beats(&fake) < at + 2 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+            let ended = node.attempts(&mut report, outbox, done);
+            let ended = tokio::time::timeout(Duration::from_secs(20), ended).await;
+            assert!(ended.unwrap().is_none());
+            check.join().unwrap();
+            if early {
+                assert_eq!(hello_keys(&fake), all);
+                assert!(reports(&fake).is_empty());
+            } else {
+                assert_eq!(hello_keys(&fake), HOST);
+                assert_eq!(reports(&fake), std::slice::from_ref(&all));
+            }
+        }
+    }
+
+    /// Today's installations: no `daemon.toml`, so no worker is asked and no report is sent.
+    #[tokio::test]
+    async fn without_an_adapter_entry_no_report_follows_hello() {
+        let (_ca, tmp, fake) = spooling();
+        let ran = until(tmp.path(), || beats(&fake) >= 2).await;
+        assert!(ran.result.is_ok(), "{:?}", ran.result);
+        assert_eq!(hello_keys(&fake), HOST);
+        assert!(reports(&fake).is_empty());
+    }
+
+    /// 10.1: while the feed is on no event leaves; the session goes on.
+    #[cfg(feature = "failpoints")]
+    #[tokio::test]
+    async fn the_feed_stops_the_events_and_not_the_heartbeats() {
+        let (_ca, tmp, fake) = spooling();
+        left_by(tmp.path(), 1, A, 3);
+        let feed = tmp.path().join("feed");
+        std::fs::write(&feed, "").unwrap();
+        std::fs::set_permissions(&feed, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let env = |name: &str| name.ends_with("TEST_FEED").then(|| feed.clone().into());
+        let idle = Arc::default();
+        let done = || beats(&fake) >= 2;
+        let ran = until_idle(tmp.path(), &env, &idle, done).await;
+        assert!(ran.result.is_ok(), "{:?}", ran.result);
+        assert!(idle.setup.lock().unwrap().as_ref().unwrap().feed.is_some());
+        assert!(batches(&fake).is_empty());
+        assert!(stream_dir(tmp.path(), A).exists());
     }
 }

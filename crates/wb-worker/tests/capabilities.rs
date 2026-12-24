@@ -9,6 +9,24 @@ use serde_json::Value;
 use support::{API_KEY, Attempt, WORKER};
 use wb_domain::adapter::{AdapterHealth, HealthStatus};
 
+/// The acceptance tests of the daemon take the fake agent as the CLI: it must count as healthy.
+#[test]
+fn the_fake_agent_is_a_healthy_cli() {
+    let dir = Attempt::new();
+    let out = Command::new(WORKER)
+        .arg("--capabilities")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("WB_ADAPTER_CLAUDE_CODE_BINARY", support::fake_agent())
+        .current_dir(&dir.root)
+        .output()
+        .expect("wb-worker starts");
+    let said: Value = serde_json::from_slice(&out.stdout).expect("JSON on stdout");
+    let adapters: Vec<AdapterHealth> =
+        serde_json::from_value(said["adapters"].clone()).expect("the adapters");
+    assert_eq!(adapters[0].status, HealthStatus::Healthy);
+}
+
 #[test]
 fn t10a10_the_health_follows_the_version_of_the_cli() {
     let dir = Attempt::new();

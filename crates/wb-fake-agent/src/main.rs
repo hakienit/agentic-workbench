@@ -4,8 +4,10 @@
 //! Dockerfile builds and copies `wb-server` only, and CI-01 refuses a product crate that depends on
 //! this one.
 //!
-//! Its arguments are ignored. It reads stdin to the end, as the CLI does with `-p`, and takes its mode
-//! from the first line that starts with `wb-fake-agent: `, followed by a JSON array:
+//! `--version` as the only argument: the version line of the CLI that the recordings are of, and
+//! exit 0; the health check of the adapter asks for it. Any other arguments are ignored. It reads
+//! stdin to the end, as the CLI does with `-p`, and takes its mode from the first line that starts
+//! with `wb-fake-agent: `, followed by a JSON array:
 //!
 //! - `["replay", file]`: the file, unchanged; exit 1 if its last `result` has `is_error` true, else 0.
 //! - `["die-after", file, n]`: n lines, then exit 1.
@@ -50,6 +52,10 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<u8, String> {
+    if std::env::args_os().skip(1).collect::<Vec<_>>() == ["--version"] {
+        let out = writeln!(std::io::stdout(), "2.1.346 (Claude Code)");
+        return out.map(|()| 0).map_err(|e| format!("stdout: {e}"));
+    }
     let mut prompt = Vec::new();
     std::io::stdin()
         .read_to_end(&mut prompt)

@@ -308,6 +308,10 @@ Câu trả lời này KHÔNG duyệt:
 - Sau: cùng lượng dữ liệu với trần lớn chạy tới hết, đúng số thứ tự cuối; ở trần nhỏ, khi worker bị chặn đã bị dừng, các event daemon còn giữ nối tiếp trong spool không có lỗ hổng.
 - Phần không chứng minh được ở M3: "worker còn sống, đang bị chặn, chạy tiếp khi có chỗ". Ghi là CHƯA CHẠY, tới M4; ở M3 chỉ có bài kiểm nhỏ của B-03 với spool và pipe thật.
 
+**Quyết định thay PM (advisor) 2 (2026-12-24): nhánh thử sớm cho phần B của WB-010.** Đẩy cây hiện tại lên một nhánh thử có pull request nháp để mã Linux được biên dịch và chạy lần đầu, trong khi kỹ sư còn sửa bài kiểm.
+- Đây chỉ là lần chạy sơ bộ, không phải bằng chứng nghiệm thu: cây còn thay đổi. Trước khi nghiệm thu phải chạy lại đủ các job trên cây cuối cùng.
+- Không đưa vào nhánh: ghi chú bàn giao, workflow SP-08, mã spike.
+
 ## Khoảng trống
 
 **G-01. "12 component" nhưng digest liệt kê 16.** Đã giải quyết bằng văn bản gốc (source-details.md §1): 12 là bảng trách nhiệm (API Gateway, Project Service, Workflow Orchestrator, Task Dispatcher, Agent Registry, Policy Engine, Workflow Backend, Event Store, Message Transport, Node Daemon, Worker Runtime, Framework Adapter). Artifact Storage và 3 nhóm adapter còn lại (LLM Provider, Tool, Testing) không được đếm. Cách đọc trước đây của kiến trúc sư (4 nhóm Extensibility là extension point) bị thay. P0 vẫn cần Artifact Storage cho AC-13: là module `artifacts` của `wb-server`, không phải component thứ 13.

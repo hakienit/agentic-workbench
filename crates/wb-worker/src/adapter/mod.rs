@@ -47,6 +47,7 @@ pub fn select(id: &AgentFrameworkId) -> Option<ClaudeCode> {
 
 /// The health of every adapter, for `--capabilities`.
 pub async fn capabilities() -> Vec<AdapterHealth> {
-    let adapter = ClaudeCode::for_capabilities(|n| std::env::var_os(n));
+    let names = std::env::vars_os().map(|(name, _)| name);
+    let adapter = ClaudeCode::for_capabilities(|n| std::env::var_os(n), names);
     vec![adapter.health_check().await]
 }

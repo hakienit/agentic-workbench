@@ -52,10 +52,22 @@ impl ClaudeCode {
         }
     }
 
-    /// For `--capabilities`, which starts no session: `claude` of `PATH` when unset.
-    pub fn for_capabilities(env: impl Fn(&str) -> Option<OsString>) -> Self {
+    /// For `--capabilities`, which starts no session: `claude` of `PATH`, but only when no variable
+    /// of `names` (every variable that is set) names a CLI. Where only another adapter is
+    /// configured, or an id is mistyped, nothing of `PATH` is run.
+    pub fn for_capabilities(
+        env: impl Fn(&str) -> Option<OsString>,
+        names: impl IntoIterator<Item = OsString>,
+    ) -> Self {
+        let named = names.into_iter().any(|name| {
+            let name = name.to_str();
+            name.is_some_and(|n| n.starts_with("WB_ADAPTER_") && n.ends_with("_BINARY"))
+        });
         Self {
-            binary: resolve(env("WB_ADAPTER_CLAUDE_CODE_BINARY"), env("PATH")),
+            binary: resolve(
+                env("WB_ADAPTER_CLAUDE_CODE_BINARY"),
+                env("PATH").filter(|_| !named),
+            ),
         }
     }
 
@@ -325,10 +337,31 @@ mod tests {
         std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
         let path_only = |name: &str| (name == "PATH").then(|| temp.path("").into());
         assert_eq!(ClaudeCode::for_run(path_only).binary, None);
-        let found = ClaudeCode::for_capabilities(path_only).binary;
+        let found = ClaudeCode::for_capabilities(path_only, []).binary;
         assert_eq!(found, Some(temp.path("").join("claude")));
         let set = |_: &str| Some(cli.clone().into_os_string());
         assert_eq!(ClaudeCode::for_run(set).binary, Some(cli.clone()));
+    }
+
+    #[test]
+    fn a_named_cli_of_any_adapter_keeps_capabilities_out_of_path() {
+        let temp = Temp::new();
+        let cli = temp.path("claude");
+        std::fs::write(&cli, "").unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path_only = |name: &str| (name == "PATH").then(|| temp.path("").into());
+        let found = |name: &str| {
+            let names = ["HOME".into(), name.into()];
+            ClaudeCode::for_capabilities(path_only, names).binary
+        };
+        // Another adapter, and this one under a mistyped id.
+        for name in ["WB_ADAPTER_FAKE_BINARY", "WB_ADAPTER_CLAUDE_CDOE_BINARY"] {
+            assert_eq!(found(name), None, "{name}");
+        }
+        // Variables that name no CLI change nothing.
+        for name in ["WB_ADAPTER_CLAUDE_CODE_HOME", "MY_BINARY"] {
+            assert_eq!(found(name), Some(temp.path("").join("claude")), "{name}");
+        }
     }
 
     #[tokio::test]

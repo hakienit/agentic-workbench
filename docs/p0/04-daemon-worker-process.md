@@ -144,13 +144,13 @@ Gốc thư mục dữ liệu theo mục 01 §9.2. Bên trong (đề xuất của
   workers/<worker_id>.json   bản ghi worker để đối soát (mục 15)
   sandbox/<worker_id>/ profile sinh ra (SBPL, ...); nằm ngoài workspace để sandbox không sửa được
   artifacts/<execution_id>/<sha256>   artifact chờ upload (mục 13)
-  work/<execution_id>-<attempt>/      workspace của một attempt
+  work/<execution_id>-<fence>/      workspace của một attempt
 ```
 
 Workspace của một attempt:
 
 ```
-work/<execution_id>-<attempt>/
+work/<execution_id>-<fence>/
   repo/   bản sao repo (mục 9.1)
   repo-agent-config/   file cấu hình agent của repo đã dời ra khỏi repo/ (mục 9.1, 08 §13); không phải cwd của agent, không nằm dưới repo/
   home/   HOME của agent ở chế độ api-key (trống)
@@ -160,7 +160,8 @@ work/<execution_id>-<attempt>/
 ```
 
 - Sandbox cấp đọc ghi cho cả workspace (mục 08 §3). Repo gốc trên node cá nhân không nằm trong sandbox.
-- Daemon tạo `work/<execution_id>-<attempt>/` và `out/` trước khi spawn, mở và giữ file descriptor của hai thư mục này suốt đời attempt. Mọi thao tác của daemon trong workspace (dời cấu hình agent, đọc evidence, xoá) đi từ các descriptor đó, không qua đường dẫn: agent có thể thay `out/` hay bất kỳ thành phần nào bằng symlink (mục 13). Sau khi daemon khởi động lại, thư mục attempt được mở lại từ descriptor của `data_dir/work/` bằng cùng luật mở không theo link (mục 13), không bao giờ bằng đường dẫn tuyệt đối.
+- Sửa 2026-12-24 (WB-010 phần B): tên thư mục dùng `fence` thay cho `attempt`, vì daemon nhận ra một lần chạy qua (execution, fence); cùng `attempt` với fence cao hơn sẽ trùng thư mục của lần chạy cũ còn mở.
+- Daemon tạo `work/<execution_id>-<fence>/` và `out/` trước khi spawn, mở và giữ file descriptor của hai thư mục này suốt đời attempt. Mọi thao tác của daemon trong workspace (dời cấu hình agent, đọc evidence, xoá) đi từ các descriptor đó, không qua đường dẫn: agent có thể thay `out/` hay bất kỳ thành phần nào bằng symlink (mục 13). Sau khi daemon khởi động lại, thư mục attempt được mở lại từ descriptor của `data_dir/work/` bằng cùng luật mở không theo link (mục 13), không bao giờ bằng đường dẫn tuyệt đối.
 - Việc duyệt và xoá của daemon không bao giờ vượt sang mount khác: Linux dùng `RESOLVE_NO_XDEV`; macOS và mọi bước duyệt so `st_dev` của từng thư mục con với thư mục attempt và bỏ qua (không vào, không xoá) thư mục khác thiết bị.
 - `input.workspace_path` trỏ gốc workspace. Adapter dùng `repo/` làm cwd của agent.
 - Kích thước workspace bị giới hạn bởi `limits` của snapshot (watchdog đo; mục 08 §5).
@@ -356,6 +357,7 @@ Tự kiểm chạy lúc daemon khởi động cho từng hồ sơ, gồm cả `c
 - **Điểm "đã giao cho daemon"**: event được coi là đã giao khi bản ghi của nó đã fsync. Daemon fsync theo lô (tối đa 50 ms hoặc 64 event). Event kết thúc (`EXECUTION_COMPLETED`, `_FAILED`, `_CANCELLED`) được fsync ngay, trước khi daemon xử lý mã thoát của worker. Dữ liệu worker đã ghi vào pipe vẫn còn trong pipe sau khi worker chết: khi worker thoát, daemon đọc stdout tới EOF và spool mọi frame còn lại trước khi tính `finalWorkerSeq` (mục 11). Chỉ event worker chưa kịp ghi vào pipe mới mất khi worker crash; daemon luôn phát `EXECUTION_FAILED` khi không có event kết thúc (ADR-0005 điểm 3).
 - **Chuyển lên và xoá**: daemon gửi theo thứ tự seq của từng stream; control plane ack seq liên tục cao nhất; daemon xoá segment khi mọi bản ghi trong đó đã được ack. Stream đã ack hết và đã có event kết thúc (hoặc là stream daemon của `boot_id` cũ) thì xoá thư mục.
 - **Đầy**: mặc định trần 1 GiB (cấu hình daemon). Trên 80%: health `degraded` (`spool_high`), capacity 0. Đạt 100%: daemon ngừng đọc pipe của worker, nên worker và agent bị chặn khi ghi (backpressure); daemon không bao giờ bỏ event để lấy chỗ. 16 MiB được giữ riêng cho stream của daemon để event crash và kết thúc vẫn ghi được. Backpressure kéo dài quá `spool.stall_timeout` (mặc định 10 phút, theo yêu cầu của mục 09) thì daemon kill worker đang bị chặn và phát `EXECUTION_FAILED` với `spool.full`.
+- **Bổ sung 2026-12-24 (WB-010 phần B, `docs/specs/WB-010-tasks.md` 10.3 và 10.5):** hai phía được kiểm riêng. Worker còn sống chỉ ghi khi tổng mọi stream nằm trong trần trừ phần giữ riêng (1/64 trần, tức 16 MiB của 1 GiB). Daemon ghi khi riêng byte của các stream daemon nằm trong trần; byte của worker không bao giờ tính cho daemon. Phần còn lại của worker đã chết luôn được ghi, kể cả trên trần. Vì vậy 1 GiB không phải giới hạn đĩa tuyệt đối: giới hạn cứng là trần (daemon) cộng trần trừ phần giữ riêng cộng `max_workers` × 4,3 MiB (worker), khoảng 2 036 MiB với một worker; bình thường chỉ vượt trần rất ít, vì trên 80% daemon không nhận việc mới. Khi khởi động mà không còn chỗ để ghi event của worker cũ, daemon không chờ: nó vẫn kết nối để gửi bớt spool, giữ attempt đó mở và thử lại mỗi 60 s (nới thứ tự ở mục 14.1 và 15).
 - **Bỏ có chủ đích**: chỉ khi control plane báo stream worker đã bị fencing (`Fenced`, ADR-0005 điểm 6) hoặc bị từ chối (`Rejected`, ADR-0015). Daemon kill worker nếu còn sống, xoá phần chưa ack của stream đó và ghi `EVENTS_DISCARDED` (`streamId`, `fromSeq`, `toSeq`, `reason` = `fenced` hoặc `rejected`) vào stream của daemon. Với `Rejected` (không phải `Fenced`), daemon ghi tiếp `EXECUTION_FAILED` (`reason = rejected`, mã do lý do của `Rejected` quyết: `limit.output` cho quota, `policy.violation` cho lý do khác, kèm `finalWorkerSeq`) trên stream của daemon, kể cả khi phần bị bỏ có event kết thúc (06 §5, ADR-0015 điểm 10). `Rejected` trên stream daemon có hai lý do: `stream_owner` (lỗi phần mềm của daemon; daemon ghi log lỗi, không bỏ gì) và `stream_quota` cho stream của boot cũ vượt quota boot (daemon giữ spool và gửi lại ở phiên sau, 06 §5.1). Event bị từ chối vì lý do khác trên stream daemon được control plane lưu thành placeholder và ack (06 §5), nên stream daemon không bao giờ kẹt.
 - **Gửi lại**: control plane có thể gửi `StreamRewind` cho một stream (mục 06 §5). Vì daemon chỉ xoá tới mức đã ack, phần cần gửi lại luôn còn trong spool.
 - **Cửa sổ gửi**: daemon giữ tối đa `maxInFlightEvents` (từ `Welcome`) event đã gửi mà chưa ack trên mỗi phiên, gồm mọi stream. Control plane chậm thì daemon chỉ chờ ack; không bỏ gì (06 §5.1). `Heartbeat` không tính vào cửa sổ.
@@ -385,7 +387,11 @@ Khi worker thoát, daemon đọc stdout của worker tới EOF và spool mọi f
 | Không có event kết thúc, mã 30 | `EXECUTION_FAILED` với `sandbox.setup_failed` (`reason = self_check`) |
 | Không có event kết thúc, mã khác hoặc bị tín hiệu | `EXECUTION_FAILED` với `worker.crashed` (`reason = exit` hoặc `signal`) |
 
-Bổ sung 2026-12-24 (WB-010 phần B), thành công mà thiếu bằng chứng: daemon chỉ ghi `EXECUTION_COMPLETED` của worker vào spool khi `result.json` và `transcript.ndjson` đã được khai báo và đã chép xong. Thiếu một file: daemon giữ lại event đó (không vào spool, không tính vào `finalWorkerSeq`) và ghi `EXECUTION_FAILED` với `evidence.missing` (`reason = result_missing` hoặc `transcript_missing`, `workerSpawned = true`). Run hỏng hoặc bị huỷ thì giữ event của worker, chỉ ghi log.
+Bổ sung 2026-12-24 (WB-010 phần B), thành công mà thiếu bằng chứng: daemon chỉ ghi `EXECUTION_COMPLETED` của worker vào spool khi `result.json` và `transcript.ndjson` đã được khai báo và đã chép xong. Thiếu một file: daemon giữ lại event đó (không vào spool, không tính vào `finalWorkerSeq`) và ghi `EXECUTION_FAILED` với `evidence.missing` (`reason = result_missing` hoặc `transcript_missing`, `workerSpawned = true`). Run hỏng hoặc bị huỷ thì giữ event của worker, chỉ ghi log. Vì vậy `EXECUTION_COMPLETED` là ngoại lệ của luật "event kết thúc được fsync ngay" ở mục 10: nó được ghi sau khi worker thoát và hai file đã chép. Daemon chết trong khoảng đó thì attempt được ghi là `worker.orphaned`.
+
+Bổ sung 2026-12-24 (WB-010 phần B), spool đầy khi worker đã chết: trần chỉ ràng buộc worker đang sống. Phần còn lại của worker đã chết luôn được ghi, kể cả vượt trần, và không lấy vào 16 MiB giữ riêng cho stream của daemon. Từ lúc worker chết, daemon nhận tối đa 64 event đang giữ cộng 256 KiB từ pipe; nhiều hơn là `worker.crashed` (`protocol`). Stream của daemon còn chỗ khi byte của chính nó + min(byte của worker, trần − phần giữ riêng) còn dưới trần; ngưỡng 80% đếm tất cả. Chỉ khi đĩa thật sự hết chỗ thì stream mới bị cắt: nó dừng ở event cuối đã ghi (`finalWorkerSeq`), daemon vẫn đọc và kiểm phần không ghi được. Nếu vì vậy thiếu event kết thúc: `spool.full` (`stall`), hoặc mã của `EXECUTION_FAILED` bị mất. Mọi `EXECUTION_FAILED` của daemon sau khi cắt ghi trong `message`: `worker stream cut after <seq cuối đã ghi> of <seq cuối đã đọc>`. Lỗi ghi khác "hết chỗ" làm daemon thoát mã 1; lần khởi động sau đối soát theo mục 15.
+
+Bổ sung 2026-12-24 (WB-010 phần B), dừng daemon: mọi đường thoát của `run` đều dừng worker bằng `Cancel(node_shutdown)`. Lúc dừng, ân hạn không quá 30 s và hạn kill không quá 15 s dù command cho nhiều hơn; cả việc dừng không quá 60 s, phần còn dở để lần khởi động sau xử lý. `node.shutdown` có thêm `reason = stopped` khi daemon dừng mà node không bị vô hiệu. Workspace còn lại được xoá ở lần khởi động sau.
 
 `EXECUTION_FAILED` của daemon mang `workerSpawned`, `finalWorkerSeq`, `exitCode`, `signal`, và `causationId` bằng `eventId` của `WORKER_EXITED` (mục 06 §4).
 
@@ -408,7 +414,7 @@ Mã lỗi của tầng thực thi dùng đúng tên trong bảng mã của `09-e
 | `spool.full` | `stall` | spool đầy và backpressure kéo dài quá `spool.stall_timeout` (mục 10) | daemon |
 | `limit.wall_clock`, `limit.memory`, `limit.processes`, `limit.output` | | đồng hồ và watchdog của daemon (mục 08 §5) | daemon |
 | `limit.output`, `policy.violation` | `rejected` | control plane trả `Rejected` cho stream worker (mục 10; `limit.output` khi lý do là quota của attempt) | daemon |
-| `node.shutdown` | `drain_timeout`, `disabled` | daemon drain hết hạn hoặc node bị vô hiệu (mục 6, 14.2) | worker runtime; daemon nếu worker không kịp |
+| `node.shutdown` | `drain_timeout`, `disabled`, `stopped` | daemon drain hết hạn, node bị vô hiệu, hoặc daemon dừng (mục 6, 14.2) | worker runtime; daemon nếu worker không kịp |
 
 `node.shutdown` có trong bảng của mục 09 §1: lớp `infrastructure`, retry có (người dùng không huỷ).
 
@@ -439,9 +445,11 @@ sequenceDiagram
   A->>W: ghi file vào out/ (hoặc worker tự ghi result.json, transcript.ndjson)
   W->>W: redact file văn bản, tính SHA-256
   W->>D: EVIDENCE_CREATED (logicalPath, sha256, sizeBytes, mediaType)
-  D->>D: spool event, mở file từ fd của out/ không theo link, kiểm file thường và link count 1, chép từ fd ra artifacts/, băm bản chép
-  W->>D: EXECUTION_COMPLETED
+  D->>D: spool event
+  W->>D: EXECUTION_COMPLETED (daemon giữ trong bộ nhớ)
   W-->>D: thoát 0
+  D->>D: kill cả cây, mở file từ fd của out/ không theo link, kiểm file thường và link count 1, chép từ fd ra artifacts/, băm bản chép
+  D->>D: spool EXECUTION_COMPLETED khi result.json và transcript đã chép xong
   D->>S: UploadArtifact client-streaming, chunk 1 MiB (executionId, fence, workerId, logicalPath, sha256, ...)
   S->>S: kiểm node, worker và fence, băm lại, so sha256, lưu theo hash, evidence pending sang stored (mục 07)
   S-->>D: ArtifactReceipt
@@ -452,7 +460,7 @@ Luật:
 - **Kích hoạt**: event `EVIDENCE_CREATED` của worker (mục 06 §4) vừa là bản ghi bằng chứng vừa là tín hiệu upload cho daemon. Control plane tạo evidence ở `pending` khi ingest event, `stored` khi upload kiểm hash xong. Command `UPLOAD_ARTIFACT` không cài trong P0 (mục 06 §7.2).
 - **Mở file an toàn ở daemon** (daemon chạy ngoài sandbox, agent điều khiển nội dung `out/`): daemon mở `logicalPath` tương đối từ file descriptor của `out/` đã giữ từ trước spawn (mục 5), không theo symlink ở bất kỳ cấp nào. Linux: `openat2` với `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV`. macOS: duyệt từng thành phần bằng `openat(..., O_NOFOLLOW | O_DIRECTORY)` cho thư mục và `O_NOFOLLOW` cho thành phần cuối. Thành phần cuối luôn mở với `O_RDONLY | O_NONBLOCK | O_NOCTTY | O_NOFOLLOW | O_CLOEXEC`, để FIFO hay thiết bị do agent tạo không làm daemon treo ở `open`. Sau khi mở: `fstat` trên descriptor phải là file thường, link count bằng 1; sai thì đóng và từ chối. Chỉ sau đó daemon xoá cờ `O_NONBLOCK` (`fcntl`) rồi đọc. `O_NOFOLLOW` đơn lẻ chỉ chặn thành phần cuối, không đủ.
 - **Kiểm ở daemon**: mỗi file tối đa 100 MiB (giới hạn giao thức, mục 06 §10); tổng mỗi execution trong `limits.maxArtifactBytes` của snapshot (mục 08 §3, mặc định 1 GiB). Sai thì không upload, ghi log; evidence ở control plane ở lại `pending` rồi hết hạn theo timer `evidence_wait` (mục 05). Worker không bị kill.
-- **Chép ra ngoài sandbox ngay** khi thấy event: daemon chép nội dung từ descriptor đã mở vào `artifacts/<execution_id>/<tạm>`, băm trong lúc chép, rồi đặt tên theo hash. Daemon không bao giờ rename hay xoá file theo đường dẫn trong workspace. Lý do chép ngay: sau đó agent không sửa được bản của daemon (băm và upload cùng một bản), và bản đó sống qua việc xoá workspace.
+- **Chép ra ngoài sandbox sau khi mọi tiến trình của attempt đã chết, trước khi xoá workspace** (sửa 2026-12-24, WB-010 phần B; trước đây chép ngay khi thấy event, làm việc đọc pipe đứng chờ trong lúc đồng hồ kill vẫn chạy). `result.json` và transcript chép trước. Daemon chép nội dung từ descriptor đã mở vào `artifacts/<execution_id>/<tạm>`, băm trong lúc chép, rồi đặt tên theo hash. Daemon không bao giờ rename hay xoá file theo đường dẫn trong workspace. Lý do chép ra ngoài: sau đó agent không sửa được bản của daemon (băm và upload cùng một bản), và bản đó sống qua việc xoá workspace.
 - **Redact**: worker redact file văn bản trước khi băm. Daemon kiểm lại bản chép bằng cùng luật (mục 08 §9). Nếu daemon vẫn phải sửa file, hash đổi: daemon upload với hash mới, kèm hash đã khai báo và `redacted: true`; control plane khớp evidence theo `(worker_instance_id, logical_path)` (07 §3.7). Trường hợp này là lỗi redact của worker, được đếm.
 - **Thứ tự**: worker phát mọi `EVIDENCE_CREATED` của mình trước event kết thúc. `EVIDENCE_CREATED` của daemon (dưới đây) được miễn luật này: nó đi trên stream daemon, sau `WORKER_EXITED`. Worker không chờ upload: worker thoát ngay, daemon upload bất đồng bộ. Điều kiện "evidence bắt buộc đã `stored`" trước khi `WorkflowTask` Completed là T11 của mục 05.
 - **Upload tới trước event**: daemon upload song song với việc gửi spool, nên upload có thể tới control plane trước khi `EVIDENCE_CREATED` của nó được ingest (mục 07 §8). Khi chưa có hàng evidence `pending` khớp `(worker_instance_id, logical_path)`, control plane trả lỗi retry được (gRPC `UNAVAILABLE`, lý do `evidence_not_ingested`); daemon thử lại theo backoff dưới đây. Trường hợp này không tính là upload thất bại và không tăng `upload_attempts`.
@@ -482,6 +490,8 @@ sequenceDiagram
   D->>S: phát lại spool, tiếp tục upload artifacts/
   D->>D: vòng heartbeat, nhận command
 ```
+
+Bổ sung 2026-12-24 (WB-010 phần B, `docs/specs/WB-010-tasks.md` 10.3): bước "dọn workspace cũ" không còn đứng trước kết nối. Lúc khởi động daemon chỉ xoá `run/` (chứa prompt) của các attempt được đối soát; phần còn lại do một thread riêng xoá sau đó, mỗi lượt tối đa 30 s, lặp lại sau 60 s. Lý do: một workspace lớn hoặc không xoá được không được làm node chậm kết nối.
 
 ### 14.2 Tắt có kế hoạch (drain)
 

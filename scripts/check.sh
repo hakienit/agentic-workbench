@@ -48,6 +48,8 @@ step "cargo clippy -p wb-server -p wb-daemon --features failpoints -- -D warning
 cargo clippy -p wb-server -p wb-daemon --features failpoints --target-dir "$acceptance_target" -- -D warnings
 step "cargo build -p wb-server -p wb-daemon --features failpoints"
 cargo build -q -p wb-server -p wb-daemon --features failpoints --target-dir "$acceptance_target"
+# The daemon starts the wb-worker next to itself, and the skip of the isolation accepts only the wb-fake-agent there.
+cargo build -q -p wb-worker -p wb-fake-agent --target-dir "$acceptance_target"
 export WB_SERVER_BIN="$acceptance_target/debug/wb-server"
 export WB_DAEMON_BIN="$acceptance_target/debug/wb-daemon"
 # CI-11 on the binaries themselves: a build without features holds no test-only switch. Both are built
@@ -55,12 +57,14 @@ export WB_DAEMON_BIN="$acceptance_target/debug/wb-daemon"
 # a hit there, the search would prove nothing.
 step "no test-only switch in wb-server and wb-daemon"
 cargo build -q -p wb-server -p wb-daemon
+grep -a -q 'isolation is off (test build)' "$acceptance_target/debug/wb-daemon" \
+  || { echo "check.sh: control failed: no isolation warning in the failpoints build of wb-daemon" >&2; exit 1; }
 for name in wb-server wb-daemon; do
   grep -a -q 'WB_TEST_' "$acceptance_target/debug/$name" \
     || { echo "check.sh: control failed: no WB_TEST_ in the failpoints build of $name" >&2; exit 1; }
   plain="${CARGO_TARGET_DIR:-$PWD/target}/debug/$name"
   [ -f "$plain" ] || { echo "check.sh: $plain is missing" >&2; exit 1; }
-  if grep -a -q -e 'WB_TEST_' -e 'WB_FAILPOINTS' "$plain"; then
+  if grep -a -q -e 'WB_TEST_' -e 'WB_FAILPOINTS' -e 'isolation is off (test build)' "$plain"; then
     echo "check.sh: $name built without features holds a test-only switch" >&2; exit 1
   fi
 done
@@ -124,6 +128,8 @@ expected+=("9B=t9b03" "9B=t9b04" "9B=t9b05" "9B=t9b08")
 expected+=("9C=t9c01" "9C=t9c02" "9C=t9c03" "9C=t9c04" "9C=t9c05" "9C=t9c06" "9C=t9c09" "9C=t9c10" "9C=t9c11" "9C=t9c12" "9C=t9c13")
 # 10A (WB-010 part A, crates/wb-worker/tests): one test per criterion. The Linux half of 10A-02 runs on Linux only.
 i=1; while [ "$i" -le 20 ]; do expected+=("10A=t10a$(printf %02d "$i")"); i=$((i + 1)); done
+# 10B (WB-010 part B): t10b02 in tests/ci11_features.rs, the rest in tests/d_supervisor.rs. One test per criterion.
+i=1; while [ "$i" -le 18 ]; do expected+=("10B=t10b$(printf %02d "$i")"); i=$((i + 1)); done
 expected+=("CI-01=ci01" "CI-02=ci02" "CI-03=ci03" "CI-06=ci06" "CI-07=ci07" "CI-11=ci11" "CI-05=ci05")
 expected+=("CI-08=t3b26" "CI-08=t3b27" "CI-10=t3c06")
 
@@ -137,7 +143,7 @@ awk -v expect="${expected[*]}" '
     else if (n ~ /^t5a[0-9][0-9]/) seen[substr(n, 1, 5)]++
     else if (n ~ /^t8[a-d][0-9][0-9]/) seen[substr(n, 1, 5)]++
     else if (n ~ /^t9[bc][0-9][0-9]/) seen[substr(n, 1, 5)]++
-    else if (n ~ /^t10a[0-9][0-9]/) seen[substr(n, 1, 6)]++
+    else if (n ~ /^t10[ab][0-9][0-9]/) seen[substr(n, 1, 6)]++
     else if (match(n, /^ci[0-9][0-9]_t3c[0-9][0-9]_/)) seen[substr(n, 6, 5)]++
     if (n ~ /^ci[0-9][0-9]/)       seen[substr(n, 1, 4)]++
     else if (bin ~ /^ci[0-9][0-9]_/) seen[substr(bin, 1, 4)]++

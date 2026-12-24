@@ -5,5 +5,6 @@ pub mod error;
 pub mod event;
 pub mod ids;
 pub mod policy;
+pub mod redact;
 pub mod state;
 pub mod values;
