@@ -298,6 +298,16 @@ Câu trả lời này KHÔNG duyệt:
 - DUYỆT: nghiệm thu WB-010 phần A; commit lên `main` và push cùng tài liệu đóng M2; bắt đầu phần B theo spec đã duyệt.
 - KHÔNG duyệt: nhánh thử hay nghiệm thu phần B; chạy Claude CLI thật; dùng API key; phát hành.
 
+**Duyệt lần 46 (2026-12-24): uỷ quyền các cổng thường lệ.** PM viết nguyên văn: "ko cần chờ anh nữa, alway-on agentic hỏi advisor thay".
+- EM hiểu là: EM không chờ PM ở các cổng thường lệ mà hỏi advisor rồi làm: nhánh thử; nghiệm thu một phần của spec đã duyệt; commit và push phần đã nghiệm thu lên `main`; lựa chọn đã có phương án khuyên dùng. Mỗi quyết định ghi dưới nhãn "Quyết định thay PM (advisor)" để PM xem lại và đảo được.
+- Ngoại lệ do EM đặt, vẫn trình PM: API key, tài khoản thử, trần chi tiêu và mọi lần chạy Claude thật (phần E của WB-010); phát hành, giấy phép, bản hosted, thêm người, remote mới, viết lại lịch sử; việc trên máy của PM; hai mục của lần 44 trước khi M4 giao việc; lỗi mức cao chưa sửa, bỏ một biện pháp bảo mật, hay làm yếu tiêu chí đã duyệt.
+- Trước khi nghiệm thu thay: kết quả đã ghi trong spec, cả Linux và macOS đã chạy thật trên đúng cây mã, và security-reviewer đã đọc vòng sửa cuối.
+
+**Quyết định thay PM (advisor) 1 (2026-12-24): bằng chứng của 10B-12.** Tiêu chí trong `WB-010.md` giữ nguyên. Chỉ đổi phép đối chứng của bài kiểm trong `WB-010-tasks.md`.
+- Trước: "the flood ends when room is made".
+- Sau: cùng lượng dữ liệu với trần lớn chạy tới hết, đúng số thứ tự cuối; ở trần nhỏ, khi worker bị chặn đã bị dừng, các event daemon còn giữ nối tiếp trong spool không có lỗ hổng.
+- Phần không chứng minh được ở M3: "worker còn sống, đang bị chặn, chạy tiếp khi có chỗ". Ghi là CHƯA CHẠY, tới M4; ở M3 chỉ có bài kiểm nhỏ của B-03 với spool và pipe thật.
+
 ## Khoảng trống
 
 **G-01. "12 component" nhưng digest liệt kê 16.** Đã giải quyết bằng văn bản gốc (source-details.md §1): 12 là bảng trách nhiệm (API Gateway, Project Service, Workflow Orchestrator, Task Dispatcher, Agent Registry, Policy Engine, Workflow Backend, Event Store, Message Transport, Node Daemon, Worker Runtime, Framework Adapter). Artifact Storage và 3 nhóm adapter còn lại (LLM Provider, Tool, Testing) không được đếm. Cách đọc trước đây của kiến trúc sư (4 nhóm Extensibility là extension point) bị thay. P0 vẫn cần Artifact Storage cho AC-13: là module `artifacts` của `wb-server`, không phải component thứ 13.
