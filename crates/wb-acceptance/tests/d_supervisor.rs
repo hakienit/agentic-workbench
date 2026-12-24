@@ -860,6 +860,7 @@ async fn t10b08_every_exit_of_a_worker_is_recorded_after_its_output() {
     }
     for (d, code, reported) in &cases {
         let case = format!("exit {code:?}, reported {reported}");
+        eprintln!("10B-08 {case}");
         let ended = node.closed(d).await;
         contiguous(&ended.worker);
         let sent = if *reported { 2 } else { 1 };
@@ -955,6 +956,7 @@ async fn t10b09_a_frame_that_breaks_the_protocol_gets_the_worker_killed() {
         cases.push((name, d));
     }
     for (name, d) in &cases {
+        eprintln!("10B-09 {name}");
         let ended = node.closed(d).await;
         let want = Some(("worker.crashed", "protocol", true));
         assert_eq!(ended.failure(), want, "{name}");
@@ -1207,6 +1209,13 @@ async fn t10b12_a_full_spool_blocks_the_worker_and_drops_no_event() {
     let ended = node.closed(&d).await;
     contiguous(&ended.worker);
     assert!(ended.worker.len() > blocked_at, "the held events follow");
+    // Held is what the pipe and one group of the daemon take. A daemon that reads on while the
+    // spool is full holds far more.
+    let held = ended.worker.len() - blocked_at;
+    assert!(
+        held < FLOOD / 5,
+        "the worker was not blocked: {held} events held"
+    );
     assert_eq!(ended.exit().final_worker_seq, ended.worker.len() as u64);
     assert_eq!(ended.failure(), Some(("worker.crashed", "signal", true)));
     let _ = writeln!(
@@ -1366,6 +1375,7 @@ async fn t10b15_the_daemons_clock_and_counter_stop_the_whole_tree() {
         cases.push((name, d, child, code));
     }
     for (name, d, child, code) in &cases {
+        eprintln!("10B-15 {name}");
         let ended = node.closed(d).await;
         let (got, _, spawned) = ended.failure().expect("a failure");
         assert_eq!((got, spawned), (*code, true), "{name}");
@@ -1394,6 +1404,7 @@ async fn t10b15_the_daemons_clock_and_counter_stop_the_whole_tree() {
     node.start_fake(&[]);
     for reported in [false, true] {
         let case = format!("pipe held, reported {reported}");
+        eprintln!("10B-15 {case}");
         let child = node.root().join(format!("holder-{reported}"));
         let release = node.root().join(format!("release-{reported}"));
         // The end event comes after the wait: from it on, a clock of the daemon runs.

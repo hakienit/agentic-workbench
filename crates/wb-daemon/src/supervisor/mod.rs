@@ -441,8 +441,9 @@ impl Shared {
             }
             if Instant::now() >= again {
                 again = Instant::now() + RETRY_EVERY;
+                // One budget for the pass, so that commands are read again soon.
+                let until = Instant::now() + self.timing.sweep_budget;
                 leftovers.retain(|&command| {
-                    let until = Instant::now() + self.timing.sweep_budget;
                     !self
                         .try_recover(command, false, until)
                         .unwrap_or_else(|e| fatal("cannot clean up an attempt", &e))
@@ -793,7 +794,7 @@ impl Shared {
             if let Err(e) = self.parts.delete_leftover(&work, &name, prompts_until) {
                 log!("cannot delete a workspace: {e}");
                 // The sweep goes on with it: its processes are dead.
-                lock(&self.dead).push_back(name);
+                self.leave_to_sweep(name);
             }
         }
         written?;
@@ -803,9 +804,17 @@ impl Shared {
         // At the start the slot is not taken yet: `note_leftovers` finds the folder. One whose
         // prompts are still there goes into the list before the others.
         if lock(&self.slots).names.remove(&entry.command).is_some() || prompts.is_err() {
-            lock(&self.dead).push_back(entry.name().into());
+            self.leave_to_sweep(entry.name().into());
         }
         Ok(true)
+    }
+
+    /// Once: a full disk brings the same name again at each try.
+    fn leave_to_sweep(&self, name: OsString) {
+        let mut dead = lock(&self.dead);
+        if !dead.contains(&name) {
+            dead.push_back(name);
+        }
     }
 
     /// The end of an open attempt, from what `commands.log` and the spool hold: line `ended`, its

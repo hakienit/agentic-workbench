@@ -416,11 +416,13 @@ fn output_within(command: &mut Command, limit: Duration) -> io::Result<Output> {
         .stderr(Stdio::null())
         .spawn()?;
     let mut pipe = child.stdout.take();
-    let reader = thread::Builder::new().spawn(move || {
+    let (send, output) = mpsc::sync_channel(1);
+    thread::Builder::new().spawn(move || {
         let mut out = Vec::new();
-        pipe.as_mut()
-            .map_or(Ok(0), |pipe| pipe.read_to_end(&mut out))
-            .map(|_| out)
+        let read = pipe
+            .as_mut()
+            .map_or(Ok(0), |pipe| pipe.read_to_end(&mut out));
+        let _ = send.send(read.map(|_| out));
     })?;
     let until = Instant::now() + limit;
     let status = loop {
@@ -434,9 +436,10 @@ fn output_within(command: &mut Command, limit: Duration) -> io::Result<Output> {
         }
         thread::sleep(Duration::from_millis(5));
     };
-    let stdout = reader
-        .join()
-        .map_err(|_| io::Error::other("the output is lost"))??;
+    // Another process can hold the write end of the pipe: the same limit.
+    let stdout = output
+        .recv_timeout(until.saturating_duration_since(Instant::now()))
+        .map_err(|_| io::Error::other("the output of a command did not end in time"))??;
     Ok(Output {
         status,
         stdout,
@@ -765,6 +768,10 @@ mod tests {
         let began = Instant::now();
         assert!(output_within(&mut sleeps, Duration::from_millis(100)).is_err());
         assert!(began.elapsed() < Duration::from_secs(30));
+        // It ends and leaves a process that holds its pipe.
+        let mut leaves = Command::new("/bin/sh");
+        leaves.args(["-c", "sleep 30 & echo said"]);
+        assert!(output_within(&mut leaves, Duration::from_secs(1)).is_err());
         let mut says = Command::new("/bin/sh");
         says.args(["-c", "echo said"]);
         let out = output_within(&mut says, Duration::from_secs(30)).unwrap();

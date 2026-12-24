@@ -1294,6 +1294,8 @@ mod tests {
             node.told()[2..],
             ["exited", "failed node.shutdown stopped true"]
         );
+        // By its `Cancel`, not by the kill after 45 s.
+        assert_eq!(exit_of(&node.daemon_events()).exit_code, Some(11));
         let cancel = fs::read(node.tmp.path().join("cancel")).unwrap();
         let cancel = pb::WorkerIpc::decode(cancel.as_slice()).unwrap().frame;
         assert_eq!(
@@ -1633,7 +1635,7 @@ mod tests {
     }
 
     #[test]
-    fn a_process_table_that_is_not_read_does_not_hold_the_kill_or_the_attempt() {
+    fn a_process_table_that_is_not_read_does_not_hold_the_kill_of_the_worker() {
         let node = with_timing();
         node.stand.table_hangs.store(true, Ordering::SeqCst);
         node.worker("hello(); start(); out(pack('N', 0)); sleep 60;");
@@ -1764,6 +1766,13 @@ mod tests {
             lock(&shared.dead).iter().cloned().collect::<Vec<_>>(),
             names
         );
+        // A later try that still finds no room names none of them again.
+        let open: Vec<Uuid> = lock(&shared.slots).names.keys().copied().collect();
+        for command in open {
+            let tried = shared.try_recover(command, false, Instant::now());
+            assert!(!tried.unwrap());
+        }
+        assert_eq!(lock(&shared.dead).len(), 2);
     }
 
     #[test]
