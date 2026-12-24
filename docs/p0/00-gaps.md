@@ -250,6 +250,14 @@ Câu trả lời này KHÔNG duyệt:
 - EM đã nêu rõ trước khi PM trả lời: chưa chứng minh được dữ liệu còn nguyên khi mất điện; sự kiện thật từ M3 phải che bí mật trước khi ghi ra đĩa; trước M4 còn hai lỗ hổng phải xử lý (khoá placeholder lặp lại, PH-04).
 - KHÔNG duyệt: viết mã của M3 và của ticket trả nợ (chờ PM duyệt đặc tả); nghiệm thu E1, E2; phát hành; đóng M0 hay M2.
 
+**Duyệt lần 37 (2026-12-24): đặc tả WB-009 và WB-010, nhánh thử E1.** EM nêu hai câu trả lời "cho phép nhánh thử E1" và "duyệt hết theo đề xuất"; PM trả lời nguyên văn: "cả 2".
+- DUYỆT: đặc tả WB-009 và mọi lựa chọn được khuyên: PM-1 (a), PM-2 (a), PM-3 (a), PM-4 (b), PM-5 (a), PM-6 (a), PM-7 (a). PM-7 (a) sửa D-16: dấu vết sau khi xoá không giữ hash của nội dung đã xoá.
+- DUYỆT: đặc tả WB-010 và mọi lựa chọn được khuyên, 10-PM-1 đến 10-PM-7 đều (a). Lần chạy Claude thật (phần E) cần PM cấp API key riêng, trần 10 USD, tới lúc đó mới xin.
+- DUYỆT: đẩy một nhánh thử của spike SP-08 lên kho public để chạy trên runner Ubuntu 24.04 của GitHub.
+- DUYỆT: bật bảo vệ kho public: quét bí mật, chặn push có bí mật, chặn ghi đè và xoá `main`, kênh báo lỗi bảo mật riêng, duyệt tay trước khi chạy CI cho mã của người ngoài.
+- DUYỆT: commit tài liệu lên `main`; đẩy phần E1 của WB-008 lên một nhánh thử kèm pull request nháp.
+- KHÔNG duyệt: nghiệm thu E1; commit mã của E1 lên `main`; nghiệm thu phần nào của WB-009 và WB-010; phát hành; đóng M0 hay M2.
+
 ## Khoảng trống
 
 **G-01. "12 component" nhưng digest liệt kê 16.** Đã giải quyết bằng văn bản gốc (source-details.md §1): 12 là bảng trách nhiệm (API Gateway, Project Service, Workflow Orchestrator, Task Dispatcher, Agent Registry, Policy Engine, Workflow Backend, Event Store, Message Transport, Node Daemon, Worker Runtime, Framework Adapter). Artifact Storage và 3 nhóm adapter còn lại (LLM Provider, Tool, Testing) không được đếm. Cách đọc trước đây của kiến trúc sư (4 nhóm Extensibility là extension point) bị thay. P0 vẫn cần Artifact Storage cho AC-13: là module `artifacts` của `wb-server`, không phải component thứ 13.
@@ -325,7 +333,7 @@ Source tự ghi contract TypeScript là "định hướng, chưa phải schema c
 - **D-13** (ADR-0013; mở rộng D-02): ngoài `taskId`, `executionId`, các trường `workspaceId`, `projectId`, `workflowRunId` cũng tuỳ chọn với event chỉ của node; `correlationId` của event chỉ của node bằng `nodeId` (mục 06 §2.1). Lý do: node thuộc organization, không thuộc workspace hay run. PM duyệt 2026-12-14 (ĐX-57).
 - **D-14** (mục 05 §2.1; goal §6, ADR-0004 điểm 1): P0 chỉ có phụ thuộc `depends_on`; rẽ nhánh có điều kiện chuyển sang P1. Lý do: kịch bản tham chiếu và mọi AC không cần rẽ nhánh; thêm về sau không đổi máy trạng thái (task không được chọn đi vào Skipped). PM duyệt 2026-12-14 (ĐX-60).
 - **D-15** (mục 08 §5, mục 09 §2 hàng 6; source §4 "Tool timeout: timeout, huỷ và báo cáo"): tool call quá `limits.toolCallTimeoutSeconds` dừng cả agent (SIGINT, rồi kill) và kết thúc attempt bằng `EXECUTION_FAILED tool.timeout`, không huỷ riêng tool call đó. Lý do: CLI headless không có cách huỷ riêng một tool call. PM duyệt 2026-12-14 (ĐX-61).
-- **D-16** (mục 08 §12a; source §3 "event là bất biến"): lệnh break-glass của operator thay payload event, blob evidence hay trường audit chứa secret đã lọt bằng tombstone có hash và audit; seq, id và hàng giữ nguyên. Lý do: secret lọt vào dữ liệu bất biến hiện không có cách xoá. PM duyệt 2026-12-14 (ĐX-64).
+- **D-16** (mục 08 §12a; source §3 "event là bất biến"): lệnh break-glass của operator thay payload event, blob evidence hay trường audit chứa secret đã lọt bằng tombstone có hash và audit; seq, id và hàng giữ nguyên. Lý do: secret lọt vào dữ liệu bất biến hiện không có cách xoá. PM duyệt 2026-12-14 (ĐX-64). Sửa 2026-12-24 (duyệt lần 37, WB-009 PM-7 (a)): tombstone không giữ hash của nội dung đã xoá, vì người đọc có thể dò ra secret yếu.
 - **D-17** (mục 06 §7.1; source §3 command ví dụ): envelope command thêm `nodeId`, `executionId`, `fence`. Lý do: daemon từ chối command không phải của mình, và mọi command nêu execution phải mang fence (ADR-0005, ADR-0015). PM duyệt 2026-12-14 (ĐX-57).
 
 ## Câu hỏi cho PM (mỗi câu có mặc định khuyến nghị)

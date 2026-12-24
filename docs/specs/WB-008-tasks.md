@@ -1,6 +1,6 @@
 # WB-008 tasks: node channel (milestone M2)
 
-**Status:** design and task split by the solution-architect, 2026-12-22. Spec: `docs/specs/WB-008.md` (approved by the PM on 2026-12-22, "Duyệt lần 21"; PM-22 (a), the "Enable" control, "Duyệt lần 22"). Part A is accepted (2026-12-23). Part B was checked against the code of part A and corrected on 2026-12-23; four criteria were added ("Duyệt lần 27"). Part B accepted (2026-12-23, "Duyệt lần 29"). Part C accepted (2026-12-23, "Duyệt lần 32"). Part C was checked against the code of parts A and B and corrected on 2026-12-23, before its build; the contract is 2.17.
+**Status:** design and task split by the solution-architect, 2026-12-22. Spec: `docs/specs/WB-008.md` (approved by the PM on 2026-12-22, "Duyệt lần 21"; PM-22 (a), the "Enable" control, "Duyệt lần 22"). Part A is accepted (2026-12-23). Part B was checked against the code of part A and corrected on 2026-12-23; four criteria were added ("Duyệt lần 27"). Part B accepted (2026-12-23, "Duyệt lần 29"). Part C accepted (2026-12-23, "Duyệt lần 32"). Part D is accepted (2026-12-24, "Duyệt lần 36"). Part C was checked against the code of parts A and B and corrected on 2026-12-23, before its build; the contract is 2.17.
 **Precedence:** ADRs, then `docs/p0`, then the spec, then this file. A task that finds a conflict stops and tells the EM.
 **Not built or run:** this file was written without a shell. Section 8 lists what must be checked first.
 
@@ -582,7 +582,7 @@ Left out on purpose: `meta`, the 50 ms timer, the 16 MiB kept for the daemon str
 ### 2.16 Web
 
 - Route `/nodes`, header link "Nodes", title and one `h1` "Nodes". Data from `GET /nodes`, organization names from the existing lookup, `isInstallationAdmin` from the session data. The owner of a personal node may have no membership, so the lookup may not know its organization: show the organization id then, not an error.
-- Refresh every 10 s while the document is visible, with every loaded page; it stops 5 minutes after the last pointer or key input and resumes on input. A failed refresh keeps the rows and shows an alert.
+- Refresh every 10 s while the document is visible, with every loaded page; it stops 5 minutes after the last pointer or key input and resumes on input. A failed refresh keeps the rows and shows an alert. Limit (code review of E-01, 2026-12-24): the list is in order of creation, so with more than 50 visible nodes a new one is behind "Load more". Newest first needs a change of the server; not in this ticket.
 - The token lives only in the state of the dialog. It is not put in the query cache, the URL, storage or a log. It is dropped on close, on unmount and on session end.
 - Command shown: `wb-daemon enroll`, then "paste the token when asked".
 - Names: a helper escapes bidirectional and control characters as `\u{XXXX}`. React escapes markup.

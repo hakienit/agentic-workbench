@@ -8,3 +8,4 @@ dist/
 *.log
 private/
 secrets/
+__pycache__/
