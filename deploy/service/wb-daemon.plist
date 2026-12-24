@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Personal macOS node: LaunchAgent. Install steps: deploy/service/README.md.
+     Installed as ~/Library/LaunchAgents/wb-daemon.plist, mode 0600, after sed replaced @HOME@ with
+     the home directory (launchd expands neither ~ nor variables). It holds no secret.
+     The flag launchd of run turns the exit codes 3 and 4 into 0, so that KeepAlive with
+     SuccessfulExit false does not restart a disabled or de-enrolled node. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>wb-daemon</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/bin/wb-daemon</string>
+    <string>run</string>
+    <string>--launchd</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>StandardErrorPath</key>
+  <string>@HOME@/Library/Logs/wb-daemon/wb-daemon.log</string>
+  <key>StandardOutPath</key>
+  <string>@HOME@/Library/Logs/wb-daemon/wb-daemon.log</string>
+</dict>
+</plist>

@@ -159,6 +159,45 @@ jobs:
       - name: Run the stack
         run: scripts/stack-check.sh stack
 
+  # WB-009 part A: the systemd units on a hosted Ubuntu runner and the LaunchAgent on a hosted Mac, installed by the
+  # written steps of deploy/service/README.md and tested by crates/wb-acceptance/tests/s_service.rs. The script changes
+  # the machine (sudo, a system user, services), so it refuses to run unless both variables below are set; the runner
+  # sets RUNNER_ENVIRONMENT itself, and WB_SERVICE_TESTS is set in these two jobs and nowhere else. No container: the
+  # job needs the runner's own systemd and launchd. No secret and no new action. The runner is thrown away.
+  service-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      WB_SERVICE_TESTS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Report disk space
+        run: df -h / /mnt 2>/dev/null || df -h /
+      - name: Install the pinned toolchain
+        run: rustup toolchain install 1.99.0 --profile minimal --component rustfmt,clippy
+      - name: Service tests
+        run: scripts/service-check.sh linux
+
+  service-macos:
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      WB_SERVICE_TESTS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Report disk space
+        run: df -h / /mnt 2>/dev/null || df -h /
+      - name: Install the pinned toolchain
+        run: rustup toolchain install 1.99.0 --profile minimal --component rustfmt,clippy
+      - name: Install Postgres
+        run: brew install postgresql@17
+      - name: Service tests
+        run: scripts/service-check.sh macos
+
   workflow-lint:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
