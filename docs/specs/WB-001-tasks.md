@@ -223,7 +223,7 @@ pub enum MigrateError {
 - Migration files contain no `BEGIN` or `COMMIT`. The lock is released when the connection closes, so a crash cannot leave it held. `wb-store` exposes no `tokio_postgres` type (`docs/p0/02` §5).
 - Roles. These names are fixed in 0001 and therefore frozen:
   - The owner is whichever role runs `migrate`. It owns the database and is not a superuser. It may create `citext`, which is a trusted extension, as the database owner, which needs Postgres 15 or newer.
-  - `wb_app` is the application role. 0001 grants it DML on every table of 07 §3. On `agent_definition`, `workflow_definition` and `agent_execution` it gets no `DELETE` (D45 for `agent_execution`). On `platform_event`, `audit_record` and `execution_policy_snapshot` it gets only `SELECT` and `INSERT`; on `schema_migration` it gets only `SELECT`. It gets no DDL and owns nothing.
+  - `wb_app` is the application role. 0001 grants it DML on every table of 07 §3. On `agent_definition`, `workflow_definition` and `agent_execution` it gets no `DELETE` (D45 for `agent_execution`). On `platform_event`, `audit_record` and `execution_policy_snapshot` it gets only `SELECT` and `INSERT`; on `schema_migration` it gets only `SELECT`. It gets no DDL and owns nothing. (Note 2026-12-24: migration 0002 of WB-009 revokes `UPDATE` and `DELETE` on `pki_ca`, so `wb_app` has only `SELECT` and `INSERT` there.)
   - 0001 fails with a clear error if `wb_app` does not exist. The operator, the compose file (M1) or the D-01 script creates it.
 - Immutability triggers (`BEFORE UPDATE OR DELETE` raising an error):
   - They sit on `platform_event`, `audit_record` and `execution_policy_snapshot`.

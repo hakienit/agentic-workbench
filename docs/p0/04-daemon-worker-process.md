@@ -98,14 +98,14 @@ Theo goal §6, ánh xạ vào mã:
 Lý do chọn stdio thay cho Unix socket:
 - Hồ sơ `container`: stdio đi qua attach của Docker hoặc Podman, kể cả khi container chạy trong VM trên macOS. Bind mount Unix socket của host qua VM là **Chưa xác minh** (spike S-09 của mục 08). Dùng stdio thì IPC không phụ thuộc kết quả S-09; chỉ proxy phụ thuộc.
 - Không có đường dẫn nào trên filesystem để tiến trình agent (cùng sandbox, cùng user) nối vào và giả làm worker. Fd của IPC không được truyền cho tiến trình agent (đóng khi exec). Trên Linux, worker đặt `PR_SET_DUMPABLE = 0` để tiến trình cùng user không mở được `/proc/<worker>/fd`.
-- Daemon chết thì worker thấy EOF trên stdin, không cần cơ chế phát hiện riêng (mục 14.4). Với hồ sơ `process` điều này là hành vi chuẩn của pipe. Với hồ sơ `container`, EOF phụ thuộc cách Docker hoặc Podman attach stdin (`OpenStdin`, `StdinOnce`) khi tiến trình attach chết: **Chưa xác minh**, thêm vào SP-08; nếu không có EOF, daemon mới dọn container theo nhãn (mục 15) là đường bảo đảm.
+- Daemon chết thì worker thấy EOF trên stdin, không cần cơ chế phát hiện riêng (mục 14.4). Với hồ sơ `process` điều này là hành vi chuẩn của pipe. Với hồ sơ `container`, EOF phụ thuộc cách Docker hoặc Podman attach stdin (`OpenStdin`, `StdinOnce`) khi tiến trình attach chết. SP-08 (2026-12-24): `StdinOnce = true` cho EOF trên podman rootless và Docker rootful; `StdinOnce = false` trên Docker thì không, và container chạy tiếp. Vì vậy `OpenStdin` và `StdinOnce` phải là true. Daemon mới dọn container theo nhãn (mục 15) vẫn là đường bảo đảm.
 
 Mục 08 (§6.4 và dòng B3 ở §14) đã được sửa theo mục này: pipe stdio riêng mỗi worker cho cùng tính chất "kênh riêng của đúng một execution" và bỏ được một mount vào container.
 
 ### 4.2 Message
 
 Daemon tới worker:
-- `Start`: `ipc_version`, `worker_id`, `stream_id`, `node_id`, `correlation_id`, `AgentExecutionInput` (mục 03 §3.1, không chứa secret), policy snapshot và hash của nó, mô tả endpoint egress proxy, các đường dẫn dùng để tự kiểm sandbox.
+- `Start`: `ipc_version`, `worker_id`, `stream_id`, `node_id`, `correlation_id`, `AgentExecutionInput` (mục 03 §3.1, không chứa secret), policy snapshot và hash của nó, mô tả endpoint egress proxy, các đường dẫn dùng để tự kiểm sandbox. Thêm 2026-12-24 (WB-010, 10-T-4; `change-procedure.md` mục 6, chưa xây): `organization_id`, `workspace_id`, `project_id` (chép từ `DISPATCH_TASK`, worker điền vào envelope của mọi event), `grace_ms` và `kill_grace_ms` (cho thang huỷ khi worker tự hết hạn, mục 03 §8), `sandbox_check_address` (mục 9.4). Trường mới là chuỗi rỗng hoặc 0 nghĩa là thiếu. Thiếu id hoặc thời gian: worker thoát mã 31, vì không đủ id để dựng một event. Thiếu đích thử: mã 30.
 - `Cancel`: `reason` (`user` | `timeout` | `node_shutdown`), `grace_ms`, `kill_grace_ms` (05 §5, mục 12). Với `CANCEL_EXECUTION`, daemon chép đúng `reason` của command (`user` hoặc `timeout`); `node_shutdown` chỉ do daemon đặt (mục 6, 14.2).
 - `ResolveApproval`: chép nguyên payload của command `RESOLVE_APPROVAL` (mục 06 §7): `approvalId`, `approvalRequestId`, `executionId`, `fence`, `commandSha256` (WB-001 §10, D35), `decision` (`granted` | `rejected`), `reason`. Daemon chỉ chuyển khi fence khớp worker đang chạy.
 
@@ -123,6 +123,7 @@ Worker chạy chung sandbox với agent nên không được tin hoàn toàn (m�
 - `streamId` đúng stream đã cấp; `seq` đúng bằng seq trước cộng 1;
 - `executionId` là execution đã cấp hoặc một execution con đã được khai báo trước bằng `AGENT_DELEGATED` trên cùng stream;
 - `fence` đúng fence đã cấp;
+- `organizationId`, `workspaceId`, `projectId`, `nodeId` và `correlationId` đúng giá trị daemon đã gửi trong `Start` (thêm 2026-12-24, rà soát bảo mật WB-010; làm ở phần B);
 - `eventType` thuộc tập worker được phát theo cột "Stream" của mục 06 §4 (`EXECUTION_*`, `AGENT_*`, `APPROVAL_REQUIRED`, `EVIDENCE_CREATED`); worker không được phát `NODE_*`, `TASK_*`, `APPROVAL_GRANTED`, `APPROVAL_REJECTED`, `WORKER_*`, `EVENTS_DISCARDED`, `EXECUTION_PROGRESS` với `kind = policy.denied` (chỉ daemon phát), hay event trạng thái của run;
 - event không quá 64 KiB (mục 06 §10); tổng byte của mọi event của stream này không vượt `limits.maxEventBytes` (giới hạn cả attempt, mặc định 50 MiB, mục 08 §3, §5) và số event không vượt `limits.maxEvents`. Control plane đếm lại cùng giới hạn đó (mục 06 §5.1), vì daemon có thể không trung thực.
 
@@ -315,7 +316,7 @@ Lấy secret thất bại: không spawn, `EXECUTION_FAILED` với `worker.spawn_
 ### 9.3 Áp hồ sơ cô lập lúc spawn
 
 Luật của từng hồ sơ ở mục 08 §6; mục này chỉ chốt cơ chế:
-- **`process` trên Linux**: daemon dựng namespace, Landlock, seccomp, `no_new_privs`, rlimit (và cgroup nếu có) trong tiến trình con giữa fork và exec `wb-worker`. Worker là tiến trình đầu của pid namespace riêng, nên kill worker kéo theo mọi tiến trình trong namespace.
+- **`process` trên Linux**: daemon dựng namespace, Landlock, seccomp, `no_new_privs`, rlimit (và cgroup nếu có) trong tiến trình con giữa fork và exec `wb-worker`. (Bổ sung 2026-12-24, ADR-0029: tiến trình con đó là chính binary `wb-daemon` ở một chế độ nội bộ, đơn luồng, chỉ exec `wb-worker` nằm cạnh nó. Chế độ này từ chối root, ánh xạ uid về chính nó, bắt đầu từ môi trường rỗng, đóng mọi descriptor trên 2, gọi `setsid`; tham số không chứa secret; thiếu một mount bắt buộc là lỗi. Nó đặt bộ lọc seccomp ngay trước `exec`; worker đặt lại cùng bộ lọc đó, `no_new_privs` và `PR_SET_DUMPABLE = 0` ngay đầu `main`.) Worker là tiến trình đầu của pid namespace riêng, nên kill worker kéo theo mọi tiến trình trong namespace.
 - **`process` trên macOS** (chỉ dùng nếu PM mở hồ sơ này cho `api-key`; hiện daemon không báo nó, 08 §7): daemon sinh profile SBPL vào `sandbox/<worker_id>/` rồi exec `/usr/bin/sandbox-exec -f <profile> <đường dẫn tuyệt đối wb-worker> run`. Process group riêng (`setsid`). Tiến trình tự tách khỏi cây sống sót sau kill process group (S-07, đã xác nhận); sau mỗi lần kill, daemon quét thêm theo dấu riêng của attempt trong env (`WB_WORKER_ID` của worker; `WB_OUTPUT_DIR`, đường dẫn riêng của attempt, mà tiến trình agent và con của nó thừa hưởng, mục 03 §11.2) và `lsof +D <workspace>` (heuristic, mục 08 §6.2, §16). `ps` không dùng được bên trong sandbox (binary setuid); daemon quét từ ngoài sandbox.
 - **`container`**: daemon tạo container qua `bollard` từ image của adapter (ghim theo digest, mục 08 §6.4), mount workspace, gắn nhãn `wb.node_id`, `wb.boot_id`, `wb.worker_id`, `wb.execution_id`, attach stdin và stdout làm IPC. Container chỉ bị xoá sau khi daemon đọc được mã thoát.
 - Không dựng được đủ hồ sơ đã yêu cầu: không spawn, `EXECUTION_FAILED` với `sandbox.setup_failed`, và daemon bỏ hồ sơ đó khỏi capability tới lần kiểm sau (fail closed).
@@ -324,6 +325,15 @@ Luật của từng hồ sơ ở mục 08 §6; mục này chỉ chốt cơ chế
 ### 9.4 Worker tự kiểm sandbox
 
 Trước `validate`, worker thử vài thao tác phải bị chặn: ghi một đường dẫn ngoài workspace do daemon chỉ định trong `Start`, và mở kết nối TCP thẳng tới một IP công khai không qua proxy. Thao tác nào thành công thì worker thoát mã 30, không phát event; daemon phát `EXECUTION_FAILED` với `sandbox.setup_failed` (`reason = self_check`) và bỏ hồ sơ đó khỏi capability. Đây là tripwire rẻ, không phải bằng chứng: máy không có mạng sẽ qua phép thử mạng dù sandbox hỏng.
+
+**Bổ sung 2026-12-24 (ADR-0029 điểm 5, rà soát bảo mật; làm ở phần C của WB-010).** Trên Linux tự kiểm còn xác nhận:
+- `/proc/self/status`: `NoNewPrivs` bằng 1, `Seccomp` bằng 2, năm tập capability rỗng; dumpable bằng 0;
+- `ptrace`, `unshare` và mở socket netlink trả `EPERM`, đúng mã lỗi bộ lọc của ta đặt (`clone3` trả `ENOSYS` nên không dùng để thử);
+- riêng `process`: chỉ có giao diện loopback, đọc từ `/proc/self/net/dev`.
+
+Tự kiểm chạy lúc daemon khởi động cho từng hồ sơ, gồm cả `container`, và trong mỗi worker trước khi agent chạy. Trượt thì bỏ hồ sơ đó khỏi capability.
+
+**Đích thử (WB-010, 10-T-4).** Đường dẫn ở `IpcStart.sandboxCheckPaths`, địa chỉ ở `IpcStart.sandboxCheckAddress` (IP literal và cổng, không phân giải tên). Thiếu một trong hai: mã 30.
 
 ### 9.5 Egress proxy
 
@@ -496,7 +506,7 @@ Tiến trình agent crash mà worker sống: không phải worker crash. Adapter
 ### 14.4 Daemon crash hoặc node mất điện
 
 Quyết định (ADR-0009, proposed; PM cần xác nhận hệ quả, ĐX-02 trong `00-gaps.md`): **worker chết theo daemon**, daemon không nhận nuôi lại worker cũ.
-- Worker thấy EOF trên stdin, gọi `cancel` cho adapter với ân hạn ngắn, cố phát event kết thúc (sẽ mất vì không còn người đọc), thoát 20. Container: EOF là **Chưa xác minh** (mục 4.1, SP-08); daemon mới dọn theo nhãn (mục 15) là đường bảo đảm.
+- Worker thấy EOF trên stdin, gọi `cancel` cho adapter với ân hạn ngắn, cố phát event kết thúc (sẽ mất vì không còn người đọc), thoát 20. Container: có EOF khi `StdinOnce = true` (mục 4.1, SP-08); daemon mới dọn theo nhãn (mục 15) là đường bảo đảm.
 - Linux, lớp thêm: daemon spawn mọi worker từ một thread chuyên dụng sống suốt đời daemon (không phải thread blocking của tokio, thread này có thể thoát khi rảnh) và đặt `PR_SET_PDEATHSIG = SIGKILL` trong tiến trình con. prctl(2) gửi tín hiệu khi THREAD đã tạo con chết, nên spawn từ thread sống lâu là điều kiện để cờ này không giết nhầm worker khoẻ. Đây chỉ là lớp thêm; bảo đảm chính là EOF trên stdin và pid namespace (kill tiến trình đầu kéo theo cả namespace).
 - Khi daemon chạy lại: `boot_id` mới; với mỗi worker của lần trước, daemon ghi `WORKER_EXITED` (mã thoát và tín hiệu rỗng vì không đọc được; `finalWorkerSeq` = seq cuối của stream worker đó trong spool) rồi `EXECUTION_FAILED` với `worker.orphaned` nếu stream chưa có event kết thúc. Hai event này nằm trên stream của `boot_id` mới. Handshake không liệt kê các worker đó. Control plane đối soát theo ADR-0018 điểm 1 và chỉ kết luận khi các event này tới: task idempotent được giao lại; task không idempotent sang Suspended chờ người (ADR-0005 điểm 7).
 - Event đã fsync trong spool sống sót và được phát lại.

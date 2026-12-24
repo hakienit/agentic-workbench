@@ -3,6 +3,8 @@
 Status: accepted (PM, 2026-12-14, ĐX-02; PM chấp nhận hệ quả ở mục Consequences: daemon crash thì task không idempotent chờ người quyết). Ghi chú sau review (2026-12-14): `PR_SET_PDEATHSIG` chỉ là lớp thêm, đặt từ một thread chuyên dụng sống lâu (`docs/p0/04-daemon-worker-process.md` §14.4); với hồ sơ `container`, việc worker thấy EOF trên stdin khi daemon chết là **Chưa xác minh** (spike SP-08), nếu không thì daemon mới dọn container theo nhãn; socket MCP cục bộ của cổng duyệt (mục 03 §6) không phải IPC daemon và worker
 Ticket: P0 Architecture Deep Dive
 
+Update 2026-12-24 (SP-08, `docs/p0/spikes/sp-08-linux-sandbox.md`; không đổi quyết định): worker trong container thấy EOF khi daemon chết nếu `StdinOnce = true` (đã thử podman rootless và Docker rootful trên một máy Ubuntu 24.04). Với Docker và `StdinOnce = false` thì không có EOF và container chạy tiếp, nên cờ này bắt buộc. Dọn container theo nhãn vẫn là đường bảo đảm. Docker rootless và Docker Desktop chưa thử.
+
 ## Context
 - Goal §6: daemon và worker nói qua IPC cục bộ; AP-03 daemon sở hữu vòng đời worker. Mục 04 sở hữu IPC.
 - Hồ sơ `container` có thể chạy trong VM (Docker Desktop, Podman machine). Bind mount Unix socket của host qua VM là **Chưa xác minh** (spike S-09, `docs/p0/08-security-sandbox.md` §7).

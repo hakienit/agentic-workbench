@@ -59,6 +59,8 @@ pub trait AgentFrameworkAdapter: Send + Sync {
 }
 ```
 
+Bổ sung 2026-12-24 (WB-010 phần A, `docs/specs/WB-010-tasks.md` 2.4, 2.8; chưa xây): bản đầu dùng `async fn` có sẵn của Rust thay `async_trait`, vì chỉ có một adapter; xét lại ở SP-05. Tripwire của mục 6 chờ lời từ chối của chính CLI tối đa 2 s rồi mới kill. `framework_detail` chỉ nằm trong transcript. Việc worker tự kiểm lại result theo schema (mục 11.1) chưa làm ở phần A, quyết trước AT-11 (h).
+
 Đăng ký trong P0 (đề xuất của kiến trúc sư):
 
 | `frameworkId` | Triển khai adapter | Tiến trình agent | Chế độ credential cho phép | Trạng thái |
@@ -326,7 +328,7 @@ Có hai loại tool, cưỡng chế khác nhau. Không được nói "worker ch�
 - Cưỡng chế chính: sandbox (filesystem, mạng qua egress proxy) và giới hạn tài nguyên. Mục 08 sở hữu.
 - Cấu hình tĩnh: adapter dịch `tools` và `permissions` thành cấu hình cho phép và cấm của framework lúc spawn. Đây là lớp giảm nhiễu, không phải ranh giới.
 - Quan sát: mỗi tool call thấy trong luồng giao thức thành đúng một `AGENT_TOOL_CALL`, phát khi biết kết quả (payload theo mục 06: tên, trích tham số và kết quả, quyết định, thời lượng). Tool call chưa có kết quả khi agent dừng được phát lúc kết thúc với kết quả `interrupted`.
-- Tripwire: nếu worker thấy một tool call mà policy cấm (cấu hình tĩnh lẽ ra phải chặn), worker kill process group của agent ngay, Output `Failed` với `PolicyViolation`. Tripwire phát hiện sau khi agent đã gửi yêu cầu; nó không thay sandbox.
+- Tripwire (sửa 2026-12-24, WB-010, đã qua rà soát bảo mật): nếu worker thấy một tool call mà policy cấm, worker chờ lời từ chối của chính CLI cho đúng lời gọi đó, tối đa 2 s. Có từ chối: ghi `denied`, agent chạy tiếp. Tool đã chạy hoặc hết 2 s: kill process group của agent, Output `Failed` với `PolicyViolation`. Lời từ chối chỉ nhận qua trường có cấu trúc (`system/permission_denied`, hoặc `tool_result_meta[].permission_decision.decision = reject`), không bao giờ qua văn bản. Kill ngay khi `system/init` có tool hoặc server MCP mà worker không khai, hoặc khi delegate sai luật (mục 7). Chi tiết: `docs/specs/WB-010-tasks.md` 2.8. Tripwire phát hiện sau khi agent đã gửi yêu cầu; nó không thay sandbox.
 
 **Loại 2: tool của platform** (tên `platform.*`).
 - Worker phục vụ qua một server MCP nhỏ (`wb-worker mcp`, tiến trình con mà CLI spawn, nối về worker runtime qua socket trong `run/` của workspace). Research §4 nêu MCP là cách phù hợp để mở tool của platform cho agent.
