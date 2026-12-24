@@ -64,6 +64,10 @@ message DispatchTaskPayload {
   uint64 kill_grace_ms = 8;
   // relay or env (ADR-0016).
   string credential_injection = 9;
+  // Scope of the execution; the daemon and the worker copy it into every event (docs/p0/06 section 2.1).
+  string organization_id = 10;
+  string workspace_id = 11;
+  string project_id = 12;
 }
 
 // Where the repository is (docs/p0/01 section 5.4).

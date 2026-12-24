@@ -42,6 +42,14 @@ message IpcStart {
   string egress_proxy_url = 9;
   // Paths the worker uses for its sandbox self-check.
   repeated string sandbox_check_paths = 10;
+  // Copied from DispatchTaskPayload.
+  string organization_id = 11;
+  string workspace_id = 12;
+  string project_id = 13;
+  uint64 grace_ms = 14;
+  uint64 kill_grace_ms = 15;
+  // IP literal and port that the sandbox must block; the self-check tries to connect to it.
+  string sandbox_check_address = 16;
 }
 
 message IpcCancel {

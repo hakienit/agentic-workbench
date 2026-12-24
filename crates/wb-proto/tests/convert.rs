@@ -2120,9 +2120,15 @@ fn cmd_envelope(i: usize) -> CommandEnvelope {
     }
 }
 
+/// Organization, workspace and project of the sample dispatch: three values, so a swap shows.
+const SCOPE: [u128; 3] = [90, 91, 92];
+
 fn dispatch(input: Value, workspace: WorkspaceDescriptor) -> CommandPayload {
     let s = snapshot();
     CommandPayload::DispatchTask(Box::new(DispatchTaskPayload {
+        organization_id: OrganizationId::from_uuid(u(SCOPE[0])),
+        workspace_id: WorkspaceId::from_uuid(u(SCOPE[1])),
+        project_id: ProjectId::from_uuid(u(SCOPE[2])),
         input,
         policy_hash: s.hash.clone(),
         policy_snapshot: s,
@@ -2572,6 +2578,133 @@ fn a22_ids_inside_commands_are_canonical_uuids() {
         }
     });
     assert!(matches!(r, Err(ConvertError::Missing(_))), "{r:?}");
+}
+
+// ---- WB-010: the scope of a dispatch and the new fields of IpcStart --------------------------
+
+/// The three scope ids of a `DISPATCH_TASK`, by the name a refusal gives.
+fn scope_of(c: &mut pb::Command) -> [(&'static str, &mut String); 3] {
+    let Some(pb::command::Payload::DispatchTask(p)) = &mut c.payload else {
+        panic!("not a dispatch")
+    };
+    [
+        ("organizationId", &mut p.organization_id),
+        ("workspaceId", &mut p.workspace_id),
+        ("projectId", &mut p.project_id),
+    ]
+}
+
+#[test]
+fn wb010_the_three_scope_ids_of_a_dispatch_survive_both_directions() {
+    let mut wire = command_to_proto(&command(0)).unwrap();
+    let sent = scope_of(&mut wire).map(|(_, v)| v.clone());
+    assert_eq!(sent, SCOPE.map(|n| u(n).to_string()));
+    let read = pb::Command::decode(wire.encode_to_vec().as_slice()).unwrap();
+    let back = command_from_proto(read).unwrap();
+    let CommandPayload::DispatchTask(p) = back.payload() else {
+        panic!("not a dispatch")
+    };
+    let domain = [
+        p.organization_id.as_uuid(),
+        p.workspace_id.as_uuid(),
+        p.project_id.as_uuid(),
+    ];
+    assert_eq!(domain, SCOPE.map(u));
+}
+
+#[test]
+fn wb010_an_empty_or_malformed_scope_id_is_refused_by_its_name() {
+    let good = "abcdef00-0000-4000-8000-000000000001";
+    let malformed = [
+        "x".to_string(),
+        " ".to_string(),
+        good.to_uppercase(),
+        good.replace('-', ""),
+        format!("{{{good}}}"),
+        format!("urn:uuid:{good}"),
+        format!("{good} "),
+        good[..35].to_string(),
+    ];
+    for i in 0..3 {
+        let with = |text: &str| {
+            let mut name = "";
+            let result = broken_command(0, |c| {
+                let (field, value) = scope_of(c).into_iter().nth(i).unwrap();
+                name = field;
+                *value = text.to_string();
+            });
+            (result, name)
+        };
+        // Control: the canonical spelling is taken, so each refusal below is about the text.
+        assert!(with(good).0.is_ok());
+        let (result, name) = with("");
+        assert_eq!(result, Err(ConvertError::Missing(name)));
+        for bad in &malformed {
+            let (result, name) = with(bad);
+            assert_eq!(result, Err(ConvertError::Invalid(name)), "{bad:?}");
+        }
+    }
+}
+
+/// A sender from before the three fields writes nothing for them: the dispatch is refused, never
+/// taken with an empty scope.
+#[test]
+fn wb010_a_dispatch_without_the_scope_ids_is_refused() {
+    let mut wire = command_to_proto(&command(0)).unwrap();
+    let full = wire.encode_to_vec().len();
+    for (_, value) in scope_of(&mut wire) {
+        value.clear();
+    }
+    let old = wire.encode_to_vec();
+    // Tag, length and 36 characters for each of the three: they are not on the wire at all.
+    assert!(full - old.len() >= 3 * 38, "{full} and {}", old.len());
+    let read = pb::Command::decode(old.as_slice()).unwrap();
+    assert_eq!(
+        command_from_proto(read),
+        Err(ConvertError::Missing("organizationId"))
+    );
+}
+
+/// The field numbers, written by hand: `IpcStart` has no converter, so the wire is the contract.
+#[test]
+fn wb010_the_new_fields_have_their_numbers_on_the_wire_in_both_directions() {
+    use prost::encoding::{string, uint64};
+    let text = |s: &str| s.to_string();
+
+    let mut bytes = Vec::new();
+    for (number, value) in [(10, "org"), (11, "ws"), (12, "project")] {
+        string::encode(number, &text(value), &mut bytes);
+    }
+    let dispatch = pb::DispatchTaskPayload {
+        organization_id: text("org"),
+        workspace_id: text("ws"),
+        project_id: text("project"),
+        ..Default::default()
+    };
+    assert_eq!(dispatch.encode_to_vec(), bytes);
+    assert_eq!(
+        pb::DispatchTaskPayload::decode(bytes.as_slice()).unwrap(),
+        dispatch
+    );
+
+    let mut bytes = Vec::new();
+    for (number, value) in [(11, "org"), (12, "ws"), (13, "project")] {
+        string::encode(number, &text(value), &mut bytes);
+    }
+    uint64::encode(14, &5_000, &mut bytes);
+    uint64::encode(15, &u64::MAX, &mut bytes);
+    string::encode(16, &text("192.0.2.1:9"), &mut bytes);
+    let start = pb::IpcStart {
+        organization_id: text("org"),
+        workspace_id: text("ws"),
+        project_id: text("project"),
+        grace_ms: 5_000,
+        kill_grace_ms: u64::MAX,
+        sandbox_check_address: text("192.0.2.1:9"),
+        ..Default::default()
+    };
+    assert_eq!(start.encode_to_vec(), bytes);
+    assert_eq!(pb::IpcStart::decode(bytes.as_slice()).unwrap(), start);
 }
 
 #[test]

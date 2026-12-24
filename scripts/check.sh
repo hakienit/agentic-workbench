@@ -122,6 +122,8 @@ done
 expected+=("9B=t9b03" "9B=t9b04" "9B=t9b05" "9B=t9b08")
 # 9C (o_break_glass.rs): 9C-07 and 9C-08 are proved in crates/wb-store/tests/migration.rs (m2_ cases).
 expected+=("9C=t9c01" "9C=t9c02" "9C=t9c03" "9C=t9c04" "9C=t9c05" "9C=t9c06" "9C=t9c09" "9C=t9c10" "9C=t9c11" "9C=t9c12" "9C=t9c13")
+# 10A (WB-010 part A, crates/wb-worker/tests): one test per criterion. The Linux half of 10A-02 runs on Linux only.
+i=1; while [ "$i" -le 20 ]; do expected+=("10A=t10a$(printf %02d "$i")"); i=$((i + 1)); done
 expected+=("CI-01=ci01" "CI-02=ci02" "CI-03=ci03" "CI-06=ci06" "CI-07=ci07" "CI-11=ci11" "CI-05=ci05")
 expected+=("CI-08=t3b26" "CI-08=t3b27" "CI-10=t3c06")
 
@@ -135,6 +137,7 @@ awk -v expect="${expected[*]}" '
     else if (n ~ /^t5a[0-9][0-9]/) seen[substr(n, 1, 5)]++
     else if (n ~ /^t8[a-d][0-9][0-9]/) seen[substr(n, 1, 5)]++
     else if (n ~ /^t9[bc][0-9][0-9]/) seen[substr(n, 1, 5)]++
+    else if (n ~ /^t10a[0-9][0-9]/) seen[substr(n, 1, 6)]++
     else if (match(n, /^ci[0-9][0-9]_t3c[0-9][0-9]_/)) seen[substr(n, 6, 5)]++
     if (n ~ /^ci[0-9][0-9]/)       seen[substr(n, 1, 4)]++
     else if (bin ~ /^ci[0-9][0-9]_/) seen[substr(bin, 1, 4)]++

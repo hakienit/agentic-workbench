@@ -2118,6 +2118,10 @@ dependencies = [
 [[package]]
 name = "wb-fake-agent"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tokio",
+]
 
 [[package]]
 name = "wb-proto"
@@ -2188,6 +2192,12 @@ dependencies = [
 name = "wb-worker"
 version = "0.1.0"
 dependencies = [
+ "rustix",
+ "serde_json",
+ "sha2",
+ "time",
+ "tokio",
+ "uuid",
  "wb-domain",
  "wb-proto",
 ]
