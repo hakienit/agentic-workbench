@@ -235,11 +235,27 @@ impl Daemon {
     /// its environment. What it writes goes to the log directory as it is written, so
     /// `assert_clean_logs` and `Server::finish` read it. Dropping the handle kills the process.
     pub fn run(&self, vars: &[(&str, &str)]) -> Running {
+        self.run_holding(vars, None)
+    }
+
+    /// As `run`. With `held`, the daemon also starts with that file as descriptor 9, inheritable.
+    pub fn run_holding(&self, vars: &[(&str, &str)], held: Option<&Path>) -> Running {
         self.seed_key();
         let log = self.log_dir.join(format!("daemon-{}.log", next_id()));
         let out = std::fs::File::create(&log)
             .unwrap_or_else(|e| panic!("cannot create {}: {e}", log.display()));
-        let child = tokio::process::Command::new(bin())
+        let mut command = match held {
+            None => tokio::process::Command::new(bin()),
+            // `exec` keeps the pid.
+            Some(file) => {
+                let mut sh = tokio::process::Command::new("/bin/sh");
+                sh.args(["-c", "exec 9<\"$0\"; exec \"$@\""])
+                    .arg(file)
+                    .arg(bin());
+                sh
+            }
+        };
+        let child = command
             .args(["run", "--data-dir", self.dir_arg()])
             .env_clear()
             .env("HOME", self.root.join("home"))

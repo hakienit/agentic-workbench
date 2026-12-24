@@ -77,9 +77,9 @@ fi
 chown -R wb:wb "$repo"
 # The daemon refuses a program when a folder on the way to it belongs to another user or is writable by
 # everyone (WB-010 10B, `config.rs`). The runner's user owns the parents of the checkout in the hosted
-# container (/__w and below). This is a throwaway machine, so root takes them; the log shows the old state.
+# container (/__w and below). Only on that throwaway machine root takes them; the log shows the old state.
 up=$(dirname "$repo")
-while [ "$up" != / ]; do
+while [ "${GITHUB_ACTIONS:-}" = true ] && [ "$up" != / ]; do
   if [ "$(stat -c %u "$up")" -ne 0 ] || [ -n "$(find "$up" -maxdepth 0 -perm -0002)" ]; then
     echo "ci-linux-setup: $up was $(stat -c '%u:%g %a' "$up"); now root's and not writable by others"
     chown root:root "$up"

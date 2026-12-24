@@ -1,9 +1,12 @@
 //! `wb-worker` (docs/specs/WB-010-tasks.md 2.3): `run`, `--capabilities`, `--version`. In `run`,
 //! stdout holds only IPC frames; logs go to stderr and name no value of the input.
 
+#![deny(unsafe_code)]
+
 mod adapter;
 mod artifacts;
 mod events;
+mod inherited;
 mod ipc;
 mod process;
 use wb_domain::redact;
@@ -28,6 +31,13 @@ fn log(message: &str) {
 }
 
 fn main() {
+    // First: no other thread exists yet. So that the agent gets none of them.
+    if let Err(e) = inherited::close_on_exec() {
+        log(&format!(
+            "cannot keep inherited descriptors from the agent: {e}"
+        ));
+        std::process::exit(PANIC);
+    }
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let args: Vec<_> = args.iter().map(|a| a.to_str()).collect();
     match args[..] {

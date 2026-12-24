@@ -146,7 +146,7 @@ impl AgentProcess {
 
 ### 2.5 The agent process (A-03)
 
-- Own process group (`process_group(0)`; signals go to the group). No `setsid` and no `unsafe`: a child that leaves the group is the sandbox's job (10C-09). Working directory `repo/`.
+- Own process group (`process_group(0)`; signals go to the group). No `setsid` and no `unsafe` here: a child that leaves the group is the sandbox's job (10C-09). Working directory `repo/`.
 - Environment from empty: `PATH`, `LANG` (from the worker), `HOME` = `home/`, `TMPDIR` = `tmp/`, `WB_OUTPUT_DIR` = `out/`, `HTTP_PROXY` and `HTTPS_PROXY` if `egress_proxy_url` is not empty, plus what the adapter gives. The adapter gives `DISABLE_AUTOUPDATER=1`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, and, passed on from the worker, `ANTHROPIC_BASE_URL` and `ANTHROPIC_API_KEY`. Nothing else.
 - `Eof` comes at the end of stdout, and at the latest 1 s after the process ended, when a detached child still holds the pipe. After `Eof` the group gets SIGKILL.
 - A line above 4 MiB or not JSON is `Garbage`. stderr: 1 MiB, redacted, to the worker's stderr.
@@ -428,7 +428,7 @@ With the skip on, the daemon prints `warning: isolation is off (test build)`, re
 
 The field `skip_isolation`, its branch in step 5 of 10.2, the word `none` and the two dummy self-check targets (10.6) are compiled only with `failpoints`. In a normal build `Feed` is an enum without variants, so the compiler knows that no feed can exist. There, a start without self-check targets ends as `sandbox.setup_failed` (`setup`) before any process is started; part C supplies real targets.
 
-Every descriptor of the daemon is close-on-exec, and a test proves that the worker inherits none.
+Every descriptor of the daemon is close-on-exec, and a test proves that the worker inherits none. The daemon and the worker also mark every descriptor above 2 that they inherited themselves, first in `main` (2026-12-25, after a macOS run in which the daemon passed on four descriptors of the test program). This needs one `unsafe` line in each crate, in a file of its own; both crates deny it everywhere else. Known limit on macOS: a socket that the daemon opens at the very moment of a start can still be inherited; closing it is a condition of the ticket that first reports a macOS profile.
 
 ### 10.2 Accepting an execution
 

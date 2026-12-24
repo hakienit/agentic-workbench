@@ -219,6 +219,8 @@ struct Node {
     d: Daemon,
     plane: Option<FakePlane>,
     id: String,
+    /// The daemon starts with this file open, see `Daemon::run_holding`.
+    held: Option<PathBuf>,
 }
 
 impl Node {
@@ -257,6 +259,7 @@ impl Node {
             d,
             plane,
             id,
+            held: None,
         }
     }
 
@@ -293,7 +296,7 @@ impl Node {
             ("WB_TEST_FEED", feed.to_str().expect("UTF-8")),
         ];
         all.extend_from_slice(vars);
-        self.run = Some(self.d.run(&all));
+        self.run = Some(self.d.run_holding(&all, self.held.as_deref()));
     }
 
     /// The real worker, without isolation.
@@ -582,8 +585,13 @@ async fn t10b03_one_accepted_execution_starts_exactly_one_worker_by_absolute_pat
         format!("{} run", beside_the_daemon("wb-worker").display())
     );
 
-    // The worker inherits no descriptor of the daemon.
+    // The worker inherits no descriptor: none of the daemon, and none that the daemon was started
+    // with. Descriptor 9 is such a one, here on purpose.
     let mut node = Node::new("").await;
+    let held = node.root().join("held");
+    private_file(&held, b"");
+    let held = held.canonicalize().expect("the held file");
+    node.held = Some(held.clone());
     node.start_fake(&[]);
     let d = node.command(script(&[
         started_event(),
@@ -594,8 +602,43 @@ async fn t10b03_one_accepted_execution_starts_exactly_one_worker_by_absolute_pat
     node.dispatch(&d);
     let out = node.workspace(&d).join("out");
     node.file_appears(out.join("ready")).await;
+    let daemon = node.run.as_ref().and_then(Running::pid).expect("a daemon");
+    let of_daemon = descriptors(daemon);
+    let path = held.to_str().expect("UTF-8");
+    assert!(
+        of_daemon
+            .lines()
+            .any(|l| l.ends_with(path) && (l.starts_with("9 ") || l.contains(" 9r "))),
+        "the daemon did not get descriptor 9:\n{of_daemon}"
+    );
+    let worker = node.started(&d).await;
     let fds = std::fs::read_to_string(out.join("fds")).expect("out/fds");
-    assert_eq!(fds, "", "descriptors above 2 of the worker");
+    assert_eq!(
+        fds,
+        "",
+        "descriptors above 2 of the worker:\n{}",
+        descriptors(worker.pid)
+    );
+}
+
+/// The descriptors of a process above 2, and what they are.
+fn descriptors(pid: u32) -> String {
+    if cfg!(target_os = "linux") {
+        let all = std::fs::read_dir(format!("/proc/{pid}/fd")).expect("/proc/<pid>/fd");
+        all.filter_map(|e| {
+            let e = e.ok()?;
+            let n: u32 = e.file_name().to_str()?.parse().ok()?;
+            let to = std::fs::read_link(e.path()).ok()?;
+            (n > 2).then(|| format!("{n} {}\n", to.display()))
+        })
+        .collect()
+    } else {
+        let out = Command::new("/usr/sbin/lsof")
+            .args(["-a", "-p", &pid.to_string(), "-d", "3-999"])
+            .output()
+            .expect("lsof");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
 }
 
 #[tokio::test]

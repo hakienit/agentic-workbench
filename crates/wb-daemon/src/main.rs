@@ -1,11 +1,14 @@
 //! `wb-daemon`: `enroll`, `run` and `status` (docs/specs/WB-008-tasks.md 2.11).
 
+#![deny(unsafe_code)]
+
 mod adapters;
 mod config;
 mod enroll;
 mod evidence;
 mod failpoint;
 mod identity;
+mod inherited;
 mod renew;
 mod safe_fs;
 mod session;
@@ -192,6 +195,12 @@ fn guard() {
 }
 
 fn main() -> ExitCode {
+    // First: no other thread exists yet.
+    if let Err(e) = inherited::close_on_exec() {
+        let line = "wb-daemon: cannot keep inherited descriptors from child processes";
+        let _ = writeln!(std::io::stderr(), "{line}: {e}");
+        return ExitCode::from(1);
+    }
     guard();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let result = execute(&args, &|name| std::env::var_os(name));

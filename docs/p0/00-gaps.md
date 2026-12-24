@@ -312,6 +312,12 @@ Câu trả lời này KHÔNG duyệt:
 - Đây chỉ là lần chạy sơ bộ, không phải bằng chứng nghiệm thu: cây còn thay đổi. Trước khi nghiệm thu phải chạy lại đủ các job trên cây cuối cùng.
 - Không đưa vào nhánh: ghi chú bàn giao, workflow SP-08, mã spike.
 
+**Quyết định thay PM (advisor) 3 (2026-12-25): một dòng `unsafe` trong daemon và một dòng trong worker.** Dòng này chỉ đánh dấu các descriptor được thừa hưởng để chúng không lọt sang tiến trình con. Không có hàm an toàn nào nhận số descriptor thô. Cả hai crate cấm `unsafe` ở mọi chỗ khác.
+
+**Quyết định thay PM (advisor) 4 (2026-12-25): các lựa chọn của phần C (`WB-010-tasks-c.md` mục 12).** Chọn phương án (a) cho cả tám điểm, kèm điều kiện của security-reviewer. Hai điểm PM cần biết:
+- Điểm 5: địa chỉ loopback, link-local và metadata luôn bị từ chối, chặt hơn 08 §3.
+- Điểm 6 (chép nguyên thư mục, không chạy git) chỉ áp dụng cho phần C. Cách loại các file git bỏ qua như `.env` do PM quyết, trước phần E và trước khi M4 giao việc.
+
 ## Khoảng trống
 
 **G-01. "12 component" nhưng digest liệt kê 16.** Đã giải quyết bằng văn bản gốc (source-details.md §1): 12 là bảng trách nhiệm (API Gateway, Project Service, Workflow Orchestrator, Task Dispatcher, Agent Registry, Policy Engine, Workflow Backend, Event Store, Message Transport, Node Daemon, Worker Runtime, Framework Adapter). Artifact Storage và 3 nhóm adapter còn lại (LLM Provider, Tool, Testing) không được đếm. Cách đọc trước đây của kiến trúc sư (4 nhóm Extensibility là extension point) bị thay. P0 vẫn cần Artifact Storage cho AC-13: là module `artifacts` của `wb-server`, không phải component thứ 13.
