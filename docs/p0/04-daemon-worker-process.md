@@ -129,6 +129,8 @@ Worker chạy chung sandbox với agent nên không được tin hoàn toàn (m�
 
 Vượt giới hạn tổng của attempt: daemon huỷ execution với `limit.output` theo đường huỷ của mục 12. Sai bất kỳ điều nào khác: daemon kill worker, ghi `EXECUTION_FAILED` với mã `worker.crashed` (`reason = protocol`) trên stream của daemon. Event đã spool trước đó vẫn giữ.
 
+Bổ sung 2026-12-24 (WB-010 phần B): `EXECUTION_STARTED`, `EVIDENCE_CREATED` và event kết thúc không tính vào `maxEvents` và `maxEventBytes`, để một run dừng sát giới hạn không mất bằng chứng và kết quả. Chúng có trần riêng cố định: tối đa 10.002 event evidence và 32 MiB tổng cộng; vượt là `limit.output`. Daemon đếm byte sau khi redact. Vượt giới hạn thì kill ngay, không gửi `Cancel`, vì worker đúng luật đã tự dừng trước đó.
+
 ## 5. Thư mục dữ liệu và bố cục workspace
 
 Gốc thư mục dữ liệu theo mục 01 §9.2. Bên trong (đề xuất của kiến trúc sư):
@@ -261,6 +263,8 @@ Mã từ chối dùng danh sách `reason` của `TASK_REJECTED` ở mục 06 §4
 | 6 | `frameworkId` có adapter `Healthy` hoặc `Degraded`; chế độ credential được phép trên node | `adapter_unavailable` |
 | 7 | node `personal` (mọi hồ sơ, mọi chế độ credential): người submit là chủ node. Hồ sơ `process`: có xác nhận quyền local cho project; đường dẫn repo nằm trong phạm vi xác nhận; mọi `filesystem.readOnly` của snapshot nằm trong đường dẫn đã xác nhận; `network.allow` và `shell` của snapshot không vượt phạm vi đã xác nhận (mục 16). Mọi hồ sơ: snapshot không chạm danh sách luôn chặn của daemon (dưới bảng) | `consent_missing` |
 
+Bổ sung 2026-12-24 (WB-010 phần B), mã `policy_unsatisfiable`, kiểm sau bước 6: `graceMs` hoặc `leaseMs` bằng 0, `killGraceMs` dưới 3000, hoặc một mục `filesystem.deny` trùng hay nằm trên workspace của attempt; log ghi tên trường. Thiếu hoặc sai id thì không ghi được event nào: daemon không chạy gì và ghi log lỗi. Khi từ chối, `TASK_REJECTED` vào spool trước rồi mới ghi `commands.log`; ghi ngược lại thì một lần crash ở giữa làm mất câu trả lời.
+
 Danh sách luôn chặn của daemon, áp cho mọi snapshot bất kể control plane gửi gì: thư mục dữ liệu của daemon, `~/.ssh`, `~/.aws`, `~/.config/gcloud`, `~/.kube`, `~/.docker`, `/run/user`, `$XDG_RUNTIME_DIR`, socket của container runtime (`/var/run/docker.sock`, socket của Podman), `~/Library/Keychains`. Đây là trần cứng ở node: control plane bị chiếm cũng không mở được các đường dẫn này (08 §4).
 
 Qua cả bảy: ghi `commands.log`, phát `TASK_ACCEPTED` trên stream của daemon, rồi chuẩn bị và spawn (mục 9). Bước 4 đến 7 lặp lại kiểm tra của dispatcher vì control plane không tạo được xác nhận quyền local (mục 08 §4).
@@ -380,6 +384,8 @@ Khi worker thoát, daemon đọc stdout của worker tới EOF và spool mọi f
 | Không có event kết thúc, mã 0 | `EXECUTION_FAILED` với `worker.crashed` (`reason = exit_without_result`) |
 | Không có event kết thúc, mã 30 | `EXECUTION_FAILED` với `sandbox.setup_failed` (`reason = self_check`) |
 | Không có event kết thúc, mã khác hoặc bị tín hiệu | `EXECUTION_FAILED` với `worker.crashed` (`reason = exit` hoặc `signal`) |
+
+Bổ sung 2026-12-24 (WB-010 phần B), thành công mà thiếu bằng chứng: daemon chỉ ghi `EXECUTION_COMPLETED` của worker vào spool khi `result.json` và `transcript.ndjson` đã được khai báo và đã chép xong. Thiếu một file: daemon giữ lại event đó (không vào spool, không tính vào `finalWorkerSeq`) và ghi `EXECUTION_FAILED` với `evidence.missing` (`reason = result_missing` hoặc `transcript_missing`, `workerSpawned = true`). Run hỏng hoặc bị huỷ thì giữ event của worker, chỉ ghi log.
 
 `EXECUTION_FAILED` của daemon mang `workerSpawned`, `finalWorkerSeq`, `exitCode`, `signal`, và `causationId` bằng `eventId` của `WORKER_EXITED` (mục 06 §4).
 

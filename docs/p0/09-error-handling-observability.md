@@ -34,7 +34,7 @@ Trên dây, lỗi chỉ mang `code` (dạng `nhóm.tên`), `message` đã redact
 | `policy.violation`, `policy.unsupported` | worker, daemon, adapter (03) | policy | không bao giờ | 11 |
 | `limit.memory`, `limit.processes`, `limit.output` | daemon; `limit.output` cũng do worker (WB-010, 2026-12-24) | policy | không bao giờ | 11 |
 | `agent.no_result` | adapter (03) | agent_reasoning | có | 12 |
-| `agent.output_invalid`, `evidence.missing` | control plane | agent_reasoning | có | 12 |
+| `agent.output_invalid`, `evidence.missing` | control plane; `evidence.missing` cũng do daemon khi run báo thành công mà thiếu `result.json` hoặc transcript (WB-010 phần B, 2026-12-24; 04 §11) | agent_reasoning | có | 12 |
 
 Cột "Retry mặc định" là cờ `retryable_by_default` của `ErrorCode` (C2; WB-001 §10, D34).
 - Đúng: "có", "có (node khác)", "có, tôn trọng retry-after nếu có", "theo mục 05 §6.3, §8". Với dòng cuối, guard của 05 (idempotent, bằng chứng agent chưa chạy, ngân sách) quyết phần còn lại.

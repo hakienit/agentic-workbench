@@ -375,7 +375,8 @@ Ghi chú 2026-12-24 (WB-009): `daemon.toml` chưa tồn tại, daemon chưa đ�
 |---|---|
 | `control_plane.url` | Lấy từ token lúc enroll |
 | `upstream_proxy` | URL proxy công ty (tuỳ chọn). Dùng cho đường B2, và làm upstream của egress proxy |
-| `max_workers` | Số worker đồng thời; được báo lên làm capacity |
+| `max_workers` | Số worker đồng thời; được báo lên làm capacity. 1 đến 64, mặc định 1. Đọc từ WB-010 phần B |
+| `[adapters.<frameworkId>] binary` | Đường dẫn tuyệt đối của CLI agent (PH-03, ĐX-45). Không đặt thì adapter đó được báo `unavailable`; daemon không tự tìm. Đọc từ WB-010 phần B. Phần B chỉ đọc khoá này và `max_workers`; khoá khác làm daemon từ chối khởi động |
 | `isolation.allowed` | Tập con của các hồ sơ mà node đáp ứng. Chỉ thu hẹp được |
 | `container.socket` | Socket của Docker hoặc Podman (tuỳ chọn) |
 | `container.images` | Bảng `frameworkId` sang tham chiếu image cho hồ sơ `container` (`02-component-module-boundary.md` mục 8.1). Image nên ghim bằng digest |
