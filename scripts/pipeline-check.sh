@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Part A checks of WB-004 (docs/specs/WB-004-tasks.md 2.14; criteria 4A-01 to 4A-33 of docs/specs/WB-004.md).
 #
-#   scripts/pipeline-check.sh static    4A-01..06, 4A-11..17, 4A-19..33, 7A-01..06, 7B-01..06; builds nothing
+#   scripts/pipeline-check.sh static    4A-01..06, 4A-11..17, 4A-19..33, 7A-01..06, 7B-01..06, 9A-10 (units; WB-009); builds nothing
 #   scripts/pipeline-check.sh msrv      4A-07 (check-extra.sh msrv), 4A-08
 #   scripts/pipeline-check.sh release   4A-09, 4A-10 (check-extra.sh release)
 #
@@ -420,6 +420,128 @@ chk_root_refusal() {  # chk_root_refusal <workflow> <script>
   [ -f "$2" ] || { reason="$2 not found"; return 1; }
   bad=$(grep -noiE 'cargo|rustc|secret|password|database|WB_TEST_|PGPASS|sudo|doas' "$2" | head -n 1 || true)
   [ -z "$bad" ] || { reason="$2 holds a word that the design review forbids (line:word $bad)"; return 1; }
+}
+
+# ---- WB-009 part A (docs/specs/WB-009-tasks.md 2.2, 2.3; criteria 9A-10 and the guard of the service jobs)
+
+# job_block <workflow> <job>: the raw lines of one job
+job_block() {
+  awk -v job="$2" '
+    /^jobs:[[:space:]]*$/ { injobs = 1; next }
+    injobs && /^[^[:space:]#]/ { injobs = 0 }
+    !injobs { next }
+    /^  [A-Za-z0-9_-]+:[[:space:]]*(#.*)?$/ { cur = $1; sub(/:$/, "", cur); next }
+    cur == job { print }' "$1"
+}
+
+# A service job calls only scripts/service-check.sh <os> (at the start of a command, no cargo gate of its own), on the
+# hosted runner of its OS, without a container, with the guard variable in its own env, a 60 minute limit, no secret,
+# and no sudo in its run: lines (sudo belongs to the script and the README)
+chk_service_job() {  # chk_service_job <workflow> <job> <os> <runs-on>
+  chk_job_calls_only "$1" "$2" "scripts/service-check\\.sh +$3" || return 1
+  local blk
+  blk=$(job_block "$1" "$2")
+  grep -Eq "^    runs-on: $4[[:space:]]*(#.*)?\$" <<<"$blk" || { reason="job $2 does not run on $4"; return 1; }
+  grep -Eq '^    timeout-minutes: 60[[:space:]]*(#.*)?$' <<<"$blk" || { reason="job $2 has no timeout-minutes: 60"; return 1; }
+  grep -Eq '^      WB_SERVICE_TESTS: "1"[[:space:]]*(#.*)?$' <<<"$blk" || { reason="job $2 does not set WB_SERVICE_TESTS: \"1\" in its env"; return 1; }
+  ! grep -Eq '^    (container|services|permissions):' <<<"$blk" || { reason="job $2 has a container, services or permissions"; return 1; }
+  ! grep -Eq 'secrets\.' <<<"$blk" || { reason="job $2 uses a secret"; return 1; }
+  ! grep -Eq '(^|[^A-Za-z0-9_-])sudo([^A-Za-z0-9_-]|$)' <<<"$(job_runs "$1" "$2")" || { reason="job $2 runs sudo itself; only scripts/service-check.sh does"; return 1; }
+}
+
+# WB_SERVICE_TESTS occurs (outside comments) only in the env of the two service jobs, in no other job, no top-level env and no
+# other workflow
+chk_service_var() {  # chk_service_var <workflow>
+  chk_file "$1" || return 1
+  local hits
+  hits=$(awk '
+    /^jobs:[[:space:]]*$/ { injobs = 1; next }
+    injobs && /^[^[:space:]#]/ { injobs = 0; cur = "" }
+    injobs && /^  [A-Za-z0-9_-]+:[[:space:]]*(#.*)?$/ { cur = $1; sub(/:$/, "", cur); next }
+    /^[[:space:]]*#/ { next }
+    /WB_SERVICE_TESTS/ { if (!injobs || (cur != "service-linux" && cur != "service-macos")) print NR ":" (injobs ? cur : "top level") }' "$1")
+  [ -z "$hits" ] || { reason="WB_SERVICE_TESTS outside the two service jobs of $1 (line:job $(tr '\n' ' ' <<<"$hits"))"; return 1; }
+}
+
+# 9A-10: a systemd unit of deploy/service/
+chk_unit() {  # chk_unit <file> <user|system>
+  chk_file "$1" || return 1
+  local body line
+  body=$(grep -v '^[[:space:]]*#' "$1" || true)
+  for line in Type=exec Restart=on-failure RestartSec=10 'RestartPreventExitStatus=3 4' UMask=0077 StartLimitIntervalSec=0; do
+    grep -qxF "$line" <<<"$body" || { reason="$1 lacks the line $line"; return 1; }
+  done
+  [ "$(grep -c '^ExecStart=' <<<"$body")" = 1 ] || { reason="$1 does not have exactly one ExecStart"; return 1; }
+  awk '/^\[/ { sec = $0 } sec == "[Unit]" && $0 == "StartLimitIntervalSec=0" { f = 1 } END { exit !f }' <<<"$body" \
+    || { reason="StartLimitIntervalSec=0 is not in the [Unit] section of $1"; return 1; }
+  if [ "$2" = user ]; then
+    for line in 'ExecStart=/usr/local/bin/wb-daemon run' WantedBy=default.target; do
+      grep -qxF "$line" <<<"$body" || { reason="$1 lacks the line $line"; return 1; }
+    done
+    ! grep -Eq '^(User|Group)=' <<<"$body" || { reason="the user unit names a User or Group"; return 1; }
+  else
+    for line in User=wb-daemon Group=wb-daemon 'ExecStart=/usr/local/bin/wb-daemon run --data-dir /var/lib/wb-daemon' WantedBy=multi-user.target; do
+      grep -qxF "$line" <<<"$body" || { reason="$1 lacks the line $line"; return 1; }
+    done
+  fi
+  ! grep -Eiq 'token|password|secret|wbenroll|^(Environment|EnvironmentFile|PassEnvironment)=' <<<"$body" \
+    || { reason="$1 holds a secret or an environment setting"; return 1; }
+  ! grep -Eq '^(Protect|Private|NoNewPrivileges|Capability|AmbientCapabilities|SystemCallFilter|Restrict|ReadOnly|ReadWrite|Inaccessible|DynamicUser|LockPersonality|MemoryDeny)' <<<"$body" \
+    || { reason="$1 has a sandbox or hardening directive (out of scope of WB-009)"; return 1; }
+}
+
+# 9A-10: the LaunchAgent, as a whole dictionary (no other key, no environment)
+chk_plist() {  # chk_plist <file>
+  chk_file "$1" || return 1
+  have python3 || { reason="python3 not found (it reads the plist)"; return 1; }
+  python3 -I - "$1" <<'PY' >/dev/null 2>&1 || { reason="$1 is not exactly the LaunchAgent of deploy/service (label, three arguments, RunAtLoad, KeepAlive SuccessfulExit false, ThrottleInterval 10, Umask 63, one log file in a Logs directory)"; return 1; }
+import json, plistlib, sys
+d = plistlib.load(open(sys.argv[1], "rb"))
+log = "@HOME@/Library/Logs/wb-daemon/wb-daemon.log"
+want = {"Label": "wb-daemon", "ProgramArguments": ["/usr/local/bin/wb-daemon", "run", "--launchd"], "RunAtLoad": True,
+        "KeepAlive": {"SuccessfulExit": False}, "ThrottleInterval": 10, "Umask": 63,
+        "StandardErrorPath": log, "StandardOutPath": log}
+sys.exit(0 if json.dumps(d, sort_keys=True) == json.dumps(want, sort_keys=True) else 1)
+PY
+}
+
+# The install commands of the script and the README are the same lines, word for word; the README also holds the start
+# commands of the table and the rules of the written steps.
+# shellcheck disable=SC2016  # single quotes are intended: these are lines of text, not expansions
+service_sync_lines=(
+  'sudo install -m 0755 -o root -g root "$WB_DAEMON_BIN" /usr/local/bin/wb-daemon'
+  'sudo useradd --system --user-group --home-dir /var/lib/wb-daemon --no-create-home --shell /usr/sbin/nologin wb-daemon'
+  'sudo install -d -m 0700 -o wb-daemon -g wb-daemon /var/lib/wb-daemon'
+  'sudo install -m 0644 -o root -g root deploy/service/wb-daemon.system.service /etc/systemd/system/wb-daemon.service'
+  'sudo systemctl daemon-reload'
+  'install -d -m 0755 ~/.config/systemd/user'
+  'install -m 0644 deploy/service/wb-daemon.user.service ~/.config/systemd/user/wb-daemon.service'
+  'sudo install -d -m 0755 /usr/local/bin'
+  'sudo install -m 0755 -o root -g wheel "$WB_DAEMON_BIN" /usr/local/bin/wb-daemon'
+  'install -d -m 0700 ~/Library/Logs/wb-daemon'
+  'install -d -m 0755 ~/Library/LaunchAgents'
+  'sed "s|@HOME@|$HOME|g" deploy/service/wb-daemon.plist > ~/Library/LaunchAgents/wb-daemon.plist'
+  'chmod 0600 ~/Library/LaunchAgents/wb-daemon.plist'
+)
+# shellcheck disable=SC2016  # single quotes are intended: these are lines of text, not expansions
+service_readme_words=(
+  'systemctl --user enable --now wb-daemon' 'systemctl --user restart wb-daemon' 'journalctl --user -u wb-daemon'
+  'sudo systemctl enable --now wb-daemon' 'sudo systemctl restart wb-daemon' 'sudo journalctl -u wb-daemon'
+  'launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/wb-daemon.plist' 'launchctl kickstart gui/$(id -u)/wb-daemon'
+  'sudo -u wb-daemon /usr/local/bin/wb-daemon enroll --data-dir /var/lib/wb-daemon' 'systemctl --user daemon-reload'
+  'Create enrollment token' 'rm ~/wb-token' 'writable by root only' 'First disable the node' '--token-file' 'loginctl enable-linger' 'enroll --force' 'XDG_STATE_HOME' 'Library/Logs/wb-daemon/wb-daemon.log' 'Nothing rotates'
+)
+chk_service_sync() {  # chk_service_sync <script> <README>
+  chk_file "$1" || return 1
+  chk_file "$2" || return 1
+  local line w
+  for line in "${service_sync_lines[@]}"; do
+    grep -qxF -- "$line" "$2" || { reason="the README lacks the line: $line"; return 1; }
+    [ "$(sed 's/^[[:space:]]*//' "$1" | grep -cxF -- "$line")" = 1 ] || { reason="the script does not hold the README line exactly once: $line"; return 1; }
+  done
+  for w in "${service_readme_words[@]}"; do
+    grep -qF -- "$w" "$2" || { reason="the README does not mention: $w"; return 1; }
+  done
 }
 
 # 4A-14: every uses: is owner/repo@<40 hex> with an optional comment
@@ -1083,7 +1205,7 @@ s_lint() {
   elif [ ! -f "$root/.github/workflows/ci.yml" ]; then
     bad_all ".github/workflows/ci.yml not found" 4A-11 4A-17
   else
-    for f in scripts/gen-secrets.sh scripts/ci-linux-setup.sh scripts/check-extra.sh scripts/pipeline-check.sh scripts/stack-check.sh scripts/check.sh scripts/pg-test-cluster.sh scripts/root-refusal-check.sh deploy/wb-entrypoint.sh deploy/postgres-init/10-wb-roles.sh; do
+    for f in scripts/gen-secrets.sh scripts/ci-linux-setup.sh scripts/check-extra.sh scripts/pipeline-check.sh scripts/stack-check.sh scripts/check.sh scripts/pg-test-cluster.sh scripts/root-refusal-check.sh scripts/service-check.sh deploy/wb-entrypoint.sh deploy/postgres-init/10-wb-roles.sh; do
       [ -f "$root/$f" ] || shell_missing="${shell_missing:+$shell_missing, }$f"
     done
     run_extra workflow-lint
@@ -1229,6 +1351,99 @@ EOF
 # ---------------------------------------------------------------- 4A-27, 4A-28 (generator), 4A-31
 
 gen_reason=""
+# ---------------------------------------------------------------- WB-009 part A: units, README, script, jobs
+
+s_service() {
+  local ci=".github/workflows/ci.yml" us sy pl sc rd j wfs=""
+  us="$root/deploy/service/wb-daemon.user.service"
+  sy="$root/deploy/service/wb-daemon.system.service"
+  pl="$root/deploy/service/wb-daemon.plist"
+  sc="$root/scripts/service-check.sh"
+  rd="$root/deploy/service/README.md"
+  make_fixtures_once
+  for j in "$root"/.github/workflows/*.yml "$root"/.github/workflows/*.yaml; do
+    [ -f "$j" ] && wfs="$wfs$j"$'\n'
+  done
+  # fixtures: workflows
+  printf 'on: push\njobs:\n  service-linux:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 60\n    env:\n      WB_SERVICE_TESTS: "1"\n    steps:\n      - run: df -h /\n      - run: scripts/service-check.sh linux\n  service-macos:\n    runs-on: macos-26\n    timeout-minutes: 60\n    env:\n      WB_SERVICE_TESTS: "1"\n    steps:\n      - run: scripts/service-check.sh macos\n  other:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: scripts/check.sh\n' >"$fx/svc-good.yml"
+  sed 's|scripts/service-check.sh linux|echo scripts/service-check.sh linux|' "$fx/svc-good.yml" >"$fx/svc-echo.yml"
+  sed 's|scripts/service-check.sh linux|scripts/service-check.sh macos|' "$fx/svc-good.yml" >"$fx/svc-wrongos.yml"
+  sed 's|scripts/service-check.sh linux|sudo systemctl start x\n      - run: scripts/service-check.sh linux|' "$fx/svc-good.yml" >"$fx/svc-sudo.yml"
+  sed 's|scripts/service-check.sh linux|cargo test -p x\n      - run: scripts/service-check.sh linux|' "$fx/svc-good.yml" >"$fx/svc-cargo.yml"
+  awk '!d && /^    timeout-minutes: 60/ { d = 1; next } { print }' "$fx/svc-good.yml" >"$fx/svc-notimeout.yml"
+  awk '!d && /^      WB_SERVICE_TESTS: "1"/ { d = 1; next } { print }' "$fx/svc-good.yml" >"$fx/svc-novar.yml"
+  sed 's|scripts/service-check.sh macos|scripts/service-check.sh linux|' "$fx/svc-good.yml" >"$fx/svc-wrongos-mac.yml"
+  sed 's|    runs-on: ubuntu-24.04|    runs-on: ubuntu-24.04\n    container:\n      image: x|' "$fx/svc-good.yml" >"$fx/svc-container.yml"
+  sed 's|    runs-on: macos-26|    runs-on: self-hosted|' "$fx/svc-good.yml" >"$fx/svc-selfhosted.yml"
+  sed 's|^  other:|  other:\n    env:\n      WB_SERVICE_TESTS: "1"|' "$fx/svc-good.yml" >"$fx/svc-var-other.yml"
+  { printf 'env:\n  WB_SERVICE_TESTS: "1"\n'; cat "$fx/svc-good.yml"; } >"$fx/svc-var-top.yml"
+  printf 'on: push\njobs:\n  sandbox:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: WB_SERVICE_TESTS=1 scripts/service-check.sh linux\n' >"$fx/svc-var-run.yml"
+  # fixtures: units, derived from the real files so that each bad one differs in one line
+  sed 's/^UMask=0077$/UMask=0022/' "$us" >"$fx/unit-umask.service"
+  sed 's/^RestartPreventExitStatus=3 4$/RestartPreventExitStatus=3/' "$us" >"$fx/unit-prevent.service"
+  sed 's/^RestartSec=10$/RestartSec=1/' "$us" >"$fx/unit-delay.service"
+  sed 's/^StartLimitIntervalSec=0$//' "$us" >"$fx/unit-nolimit.service"
+  sed 's/^ExecStart=\/usr\/local\/bin\/wb-daemon run$/ExecStart=wb-daemon run/' "$us" >"$fx/unit-relpath.service"
+  sed 's/^\[Install\]$/Environment=WB_TOKEN=x\n[Install]/' "$us" >"$fx/unit-env.service"
+  sed 's/^\[Install\]$/ProtectSystem=strict\n[Install]/' "$us" >"$fx/unit-sandbox.service"
+  sed 's/^\[Service\]$/[Service]\nUser=root/' "$us" >"$fx/unit-user-user.service"
+  sed 's/^User=wb-daemon$/User=root/' "$sy" >"$fx/unit-sys-root.service"
+  sed 's/ --data-dir \/var\/lib\/wb-daemon$//' "$sy" >"$fx/unit-sys-nodir.service"
+  # fixtures: plists
+  sed 's|<false/>|<true/>|' "$pl" >"$fx/plist-keepalive.plist"
+  sed 's|<integer>63</integer>|<integer>18</integer>|' "$pl" >"$fx/plist-umask.plist"
+  sed 's|<integer>10</integer>|<integer>1</integer>|' "$pl" >"$fx/plist-throttle.plist"
+  sed 's|<string>--launchd</string>||' "$pl" >"$fx/plist-nolaunchd.plist"
+  sed 's|@HOME@/Library/Logs/wb-daemon|/tmp/wb-daemon|' "$pl" >"$fx/plist-tmp.plist"
+  sed 's|<key>RunAtLoad</key>|<key>EnvironmentVariables</key><dict><key>X</key><string>y</string></dict><key>RunAtLoad</key>|' "$pl" >"$fx/plist-env.plist"
+  printf 'not a plist\n' >"$fx/plist-garbage.plist"
+  # fixtures: script and README
+  grep -vxF -- '  sudo systemctl daemon-reload' "$sc" >"$fx/svc-script-short.sh" || true
+  sed 's/-m 0644 -o root -g root deploy\/service\/wb-daemon.system.service/-m 0666 -o root -g root deploy\/service\/wb-daemon.system.service/' "$rd" >"$fx/svc-readme-mode.md"
+  grep -vF -- 'launchctl kickstart' "$rd" >"$fx/svc-readme-nokick.md" || true
+
+  # 4A-13: the two service jobs call only the script, on their runner, with the guard variable
+  st_reset
+  st_ok chk_service_job "$fx/svc-good.yml" service-linux linux ubuntu-24.04
+  st_ok chk_service_job "$fx/svc-good.yml" service-macos macos macos-26
+  for j in echo wrongos sudo cargo notimeout novar container; do st_bad chk_service_job "$fx/svc-$j.yml" service-linux linux ubuntu-24.04; done
+  st_bad chk_service_job "$fx/svc-selfhosted.yml" service-macos macos macos-26
+  st_bad chk_service_job "$fx/svc-good.yml" nosuchjob linux ubuntu-24.04
+  crit 4A-13 service-linux chk_service_job "$root/$ci" service-linux linux ubuntu-24.04
+  st_reset
+  st_ok chk_service_job "$fx/svc-good.yml" service-macos macos macos-26
+  st_bad chk_service_job "$fx/svc-selfhosted.yml" service-macos macos macos-26
+  st_bad chk_service_job "$fx/svc-wrongos-mac.yml" service-macos macos macos-26
+  crit 4A-13 service-macos chk_service_job "$root/$ci" service-macos macos macos-26
+  # 4A-16: WB_SERVICE_TESTS is in no other job, no top-level env and no other workflow
+  st_reset
+  st_ok chk_service_var "$fx/svc-good.yml"
+  for j in var-other var-top var-run; do st_bad chk_service_var "$fx/svc-$j.yml"; done
+  crit 4A-16 WB_SERVICE_TESTS all_workflows chk_service_var "$wfs"
+  # 9A-10: units, plist, and the script and README in step
+  st_reset
+  st_ok chk_unit "$us" user
+  for j in umask prevent delay nolimit relpath env sandbox user-user; do st_bad chk_unit "$fx/unit-$j.service" user; done
+  st_bad chk_unit "$sy" user
+  st_bad chk_unit "$fx/no-such-unit" user
+  crit 9A-10 user-unit chk_unit "$us" user
+  st_reset
+  st_ok chk_unit "$sy" system
+  for j in sys-root sys-nodir; do st_bad chk_unit "$fx/unit-$j.service" system; done
+  st_bad chk_unit "$us" system
+  crit 9A-10 system-unit chk_unit "$sy" system
+  st_reset
+  st_ok chk_plist "$pl"
+  for j in keepalive umask throttle nolaunchd tmp env garbage; do st_bad chk_plist "$fx/plist-$j.plist"; done
+  crit 9A-10 launch-agent chk_plist "$pl"
+  st_reset
+  st_ok chk_service_sync "$sc" "$rd"
+  st_bad chk_service_sync "$fx/svc-script-short.sh" "$rd"
+  st_bad chk_service_sync "$sc" "$fx/svc-readme-mode.md"
+  st_bad chk_service_sync "$sc" "$fx/svc-readme-nokick.md"
+  crit 9A-10 readme-in-step chk_service_sync "$sc" "$rd"
+}
+
 s_generator() {
   local f v n vals="" a b c k secdir d out out1 out2 leaked=""
   make_fixtures_once
@@ -1676,7 +1891,7 @@ s_lf() {
   st_bad chk_no_cr "$fx/no-such-file"
   # the files of the ticket: the tracked and untracked (not ignored) files of these paths, plus a short list of names
   # that must exist (a file that is not there is not listed by git, so it needs its own name)
-  required="deny.toml deploy/data-licences.md Dockerfile .dockerignore deploy/wb-entrypoint.sh deploy/postgres-init/10-wb-roles.sh compose.yaml .env.example .gitignore scripts/gen-secrets.sh .github/workflows/ci.yml scripts/ci-linux-setup.sh scripts/check-extra.sh scripts/pipeline-check.sh scripts/stack-check.sh deploy/README.md scripts/check.sh scripts/pg-test-cluster.sh scripts/root-refusal-check.sh docs/specs/WB-004.md docs/specs/WB-004-tasks.md docs/p0/00-gaps.md docs/p0/10-implementation-plan-acceptance-tests.md"
+  required="deny.toml deploy/data-licences.md Dockerfile .dockerignore deploy/wb-entrypoint.sh deploy/postgres-init/10-wb-roles.sh compose.yaml .env.example .gitignore scripts/gen-secrets.sh .github/workflows/ci.yml scripts/ci-linux-setup.sh scripts/check-extra.sh scripts/pipeline-check.sh scripts/stack-check.sh deploy/README.md scripts/check.sh scripts/pg-test-cluster.sh scripts/root-refusal-check.sh scripts/service-check.sh deploy/service/README.md deploy/service/wb-daemon.user.service deploy/service/wb-daemon.system.service deploy/service/wb-daemon.plist docs/specs/WB-004.md docs/specs/WB-004-tasks.md docs/p0/00-gaps.md docs/p0/10-implementation-plan-acceptance-tests.md"
   if have git && git -C "$root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     list=$(git -C "$root" ls-files -co --exclude-standard -- deny.toml Dockerfile .dockerignore .gitignore compose.yaml .env.example deploy .github scripts 'docs/specs/WB-004*.md' 'docs/adr/0021-*.md' 'docs/adr/0022-*.md')
   else
@@ -2213,6 +2428,7 @@ run_static() {
   s_probes
   s_lint
   s_workflow
+  s_service
   s_generator
   s_compose
   s_images_user_ignore
@@ -2220,7 +2436,7 @@ run_static() {
   s_ignored
   s_chrome
   s_web_image
-  finish 80
+  finish 87
 }
 
 run_msrv() {

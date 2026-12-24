@@ -16,7 +16,7 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage: wb-daemon <command>\n\n  \
     enroll [--token-file <f>] [--force] [--data-dir <d>]  register this node; the token is read from stdin\n  \
-    run [--data-dir <d>]                                  connect to the control plane\n  \
+    run [--data-dir <d>] [--launchd]                      connect to the control plane\n  \
     status [--data-dir <d>]                               show the stored identity\n  \
     --version                                             print the version\n";
 
@@ -44,6 +44,7 @@ enum Command {
     },
     Run {
         data_dir: Option<PathBuf>,
+        launchd: bool,
     },
     Status {
         data_dir: Option<PathBuf>,
@@ -63,7 +64,7 @@ fn parse(args: &[OsString]) -> Option<Command> {
     if command == "--version" {
         return rest.is_empty().then_some(Command::Version);
     }
-    let (mut token_file, mut data_dir, mut force) = (None, None, false);
+    let (mut token_file, mut data_dir, mut force, mut launchd) = (None, None, false, false);
     let mut rest = rest.iter();
     while let Some(flag) = rest.next() {
         match flag.to_str()? {
@@ -72,6 +73,7 @@ fn parse(args: &[OsString]) -> Option<Command> {
                 token_file = Some(PathBuf::from(rest.next()?));
             }
             "--force" if command == "enroll" && !force => force = true,
+            "--launchd" if command == "run" && !launchd => launchd = true,
             _ => return None,
         }
     }
@@ -81,7 +83,7 @@ fn parse(args: &[OsString]) -> Option<Command> {
             force,
             data_dir,
         }),
-        "run" => Some(Command::Run { data_dir }),
+        "run" => Some(Command::Run { data_dir, launchd }),
         "status" => Some(Command::Status { data_dir }),
         _ => None,
     }
@@ -103,7 +105,7 @@ fn execute(args: &[OsString], env: &dyn Fn(&str) -> Option<OsString>) -> Result<
                 enroll::read_token(token_file.as_deref())
             }))
         }
-        Command::Run { data_dir } => {
+        Command::Run { data_dir, .. } => {
             let data = dir(data_dir)?;
             identity::start_checks(&data)?;
             run_and_leave(session::run(&data, env))
@@ -148,21 +150,33 @@ fn ending(failure: Failure) -> (u8, String) {
     }
 }
 
-fn main() -> ExitCode {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    match execute(&args, &|name| std::env::var_os(name)) {
-        Ok(out) => {
-            // As for stderr below: a command that succeeded exits 0 with a closed stdout too.
-            let _ = write!(std::io::stdout(), "{out}");
-            ExitCode::SUCCESS
-        }
+/// The exit code, then what goes to stdout and to stderr. launchd can only tell success from
+/// failure: with `--launchd`, 3 and 4 are 0, so that it does not start the daemon again
+/// (WB-009 2.1).
+fn outcome(args: &[OsString], result: Result<String, Failure>) -> (u8, String, String) {
+    match result {
+        Ok(out) => (0, out, String::new()),
         Err(failure) => {
             let (code, text) = ending(failure);
-            // A closed stderr must not change the exit code, as `eprint!` would with its panic.
-            let _ = write!(std::io::stderr(), "{text}");
-            ExitCode::from(code)
+            let launchd = matches!(parse(args), Some(Command::Run { launchd: true, .. }));
+            let code = if launchd && matches!(code, 3 | 4) {
+                0
+            } else {
+                code
+            };
+            (code, String::new(), text)
         }
     }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let result = execute(&args, &|name| std::env::var_os(name));
+    let (code, out, error) = outcome(&args, result);
+    // A closed stdout or stderr must not change the exit code, as `print!` would with its panic.
+    let _ = write!(std::io::stdout(), "{out}");
+    let _ = write!(std::io::stderr(), "{error}");
+    ExitCode::from(code)
 }
 
 #[cfg(test)]
@@ -186,6 +200,12 @@ mod tests {
             &["enroll", "--force", "--force"],
             &["enroll", "--token-file"],
             &["run", "--force"],
+            &["run", "--launchd", "--launchd"],
+            &["run", "--launchd=true"],
+            &["enroll", "--launchd"],
+            &["status", "--launchd"],
+            &["--version", "--launchd"],
+            &["--launchd", "run"],
             &["status", "--token-file", "f"],
             &["grant"],
         ] {
@@ -224,6 +244,70 @@ mod tests {
         }
         let changed = ending(Failure::IdentityChanged).1;
         assert_eq!(changed, "wb-daemon: identity changed, start again\n");
+    }
+
+    #[test]
+    fn launchd_is_a_flag_of_run_in_any_place_and_not_a_value_of_another_flag() {
+        let run = |list: &[&str]| match parse(&args(list)) {
+            Some(Command::Run { data_dir, launchd }) => (data_dir, launchd),
+            _ => panic!("{list:?}"),
+        };
+        let dir = |d: &str| Some(PathBuf::from(d));
+        assert_eq!(run(&["run"]), (None, false));
+        assert_eq!(run(&["run", "--launchd"]), (None, true));
+        assert_eq!(
+            run(&["run", "--data-dir", "d", "--launchd"]),
+            (dir("d"), true)
+        );
+        assert_eq!(
+            run(&["run", "--launchd", "--data-dir", "d"]),
+            (dir("d"), true)
+        );
+        assert_eq!(
+            run(&["run", "--data-dir", "--launchd"]),
+            (dir("--launchd"), false)
+        );
+    }
+
+    #[test]
+    fn with_launchd_exit_3_and_4_are_0_and_the_text_stays() {
+        type Make = fn() -> Failure;
+        let failures: [(Make, u8, u8); 5] = [
+            (|| Failure::Failed("x".to_owned()), 1, 1),
+            (|| Failure::Usage(None), 2, 2),
+            (|| Failure::NodeDisabled, 3, 0),
+            (|| Failure::ReenrollRequired, 4, 0),
+            (|| Failure::IdentityChanged, 4, 0),
+        ];
+        let plain = args(&["run"]);
+        let launchd = args(&["run", "--launchd"]);
+        for (failure, without, with) in failures {
+            let text = ending(failure()).1;
+            for (line, code) in [(&plain, without), (&launchd, with)] {
+                let got = outcome(line, Err(failure()));
+                assert_eq!(got, (code, String::new(), text.clone()), "{line:?}");
+            }
+        }
+        // A data directory with the name of the flag does not turn it on.
+        let value = args(&["run", "--data-dir", "--launchd"]);
+        assert_eq!(outcome(&value, Err(Failure::NodeDisabled)).0, 3);
+        for line in [&plain, &launchd] {
+            let got = outcome(line, Ok("out".to_owned()));
+            assert_eq!(got, (0, "out".to_owned(), String::new()), "{line:?}");
+        }
+    }
+
+    /// The codes that a real `run` can end with here, without a control plane.
+    #[test]
+    fn a_run_that_fails_or_is_typed_wrong_keeps_its_code_with_launchd() {
+        let tmp = identity::testing::TempDir::new();
+        let dir = tmp.path().join("data").into_os_string();
+        let code = |list: &[OsString]| outcome(list, execute(list, &|_| None)).0;
+        let mut list = args(&["run", "--launchd", "--data-dir"]);
+        list.push(dir);
+        assert_eq!(code(&list), 1, "not enrolled");
+        list.push("--launchd".into());
+        assert_eq!(code(&list), 2, "the flag twice");
     }
 
     #[test]

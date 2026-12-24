@@ -15,6 +15,7 @@
 //!   `lock_user_for_update`, `lock_user_key_share`) only in `crates/wb-server/src/projects.rs`.
 //! - `wb_store::nodes::<writer>` and `wb_store::events::<writer>` (WB-008 part A, node tables and
 //!   event tables; docs/specs/WB-008-tasks.md 2.9, T-13) only under `crates/wb-server/src/node_gateway/`.
+//! - `wb_store::break_glass::<writer>` (WB-009 2.8) only in `crates/wb-server/src/break_glass.rs`.
 //!   Both modules must exist and have a writer, as `auth` and `projects` must.
 //! - Any other module of `wb_store` (but `db`, `migrate`, `failpoint`) has no allowed caller of a
 //!   writer. `audit::append` may be called from anywhere (it is a reader name by rule). A call of a
@@ -54,11 +55,12 @@ const READER_NAMES: [&str; 3] = ["scope_chain", "schema_status", "append"];
 /// Modules of `wb-store` that write no table: any name is fine.
 const INFRA_MODULES: [&str; 3] = ["db", "migrate", "failpoint"];
 /// Modules that must exist and have a writer, with their file.
-const WRITER_MODULES: [(&str, &str); 4] = [
+const WRITER_MODULES: [(&str, &str); 5] = [
     ("auth", "crates/wb-store/src/auth.rs"),
     ("projects", "crates/wb-store/src/projects.rs"),
     ("nodes", "crates/wb-store/src/nodes.rs"),
     ("events", "crates/wb-store/src/events.rs"),
+    ("break_glass", "crates/wb-store/src/break_glass.rs"),
 ];
 /// Pure functions (no database access) whose name has no prefix of the rule: (module, name).
 /// `canonical_json` builds the bytes of an audit row; `for_test` builds a value in tests.
@@ -69,6 +71,8 @@ const STORE_SRC: &str = "crates/wb-store/src/";
 const STORE_LIB: &str = "crates/wb-store/src/lib.rs";
 const AUTH_CALLERS: &str = "crates/wb-server/src/api/auth/";
 const PROJECTS_CALLER: &str = "crates/wb-server/src/projects.rs";
+/// WB-009 2.8: the one command that changes a stored event or audit record.
+const BREAK_GLASS_CALLER: &str = "crates/wb-server/src/break_glass.rs";
 /// WB-008 2.9: the node gateway is the only caller of the writers of `nodes` and `events`.
 const NODE_CALLERS: &str = "crates/wb-server/src/node_gateway/";
 /// The D-1 row locks (2.5): writers of the `projects` group by the `lock_` rule.
@@ -104,6 +108,7 @@ fn may_write(module: &str, path: &str) -> bool {
     match module {
         "auth" => path.starts_with(AUTH_CALLERS),
         "projects" => path == PROJECTS_CALLER,
+        "break_glass" => path == BREAK_GLASS_CALLER,
         "nodes" | "events" => path.starts_with(NODE_CALLERS),
         _ => false,
     }
@@ -346,6 +351,7 @@ fn check(files: &[(String, String)]) -> Vec<String> {
                                     match module {
                                         "auth" => AUTH_CALLERS,
                                         "projects" => PROJECTS_CALLER,
+                                "break_glass" => BREAK_GLASS_CALLER,
                                         "nodes" | "events" => NODE_CALLERS,
                                         _ => "no module may call it",
                                     }
@@ -883,25 +889,43 @@ fn ci03_t3c02_store_modules_do_not_call_each_others_writers() {
 
 #[test]
 fn ci03_t3c02_a_scan_that_finds_no_writer_fails_closed() {
-    // lib.rs and the four writer modules are all missing.
+    // lib.rs and the five writer modules are all missing.
     let v = check(&[]);
-    assert_eq!(v.len(), 5, "{v:?}");
+    assert_eq!(v.len(), 6, "{v:?}");
     assert!(v.iter().all(|m| m.contains("file not found")), "{v:?}");
     for (_, file) in WRITER_MODULES {
         assert!(v.iter().any(|m| m.starts_with(file)), "{file}: {v:?}");
     }
     let mut empty = vec![(
         STORE_LIB.to_string(),
-        "pub mod auth;\npub mod projects;\npub mod nodes;\npub mod events;".to_string(),
+        "pub mod auth;\npub mod projects;\npub mod nodes;\npub mod events;\npub mod break_glass;"
+            .to_string(),
     )];
     for (_, file) in WRITER_MODULES {
         empty.push((file.to_string(), "pub fn get_x() {}".to_string()));
     }
     let v = check(&empty);
-    assert_eq!(v.len(), 4, "{v:?}");
+    assert_eq!(v.len(), 5, "{v:?}");
     assert!(v.iter().all(|m| m.contains("no writer found")), "{v:?}");
     for (_, file) in WRITER_MODULES {
         assert!(v.iter().any(|m| m.starts_with(file)), "{file}: {v:?}");
+    }
+}
+
+#[test]
+fn ci03_t9c_only_the_break_glass_command_names_the_break_glass_writers() {
+    let files = live();
+    for name in ["set_event_tombstone", "set_audit_tombstone"] {
+        let call = format!("fn f() {{ wb_store::break_glass::{name}(); }}");
+        for path in [
+            "crates/wb-server/src/main.rs",
+            "crates/wb-server/src/api/auth/users.rs",
+            "crates/wb-server/src/node_gateway/ingest.rs",
+            "crates/wb-server/src/break_glass_other.rs",
+        ] {
+            assert_named(&files, path, &call, 1, name);
+        }
+        assert_legal(&files, BREAK_GLASS_CALLER, &call);
     }
 }
 

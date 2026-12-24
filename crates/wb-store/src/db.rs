@@ -3,9 +3,10 @@
 //! No `tokio_postgres` or `deadpool_postgres` type is named by a caller of `wb-server`: it uses
 //! `Db`, `Conn`, `Tx`, `begin`, `commit` and `StoreError` only.
 
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
-use deadpool_postgres::{ManagerConfig, Pool, RecyclingMethod, Runtime};
+use deadpool_postgres::{ClientWrapper, Hook, HookError, ManagerConfig, Pool, RecyclingMethod};
 use tokio_postgres::config::{Host, SslMode};
 
 pub use deadpool_postgres::GenericClient;
@@ -125,6 +126,31 @@ impl From<deadpool_postgres::PoolError> for StoreError {
     }
 }
 
+/// The time limits that this session has turned off, which only the database URL can do to a
+/// connection of `serve` (WB-009 2.4).
+pub async fn limits_off(client: &impl GenericClient) -> Result<Vec<&'static str>, StoreError> {
+    const NAMES: [&str; 2] = ["statement_timeout", "idle_in_transaction_session_timeout"];
+    let row = client
+        .query_one(
+            "SELECT current_setting($1), current_setting($2)",
+            &[&NAMES[0], &NAMES[1]],
+        )
+        .await?;
+    let mut off = Vec::new();
+    for (column, name) in NAMES.into_iter().enumerate() {
+        if row.try_get::<_, &str>(column)? == "0" {
+            off.push(name);
+        }
+    }
+    Ok(off)
+}
+
+/// `lock_timeout` for this transaction only, so that a row which another session holds costs a
+/// short wait and not `statement_timeout`.
+pub async fn limit_lock_wait(tx: &Tx<'_>) -> Result<(), StoreError> {
+    Ok(tx.batch_execute("SET LOCAL lock_timeout = '2s'").await?)
+}
+
 /// Why `serve` does not take the role of this session (8A-38), or `None`: it, or a role it is a
 /// member of (`SET ROLE` reaches that one), could rewrite the audit trail. The first rule that holds
 /// is named; a superuser is a member of every role, so it is named first. A failed query, no row or
@@ -169,6 +195,79 @@ pub async fn role_refusal(client: &impl GenericClient) -> Result<Option<&'static
     Ok(None)
 }
 
+/// Longest wait for a connection: the queue, every check and a new connection together (9B-01).
+const CHECKOUT_LIMIT: Duration = Duration::from_secs(10);
+/// Longest wait for the check of one idle connection.
+const CHECK_LIMIT: Duration = Duration::from_secs(5);
+/// Used when the URL sets no `tcp_user_timeout`. It acts on Linux only.
+const TCP_USER_TIMEOUT: Duration = Duration::from_secs(15);
+/// Put before the options of the URL: Postgres takes the last value of a name, so the URL wins.
+const SERVE_LIMITS: &str =
+    "-c statement_timeout=15000 -c idle_in_transaction_session_timeout=30000";
+/// Put after the options of the URL, so these always hold. The idle limit stays on: a network lost
+/// inside a transaction must not keep its locks.
+const OWNER_LIMITS: &str = "-c statement_timeout=0 -c idle_in_transaction_session_timeout=30000";
+
+/// T-11: parse the URL and refuse `sslmode=require`. No error text holds the URL.
+fn parse_url(url: &str) -> Result<tokio_postgres::Config, StoreError> {
+    let mut cfg: tokio_postgres::Config = url.parse().map_err(|_| {
+        StoreError::Config(
+            "database URL does not parse; sslmode, if set, must be disable or prefer",
+        )
+    })?;
+    match cfg.get_ssl_mode() {
+        // No TLS at M1: `prefer` and an absent `sslmode` mean clear text, and no SSLRequest is sent.
+        SslMode::Disable | SslMode::Prefer => {
+            cfg.ssl_mode(SslMode::Disable);
+        }
+        _ => {
+            return Err(StoreError::Config(
+                "sslmode=require is refused: no TLS to Postgres at M1",
+            ));
+        }
+    }
+    Ok(cfg)
+}
+
+/// The connection settings of `serve` (WB-009 2.4).
+fn serve_config(url: &str) -> Result<tokio_postgres::Config, StoreError> {
+    let mut cfg = parse_url(url)?;
+    let options = format!("{SERVE_LIMITS} {}", cfg.get_options().unwrap_or(""));
+    cfg.options(options.trim_end());
+    if cfg.get_tcp_user_timeout().is_none() {
+        cfg.tcp_user_timeout(TCP_USER_TIMEOUT);
+    }
+    Ok(cfg)
+}
+
+/// Asks an idle connection before it is handed out. A caller may drop a query that has not been
+/// answered (a time limit, a cancelled call): the empty query waits behind it. A check that expires
+/// also condemns every connection whose last good check is older, so a silent database costs one
+/// `CHECK_LIMIT` and not one per idle connection (9B-01, 9B-02).
+async fn check(
+    client: &ClientWrapper,
+    last_good: Instant,
+    silent_at: &Mutex<Option<Instant>>,
+) -> Result<(), HookError> {
+    // A `MutexGuard` of this is never held across an `await`.
+    let silent = || silent_at.lock().unwrap_or_else(PoisonError::into_inner);
+    if silent().is_some_and(|at| last_good <= at) {
+        return Err(HookError::message("idle since before a silent check"));
+    }
+    match tokio::time::timeout(CHECK_LIMIT, client.simple_query("")).await {
+        Ok(answer) => answer.map(drop).map_err(HookError::Backend),
+        Err(_) => {
+            *silent() = Some(Instant::now());
+            // deadpool drops the error of a hook without a line.
+            tracing::warn!(
+                kind = "db_check_silent",
+                "a database connection did not answer its check; older idle connections are replaced"
+            );
+            Err(HookError::message("no answer to the check"))
+        }
+    }
+}
+
 /// The connection pool of the control plane.
 pub struct Db {
     pool: Pool,
@@ -176,24 +275,21 @@ pub struct Db {
 }
 
 impl Db {
-    /// T-11: parse, refuse `sslmode=require`, build the pool, ping once. No error text holds the URL.
+    /// The pool of `serve` and `admin create`, with the time limits of WB-009 2.4. It pings once.
     pub async fn connect(url: &str, max_size: usize) -> Result<Db, StoreError> {
-        let mut cfg: tokio_postgres::Config = url.parse().map_err(|_| {
-            StoreError::Config(
-                "database URL does not parse; sslmode, if set, must be disable or prefer",
-            )
-        })?;
-        match cfg.get_ssl_mode() {
-            // No TLS at M1: `prefer` and an absent `sslmode` mean clear text, and no SSLRequest is sent.
-            SslMode::Disable | SslMode::Prefer => {
-                cfg.ssl_mode(SslMode::Disable);
-            }
-            _ => {
-                return Err(StoreError::Config(
-                    "sslmode=require is refused: no TLS to Postgres at M1",
-                ));
-            }
-        }
+        Self::open(serve_config(url)?, max_size).await
+    }
+
+    /// One connection for work with the owner role (break-glass): no `statement_timeout`, whatever
+    /// the URL says (9B-06).
+    pub async fn connect_owner(url: &str) -> Result<Db, StoreError> {
+        let mut cfg = parse_url(url)?;
+        let options = format!("{} {OWNER_LIMITS}", cfg.get_options().unwrap_or(""));
+        cfg.options(options.trim_start());
+        Self::open(cfg, 1).await
+    }
+
+    async fn open(cfg: tokio_postgres::Config, max_size: usize) -> Result<Db, StoreError> {
         let target = format!(
             "{}:{}/{}",
             match cfg.get_hosts().first() {
@@ -207,20 +303,22 @@ impl Db {
         let mgr = deadpool_postgres::Manager::from_config(
             cfg,
             tokio_postgres::NoTls,
-            // A caller may drop a query that has not been answered (a time limit, a cancelled
-            // call). `Fast` would hand that connection to the next caller, behind the query.
-            // `Verified` asks the server first; `recycle_timeout` discards one that is silent.
+            // `check` asks the server, with its own time limit.
             ManagerConfig {
-                recycling_method: RecyclingMethod::Verified,
+                recycling_method: RecyclingMethod::Fast,
             },
         );
-        // The timeouts keep an unreachable or saturated database from hanging a request forever.
+        let silent_at = Arc::new(Mutex::new(None));
+        // No pool timeouts: `client` has one limit over the whole checkout.
         let pool = Pool::builder(mgr)
             .max_size(max_size)
-            .runtime(Runtime::Tokio1)
-            .wait_timeout(Some(Duration::from_secs(10)))
-            .create_timeout(Some(Duration::from_secs(10)))
-            .recycle_timeout(Some(Duration::from_secs(5)))
+            .pre_recycle(Hook::async_fn(
+                move |client: &mut ClientWrapper, metrics| {
+                    let silent_at = silent_at.clone();
+                    let last_good = metrics.recycled.unwrap_or(metrics.created);
+                    Box::pin(async move { check(client, last_good, &silent_at).await })
+                },
+            ))
             .build()
             .map_err(|_| StoreError::Other("pool build".into()))?;
         let db = Db { pool, target };
@@ -228,8 +326,12 @@ impl Db {
         Ok(db)
     }
 
+    /// A connection within `CHECKOUT_LIMIT`. Dropping the `get` gives its permit and connection back.
     pub async fn client(&self) -> Result<Conn, StoreError> {
-        Ok(self.pool.get().await?)
+        match tokio::time::timeout(CHECKOUT_LIMIT, self.pool.get()).await {
+            Ok(conn) => Ok(conn?),
+            Err(_) => Err(StoreError::Unavailable("pool timeout".into())),
+        }
     }
 
     /// `SELECT 1`.
@@ -330,6 +432,26 @@ mod tests {
             "failpoint store.audit_fail"
         );
         assert_eq!(StoreError::Config("fixed").to_string(), "fixed");
+    }
+
+    /// 9B-07. The setting only: the kernel acts on it on Linux, which no test proves.
+    #[test]
+    fn serve_settings_have_tcp_user_timeout_unless_the_url_sets_one() {
+        let base = "postgres://u:p@127.0.0.1:1/d";
+        let limit = |url: &str| {
+            let cfg = serve_config(url).expect("settings");
+            cfg.get_tcp_user_timeout().copied()
+        };
+        assert_eq!(limit(base), Some(Duration::from_secs(15)));
+        // 0 reads as "not set", so `serve` needs no warning for it (2.4).
+        assert_eq!(
+            limit(&format!("{base}?tcp_user_timeout=0")),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(
+            limit(&format!("{base}?tcp_user_timeout=7")),
+            Some(Duration::from_millis(7))
+        );
     }
 
     #[tokio::test]

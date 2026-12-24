@@ -135,7 +135,6 @@ pub async fn lock_daemon_stream(
 /// Whether `node_id` must not use `id` as a new daemon stream or as its boot id (06 section 5,
 /// step 0): a worker has it, or a stream that is not a daemon stream of this node, or it is the last
 /// boot id of another node.
-// ponytail: `execution_node` has no index on `last_boot_id`; the next migration adds it.
 pub async fn get_stream_id_taken(
     c: &impl GenericClient,
     id: Uuid,
@@ -172,7 +171,6 @@ pub async fn insert_daemon_stream(
 
 /// The daemon streams of a node made in the last hour, and the milliseconds until the oldest of
 /// them leaves that hour (0 when there is none). Both by database time.
-// ponytail: `event_stream` has no index by node; scanned only for a new stream or a new boot id.
 pub async fn count_new_daemon_streams(
     c: &impl GenericClient,
     node_id: Uuid,

@@ -75,6 +75,7 @@ pub struct Req<'a> {
     headers: Vec<(String, String)>,
     removed: Vec<String>,
     body: Vec<u8>,
+    timeout: Duration,
 }
 
 impl Client {
@@ -112,6 +113,7 @@ impl Client {
             headers: Vec::new(),
             removed: Vec::new(),
             body: Vec::new(),
+            timeout: REQUEST_TIMEOUT,
         }
     }
 
@@ -138,6 +140,12 @@ impl Client {
 }
 
 impl<'a> Req<'a> {
+    /// For an answer that waits for a time limit of the server.
+    pub fn timeout(mut self, limit: Duration) -> Self {
+        self.timeout = limit;
+        self
+    }
+
     /// Adds a header, or replaces the default of that name (`Host`, `Origin`, `Cookie`).
     pub fn header(mut self, name: &str, value: &str) -> Self {
         self.headers.push((name.to_string(), value.to_string()));
@@ -229,9 +237,9 @@ impl<'a> Req<'a> {
                 body,
             })
         };
-        let response = tokio::time::timeout(REQUEST_TIMEOUT, exchange)
+        let response = tokio::time::timeout(self.timeout, exchange)
             .await
-            .map_err(|_| format!("no answer within {} s", REQUEST_TIMEOUT.as_secs()))??;
+            .map_err(|_| format!("no answer within {} s", self.timeout.as_secs()))??;
         client.remember_session(&response);
         Ok(response)
     }

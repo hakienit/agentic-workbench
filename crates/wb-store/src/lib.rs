@@ -2,6 +2,7 @@
 
 pub mod audit;
 pub mod auth;
+pub mod break_glass;
 pub mod db;
 pub mod events;
 pub mod failpoint;

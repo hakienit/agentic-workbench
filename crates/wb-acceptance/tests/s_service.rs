@@ -1,0 +1,963 @@
+//! WB-009 part A, the daemon as a service (task A-03): 9A-01 to 9A-10 against the systemd units and
+//! the LaunchAgent of `deploy/service/`, with the real `wb-server serve` as the control plane.
+//!
+//! THESE TESTS START SERVICES AND USE SUDO. They run only in the two hosted jobs of `ci.yml`, after
+//! `scripts/service-check.sh <os>` installed the units by the written steps:
+//!
+//! ```text
+//! cargo test -p wb-acceptance --test s_service -- --ignored --test-threads=1
+//! ```
+//!
+//! Every test is `#[ignore]`d and its first statement refuses unless `WB_SERVICE_TESTS=1` and
+//! `RUNNER_ENVIRONMENT=github-hosted`. One machine has one user unit, one system unit and one
+//! agent, so the tests run one at a time; each stops the service first and enrolls a new node with
+//! `--force`, over what an earlier test left.
+//!
+//! The Linux tests are tests on Linux only and the macOS tests on macOS only. Both are compiled on
+//! both, so a build on either one checks all of the file.
+#![allow(
+    dead_code,
+    reason = "the tests of the other OS are compiled here and are not tests"
+)]
+
+mod a_common;
+mod b_common;
+mod n_common;
+mod support;
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::PathBuf;
+use std::process::{Output, Stdio};
+use std::time::{Duration, Instant};
+
+use b_common::*;
+use n_common::{ask_token, field, mint, org, text_of, token_of};
+use tokio::io::AsyncWriteExt as _;
+
+/// `RestartSec` of the units and `ThrottleInterval` of the agent.
+const DELAY: Duration = Duration::from_secs(10);
+
+/// "No new process starts during three restart delays" (9A-04, 9A-05).
+const WATCH: Duration = Duration::from_secs(30);
+
+/// Longest wait for one thing; a slow hosted runner is inside it.
+const LIMIT: Duration = Duration::from_secs(90);
+
+const BINARY: &str = "/usr/local/bin/wb-daemon";
+
+/// The written steps. Every command a test runs on the service is a command of this text.
+const README: &str = include_str!("../../../deploy/service/README.md");
+
+/// The lines of `wb-daemon` for exit 3 and for the two forms of exit 4.
+const DISABLED: &str = "wb-daemon: this node is disabled on the control plane";
+const CHANGED: &str = "wb-daemon: identity changed, start again";
+const NOT_ACCEPTED: &str = "wb-daemon: the certificate of this node is no longer accepted";
+
+// ---- the guard ----
+
+fn allowed(lookup: impl Fn(&str) -> Option<String>) -> bool {
+    lookup("WB_SERVICE_TESTS").as_deref() == Some("1")
+        && lookup("RUNNER_ENVIRONMENT").as_deref() == Some("github-hosted")
+}
+
+/// The first statement of every test: nothing is run, read or written before it.
+fn guard() {
+    assert!(
+        allowed(|name| std::env::var(name).ok()),
+        "refused: the service tests start services and use sudo; they run only in the hosted CI \
+         jobs (WB_SERVICE_TESTS=1 and RUNNER_ENVIRONMENT=github-hosted are both required)"
+    );
+}
+
+/// Not ignored: the refusal is proven by every run of the suite.
+#[test]
+fn the_guard_needs_both_variables() {
+    let with = |service: Option<&str>, runner: Option<&str>| {
+        allowed(|name| match name {
+            "WB_SERVICE_TESTS" => service.map(str::to_string),
+            "RUNNER_ENVIRONMENT" => runner.map(str::to_string),
+            other => panic!("the guard reads {other}"),
+        })
+    };
+    assert!(with(Some("1"), Some("github-hosted")));
+    for (service, runner) in [
+        (None, None),
+        (Some("1"), None),
+        (None, Some("github-hosted")),
+        (Some("1"), Some("self-hosted")),
+        (Some("0"), Some("github-hosted")),
+        (Some("true"), Some("github-hosted")),
+        (Some(""), Some("")),
+    ] {
+        assert!(!with(service, runner), "{service:?} {runner:?}");
+    }
+}
+
+// ---- commands ----
+
+/// A command of the written steps, as it is written there.
+fn written(command: &'static str) -> &'static str {
+    assert!(
+        README.contains(command),
+        "deploy/service/README.md does not give the command `{command}`"
+    );
+    command
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Unit {
+    User,
+    System,
+    Agent,
+}
+
+impl Unit {
+    fn start(self) -> &'static str {
+        written(match self {
+            Unit::User => "systemctl --user enable --now wb-daemon",
+            Unit::System => "sudo systemctl enable --now wb-daemon",
+            Unit::Agent => {
+                "launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/wb-daemon.plist"
+            }
+        })
+    }
+
+    /// "Start again after exit 3 or 4".
+    fn again(self) -> &'static str {
+        written(match self {
+            Unit::User => "systemctl --user restart wb-daemon",
+            Unit::System => "sudo systemctl restart wb-daemon",
+            Unit::Agent => "launchctl kickstart gui/$(id -u)/wb-daemon",
+        })
+    }
+
+    fn status(self) -> &'static str {
+        written(match self {
+            Unit::User | Unit::Agent => "/usr/local/bin/wb-daemon status",
+            Unit::System => {
+                "sudo -u wb-daemon /usr/local/bin/wb-daemon status --data-dir /var/lib/wb-daemon"
+            }
+        })
+    }
+
+    fn enroll(self) -> &'static str {
+        written(match self {
+            Unit::User | Unit::Agent => "/usr/local/bin/wb-daemon enroll",
+            Unit::System => {
+                "sudo -u wb-daemon /usr/local/bin/wb-daemon enroll --data-dir /var/lib/wb-daemon"
+            }
+        })
+    }
+
+    /// The state of the service and its last log lines, for the message of a failure.
+    fn diagnostics(self) -> String {
+        let script = match self {
+            Unit::User => {
+                "systemctl --user show wb-daemon -p ActiveState,SubState,Result,MainPID,NRestarts,ExecMainStatus; \
+                 journalctl --user -u wb-daemon -n 30 --no-pager"
+            }
+            Unit::System => {
+                "systemctl show wb-daemon -p ActiveState,SubState,Result,MainPID,NRestarts,ExecMainStatus; \
+                 sudo journalctl -u wb-daemon -n 30 --no-pager"
+            }
+            // Only these lines: the whole answer of `launchctl print` holds an environment.
+            Unit::Agent => {
+                "launchctl print gui/$(id -u)/wb-daemon | grep -E 'state =|pid =|runs =|last exit'; \
+                 tail -n 30 ~/Library/Logs/wb-daemon/wb-daemon.log"
+            }
+        };
+        format!("--- {self:?} unit ---\n{}", redacted(&read(script)))
+    }
+}
+
+/// No token or key in a message of a test, whatever a log may hold.
+fn redacted(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            let secret = line.contains("wbenroll1.") || line.contains("PRIVATE KEY");
+            if secret { "[line redacted]" } else { line }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What a quick command that only reads prints, both streams.
+fn read(script: &str) -> String {
+    let out = std::process::Command::new("bash")
+        .args(["-c", script])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run bash: {e}"));
+    text_of(&out)
+}
+
+fn spawn(script: &str) -> tokio::process::Child {
+    tokio::process::Command::new("bash")
+        .args(["-c", script])
+        // A directory that the user `wb-daemon` can read too.
+        .current_dir("/")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot run bash: {e}"))
+}
+
+async fn sh(script: &str, stdin: Option<&str>) -> Output {
+    let mut child = spawn(script);
+    let mut pipe = child.stdin.take().expect("piped stdin");
+    if let Some(text) = stdin {
+        let _ = pipe.write_all(text.as_bytes()).await;
+    }
+    drop(pipe);
+    tokio::time::timeout(LIMIT, child.wait_with_output())
+        .await
+        .unwrap_or_else(|_| panic!("`{script}` did not end in time"))
+        .unwrap_or_else(|e| panic!("cannot wait for `{script}`: {e}"))
+}
+
+/// Runs a command that must succeed.
+async fn run(unit: Unit, script: &str, stdin: Option<&str>) -> Output {
+    let out = sh(script, stdin).await;
+    assert!(
+        out.status.success(),
+        "`{script}` failed ({}): {}\n{}",
+        out.status,
+        redacted(&text_of(&out)),
+        unit.diagnostics()
+    );
+    out
+}
+
+/// Waits for a condition; on a timeout the message holds the state and the log of the service.
+async fn wait<F, Fut>(unit: Unit, what: &str, mut condition: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = bool>,
+{
+    let end = Instant::now() + LIMIT;
+    while !condition().await {
+        assert!(
+            Instant::now() < end,
+            "gave up after {} s waiting for: {what}\n{}",
+            LIMIT.as_secs(),
+            unit.diagnostics()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+// ---- the node ----
+
+struct Ctx {
+    w: World,
+    org: String,
+}
+
+impl Ctx {
+    async fn new(slug: &str) -> Ctx {
+        let w = b_common::world().await;
+        let org = org(&w, slug).await;
+        Ctx { w, org }
+    }
+
+    async fn token(&self) -> String {
+        mint(&self.w, &self.w.admin, "personal", &self.org).await
+    }
+
+    /// `enroll --force` as written, with the token on stdin. Returns the node id.
+    async fn enroll(&self, unit: Unit, token: &str) -> String {
+        let script = format!("{} --force", unit.enroll());
+        let out = run(unit, &script, Some(&format!("{token}\n"))).await;
+        field(&out, "node_id")
+    }
+
+    /// The service is stopped and the machine is a new node of this control plane.
+    async fn fresh(&self, unit: Unit) -> String {
+        stop(unit).await;
+        let token = self.token().await;
+        self.enroll(unit, &token).await
+    }
+
+    async fn node_status(&self, id: &str) -> String {
+        let sql = format!("SELECT status FROM execution_node WHERE id = '{id}'");
+        texts(&self.w.owner, &sql).await.pop().unwrap_or_default()
+    }
+
+    /// `status` says `process: running` and the control plane sees the node.
+    async fn running(&self, unit: Unit, id: &str) {
+        wait(unit, "`status` to print `process: running`", || async {
+            let out = sh(unit.status(), None).await;
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .any(|l| l == "process: running")
+        })
+        .await;
+        wait(unit, "the node to be online", || async {
+            self.node_status(id).await == "online"
+        })
+        .await;
+    }
+
+    /// A new node whose service was started by the documented command.
+    async fn started(&self, unit: Unit) -> String {
+        let id = self.fresh(unit).await;
+        run(unit, unit.start(), None).await;
+        self.running(unit, &id).await;
+        id
+    }
+
+    /// Exit 3: an administrator disables the node.
+    async fn disable(&self, id: &str) {
+        let path = format!("{API}/nodes/{id}/disable");
+        let r = send(&self.w.admin, "POST", &path, None).await;
+        assert_eq!(status(&r), 200, "disable: {}", r.text());
+    }
+
+    /// Exit 4: `enroll --force` with a re-enrollment token beside the running daemon. The server
+    /// refuses the old certificate, and the daemon finds another identity on the disk.
+    async fn replace_identity(&self, unit: Unit, id: &str) {
+        let r = ask_token(&self.w.admin, "personal", &self.org, None, Some(id)).await;
+        let token = token_of(&self.w, &r);
+        assert_eq!(self.enroll(unit, &token).await, id, "another node");
+    }
+}
+
+async fn stop(unit: Unit) {
+    match unit {
+        // Fails when nothing runs or the unit failed, which is fine.
+        Unit::User => sh("systemctl --user stop wb-daemon", None).await,
+        Unit::System => sh("sudo systemctl stop wb-daemon", None).await,
+        Unit::Agent => sh("launchctl bootout gui/$(id -u)/wb-daemon", None).await,
+    };
+    if unit == Unit::Agent {
+        wait(unit, "the agent to be unloaded", || async {
+            !sh("launchctl print gui/$(id -u)/wb-daemon", None)
+                .await
+                .status
+                .success()
+                && agent_pid().is_none()
+        })
+        .await;
+    }
+}
+
+/// An `enroll` that waits for its token, so it holds the data directory and `run` exits 1.
+struct Holder(tokio::process::Child);
+
+impl Holder {
+    async fn take(unit: Unit) -> Holder {
+        let script = format!("exec {} --force", unit.enroll());
+        let mut holder = Holder(spawn(&script));
+        let probe = format!("{} --force", unit.enroll());
+        wait(unit, "an `enroll` to hold the data directory", || {
+            // The probe takes the lock for a moment too: a holder that met it starts again.
+            if holder.0.try_wait().expect("try_wait").is_some() {
+                holder = Holder(spawn(&script));
+            }
+            async {
+                // Lets the holder reach the lock first, so the probe does not win every time.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                // An empty token: the probe changes nothing and sends nothing.
+                let out = sh(&probe, Some("\n")).await;
+                text_of(&out).contains("an enroll or a renewal is running")
+            }
+        })
+        .await;
+        assert!(
+            holder.0.try_wait().expect("try_wait").is_none(),
+            "the holder ended\n{}",
+            unit.diagnostics()
+        );
+        holder
+    }
+
+    /// The end of its input ends it, with no identity changed.
+    async fn release(mut self) {
+        drop(self.0.stdin.take());
+        tokio::time::timeout(LIMIT, self.0.wait())
+            .await
+            .expect("the holder did not end")
+            .expect("wait for the holder");
+    }
+}
+
+// ---- systemd ----
+
+/// The effective properties of the unit.
+fn show(unit: Unit) -> BTreeMap<String, String> {
+    let scope = if unit == Unit::User { "--user " } else { "" };
+    read(&format!("systemctl {scope}show wb-daemon"))
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+fn prop(unit: Unit, name: &str) -> String {
+    show(unit).remove(name).unwrap_or_default()
+}
+
+fn number(unit: Unit, name: &str) -> u64 {
+    let text = prop(unit, name);
+    text.parse()
+        .unwrap_or_else(|_| panic!("{name} is `{text}`, not a number\n{}", unit.diagnostics()))
+}
+
+/// The process ended with `code` and the unit is failed.
+async fn unit_ended(unit: Unit, code: u64) {
+    wait(unit, "the unit to fail", || async {
+        let s = show(unit);
+        s.get("ActiveState").is_some_and(|v| v == "failed")
+            && s.get("MainPID").is_some_and(|v| v == "0")
+    })
+    .await;
+    assert_eq!(
+        number(unit, "ExecMainStatus"),
+        code,
+        "exit code\n{}",
+        unit.diagnostics()
+    );
+}
+
+/// No new process during three restart delays.
+async fn unit_stays_stopped(unit: Unit) {
+    let what = |s: BTreeMap<String, String>| {
+        [
+            "MainPID",
+            "NRestarts",
+            "ActiveState",
+            "ExecMainStartTimestampMonotonic",
+        ]
+        .map(|name| s.get(name).cloned().unwrap_or_default())
+    };
+    let before = what(show(unit));
+    let end = Instant::now() + WATCH;
+    while Instant::now() < end {
+        assert_eq!(
+            what(show(unit)),
+            before,
+            "a new process, or a new state\n{}",
+            unit.diagnostics()
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// The exit time of the process that just ended, read while systemd waits to restart it.
+async fn exit_time(unit: Unit) -> u64 {
+    let mut at = 0;
+    wait(unit, "the process to end", || {
+        let s = show(unit);
+        if s.get("MainPID").is_some_and(|v| v == "0") {
+            at = s
+                .get("ExecMainExitTimestampMonotonic")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+        }
+        std::future::ready(at != 0)
+    })
+    .await;
+    at
+}
+
+/// Exactly one new process after `ended_at`, not sooner than the delay, and it stays.
+async fn one_restart(ctx: &Ctx, unit: Unit, id: &str, restarts: u64, ended_at: u64) {
+    wait(unit, "one restart", || async {
+        number(unit, "NRestarts") == restarts + 1 && number(unit, "MainPID") != 0
+    })
+    .await;
+    let pid = number(unit, "MainPID");
+    let gap = Duration::from_micros(
+        number(unit, "ExecMainStartTimestampMonotonic").saturating_sub(ended_at),
+    );
+    assert!(
+        gap >= DELAY,
+        "started again after {gap:?}\n{}",
+        unit.diagnostics()
+    );
+    ctx.running(unit, id).await;
+    let end = Instant::now() + DELAY + Duration::from_secs(5);
+    while Instant::now() < end {
+        assert_eq!(
+            (number(unit, "NRestarts"), number(unit, "MainPID")),
+            (restarts + 1, pid),
+            "a second restart\n{}",
+            unit.diagnostics()
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+// ---- launchd ----
+
+fn home() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").expect("HOME"))
+}
+
+fn agent_pid() -> Option<u32> {
+    read("pgrep -f '^/usr/local/bin/wb-daemon run'")
+        .lines()
+        .next()
+        .and_then(|l| l.trim().parse().ok())
+}
+
+/// The start time of a process in whole seconds, `None` when it has ended.
+fn start_second(pid: u32) -> Option<u64> {
+    read(&format!(
+        "export LC_ALL=C; at=$(ps -o lstart= -p {pid}) && date -j -f '%a %b %e %T %Y' \"$(echo $at)\" +%s"
+    ))
+    .trim()
+    .parse()
+    .ok()
+}
+
+/// The log file of the written steps.
+fn agent_log() -> String {
+    written("~/Library/Logs/wb-daemon/wb-daemon.log");
+    let path = home().join("Library/Logs/wb-daemon/wb-daemon.log");
+    String::from_utf8_lossy(&std::fs::read(path).unwrap_or_default()).into_owned()
+}
+
+fn lines_with(texts: &[&str]) -> usize {
+    agent_log()
+        .lines()
+        .filter(|l| texts.iter().any(|t| l.contains(t)))
+        .count()
+}
+
+/// Does `what`, then waits until the daemon printed one of `texts` once more and no process runs.
+async fn agent_ends<F: Future<Output = ()>>(texts: &[&str], what: F) {
+    let before = lines_with(texts);
+    what.await;
+    wait(Unit::Agent, &format!("the line `{}`", texts[0]), || async {
+        lines_with(texts) > before && agent_pid().is_none()
+    })
+    .await;
+}
+
+/// No new process during three restart delays: none is seen, and none wrote a line.
+async fn agent_stays_stopped() {
+    let before = agent_log().len();
+    let end = Instant::now() + WATCH;
+    while Instant::now() < end {
+        assert!(
+            agent_pid().is_none() && agent_log().len() == before,
+            "a new process\n{}",
+            Unit::Agent.diagnostics()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+async fn new_pid(old: Option<u32>) -> (u32, u64) {
+    let mut found = None;
+    wait(Unit::Agent, "a new daemon process", || {
+        found = agent_pid()
+            .filter(|pid| Some(*pid) != old)
+            .and_then(|pid| Some((pid, start_second(pid)?)));
+        std::future::ready(found.is_some())
+    })
+    .await;
+    found.expect("waited for it")
+}
+
+/// The same process runs for longer than the delay.
+async fn agent_keeps(pid: u32) {
+    let end = Instant::now() + DELAY + Duration::from_secs(5);
+    while Instant::now() < end {
+        assert_eq!(
+            agent_pid(),
+            Some(pid),
+            "another process\n{}",
+            Unit::Agent.diagnostics()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Two starts, in whole seconds of the kernel: a gap of 10 s or more reads as 9 or more.
+fn assert_apart(first: u64, second: u64) {
+    assert!(
+        second.saturating_sub(first) >= DELAY.as_secs() - 1,
+        "two starts {} s apart\n{}",
+        second.saturating_sub(first),
+        Unit::Agent.diagnostics()
+    );
+}
+
+// ---- files (9A-10) ----
+
+/// No line but a comment may name a token, a key, a password or set the environment.
+fn assert_no_secret(name: &str, text: &str) {
+    for line in text.lines().filter(|l| !l.trim_start().starts_with('#')) {
+        let lower = line.to_lowercase();
+        for word in [
+            "wbenroll",
+            "token",
+            "password",
+            "secret",
+            "private key",
+            "environment",
+        ] {
+            assert!(!lower.contains(word), "{name} has a line with `{word}`");
+        }
+    }
+}
+
+fn assert_binary() {
+    let meta = std::fs::metadata(BINARY).expect("the installed binary");
+    assert_eq!(
+        (meta.uid(), meta.mode() & 0o7777),
+        (0, 0o755),
+        "{BINARY}: owner and mode"
+    );
+}
+
+// ---- Linux ----
+
+/// 9A-01: the user unit, started by the documented command.
+#[cfg_attr(
+    target_os = "linux",
+    tokio::test(flavor = "multi_thread"),
+    ignore = "installs and starts services; hosted CI only"
+)]
+async fn t9a01_the_user_unit_starts_the_daemon() {
+    guard();
+    let ctx = Ctx::new("a01").await;
+    ctx.started(Unit::User).await;
+    stop(Unit::User).await;
+    ctx.w.server.finish().await;
+}
+
+/// 9A-02: the system unit, with the daemon enrolled as `wb-daemon` in `/var/lib/wb-daemon`.
+#[cfg_attr(
+    target_os = "linux",
+    tokio::test(flavor = "multi_thread"),
+    ignore = "installs and starts services; hosted CI only"
+)]
+async fn t9a02_the_system_unit_starts_the_daemon() {
+    guard();
+    let ctx = Ctx::new("a02").await;
+    ctx.started(Unit::System).await;
+    assert_eq!(
+        read("ps -o user:32= -p $(systemctl show wb-daemon -p MainPID --value)").trim(),
+        "wb-daemon",
+        "the user of the process"
+    );
+    stop(Unit::System).await;
+    ctx.w.server.finish().await;
+}
+
+/// 9A-04: after exit 3 and after exit 4 neither unit starts a new process.
+#[cfg_attr(
+    target_os = "linux",
+    tokio::test(flavor = "multi_thread"),
+    ignore = "installs and starts services; hosted CI only"
+)]
+async fn t9a04_no_new_process_after_exit_3_or_4() {
+    guard();
+    let ctx = Ctx::new("a04").await;
+    for unit in [Unit::User, Unit::System] {
+        let id = ctx.started(unit).await;
+        ctx.disable(&id).await;
+        unit_ended(unit, 3).await;
+        unit_stays_stopped(unit).await;
+
+        let id = ctx.started(unit).await;
+        ctx.replace_identity(unit, &id).await;
+        unit_ended(unit, 4).await;
+        unit_stays_stopped(unit).await;
+        stop(unit).await;
+    }
+    ctx.w.server.finish().await;
+}
+
+/// 9A-06: a killed daemon and one that exits 1 are started again once, after the delay.
+#[cfg_attr(
+    target_os = "linux",
+    tokio::test(flavor = "multi_thread"),
+    ignore = "installs and starts services; hosted CI only"
+)]
+async fn t9a06_exit_1_or_a_kill_starts_one_new_process_after_the_delay() {
+    guard();
+    let ctx = Ctx::new("a06").await;
+    for (unit, kill) in [
+        (
+            Unit::User,
+            "systemctl --user kill --signal=SIGKILL wb-daemon",
+        ),
+        (
+            Unit::System,
+            "sudo systemctl kill --signal=SIGKILL wb-daemon",
+        ),
+    ] {
+        // Killed.
+        let id = ctx.started(unit).await;
+        let restarts = number(unit, "NRestarts");
+        run(unit, kill, None).await;
+        let ended_at = exit_time(unit).await;
+        one_restart(&ctx, unit, &id, restarts, ended_at).await;
+
+        // Exit 1.
+        stop(unit).await;
+        let holder = Holder::take(unit).await;
+        // Its exit code is not asserted: the daemon ends at once, by design.
+        sh(unit.start(), None).await;
+        let ended_at = exit_time(unit).await;
+        assert_eq!(
+            number(unit, "ExecMainStatus"),
+            1,
+            "exit code\n{}",
+            unit.diagnostics()
+        );
+        let restarts = number(unit, "NRestarts");
+        holder.release().await;
+        one_restart(&ctx, unit, &id, restarts, ended_at).await;
+        stop(unit).await;
+    }
+    ctx.w.server.finish().await;
+}
+
+/// 9A-08: after exit 4 the documented command starts the daemon again.
+#[cfg_attr(
+    target_os = "linux",
+    tokio::test(flavor = "multi_thread"),
+    ignore = "installs and starts services; hosted CI only"
+)]
+async fn t9a08_the_units_start_again_after_a_reenrollment() {
+    guard();
+    let ctx = Ctx::new("a08").await;
+    for unit in [Unit::User, Unit::System] {
+        let id = ctx.started(unit).await;
+        ctx.replace_identity(unit, &id).await;
+        unit_ended(unit, 4).await;
+        run(unit, unit.again(), None).await;
+        ctx.running(unit, &id).await;
+        stop(unit).await;
+    }
+    ctx.w.server.finish().await;
+}
+
+/// 9A-10: the installed unit files, what systemd reads from them, and who can write what.
+#[cfg_attr(
+    target_os = "linux",
+    tokio::test(flavor = "multi_thread"),
+    ignore = "installs and starts services; hosted CI only"
+)]
+async fn t9a10_the_installed_units_and_their_permissions() {
+    guard();
+    let user_file = home().join(".config/systemd/user/wb-daemon.service");
+    let system_file = PathBuf::from("/etc/systemd/system/wb-daemon.service");
+    for (unit, path) in [(Unit::User, &user_file), (Unit::System, &system_file)] {
+        let text = std::fs::read_to_string(path).expect("the installed unit");
+        assert_no_secret(&path.display().to_string(), &text);
+        assert!(text.lines().any(|l| l == "UMask=0077"), "{unit:?}: UMask");
+        let s = show(unit);
+        let got = |name: &str| s.get(name).cloned().unwrap_or_default();
+        assert_eq!(got("FragmentPath"), path.display().to_string(), "{unit:?}");
+        assert_eq!(got("UMask"), "0077", "{unit:?}");
+        assert!(
+            got("ExecStart").contains(&format!("path={BINARY} ;")),
+            "{unit:?}: ExecStart is {}",
+            got("ExecStart")
+        );
+        assert_eq!(got("Environment"), "", "{unit:?}");
+    }
+    assert_binary();
+    assert_eq!(prop(Unit::System, "User"), "wb-daemon");
+    let meta = std::fs::metadata(&system_file).expect("the unit file");
+    assert_eq!((meta.uid(), meta.mode() & 0o7777), (0, 0o644));
+    assert_eq!(
+        read("stat -c '%a %U' /var/lib/wb-daemon").trim(),
+        "700 wb-daemon"
+    );
+    // The control: the probe does say yes for what the user can write.
+    run(
+        Unit::System,
+        "sudo -u wb-daemon test -w /var/lib/wb-daemon",
+        None,
+    )
+    .await;
+    // The directories too: whoever can write one can replace the file in it.
+    for path in [
+        BINARY,
+        "/usr/local/bin",
+        "/etc/systemd/system/wb-daemon.service",
+        "/etc/systemd/system",
+    ] {
+        let out = sh(&format!("sudo -u wb-daemon test -w {path}"), None).await;
+        assert_eq!(out.status.code(), Some(1), "wb-daemon can write {path}");
+    }
+}
+
+// ---- macOS ----
+
+/// 9A-03: the LaunchAgent, loaded by the documented command.
+#[cfg_attr(
+    target_os = "macos",
+    tokio::test(flavor = "multi_thread"),
+    ignore = "installs and starts services; hosted CI only"
+)]
+async fn t9a03_the_agent_starts_the_daemon() {
+    guard();
+    let ctx = Ctx::new("a03").await;
+    ctx.started(Unit::Agent).await;
+    stop(Unit::Agent).await;
+    ctx.w.server.finish().await;
+}
+
+/// 9A-05: after exit 3 and after exit 4 launchd starts no new process.
+#[cfg_attr(
+    target_os = "macos",
+    tokio::test(flavor = "multi_thread"),
+    ignore = "installs and starts services; hosted CI only"
+)]
+async fn t9a05_no_new_process_after_exit_3_or_4() {
+    guard();
+    let ctx = Ctx::new("a05").await;
+    let id = ctx.started(Unit::Agent).await;
+    agent_ends(&[DISABLED], ctx.disable(&id)).await;
+    agent_stays_stopped().await;
+
+    let id = ctx.started(Unit::Agent).await;
+    agent_ends(
+        &[CHANGED, NOT_ACCEPTED],
+        ctx.replace_identity(Unit::Agent, &id),
+    )
+    .await;
+    agent_stays_stopped().await;
+    stop(Unit::Agent).await;
+    ctx.w.server.finish().await;
+}
+
+/// 9A-07: a killed daemon and one that exits 1 are started again once; the two starts are not
+/// closer than the delay (from start to start, PM 2026-12-24).
+#[cfg_attr(
+    target_os = "macos",
+    tokio::test(flavor = "multi_thread"),
+    ignore = "installs and starts services; hosted CI only"
+)]
+async fn t9a07_exit_1_or_a_kill_starts_one_new_process_and_starts_are_apart() {
+    guard();
+    let ctx = Ctx::new("a07").await;
+
+    // Killed, within 5 s of its start.
+    let id = ctx.fresh(Unit::Agent).await;
+    let loaded = Instant::now();
+    run(Unit::Agent, Unit::Agent.start(), None).await;
+    let (pid, first) = new_pid(None).await;
+    run(Unit::Agent, &format!("kill -KILL {pid}"), None).await;
+    assert!(
+        loaded.elapsed() < Duration::from_secs(5),
+        "killed too late to say anything about the delay: {:?}",
+        loaded.elapsed()
+    );
+    let (next, second) = new_pid(Some(pid)).await;
+    assert_apart(first, second);
+    ctx.running(Unit::Agent, &id).await;
+    agent_keeps(next).await;
+
+    // Exit 1. That process is too short to be seen: its line marks a second at or after its start.
+    stop(Unit::Agent).await;
+    let holder = Holder::take(Unit::Agent).await;
+    let busy = "an enroll or a renewal is running";
+    let before = lines_with(&[busy]);
+    run(Unit::Agent, Unit::Agent.start(), None).await;
+    wait(Unit::Agent, "the daemon to exit 1", || async {
+        lines_with(&[busy]) > before
+    })
+    .await;
+    let first = std::time::UNIX_EPOCH.elapsed().expect("a clock").as_secs();
+    holder.release().await;
+    let (pid, second) = new_pid(None).await;
+    assert_apart(first, second);
+    ctx.running(Unit::Agent, &id).await;
+    agent_keeps(pid).await;
+    assert_eq!(
+        lines_with(&[busy]),
+        before + 1,
+        "more than one failed start"
+    );
+    stop(Unit::Agent).await;
+    ctx.w.server.finish().await;
+}
+
+/// 9A-08: after exit 4 the documented command starts the daemon again.
+#[cfg_attr(
+    target_os = "macos",
+    tokio::test(flavor = "multi_thread"),
+    ignore = "installs and starts services; hosted CI only"
+)]
+async fn t9a08_the_agent_starts_again_after_a_reenrollment() {
+    guard();
+    let ctx = Ctx::new("a08").await;
+    let id = ctx.started(Unit::Agent).await;
+    agent_ends(
+        &[CHANGED, NOT_ACCEPTED],
+        ctx.replace_identity(Unit::Agent, &id),
+    )
+    .await;
+    run(Unit::Agent, Unit::Agent.again(), None).await;
+    ctx.running(Unit::Agent, &id).await;
+    stop(Unit::Agent).await;
+    ctx.w.server.finish().await;
+}
+
+/// 9A-09: the log file of the written steps holds the line of exit 3 and of exit 4.
+#[cfg_attr(
+    target_os = "macos",
+    tokio::test(flavor = "multi_thread"),
+    ignore = "installs and starts services; hosted CI only"
+)]
+async fn t9a09_the_log_file_says_why_the_daemon_stopped() {
+    guard();
+    let ctx = Ctx::new("a09").await;
+    let id = ctx.started(Unit::Agent).await;
+    // `agent_ends` waits for one more line in that file.
+    agent_ends(&[DISABLED], ctx.disable(&id)).await;
+    let id = ctx.started(Unit::Agent).await;
+    agent_ends(
+        &[CHANGED, NOT_ACCEPTED],
+        ctx.replace_identity(Unit::Agent, &id),
+    )
+    .await;
+    stop(Unit::Agent).await;
+    ctx.w.server.finish().await;
+}
+
+/// 9A-10: the installed plist and its permissions.
+#[cfg_attr(
+    target_os = "macos",
+    tokio::test(flavor = "multi_thread"),
+    ignore = "installs and starts services; hosted CI only"
+)]
+async fn t9a10_the_installed_agent_and_its_permissions() {
+    guard();
+    let path = home().join("Library/LaunchAgents/wb-daemon.plist");
+    let meta = std::fs::metadata(&path).expect("the installed agent");
+    assert_eq!(meta.mode() & 0o7777, 0o600, "mode of the plist");
+    let out = run(
+        Unit::Agent,
+        "plutil -convert json -o - ~/Library/LaunchAgents/wb-daemon.plist",
+        None,
+    )
+    .await;
+    assert_no_secret("the plist", &String::from_utf8_lossy(&out.stdout));
+    let plist: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
+    assert_eq!(
+        plist["ProgramArguments"],
+        serde_json::json!([BINARY, "run", "--launchd"])
+    );
+    assert_eq!(plist["Umask"], 0o077);
+    let log_dir = home().join("Library/Logs/wb-daemon");
+    let log = log_dir.join("wb-daemon.log").display().to_string();
+    assert_eq!(plist["StandardErrorPath"], log.as_str());
+    assert_eq!(plist["StandardOutPath"], log.as_str());
+    let meta = std::fs::metadata(&log_dir).expect("the log directory");
+    assert_eq!(meta.mode() & 0o7777, 0o700, "mode of the log directory");
+    assert_binary();
+}

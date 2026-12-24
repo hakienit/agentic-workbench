@@ -161,7 +161,7 @@ fn guard_refuses_port_5432_no_port_remote_hosts_and_odd_forms() {
 async fn a30_baseline_creates_the_28_tables_and_records_its_checksum() {
     let db = TestDb::create().await;
     let report = migrate(&db.owner_url).await.unwrap();
-    assert_eq!(report.applied, [1]);
+    assert_eq!(report.applied, [1, 2]);
     assert!(report.already_applied.is_empty());
 
     let c = db.owner().await;
@@ -191,7 +191,8 @@ async fn a30_baseline_creates_the_28_tables_and_records_its_checksum() {
     );
     let row = c
         .query_one(
-            "SELECT version, name, checksum, applied_at IS NOT NULL FROM schema_migration",
+            "SELECT version, name, checksum, applied_at IS NOT NULL FROM schema_migration
+             WHERE version = 1",
             &[],
         )
         .await
@@ -230,7 +231,7 @@ async fn a30_rerun_is_a_no_op_and_the_lock_is_released() {
     let before = snapshot(&c, "schema_migration").await;
     let again = migrate(&db.owner_url).await.unwrap();
     assert!(again.applied.is_empty());
-    assert_eq!(again.already_applied, [1]);
+    assert_eq!(again.already_applied, [1, 2]);
     assert_eq!(snapshot(&c, "schema_migration").await, before);
     assert_eq!(public_tables(&c).await.len(), 29);
     let free: bool = c
@@ -295,7 +296,7 @@ async fn a31_checksum_is_checked_before_any_pending_version_is_applied() {
     let mut list = embedded();
     list[0].sql.push(' ');
     list.push(Migration {
-        version: 2,
+        version: 9999,
         name: "extra".into(),
         sql: "CREATE TABLE extra_after_mismatch (a int);".into(),
     });
@@ -306,8 +307,12 @@ async fn a31_checksum_is_checked_before_any_pending_version_is_applied() {
     );
     assert!(!public_tables(&c).await.contains("extra_after_mismatch"));
     assert_eq!(
-        text_rows(&c, "SELECT version::text FROM schema_migration").await,
-        ["1"]
+        text_rows(
+            &c,
+            "SELECT version::text FROM schema_migration ORDER BY version"
+        )
+        .await,
+        ["1", "2"]
     );
 }
 
@@ -319,16 +324,16 @@ async fn a31_version_unknown_to_the_binary_is_refused_and_an_added_version_appli
 
     let mut list = embedded();
     list.push(Migration {
-        version: 2,
+        version: 9999,
         name: "extra".into(),
-        sql: "CREATE TABLE extra_v2 (a int);".into(),
+        sql: "CREATE TABLE extra_later (a int);".into(),
     });
     let report = migrate_with(&db.owner_url, &list).await.unwrap();
-    assert_eq!(report.applied, [2]);
-    assert_eq!(report.already_applied, [1]);
+    assert_eq!(report.applied, [9999]);
+    assert_eq!(report.already_applied, [1, 2]);
     let again = migrate_with(&db.owner_url, &list).await.unwrap();
     assert!(again.applied.is_empty());
-    assert_eq!(again.already_applied, [1, 2]);
+    assert_eq!(again.already_applied, [1, 2, 9999]);
 }
 
 #[tokio::test]
@@ -445,16 +450,20 @@ async fn concurrent_runs(n: usize) {
         reports.push(run.await.unwrap().expect("a concurrent run must succeed"));
     }
 
-    let appliers = reports.iter().filter(|r| r.applied == [1]).count();
-    assert_eq!(appliers, 1, "exactly one run applies 0001: {reports:?}");
-    for r in reports.iter().filter(|r| r.applied != [1]) {
+    let appliers = reports.iter().filter(|r| r.applied == [1, 2]).count();
+    assert_eq!(appliers, 1, "exactly one run applies them: {reports:?}");
+    for r in reports.iter().filter(|r| r.applied != [1, 2]) {
         assert!(r.applied.is_empty(), "{r:?}");
-        assert_eq!(r.already_applied, [1], "{r:?}");
+        assert_eq!(r.already_applied, [1, 2], "{r:?}");
     }
     assert_eq!(
-        text_rows(&probe, "SELECT version::text FROM schema_migration").await,
-        ["1"],
-        "one tracking row"
+        text_rows(
+            &probe,
+            "SELECT version::text FROM schema_migration ORDER BY version"
+        )
+        .await,
+        ["1", "2"],
+        "one tracking row per version"
     );
     assert_eq!(public_tables(&probe).await.len(), 29);
     let free: bool = probe
@@ -548,6 +557,9 @@ async fn a33_grant_matrix_of_the_app_role_is_exact() {
             &["SELECT", "INSERT", "UPDATE"]
         } else if table == "schema_migration" {
             &["SELECT"]
+        } else if table == "pki_ca" {
+            // 0002 took UPDATE and DELETE (WB-009 2.7).
+            &["SELECT", "INSERT"]
         } else {
             &["SELECT", "INSERT", "UPDATE", "DELETE"]
         };
@@ -1867,7 +1879,7 @@ async fn refuse_on(db: TestDb, as_super: bool, grant: &str, undo: &str, needle: 
     let report = migrate(&db.owner_url)
         .await
         .expect("the same database migrates once the grant is gone");
-    assert_eq!(report.applied, [1]);
+    assert_eq!(report.applied, [1, 2]);
     assert_eq!(public_tables(&c).await.len(), 29);
 }
 
@@ -2081,7 +2093,7 @@ async fn d39_migrate_gives_up_with_55p03_when_the_app_role_holds_the_lock() {
     // Control: the failed run leaked nothing; once the holder is gone the same call succeeds.
     drop(holder);
     let report = migrate(&url).await.expect("migrate after the lock is free");
-    assert_eq!(report.applied, [1]);
+    assert_eq!(report.applied, [1, 2]);
 }
 
 // =============================================================================================
@@ -2452,4 +2464,796 @@ async fn q08b_3c_closing_check_refuses_a_parameter_acl_for_the_app_role() {
         "parameter|session_replication_role",
     )
     .await;
+}
+
+// =============================================================================================
+// WB-009 C-01: migration 0002, the break-glass exception (docs/specs/WB-009-tasks.md 2.7,
+// criteria 9C-07, 9C-08 and the `migrate` half of 9B-06). "Refused" is SQLSTATE 23001.
+// =============================================================================================
+
+const TOMBSTONE: &str = r#"{"redacted_by_break_glass": true, "at": "2026-12-24T10:20:30.123456Z", "reason": "secret_leaked"}"#;
+
+/// The two columns that break-glass may change, with a `WHERE` that names one ordinary row each.
+const REDACTABLE: [(&str, &str, &str); 2] = [
+    ("platform_event", "payload", "seq = 1"),
+    ("audit_record", "details", "chain_seq = 1"),
+];
+
+/// Rows of both tables as the owner: an ordinary one (`seq` and `chain_seq` 1), a second one (event
+/// 2), a fenced event (4), a quarantine placeholder (5), a `data.break_glass` record (2), and one
+/// policy snapshot.
+async fn seed_redactable(c: &tokio_postgres::Client, tag: &str) {
+    let t = seed_tenancy(c, tag).await;
+    let stream = seed_stream(c, t.org).await;
+    for seq in 1..=3 {
+        insert_event(c, stream, seq, t.org).await.unwrap();
+    }
+    // Events are immutable, so the dispositions are inserted, not updated.
+    for (seq, disposition) in [(4_i64, "fenced"), (5, "quarantined")] {
+        c.execute(
+            "INSERT INTO platform_event (stream_id, seq, event_id, event_type, schema_version,
+                 organization_id, source_type, source_id, correlation_id, occurred_at, payload,
+                 disposition)
+             VALUES ($1, $2, gen_random_uuid(), 'EXECUTION_STARTED', 1, $3, 'daemon', 'n',
+                     gen_random_uuid(), now(), '{\"secret\":1}', $4)",
+            &[&stream, &seq, &t.org, &disposition],
+        )
+        .await
+        .unwrap();
+    }
+    insert_audit(c, 1).await.unwrap();
+    c.batch_execute(
+        "INSERT INTO audit_record (id, chain_seq, actor_type, action, target_type, outcome,
+             prev_hash, hash)
+         VALUES (gen_random_uuid(), 2, 'system', 'data.break_glass', 'audit_record', 'success',
+             decode(repeat('00', 32), 'hex'), decode(repeat('11', 32), 'hex'))",
+    )
+    .await
+    .unwrap();
+    insert_snapshot(c, t.org, t.project).await.unwrap();
+}
+
+/// A migrated database with those rows, and the owner session.
+async fn redactable(tag: &str) -> (TestDb, Session) {
+    let db = migrated().await;
+    let c = db.owner().await;
+    seed_redactable(&c, tag).await;
+    (db, c)
+}
+
+async fn all_rows(c: &tokio_postgres::Client) -> Vec<Vec<String>> {
+    let mut v = Vec::new();
+    for table in APPEND_ONLY {
+        v.push(snapshot(c, table).await);
+    }
+    v
+}
+
+async fn glass(c: &tokio_postgres::Client, value: &str) {
+    c.execute("SELECT set_config('wb.break_glass', $1, false)", &[&value])
+        .await
+        .unwrap();
+}
+
+/// Every statement is refused with 23001 and no row of the three tables changes.
+async fn all_refused(c: &tokio_postgres::Client, cases: &[(String, String)]) {
+    let before = all_rows(c).await;
+    assert!(!cases.is_empty());
+    for (what, sql) in cases {
+        let err = expect_db_error(c.batch_execute(sql).await, "23001", what);
+        assert!(
+            err.message().contains("append-only"),
+            "{what}: {}",
+            err.message()
+        );
+    }
+    assert_eq!(all_rows(c).await, before, "the rows are unchanged");
+}
+
+fn set(table: &str, column: &str, row: &str, value: &str) -> String {
+    format!("UPDATE {table} SET {column} = {value} WHERE {row}")
+}
+
+fn tombstone() -> String {
+    format!("'{TOMBSTONE}'::jsonb")
+}
+
+/// The positive control of every refusal below: with the variable on, the owner replaces the column
+/// of an ordinary row and of a fenced one by a tombstone, once, and nothing else moves.
+#[tokio::test]
+async fn m2_the_owner_with_the_variable_on_redacts_a_row_once() {
+    let (_db, c) = redactable("m2a").await;
+    glass(&c, "on").await;
+    for (table, column, row) in [
+        REDACTABLE[0],
+        ("platform_event", "payload", "seq = 4"),
+        REDACTABLE[1],
+    ] {
+        let others = format!("SELECT (to_jsonb(t) - '{column}')::text FROM {table} t WHERE {row}");
+        let before = text_rows(&c, &others).await;
+        let n = c
+            .execute(&set(table, column, row, &tombstone()), &[])
+            .await
+            .unwrap_or_else(|e| panic!("{table} {row}: {e}"));
+        assert_eq!(n, 1, "{table} {row}");
+        assert_eq!(text_rows(&c, &others).await, before, "{table} {row}");
+        let is: bool = c
+            .query_one(
+                &format!("SELECT {column} = {} FROM {table} WHERE {row}", tombstone()),
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert!(is, "{table} {row}");
+        // The other reason of the closed list, on a row that is a tombstone already: a second
+        // redaction. The same tombstone again, too.
+        let second = tombstone().replace("secret_leaked", "secret_suspected");
+        all_refused(
+            &c,
+            &[
+                (
+                    format!("second redaction of {table}"),
+                    set(table, column, row, &second),
+                ),
+                (
+                    format!("same tombstone on {table}"),
+                    set(table, column, row, &tombstone()),
+                ),
+            ],
+        )
+        .await;
+    }
+    // The other reason is accepted on a row that was never redacted.
+    let other = tombstone().replace("secret_leaked", "secret_suspected");
+    let n = c
+        .execute(&set("platform_event", "payload", "seq = 2", &other), &[])
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+}
+
+#[tokio::test]
+async fn m2_without_the_variable_exactly_on_nothing_is_redacted() {
+    let (db, c) = redactable("m2b").await;
+    let cases = |what: &str| -> Vec<(String, String)> {
+        REDACTABLE
+            .iter()
+            .map(|(table, column, row)| {
+                (
+                    format!("{what}: {table}"),
+                    set(table, column, row, &tombstone()),
+                )
+            })
+            .collect()
+    };
+    // A session that never set it.
+    let fresh = db.owner().await;
+    all_refused(&fresh, &cases("unset")).await;
+    for value in ["", "true", "off", "ON"] {
+        glass(&c, value).await;
+        all_refused(&c, &cases(value)).await;
+    }
+}
+
+#[tokio::test]
+async fn m2_no_other_column_changes_together_with_a_valid_tombstone() {
+    let (_db, c) = redactable("m2c").await;
+    glass(&c, "on").await;
+    for (table, column, row) in REDACTABLE {
+        let columns = c
+            .query(
+                "SELECT column_name::text, data_type::text FROM information_schema.columns
+                 WHERE table_schema = 'public' AND table_name = $1 AND column_name <> $2
+                 ORDER BY ordinal_position",
+                &[&table, &column],
+            )
+            .await
+            .unwrap();
+        assert!(columns.len() >= 14, "{table}: {}", columns.len());
+        let cases: Vec<_> = columns
+            .iter()
+            .map(|r| {
+                let (name, kind): (String, String) = (r.get(0), r.get(1));
+                // A new value of the right type. The trigger runs before the constraints.
+                let changed = match kind.as_str() {
+                    "uuid" => "gen_random_uuid()".to_owned(),
+                    "text" => format!("coalesce({name}, '') || 'x'"),
+                    "bigint" | "integer" => format!("coalesce({name}, 0) + 1"),
+                    "timestamp with time zone" => {
+                        format!("coalesce({name}, now()) + interval '1 microsecond'")
+                    }
+                    "bytea" => format!("coalesce({name}, ''::bytea) || '\\x01'::bytea"),
+                    "inet" => "'192.0.2.9'::inet".to_owned(),
+                    other => panic!("{table}.{name}: no new value for type {other}"),
+                };
+                (
+                    format!("{table}.{name}"),
+                    format!(
+                        "UPDATE {table} SET {column} = {}, {name} = {changed} WHERE {row}",
+                        tombstone()
+                    ),
+                )
+            })
+            .collect();
+        all_refused(&c, &cases).await;
+    }
+}
+
+#[tokio::test]
+async fn m2_only_an_exact_tombstone_is_accepted_as_the_new_value() {
+    let (_db, c) = redactable("m2d").await;
+    glass(&c, "on").await;
+    let at = "2026-12-24T10:20:30.123456Z";
+    let shaped = |flag: &str, at: &str, reason: &str| {
+        format!(r#"{{"redacted_by_break_glass": {flag}, "at": {at}, "reason": {reason}}}"#)
+    };
+    let quoted = format!("\"{at}\"");
+    let leaked = "\"secret_leaked\"";
+    let mut values = vec![
+        ("JSON null", "null".to_owned()),
+        ("an array", "[]".to_owned()),
+        ("a tombstone in an array", format!("[{TOMBSTONE}]")),
+        ("a number", "1".to_owned()),
+        ("a string", "\"redacted\"".to_owned()),
+        ("a boolean", "true".to_owned()),
+        ("an empty object", "{}".to_owned()),
+        ("other content", r#"{"x": 1}"#.to_owned()),
+        (
+            "an extra key",
+            TOMBSTONE.replace('}', r#", "sha256": "ab"}"#),
+        ),
+        (
+            "no flag",
+            format!(r#"{{"at": "{at}", "reason": "secret_leaked"}}"#),
+        ),
+        (
+            "no time",
+            r#"{"redacted_by_break_glass": true, "reason": "secret_leaked"}"#.to_owned(),
+        ),
+        (
+            "no reason",
+            format!(r#"{{"redacted_by_break_glass": true, "at": "{at}"}}"#),
+        ),
+        ("flag false", shaped("false", &quoted, leaked)),
+        ("flag as text", shaped("\"true\"", &quoted, leaked)),
+        ("time as number", shaped("true", "1", leaked)),
+        ("time as null", shaped("true", "null", leaked)),
+        (
+            "another reason",
+            shaped("true", &quoted, "\"personal_data\""),
+        ),
+        (
+            "reason as list",
+            shaped("true", &quoted, "[\"secret_leaked\"]"),
+        ),
+        ("reason as null", shaped("true", &quoted, "null")),
+    ];
+    for (what, time) in [
+        ("no microseconds", "2026-12-24T10:20:30Z"),
+        ("milliseconds", "2026-12-24T10:20:30.123Z"),
+        ("seven digits", "2026-12-24T10:20:30.1234567Z"),
+        ("an offset", "2026-12-24T10:20:30.123456+00:00"),
+        ("a space", "2026-12-24 10:20:30.123456Z"),
+        ("a line break after", "2026-12-24T10:20:30.123456Z\\n"),
+        ("a line break before", "\\n2026-12-24T10:20:30.123456Z"),
+        ("text after", "2026-12-24T10:20:30.123456Zx"),
+        ("any sign for the dot", "2026-12-24T10:20:30x123456Z"),
+        ("digits outside ASCII", "\u{662}026-12-24T10:20:30.123456Z"),
+    ] {
+        values.push((what, shaped("true", &format!("\"{time}\""), leaked)));
+    }
+    for (table, column, row) in REDACTABLE {
+        let mut cases: Vec<_> = values
+            .iter()
+            .map(|(what, json)| {
+                (
+                    format!("{table}: {what}"),
+                    set(table, column, row, &format!("'{json}'::jsonb")),
+                )
+            })
+            .collect();
+        cases.push((
+            format!("{table}: SQL NULL"),
+            set(table, column, row, "NULL"),
+        ));
+        all_refused(&c, &cases).await;
+    }
+}
+
+#[tokio::test]
+async fn m2_placeholders_break_glass_records_and_every_other_change_stay_refused() {
+    let (_db, c) = redactable("m2e").await;
+    glass(&c, "on").await;
+    let t = tombstone();
+    // An INSERT that hits a row turns into an UPDATE of it.
+    let upsert = |table: &str, value: &str| {
+        let (column, key, row) = match table {
+            "platform_event" => ("payload", "stream_id, seq", "seq = 1"),
+            _ => ("details", "chain_seq", "chain_seq = 1"),
+        };
+        format!(
+            "INSERT INTO {table} SELECT * FROM {table} WHERE {row}
+             ON CONFLICT ({key}) DO UPDATE SET {column} = {value}"
+        )
+    };
+    let mut cases = vec![
+        (
+            "a quarantine placeholder".to_owned(),
+            set(
+                "platform_event",
+                "payload",
+                "disposition = 'quarantined'",
+                &t,
+            ),
+        ),
+        (
+            "a data.break_glass record".to_owned(),
+            set("audit_record", "details", "action = 'data.break_glass'", &t),
+        ),
+        (
+            "every row at once".to_owned(),
+            format!("UPDATE platform_event SET payload = {t}"),
+        ),
+        (
+            "an upsert that changes content".to_owned(),
+            upsert("platform_event", "'{\"x\":1}'"),
+        ),
+        (
+            "an upsert that changes audit content".to_owned(),
+            upsert("audit_record", "'{\"x\":1}'"),
+        ),
+        (
+            "UPDATE of a policy snapshot".to_owned(),
+            set("execution_policy_snapshot", "content", "true", &t),
+        ),
+        (
+            "UPDATE of a snapshot digest".to_owned(),
+            "UPDATE execution_policy_snapshot SET content_sha256 = 'changed'".to_owned(),
+        ),
+    ];
+    for sql in [
+        "DELETE FROM platform_event",
+        "DELETE FROM audit_record",
+        "DELETE FROM execution_policy_snapshot",
+        "TRUNCATE platform_event CASCADE",
+        "TRUNCATE audit_record",
+        "TRUNCATE execution_policy_snapshot CASCADE",
+        "TRUNCATE event_stream CASCADE",
+    ] {
+        cases.push((sql.to_owned(), sql.to_owned()));
+    }
+    all_refused(&c, &cases).await;
+    // An upsert that is an exact redaction is that same UPDATE and passes.
+    for (table, _, _) in REDACTABLE {
+        assert_eq!(
+            c.execute(&upsert(table, &t), &[]).await.unwrap(),
+            1,
+            "{table}"
+        );
+    }
+}
+
+/// Under an ICU locale `\d` also matches digits of other scripts. The test database has the C locale
+/// and cannot show that, so the text of the migration is what is checked.
+#[test]
+fn m2_the_migration_uses_no_digit_class_shorthand() {
+    assert!(!embedded()[1].sql.contains(r"\d"));
+}
+
+/// 9C-07, with the grants as they are and with UPDATE granted by mistake: the trigger itself refuses.
+#[tokio::test]
+async fn m2_the_app_role_cannot_redact_even_with_the_variable_and_a_grant() {
+    let (db, owner) = redactable("m2f").await;
+    let app = db.app().await;
+    glass(&app, "on").await;
+    let cases: Vec<_> = REDACTABLE
+        .iter()
+        .map(|(table, column, row)| (table.to_string(), set(table, column, row, &tombstone())))
+        .collect();
+    let before = all_rows(&owner).await;
+    for (what, sql) in &cases {
+        expect_db_error(app.batch_execute(sql).await, "42501", what);
+    }
+    assert_eq!(all_rows(&owner).await, before);
+
+    owner
+        .batch_execute("GRANT UPDATE ON platform_event, audit_record TO wb_app")
+        .await
+        .unwrap();
+    all_refused(&app, &cases).await;
+    // Postgres looks in `pg_temp` before `pg_catalog` for a table unless the path names it: a
+    // temporary `pg_class` that makes the app role the owner must not pass the owner test.
+    owner
+        .batch_execute(&format!(
+            "GRANT TEMPORARY ON DATABASE {} TO wb_app",
+            db.name
+        ))
+        .await
+        .unwrap();
+    app.batch_execute(
+        "CREATE TEMPORARY TABLE pg_class (oid oid, relowner oid);
+         INSERT INTO pg_class SELECT t::regclass, current_user::regrole
+           FROM unnest(ARRAY['public.platform_event', 'public.audit_record']) AS t",
+    )
+    .await
+    .unwrap();
+    all_refused(&app, &cases).await;
+    expect_db_error(
+        app.batch_execute("SET ROLE wb_owner").await,
+        "42501",
+        "wb_app takes the owner role",
+    );
+    assert_eq!(all_rows(&owner).await, before);
+    // Control: the grant works, so the refusals above are of the trigger.
+    owner
+        .batch_execute("SELECT set_config('wb.break_glass', 'on', false)")
+        .await
+        .unwrap();
+    for (_, sql) in &cases {
+        assert_eq!(owner.execute(sql, &[]).await.unwrap(), 1);
+    }
+}
+
+/// The cluster superuser in the database of `db` (`TestDb::superuser` connects to `postgres`).
+fn super_url_in(db: &TestDb) -> String {
+    let base = std::env::var("WB_TEST_SUPER_DATABASE_URL")
+        .expect("WB_TEST_SUPER_DATABASE_URL: see `scripts/pg-test-cluster.sh env`");
+    let (head, _) = base.rsplit_once('/').expect("a database in the URL");
+    let url = format!("{head}/{}", db.name);
+    check_local_url("WB_TEST_SUPER_DATABASE_URL", &url).unwrap_or_else(|why| panic!("{why}"));
+    url
+}
+
+/// The trigger asks for `current_user`: a stronger session that becomes the app role is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn m2_a_session_that_takes_the_app_role_cannot_redact() {
+    let (db, owner) = redactable("m2h").await;
+    owner
+        .batch_execute("GRANT UPDATE ON platform_event, audit_record TO wb_app")
+        .await
+        .unwrap();
+    let session = connect(&super_url_in(&db)).await;
+    session.batch_execute("SET ROLE wb_app").await.unwrap();
+    glass(&session, "on").await;
+    let cases: Vec<_> = REDACTABLE
+        .iter()
+        .map(|(table, column, row)| (table.to_string(), set(table, column, row, &tombstone())))
+        .collect();
+    all_refused(&session, &cases).await;
+    // Control: the same session, as itself again.
+    session.batch_execute("RESET ROLE").await.unwrap();
+    for (_, sql) in &cases {
+        assert_eq!(session.execute(sql, &[]).await.unwrap(), 1);
+    }
+}
+
+/// A `SECURITY DEFINER` function would run with the rights of the owner for whoever calls it.
+#[tokio::test]
+async fn m2_no_function_of_the_schema_is_security_definer() {
+    let db = migrated().await;
+    let c = db.owner().await;
+    let all = "SELECT proname::text FROM pg_proc WHERE pronamespace = 'public'::regnamespace";
+    assert!(
+        text_rows(&c, all)
+            .await
+            .iter()
+            .any(|f| f == "wb_redaction_only")
+    );
+    let definers = text_rows(&c, &format!("{all} AND prosecdef")).await;
+    assert!(definers.is_empty(), "{definers:?}");
+}
+
+/// A write transaction left open: 0002 gives up after its lock limit instead of queueing every
+/// later write behind itself, and a retry succeeds.
+#[tokio::test]
+async fn m2_an_open_write_transaction_fails_the_migration_and_a_retry_succeeds() {
+    let db = at_version_1().await;
+    let writer = db.owner().await;
+    writer.batch_execute("BEGIN").await.unwrap();
+    insert_audit(&writer, 1).await.unwrap();
+    let started = Instant::now();
+    let err = tokio::time::timeout(Duration::from_secs(30), migrate(&db.owner_url))
+        .await
+        .expect("the wait is bounded")
+        .expect_err("the table is in use");
+    assert!(
+        matches!(&err, MigrateError::Sql { version: 2, sqlstate: Some(s), message }
+            if s == "55P03" && message.contains("stop `serve`")),
+        "{err:?}"
+    );
+    assert!(started.elapsed() >= Duration::from_secs(9), "{err}");
+    let probe = db.owner().await;
+    assert_eq!(
+        text_rows(&probe, "SELECT version::text FROM schema_migration").await,
+        ["1"]
+    );
+    writer.batch_execute("COMMIT").await.unwrap();
+    assert_eq!(migrate(&db.owner_url).await.unwrap().applied, [2]);
+}
+
+/// Ingest locks the node row and the stream, writes an event and only then the stream. With the
+/// table locks of 0002 taken in a weaker mode, a migration next to it ends in a deadlock.
+#[tokio::test]
+async fn m2_a_migration_next_to_an_ingest_waits_for_it_without_a_deadlock() {
+    let db = at_version_1().await;
+    let ingest = db.owner().await;
+    let t = seed_tenancy(&ingest, "m2i").await;
+    let node = seed_node(&ingest, t.org).await;
+    let stream = seed_stream(&ingest, t.org).await;
+    ingest.batch_execute("BEGIN").await.unwrap();
+    for (sql, id) in [
+        (
+            "SELECT 1 FROM execution_node WHERE id = $1 FOR UPDATE",
+            node,
+        ),
+        (
+            "SELECT 1 FROM event_stream WHERE stream_id = $1 FOR UPDATE",
+            stream,
+        ),
+    ] {
+        ingest.query(sql, &[&id]).await.unwrap();
+    }
+    insert_event(&ingest, stream, 1, t.org).await.unwrap();
+
+    let url = db.owner_url.clone();
+    let run = tokio::spawn(async move { migrate(&url).await });
+    let probe = db.owner().await;
+    let waiting = "SELECT pid::text FROM pg_stat_activity
+        WHERE datname = current_database() AND wait_event = 'relation'";
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while text_rows(&probe, waiting).await.is_empty() {
+        assert!(
+            Instant::now() < deadline && !run.is_finished(),
+            "0002 never waited"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    ingest
+        .execute(
+            "UPDATE event_stream SET last_seq = 1 WHERE stream_id = $1",
+            &[&stream],
+        )
+        .await
+        .expect("the ingest goes on");
+    insert_audit(&ingest, 1).await.expect("the ingest goes on");
+    ingest.batch_execute("COMMIT").await.unwrap();
+    assert_eq!(run.await.unwrap().expect("then 0002 runs").applied, [2]);
+}
+
+/// `wb_app` only reads and adds CA rows now, and that is all the server needs.
+#[tokio::test(flavor = "multi_thread")]
+async fn m2_the_app_role_still_creates_and_reads_the_ca_and_cannot_change_it() {
+    let db = migrated().await;
+    let pool = wb_store::Db::connect(&db.app_url, 2).await.unwrap();
+    let mut conn = pool.client().await.unwrap();
+    let new = wb_store::nodes::NewPkiCa {
+        id: uuid::Uuid::now_v7(),
+        cert_pem: "cert",
+        fingerprint_sha256: &"f".repeat(64),
+        key_ciphertext: &[1],
+        wrapped_dek: &[2],
+        key_id: "k",
+        not_after: time::OffsetDateTime::now_utc() + time::Duration::days(1),
+    };
+    let tx = wb_store::db::begin(&mut conn).await.unwrap();
+    let (first, made) = wb_store::nodes::insert_ca_if_absent(&tx, &new)
+        .await
+        .unwrap();
+    wb_store::db::commit(tx).await.unwrap();
+    assert!(made);
+    let tx = wb_store::db::begin(&mut conn).await.unwrap();
+    let (again, made) = wb_store::nodes::insert_ca_if_absent(&tx, &new)
+        .await
+        .unwrap();
+    wb_store::db::commit(tx).await.unwrap();
+    assert!(!made);
+    assert_eq!(first.id, again.id);
+    let read = wb_store::nodes::get_active_ca(&conn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.id, new.id);
+
+    let app = db.app().await;
+    for sql in [
+        "UPDATE pki_ca SET retired_at = now()",
+        "UPDATE pki_ca SET cert_pem = 'x'",
+        "DELETE FROM pki_ca",
+    ] {
+        expect_db_error(app.batch_execute(sql).await, "42501", sql);
+    }
+}
+
+#[tokio::test]
+async fn m2_a_database_at_version_1_with_rows_is_upgraded_and_its_rows_can_be_redacted() {
+    let db = TestDb::create().await;
+    migrate_with(&db.owner_url, &embedded()[..1]).await.unwrap();
+    let c = db.owner().await;
+    seed_redactable(&c, "m2g").await;
+    glass(&c, "on").await;
+    // At version 1 the exception does not exist.
+    for (table, column, row) in REDACTABLE {
+        expect_db_error(
+            c.batch_execute(&set(table, column, row, &tombstone()))
+                .await,
+            "23001",
+            table,
+        );
+    }
+    let before = all_rows(&c).await;
+    let report = migrate(&db.owner_url).await.unwrap();
+    assert_eq!(report.applied, [2]);
+    assert_eq!(report.already_applied, [1]);
+    assert_eq!(all_rows(&c).await, before, "the upgrade changes no row");
+    for (table, column, row) in REDACTABLE {
+        let sql = set(table, column, row, &tombstone());
+        assert_eq!(c.execute(&sql, &[]).await.unwrap(), 1, "{table}");
+    }
+    let indexes = text_rows(
+        &c,
+        "SELECT indexname::text FROM pg_indexes WHERE indexname IN
+         ('event_stream_node_created_idx', 'execution_node_last_boot_idx') ORDER BY 1",
+    )
+    .await;
+    assert_eq!(indexes.len(), 2);
+}
+
+/// 9B-06: `migrate` takes no statement limit from the URL, so it can wait and a long migration can run.
+#[tokio::test]
+async fn m2_migrate_waits_longer_than_a_statement_timeout_of_the_url() {
+    let db = TestDb::create().await;
+    let sep = if db.owner_url.contains('?') { '&' } else { '?' };
+    let url = format!(
+        "{}{sep}options=-c%20statement_timeout%3D200ms",
+        db.owner_url
+    );
+    check_local_url(OWNER_VAR, &url).unwrap_or_else(|why| panic!("{why}"));
+    let holder = db.owner().await;
+    holder
+        .execute("SELECT pg_advisory_lock($1)", &[&LOCK_KEY])
+        .await
+        .unwrap();
+    let mut list = embedded();
+    list.push(Migration {
+        version: 9999,
+        name: "reads_the_limit".into(),
+        sql: "DO $$ BEGIN
+                IF current_setting('statement_timeout') <> '0' THEN
+                  RAISE EXCEPTION 'statement_timeout is %', current_setting('statement_timeout');
+                END IF;
+              END $$"
+            .into(),
+    });
+    let run = tokio::spawn(async move { migrate_with(&url, &list).await });
+    // Well past the limit of the URL.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert!(!run.is_finished(), "the wait for the lock was cut");
+    holder
+        .execute("SELECT pg_advisory_unlock($1)", &[&LOCK_KEY])
+        .await
+        .unwrap();
+    let report = run.await.unwrap().expect("no statement limit");
+    assert_eq!(report.applied, [1, 2, 9999]);
+}
+
+async fn at_version_1() -> TestDb {
+    let db = TestDb::create().await;
+    migrate_with(&db.owner_url, &embedded()[..1]).await.unwrap();
+    db
+}
+
+/// The migrations with `sabotage` run by 0002 in front of its closing check, in its transaction.
+fn sabotaged(sabotage: &str) -> Vec<Migration> {
+    let mut list = embedded();
+    let marker = "-- Closing check:";
+    assert_eq!(list[1].sql.matches(marker).count(), 1);
+    list[1].sql = list[1]
+        .sql
+        .replace(marker, &format!("{sabotage};\n{marker}"));
+    list
+}
+
+/// `db` is at version 1 and stays there, so one database serves every case and then the control.
+async fn refused_at_version_2(db: &TestDb, url: &str, sabotage: &str, needle: &str) {
+    match migrate_with(url, &sabotaged(sabotage)).await {
+        Err(MigrateError::Sql {
+            version: 2,
+            sqlstate: Some(s),
+            message,
+        }) if s == "P0001" && message.contains(needle) => {}
+        other => panic!("`{sabotage}`: expected a refusal with `{needle}`, got {other:?}"),
+    }
+    let c = db.owner().await;
+    assert_eq!(
+        text_rows(&c, "SELECT version::text FROM schema_migration").await,
+        ["1"],
+        "`{sabotage}`: 0002 is rolled back"
+    );
+    assert!(
+        text_rows(
+            &c,
+            "SELECT proname::text FROM pg_proc WHERE proname = 'wb_redaction_only'"
+        )
+        .await
+        .is_empty(),
+        "`{sabotage}`: 0002 is rolled back"
+    );
+}
+
+#[tokio::test]
+async fn m2_the_closing_check_refuses_a_missing_disabled_or_changed_trigger() {
+    let triggers = [
+        ("platform_event", "platform_event_immutable"),
+        ("audit_record", "audit_record_immutable"),
+        ("platform_event", "platform_event_no_truncate"),
+        ("audit_record", "audit_record_no_truncate"),
+        (
+            "execution_policy_snapshot",
+            "execution_policy_snapshot_immutable",
+        ),
+        (
+            "execution_policy_snapshot",
+            "execution_policy_snapshot_no_truncate",
+        ),
+    ];
+    let mut cases = Vec::new();
+    for (table, name) in triggers {
+        cases.push((format!("ALTER TABLE {table} DISABLE TRIGGER {name}"), name));
+        cases.push((format!("DROP TRIGGER {name} ON {table}"), name));
+    }
+    cases.push((
+        "ALTER TABLE audit_record ENABLE REPLICA TRIGGER audit_record_immutable".to_owned(),
+        "audit_record_immutable",
+    ));
+    cases.push((
+        "CREATE OR REPLACE TRIGGER platform_event_immutable BEFORE UPDATE OR DELETE
+             ON platform_event FOR EACH ROW EXECUTE FUNCTION wb_forbid_mutation()"
+            .to_owned(),
+        "platform_event_immutable",
+    ));
+    let db = at_version_1().await;
+    for (sabotage, needle) in cases {
+        refused_at_version_2(&db, &db.owner_url, &sabotage, needle).await;
+    }
+    // Control: `ENABLE ALWAYS` is enabled, and the injection itself breaks nothing.
+    let list = sabotaged("ALTER TABLE audit_record ENABLE ALWAYS TRIGGER audit_record_immutable");
+    let report = migrate_with(&db.owner_url, &list).await.unwrap();
+    assert_eq!(report.applied, [2]);
+}
+
+#[tokio::test]
+async fn m2_the_closing_check_refuses_update_or_delete_left_to_the_app_role() {
+    let db = at_version_1().await;
+    for (sabotage, needle) in [
+        ("GRANT UPDATE ON platform_event TO wb_app", "platform_event"),
+        (
+            "GRANT UPDATE (details) ON audit_record TO wb_app",
+            "audit_record",
+        ),
+        ("GRANT DELETE ON audit_record TO PUBLIC", "audit_record"),
+        ("GRANT UPDATE (cert_pem) ON pki_ca TO wb_app", "pki_ca"),
+        ("GRANT DELETE ON pki_ca TO wb_app", "pki_ca"),
+    ] {
+        refused_at_version_2(&db, &db.owner_url, sabotage, needle).await;
+    }
+    assert_eq!(migrate(&db.owner_url).await.unwrap().applied, [2]);
+}
+
+/// The owner test of the trigger rests on `wb_app` being a member of no role. The superuser runs
+/// 0002, so the membership exists only inside its transaction, which rolls back.
+#[tokio::test(flavor = "multi_thread")]
+async fn m2_the_closing_check_refuses_an_app_role_that_is_a_member_of_a_role() {
+    let mut db = at_version_1().await;
+    // Memberships are cluster-wide: should the check let the grant commit, take it back.
+    db.super_cleanup("REVOKE pg_monitor FROM wb_app");
+    refused_at_version_2(
+        &db,
+        &super_url_in(&db),
+        "GRANT pg_monitor TO wb_app",
+        "member of a role",
+    )
+    .await;
+    assert_eq!(migrate(&db.owner_url).await.unwrap().applied, [2]);
 }

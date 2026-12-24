@@ -19,7 +19,7 @@ use uuid::Uuid;
 use wb_domain::entity::{ActorType, AuditOutcome};
 use wb_store::audit::{self, AuditRow, NewAudit};
 use wb_store::db::{begin, commit};
-use wb_store::{Db, StoreError, migrate};
+use wb_store::{Db, StoreError, break_glass, migrate};
 
 // Every test is `multi_thread`: a dropped `Db` closes its connections on the runtime's workers, and
 // `TestDb::drop` blocks the test thread, so on a current-thread runtime the `wb_app` sessions would
@@ -46,7 +46,7 @@ async fn a_connection_with_a_dropped_query_is_not_handed_out_again() {
     assert!(waited.is_err(), "the query waits for the lock");
     drop(conn);
     // The lock is still held: only another connection answers.
-    let next = tokio::time::timeout(Duration::from_secs(15), db.ping()).await;
+    let next = tokio::time::timeout(Duration::from_secs(10), db.ping()).await;
     next.expect("not behind the dropped query").expect("ping");
     owner.batch_execute("ROLLBACK").await.expect("unlock");
 }
@@ -66,28 +66,96 @@ fn rec(action: &str, details: serde_json::Value) -> NewAudit<'_> {
     }
 }
 
-/// Every link of the chain, recomputed from the rows as the database holds them.
-fn assert_chain(rows_ascending: &[AuditRow]) {
+/// The rule of ADR-0020 written out here, not taken from the store: SHA-256(prev_hash || canonical JSON).
+fn hash_of(r: &AuditRow) -> Vec<u8> {
+    let mut h = Sha256::new();
+    h.update(&r.prev_hash);
+    h.update(audit::canonical_json(r));
+    h.finalize().to_vec()
+}
+
+fn content_sha256(r: &AuditRow) -> serde_json::Value {
+    let digest = Sha256::digest(audit::canonical_json(r));
+    json!(
+        digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    )
+}
+
+/// Exactly the three keys of a tombstone (WB-009 2.6).
+fn is_tombstone(v: &serde_json::Value) -> bool {
+    let at_is_a_time = |at: &str| {
+        let pattern = b"0000-00-00T00:00:00.000000Z";
+        at.len() == pattern.len()
+            && at.bytes().zip(pattern).all(|(c, p)| match p {
+                b'0' => c.is_ascii_digit(),
+                p => c == *p,
+            })
+    };
+    v.as_object().is_some_and(|o| {
+        o.len() == 3
+            && o.get("redacted_by_break_glass") == Some(&json!(true))
+            && o.get("at")
+                .and_then(|at| at.as_str())
+                .is_some_and(at_is_a_time)
+            && matches!(
+                o.get("reason").and_then(|r| r.as_str()),
+                Some("secret_leaked" | "secret_suspected")
+            )
+    })
+}
+
+/// Every link of the chain, recomputed from the rows as the database holds them, with the rule of
+/// ADR-0028 for a redacted record (WB-009 2.6).
+fn check_chain(rows_ascending: &[AuditRow]) -> Result<(), String> {
     let mut prev = vec![0u8; 32];
     for (i, r) in rows_ascending.iter().enumerate() {
-        assert_eq!(r.chain_seq, i as i64 + 1, "chain_seq has no gap");
-        assert_eq!(
-            r.prev_hash, prev,
-            "record {} links to the one before",
-            r.chain_seq
-        );
-        // The rule of ADR-0020 written out here, not taken from the store: SHA-256(prev_hash || canonical JSON).
-        let mut h = Sha256::new();
-        h.update(&r.prev_hash);
-        h.update(audit::canonical_json(r));
-        assert_eq!(
-            r.hash,
-            h.finalize().to_vec(),
-            "record {} hash recomputes",
-            r.chain_seq
-        );
+        let fail = |why: &str| Err(format!("record {}: {why}", r.chain_seq));
+        if r.chain_seq != i as i64 + 1 {
+            return fail("chain_seq has a gap");
+        }
+        if r.prev_hash != prev {
+            return fail("does not link to the one before");
+        }
         prev = r.hash.clone();
+        let naming: Vec<&AuditRow> = rows_ascending
+            .iter()
+            .filter(|x| {
+                x.action == "data.break_glass"
+                    && x.target_type == "audit_record"
+                    && x.target_id == Some(r.id.to_string())
+            })
+            .collect();
+        if r.hash == hash_of(r) {
+            // The reverse rule: a named record that is no tombstone got its old content back.
+            if !naming.is_empty() && !is_tombstone(&r.details) {
+                return fail("is named by a break-glass record and is no tombstone");
+            }
+            continue;
+        }
+        if !is_tombstone(&r.details) {
+            return fail("hash does not recompute");
+        }
+        let [one] = naming.as_slice() else {
+            return fail("not exactly one break-glass record names it");
+        };
+        if one.chain_seq <= r.chain_seq
+            || one.outcome != AuditOutcome::Success
+            || one.hash != hash_of(one)
+        {
+            return fail("the break-glass record is not a later, successful, intact one");
+        }
+        if one.details["newContentSha256"] != content_sha256(r) {
+            return fail("is not the record that was stored by the redaction");
+        }
     }
+    Ok(())
+}
+
+fn assert_chain(rows_ascending: &[AuditRow]) {
+    assert_eq!(check_chain(rows_ascending), Ok(()));
 }
 
 async fn all_ascending(db: &Db) -> Vec<AuditRow> {
@@ -276,4 +344,137 @@ async fn failpoint_audit_fail_returns_the_error_and_leaves_no_record() {
     assert_eq!(err, StoreError::Failpoint("store.audit_fail"));
     drop(tx);
     assert!(all_ascending(&db).await.is_empty());
+}
+
+// ---- break-glass (WB-009 task C-02) ----
+
+/// The `data.break_glass` record as the command writes it, for the parts the checker reads.
+fn naming(of: &AuditRow, sha256: &str) -> NewAudit<'static> {
+    NewAudit {
+        target_type: "audit_record",
+        target_id: Some(of.id.to_string()),
+        ..rec("data.break_glass", json!({ "newContentSha256": sha256 }))
+    }
+}
+
+async fn append_one(db: &Db, record: &NewAudit<'_>) -> AuditRow {
+    let mut conn = db.client().await.unwrap();
+    let tx = begin(&mut conn).await.unwrap();
+    let row = audit::append(&tx, record).await.unwrap();
+    commit(tx).await.unwrap();
+    row
+}
+
+/// 9C-05.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_redacted_record_passes_the_chain_check_only_with_one_matching_record() {
+    let (t, app) = setup(2).await;
+    let target = append_one(&app, &rec("test.target", json!({"secret": "x"}))).await;
+    append_one(&app, &rec("test.other", json!({}))).await;
+    let owner = Db::connect_owner(&t.owner_url).await.expect("owner");
+    let mut conn = owner.client().await.unwrap();
+    let tx = begin(&mut conn).await.unwrap();
+    let redacted = break_glass::set_audit_tombstone(&tx, target.id, "secret_leaked")
+        .await
+        .unwrap()
+        .expect("redacted");
+    let record = naming(&target, &redacted.new_content_sha256);
+    audit::append(&tx, &record).await.unwrap();
+    commit(tx).await.unwrap();
+
+    let rows = all_ascending(&app).await;
+    assert_ne!(rows[0].hash, hash_of(&rows[0]), "the old hash stays");
+    assert_eq!(rows[0].hash, target.hash);
+    assert_eq!(check_chain(&rows), Ok(()), "one later, intact record");
+
+    let refused = |rows: &[AuditRow], why: &str| {
+        let got = check_chain(rows).expect_err(why);
+        assert!(got.starts_with("record 1: ") && got.contains(why), "{got}");
+    };
+    refused(&rows[..2], "not exactly one");
+
+    let mut two = rows.clone();
+    let mut second = two[2].clone();
+    second.chain_seq = 4;
+    second.id = Uuid::now_v7();
+    second.prev_hash = two[2].hash.clone();
+    second.hash = hash_of(&second);
+    two.push(second);
+    refused(&two, "not exactly one");
+
+    let mut broken = rows.clone();
+    broken[2].hash[0] ^= 1;
+    refused(&broken, "intact");
+
+    let changed = |change: &dyn Fn(&mut AuditRow)| {
+        let mut all = rows.clone();
+        change(&mut all[2]);
+        all[2].hash = hash_of(&all[2]);
+        all
+    };
+    refused(&changed(&|r| r.outcome = AuditOutcome::Error), "successful");
+    refused(
+        &changed(&|r| r.details = json!({"newContentSha256": "00"})),
+        "stored by the redaction",
+    );
+
+    // The tombstone is replaced by another one, or by other content.
+    let mut other = rows.clone();
+    other[0].details["at"] = json!("2026-01-01T00:00:00.000000Z");
+    refused(&other, "stored by the redaction");
+    let mut other = rows.clone();
+    other[0].details = json!({"x": 1});
+    refused(&other, "hash does not recompute");
+
+    // The old content is put back: the own hash matches again, and the check still fails.
+    let mut back = rows.clone();
+    back[0].details = target.details.clone();
+    refused(&back, "is no tombstone");
+}
+
+/// The row lock makes the second of two redactions of one target see the tombstone of the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn of_two_redactions_of_one_target_the_second_is_refused() {
+    let (t, app) = setup(2).await;
+    let record = append_one(&app, &rec("test.target", json!({"secret": "x"}))).await;
+    let seeds = t.owner().await;
+    let org = common::seed_org(&seeds, "bg").await;
+    let stream = common::seed_stream(&seeds, org).await;
+    common::insert_event(&seeds, stream, 1, org).await.unwrap();
+    let first = Db::connect_owner(&t.owner_url).await.expect("owner");
+
+    for event in [true, false] {
+        let second = Db::connect_owner(&t.owner_url).await.expect("owner");
+        let mut conn = first.client().await.unwrap();
+        let tx = begin(&mut conn).await.unwrap();
+        let redact = async move |tx: &wb_store::db::Tx<'_>| {
+            if event {
+                break_glass::set_event_tombstone(tx, stream, 1, "secret_leaked").await
+            } else {
+                break_glass::set_audit_tombstone(tx, record.id, "secret_leaked").await
+            }
+        };
+        redact(&tx).await.unwrap().expect("the first");
+        let other = tokio::spawn(async move {
+            let mut conn = second.client().await.unwrap();
+            let tx = begin(&mut conn).await.unwrap();
+            redact(&tx).await
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!other.is_finished(), "the second waits for the first");
+        commit(tx).await.unwrap();
+        assert_eq!(
+            other.await.unwrap(),
+            Ok(Err(break_glass::Refusal::AlreadyRedacted)),
+            "event: {event}"
+        );
+    }
+
+    let conn = app.client().await.unwrap();
+    assert_eq!(
+        break_glass::get_refusal(&conn).await.unwrap(),
+        Some("the role of this session does not own platform_event and audit_record")
+    );
+    let conn = first.client().await.unwrap();
+    assert_eq!(break_glass::get_refusal(&conn).await.unwrap(), None);
 }

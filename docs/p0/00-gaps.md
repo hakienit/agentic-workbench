@@ -272,6 +272,11 @@ Câu trả lời này KHÔNG duyệt:
 - DUYỆT: phần còn mở của WB-002 B-01 và B-03 không giữ M0 nữa. Chúng chạy trước phần E của WB-010, khi PM cấp tài khoản thử, máy macOS bỏ đi được, máy Linux và API key thử.
 - KHÔNG duyệt: đóng M0 (còn B-07, EM đối chiếu cuối rồi xin riêng); nghiệm thu WB-009; commit mã WB-009 lên `main`; phát hành.
 
+**Duyệt lần 41 (2026-12-24): nghiệm thu WB-009, nhánh thử E2.** EM trình kết quả và giới hạn của cả ba phần WB-009, nêu hai câu trả lời "chấp nhận WB-009" và "cho phép nhánh thử E2"; PM trả lời nguyên văn: "cả 2".
+- DUYỆT: nghiệm thu WB-009 phần A, B, C; commit lên `main` và push. Sau đó EM đối chiếu lại WB-002 B-06 trên lượt chạy của `main`.
+- DUYỆT: đẩy bước E2 của WB-008 lên một nhánh thử kèm pull request nháp, khi kiểm trên máy đã xanh.
+- KHÔNG duyệt: nghiệm thu E2; commit mã E2 hay mã WB-010 lên `main`; push mã WB-010; đóng M0; phát hành.
+
 ## Khoảng trống
 
 **G-01. "12 component" nhưng digest liệt kê 16.** Đã giải quyết bằng văn bản gốc (source-details.md §1): 12 là bảng trách nhiệm (API Gateway, Project Service, Workflow Orchestrator, Task Dispatcher, Agent Registry, Policy Engine, Workflow Backend, Event Store, Message Transport, Node Daemon, Worker Runtime, Framework Adapter). Artifact Storage và 3 nhóm adapter còn lại (LLM Provider, Tool, Testing) không được đếm. Cách đọc trước đây của kiến trúc sư (4 nhóm Extensibility là extension point) bị thay. P0 vẫn cần Artifact Storage cho AC-13: là module `artifacts` của `wb-server`, không phải component thứ 13.

@@ -1,0 +1,21 @@
+# Shared Linux node: systemd system unit. Install steps: deploy/service/README.md.
+# Installed as /etc/systemd/system/wb-daemon.service, owner root, mode 0644. It holds no secret.
+[Unit]
+Description=Workbench node daemon (system)
+# No start limit: the 10 s delay below already bounds the load, and a server that is away for an
+# hour must not leave the node stopped.
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+User=wb-daemon
+Group=wb-daemon
+ExecStart=/usr/local/bin/wb-daemon run --data-dir /var/lib/wb-daemon
+Restart=on-failure
+RestartSec=10
+# Exit 3 (node disabled) and exit 4 (enroll again) are final: no restart.
+RestartPreventExitStatus=3 4
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

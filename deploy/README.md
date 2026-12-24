@@ -29,7 +29,8 @@ contract and are proven only when the part B checks have run.
    `wb-server`. `wb-server` is published on two ports, both on `127.0.0.1` only: the web and API port
    `<WB_HOST_PORT>` (8080) and the node channel port `<WB_HOST_NODE_PORT>` (8443, gRPC with TLS).
    Postgres publishes no port at all. The image also carries the web build (in `/srv/web`, set by `compose.yaml`), so
-   `wb-server` serves the pages on the same port as the API.
+   `wb-server` serves the pages on the same port as the API. This is the first start. For a new
+   version of an existing installation use "Upgrade" below, not this command alone.
 4. Create the first administrator (next section), then open `http://127.0.0.1:<WB_HOST_PORT>/` in a
    browser and sign in with that email and password.
 
@@ -185,12 +186,81 @@ security patches arrive only when you bump. The bump is manual:
   engine that holds anything else of yours.
 - One cargo build at a time on the machine, and one target directory with content at a time.
 
+## Upgrade
+
+Run these in order. Migrations only go forward, and an upgrade that applies one (migration 0002 of
+WB-009 is the first since the baseline) cannot be undone by starting the old image.
+
+1. Take a backup first (see "Backup"): the Postgres dump, and the secret files, the master key kept apart
+   from the dump. This backup is the only way back.
+2. Stop the server: `<COMPOSE> stop wb-server`.
+3. `<COMPOSE> up -d --build`. `wb-migrate` runs once with the owner role and applies the new
+   migrations; `wb-server` starts only after it has exited 0 (`depends_on` in `compose.yaml`).
+4. Check `<COMPOSE> ps` and `GET /readyz`.
+
+Why step 2: `compose.yaml` only orders the start (`wb-server` waits for `wb-migrate`); nothing in it stops
+the old `wb-server` before `wb-migrate` runs. With `up -d --build` alone, the old server keeps serving
+while the migration changes the tables it uses, and migrations that change triggers wait for its open
+transactions. This follows from the file; the order of containers was not observed on a running stack.
+
+After a migration, an older `wb-server` refuses to start: it reports "database schema is ahead: ... use a
+newer wb-server". There is no down-migration. To go back, restore the backup into an empty `wb-pg-data`
+volume and start the old image; changes made after the backup are lost.
+
+## Break-glass: remove a leaked secret from stored data
+
+Use this only when a secret reached the event log or the audit log (both are append-only, and normal
+code cannot change them). The command belongs to the operator of the host, uses the owner role, and has
+no web screen and no HTTP route.
+
+1. **Rotate first.** Change the leaked secret where it came from (a token, a password, an API key), before
+   anything else. Removing it from the database does not remove it from backups, from copies of the dump,
+   from logs outside the database, or from whoever already read it. The command says the same when it ends.
+2. Find the places that hold the value. The value is read from a prompt without echo on a terminal, or
+   from stdin. It is never an argument and never an environment variable. Never type `echo <value> |`: it
+   stays in the shell history. Without a terminal, use a file of mode 0600 and delete it after use:
+
+   ```
+   <COMPOSE> run --rm --no-deps wb-migrate break-glass search
+   <COMPOSE> run --rm --no-deps -T wb-migrate break-glass search < value.txt
+   ```
+
+   The output lists the places (events by stream and sequence number, audit records by id), and never the value.
+3. Replace each place with a tombstone. Give a reason code, a ticket reference and your name. These are
+   stored for ever: never put the secret in them. A ticket or a name that holds `AKIA`, `ghp_`,
+   `github_pat_` or a word that starts with `sk-`, and a name with a word over 40 characters, is a usage
+   error (exit 2).
+
+   ```
+   <COMPOSE> run --rm --no-deps wb-migrate break-glass redact --event <stream>,<seq> --reason secret_leaked --ticket <ref> --operator <name> --confirm
+   ```
+
+   Use `--audit <record id>` instead of `--event` for an audit record, and `secret_suspected` when you are
+   not sure. Exit codes: 0 done, 1 refused, 2 usage. Keep the `chain_seq` and `hash` of the new audit record
+   that the command prints, outside the database. A ticket reference or an operator name that looks like a
+   key or a token is refused: these two fields are stored for ever.
+
+   If the command ended without a clear answer (the connection broke, or you cannot tell whether it
+   committed), run the same `redact` command again. When the target is redacted already, the command exits 1
+   and prints the `chain_seq` and `hash` of the `data.break_glass` record that holds the redaction. Keep both
+   outside the database, as after a normal run.
+4. Search again with the same value after the last redaction. "Nothing found" is not proof that the secret
+   is gone: the search misses other encodings of the value, texts that were cut, and rows written while it
+   ran. Rotation (step 1) is what makes the leaked value harmless; the search only shows what is left.
+
+The command runs in a one-off `wb-migrate` container that `run --rm` removes. That container is the only one
+besides Postgres that mounts the owner secret, and `wb-entrypoint` builds the owner URL there from the file.
+`wb-server` (`serve`) never gets the owner secret and cannot run this command. Outside compose, never type
+the owner URL on a command line: it stays in the shell history and in the process list.
+
 ## Backup
 
 Backup is a set of three things taken at the same moment: a Postgres dump, the artifacts volume and
 the master key (`docs/p0/01-system-context-deployment.md` section 8). At M1 there is no artifacts
-volume and no master key, so only the Postgres dump applies. No backup or restore procedure is
-given or tested at M1.
+volume. The master key (`secrets/wb_master_key`) exists since WB-008; copy it apart from the dump (see
+"Secrets"). A dump of the database, taken while the stack runs:
+`<COMPOSE> exec -T postgres pg_dump -U postgres -d wb --format=custom > wb.dump` (run it with `umask 077`; the
+file holds all data). No restore procedure is given, and the dump command was not run on a stack at M1.
 
 ## Data licence of the password list
 

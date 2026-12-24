@@ -121,6 +121,16 @@ async fn open_database(config: &Config) -> Result<Db, ServeError> {
     if let Some(rule) = refusal {
         return Err(ServeError(format!("{var}: the database role {rule}")));
     }
+    let off = wb_store::db::limits_off(&conn)
+        .await
+        .map_err(|e| ServeError(format!("{var}: the time limit check failed: {e}")))?;
+    for name in off {
+        tracing::warn!(
+            kind = "db_limit_off",
+            name,
+            "the database URL turns a time limit off"
+        );
+    }
     drop(conn);
     record_switches(&db, config)
         .await
@@ -438,6 +448,40 @@ mod tests {
         assert_eq!(why, "WB_DATABASE_URL: the database role owns the database");
         assert_eq!(db.count("SELECT count(*) FROM audit_record").await, 0);
         assert_eq!(db.count("SELECT count(*) FROM pki_ca").await, 0);
+        db.drop_database().await;
+    }
+
+    /// WB-009 2.4: a URL may turn a limit off; the start says which one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn open_database_warns_about_a_limit_that_the_url_turns_off() {
+        use crate::api::state::testing::captured;
+        use crate::node_gateway::testing::TestDb;
+
+        let db = TestDb::create().await;
+        let open = async |url: String| {
+            let mut c = config("http://127.0.0.1:3000", None);
+            c.database_url = crate::config::Config::from_env(&|k| match k {
+                "WB_DATABASE_URL" => Some(url.clone()),
+                "WB_PUBLIC_URL" => Some("http://127.0.0.1:3000".to_owned()),
+                _ => None,
+            })
+            .unwrap()
+            .database_url;
+            let (log, _second, _guard) = captured();
+            drop(open_database(&c).await.expect("open"));
+            log.of_kind("db_limit_off")
+        };
+        assert!(open(db.app_url.clone()).await.is_empty());
+        let sep = if db.app_url.contains('?') { '&' } else { '?' };
+        let off = format!("{}{sep}options=-c%20statement_timeout%3D0", db.app_url);
+        let lines = open(off).await;
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0]
+                .iter()
+                .any(|(k, v)| k == "name" && v == "statement_timeout"),
+            "{lines:?}"
+        );
         db.drop_database().await;
     }
 

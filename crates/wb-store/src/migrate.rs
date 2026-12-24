@@ -91,17 +91,24 @@ impl std::error::Error for MigrateError {}
 
 /// The migrations compiled into this binary, ascending by version.
 pub fn embedded() -> Vec<Migration> {
-    vec![Migration {
-        version: 1,
-        name: "baseline".into(),
-        sql: include_str!("../migrations/0001_baseline.sql").into(),
-    }]
+    vec![
+        Migration {
+            version: 1,
+            name: "baseline".into(),
+            sql: include_str!("../migrations/0001_baseline.sql").into(),
+        },
+        Migration {
+            version: 2,
+            name: "break_glass_redaction".into(),
+            sql: include_str!("../migrations/0002_break_glass_redaction.sql").into(),
+        },
+    ]
 }
 
-/// Lowercase hex SHA-256 of the exact bytes of `sql`.
-fn checksum(sql: &str) -> String {
+/// SHA-256 as lowercase hex: of a migration file, and of the new content of a redaction.
+pub(crate) fn checksum(bytes: impl AsRef<[u8]>) -> String {
     use fmt::Write;
-    Sha256::digest(sql.as_bytes())
+    Sha256::digest(bytes.as_ref())
         .iter()
         .fold(String::with_capacity(64), |mut s, b| {
             let _ = write!(s, "{b:02x}");
@@ -152,10 +159,31 @@ fn sql_error(version: u32, e: &tokio_postgres::Error) -> MigrateError {
     }
 }
 
+/// `sql_error`, with `text` in place of the message of a lock timeout.
+fn lock_error(version: u32, e: &tokio_postgres::Error, text: &str) -> MigrateError {
+    let mut err = sql_error(version, e);
+    if let MigrateError::Sql {
+        sqlstate: Some(state),
+        message,
+        ..
+    } = &mut err
+        && state == LOCK_TIMEOUT_SQLSTATE
+    {
+        *message = text.into();
+    }
+    err
+}
+
 async fn run(client: &mut Client, migrations: &[Migration]) -> Result<MigrateReport, MigrateError> {
+    // No statement timeout, whatever the URL, the role or the database says: a data migration may
+    // run long, and the wait for the lock below has its own limit.
+    client
+        .batch_execute("SET statement_timeout = 0")
+        .await
+        .map_err(|e| sql_error(0, &e))?;
+
     // 1. Lock first: every later step runs under it. Any role can take this key, so the wait is bounded
     //    (D39): a setting already present (URL `options=-c lock_timeout=...`) wins over the default.
-    //    No statement timeout: a later data migration may legitimately run long.
     let configured: String = client
         .query_one("SELECT current_setting('lock_timeout')", &[])
         .await
@@ -171,19 +199,7 @@ async fn run(client: &mut Client, migrations: &[Migration]) -> Result<MigrateRep
     client
         .execute("SELECT pg_advisory_lock($1)", &[&LOCK_KEY])
         .await
-        .map_err(|e| {
-            let mut err = sql_error(0, &e);
-            if let MigrateError::Sql {
-                sqlstate: Some(state),
-                message,
-                ..
-            } = &mut err
-                && state == LOCK_TIMEOUT_SQLSTATE
-            {
-                *message = "migration lock held by another session".into();
-            }
-            err
-        })?;
+        .map_err(|e| lock_error(0, &e, "migration lock held by another session"))?;
     if bounded {
         // Table locks taken by a migration are not bounded by the wait for the advisory lock.
         client
@@ -250,9 +266,14 @@ async fn run(client: &mut Client, migrations: &[Migration]) -> Result<MigrateRep
             .transaction()
             .await
             .map_err(|e| sql_error(m.version, &e))?;
-        tx.batch_execute(&m.sql)
-            .await
-            .map_err(|e| sql_error(m.version, &e))?;
+        tx.batch_execute(&m.sql).await.map_err(|e| {
+            lock_error(
+                m.version,
+                &e,
+                "a table lock was not free in time and nothing of this migration was applied: \
+                 stop `serve`, close other sessions on the database and run `migrate` again",
+            )
+        })?;
         tx.execute(
             "INSERT INTO schema_migration (version, name, checksum) VALUES ($1, $2, $3)",
             &[&version_db, &m.name, &checksum(&m.sql)],
@@ -664,13 +685,13 @@ mod tests {
     async fn applies_once_and_reapplying_is_a_no_op() {
         let db = TestDb::create().await;
         let first = migrate(&db.owner_url).await.unwrap();
-        assert_eq!(first.applied, [1]);
+        assert_eq!(first.applied, [1, 2]);
         assert!(first.already_applied.is_empty());
         assert_eq!(table_count(&db.owner_url).await, 28);
         let second = migrate(&db.owner_url).await.unwrap();
         assert!(second.applied.is_empty());
-        assert_eq!(second.already_applied, [1]);
-        assert_eq!(migration_versions(&db.owner_url).await, [1]);
+        assert_eq!(second.already_applied, [1, 2]);
+        assert_eq!(migration_versions(&db.owner_url).await, [1, 2]);
     }
 
     #[tokio::test]
@@ -684,7 +705,7 @@ mod tests {
             matches!(err, MigrateError::ChecksumMismatch { version: 1, .. }),
             "{err:?}"
         );
-        assert_eq!(migration_versions(&db.owner_url).await, [1]);
+        assert_eq!(migration_versions(&db.owner_url).await, [1, 2]);
         assert_eq!(table_count(&db.owner_url).await, 28);
     }
 
@@ -726,8 +747,8 @@ mod tests {
         let (a, b) = (a.unwrap(), b.unwrap());
         let mut applied: Vec<_> = [a.applied, b.applied].concat();
         applied.sort();
-        assert_eq!(applied, [1], "exactly one run applied 0001");
-        assert_eq!(migration_versions(&db.owner_url).await, [1]);
+        assert_eq!(applied, [1, 2], "exactly one run applied them");
+        assert_eq!(migration_versions(&db.owner_url).await, [1, 2]);
     }
 
     /// SQLSTATE of the database error that `sql` raises, as the owner of `url`.
@@ -822,7 +843,7 @@ mod tests {
         );
         drop(app);
         // The lock is free again: the same runner now applies 0001.
-        assert_eq!(migrate(&db.owner_url).await.unwrap().applied, [1]);
+        assert_eq!(migrate(&db.owner_url).await.unwrap().applied, [1, 2]);
     }
 
     /// D23 and D24: copied tenancy keys, snapshot binding and the set-once trigger (psql proof in the F-01 report).

@@ -647,17 +647,20 @@ async fn schema_status_missing_current_ahead_and_checksum_mismatch() {
 
     owner
         .execute(
-            "INSERT INTO schema_migration (version, name, checksum) VALUES (2, 'x', 'y')",
+            "INSERT INTO schema_migration (version, name, checksum) VALUES (9999, 'x', 'y')",
             &[],
         )
         .await
         .unwrap();
     assert_eq!(
         schema_status(&conn).await.unwrap(),
-        SchemaStatus::Ahead { db: 2, binary: 1 }
+        SchemaStatus::Ahead {
+            db: 9999,
+            binary: 2
+        }
     );
     owner
-        .execute("DELETE FROM schema_migration WHERE version = 2", &[])
+        .execute("DELETE FROM schema_migration WHERE version = 9999", &[])
         .await
         .unwrap();
 
