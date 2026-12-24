@@ -131,6 +131,15 @@ fn id<T: FromStr + fmt::Display>(s: &str, field: &'static str) -> Res<T> {
     }
 }
 
+/// A required id of a proto3 `string`, which has no presence: an empty one is a missing one.
+fn required_id<T: FromStr + fmt::Display>(s: &str, field: &'static str) -> Res<T> {
+    if s.is_empty() {
+        Err(ConvertError::Missing(field))
+    } else {
+        id(s, field)
+    }
+}
+
 fn opt_id<T: FromStr + fmt::Display>(s: Option<String>, field: &'static str) -> Res<Option<T>> {
     s.map(|s| id(&s, field)).transpose()
 }
@@ -1019,6 +1028,9 @@ pub fn command_from_proto(c: pb::Command) -> Result<Command, ConvertError> {
             let policy_snapshot = snapshot_from_bytes(&p.policy_snapshot)?;
             input_matches_snapshot(&input, &policy_snapshot)?;
             CommandPayload::DispatchTask(Box::new(DispatchTaskPayload {
+                organization_id: required_id(&p.organization_id, "organizationId")?,
+                workspace_id: required_id(&p.workspace_id, "workspaceId")?,
+                project_id: required_id(&p.project_id, "projectId")?,
                 // D8: the stored form of the input is what `pbjson` writes for the message.
                 input: serde_json::to_value(&input).map_err(|_| ConvertError::Invalid("input"))?,
                 policy_snapshot,
@@ -1111,6 +1123,9 @@ pub fn command_to_proto(c: &Command) -> Result<pb::Command, ConvertError> {
             )?;
             input_matches_snapshot(&input, &p.policy_snapshot)?;
             pb::command::Payload::DispatchTask(pb::DispatchTaskPayload {
+                organization_id: p.organization_id.to_string(),
+                workspace_id: p.workspace_id.to_string(),
+                project_id: p.project_id.to_string(),
                 input: Some(input),
                 policy_snapshot: p.policy_snapshot.to_json(),
                 policy_snapshot_hash: p.policy_hash.clone(),
@@ -1199,6 +1214,50 @@ mod tests {
 
     fn u(n: u128) -> Uuid {
         Uuid::from_u128(n)
+    }
+
+    // ---- WB-010: the scope of a dispatch, and the adapter types on the wire ----
+
+    #[test]
+    fn the_adapter_types_read_the_input_as_the_wire_carries_it() {
+        let object = |v: Value| -> pbjson_types::Struct { serde_json::from_value(v).unwrap() };
+        let wire = pb::AgentExecutionInput {
+            execution_id: u(1).to_string(),
+            task_id: u(2).to_string(),
+            agent_definition_id: u(3).to_string(),
+            tools: vec![object(
+                json!({"name": "fs.read", "kind": "framework_builtin",
+                                      "approval": "never", "timeoutMs": 5000}),
+            )],
+            permissions: vec![object(json!({"resource": "tool", "target": "fs.read",
+                                            "access": "use", "effect": "allow"}))],
+            timeout_ms: 60_000,
+            attempt: 1,
+            fence: 3,
+            policy_snapshot_id: u(4).to_string(),
+            credential_mode: "api-key".into(),
+            agent_definition: Some(pb::AgentDefinitionSpec {
+                version: 1,
+                framework_id: "claude-code".into(),
+                max_turns: Some(2),
+                subagents: vec![pb::SubagentSpec {
+                    name: "r".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let stored = serde_json::to_value(&wire).unwrap();
+        let input: wb_domain::adapter::AgentExecutionInput =
+            serde_json::from_value(stored).unwrap();
+        assert_eq!(
+            (input.timeout_ms, input.attempt, input.fence),
+            (60_000, 1, 3)
+        );
+        assert_eq!(input.tools[0].timeout_ms, Some(5000));
+        assert_eq!(input.permissions.len(), 1);
+        assert_eq!(input.agent_definition.subagents[0].name, "r");
     }
 
     // ---- D8 proof: integers inside free-form fields ----
@@ -2219,6 +2278,9 @@ mod tests {
     fn dispatch_payload() -> CommandPayload {
         let s = PolicySnapshot::from_json(SNAPSHOT_JSON.as_bytes()).unwrap();
         CommandPayload::DispatchTask(Box::new(DispatchTaskPayload {
+            organization_id: OrganizationId::from_uuid(u(20)),
+            workspace_id: WorkspaceId::from_uuid(u(21)),
+            project_id: ProjectId::from_uuid(u(22)),
             input: input_json(),
             policy_hash: s.hash.clone(),
             policy_snapshot: s,

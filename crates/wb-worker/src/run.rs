@@ -1,0 +1,508 @@
+//! One run, `wb-worker run` (docs/specs/WB-010-tasks.md 2.3): `Hello`, `Start`, the sandbox
+//! self-check, the checks before the adapter, the agent, evidence, the final event.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use wb_domain::adapter::{
+    Access, AgentError, AgentExecutionInput, AgentExecutionOutput, Effect, Permission, ResourceKind,
+};
+use wb_domain::error::ErrorCode;
+use wb_domain::event::{
+    EventPayload, EvidenceCreatedPayload, ExecutionCancelledPayload, ExecutionCompletedPayload,
+    ExecutionError, ExecutionFailedPayload, ExecutionStartedPayload, OutputStatus, SourceType,
+};
+use wb_domain::policy::{PolicySnapshot, ShellMode};
+use wb_domain::values::{AgentFrameworkId, CredentialMode};
+use wb_proto::pb;
+
+use crate::adapter::{AgentExecutionContext, AgentFrameworkAdapter};
+use crate::artifacts::{Evidence, OutDir, RESULT, Transcript};
+use crate::events::{EventSink, Events, Out, Refused};
+use crate::ipc::{self, Frame, FrameError, IPC_VERSION, Start};
+use crate::process::{self, AgentSpawner, Control, Reason};
+use crate::redact::Redactor;
+use crate::{log, self_check};
+
+const COMPLETED: i32 = 0;
+const FAILED: i32 = 10;
+const CANCELLED: i32 = 11;
+const REFUSED: i32 = 12;
+const DAEMON_GONE: i32 = 20;
+const SANDBOX: i32 = 30;
+const PROTOCOL: i32 = 31;
+
+pub type Frames = mpsc::Receiver<Result<Frame, FrameError>>;
+
+fn error(code: ErrorCode, message: &str) -> AgentError {
+    AgentError {
+        code,
+        message: message.to_owned(),
+        retryable: false,
+    }
+}
+
+fn invalid(message: &str) -> AgentError {
+    error(ErrorCode::InputInvalid, message)
+}
+
+/// Returns the exit code of 04 section 11. `out` still has to be drained by the caller.
+pub async fn run<A: AgentFrameworkAdapter>(
+    mut frames: Frames,
+    out: Out,
+    select: impl FnOnce(&AgentFrameworkId) -> Option<A>,
+    redactor: Arc<Redactor>,
+) -> i32 {
+    let hello = Frame::Hello(pb::IpcHello {
+        ipc_version: IPC_VERSION,
+        build_version: env!("CARGO_PKG_VERSION").to_owned(),
+        pid: std::process::id(),
+    });
+    if out.send(Some(ipc::encode_frame(hello))).await.is_err() {
+        return DAEMON_GONE;
+    }
+    let start = match frames.recv().await {
+        Some(Ok(Frame::Start(start))) => start,
+        Some(Err(FrameError::Eof)) | None => return DAEMON_GONE,
+        Some(_) => {
+            log("the first frame is not a Start");
+            return PROTOCOL;
+        }
+    };
+    let start = match ipc::parse_start(start) {
+        Ok(start) => start,
+        Err(field) => {
+            log(&format!("Start: {field} is missing or malformed"));
+            return PROTOCOL;
+        }
+    };
+    let control = Control::new(start.grace, start.kill_grace);
+    let listener = tokio::spawn(listen(frames, control.clone()));
+    let code = execute(start, control, out, select, redactor).await;
+    listener.abort();
+    code
+}
+
+/// From a `Start` whose envelope can be built to the final event.
+async fn execute<A: AgentFrameworkAdapter>(
+    start: Start,
+    control: Arc<Control>,
+    out: Out,
+    select: impl FnOnce(&AgentFrameworkId) -> Option<A>,
+    redactor: Arc<Redactor>,
+) -> i32 {
+    if let Err(why) = self_check::check(&start.sandbox_check_paths, &start.sandbox_check_address) {
+        log(&format!("sandbox self-check: {why}"));
+        return SANDBOX;
+    }
+
+    let events = Arc::new(Events::new(start.ids, redactor.clone(), out));
+    let checked = check(&start).and_then(|(input, snapshot)| {
+        let adapter = select(&input.agent_definition.framework_id)
+            .ok_or_else(|| invalid("no adapter for this framework"))?;
+        adapter.validate(&input)?;
+        Ok((input, snapshot, adapter))
+    });
+    let (input, snapshot, adapter) = match checked {
+        Ok(checked) => checked,
+        Err(e) => {
+            failed(&events, &e).await;
+            return REFUSED;
+        }
+    };
+
+    // The deadline counts from here: what came before takes no time worth counting.
+    let deadline = tokio::spawn({
+        let control = control.clone();
+        let timeout = Duration::from_millis(input.timeout_ms);
+        async move {
+            tokio::time::sleep(timeout).await;
+            control.request(Reason::Timeout, control.grace, control.kill_grace);
+        }
+    });
+    let max_bytes = snapshot.limits.max_artifact_bytes;
+    let workspace = OutDir::open(&start.workspace.join("out")).and_then(|out_dir| {
+        Transcript::create(&start.workspace.join("run"), max_bytes).map(|t| (out_dir, t))
+    });
+    let Ok((out_dir, transcript)) = workspace else {
+        failed(
+            &events,
+            &error(
+                ErrorCode::SandboxSetupFailed,
+                "the workspace of the attempt cannot be opened",
+            ),
+        )
+        .await;
+        return FAILED;
+    };
+    let transcript = Arc::new(Mutex::new(transcript));
+    let execution = input.execution_id;
+    let _ = events
+        .runtime(EventPayload::ExecutionStarted(ExecutionStartedPayload {
+            framework_id: adapter.framework_id(),
+            adapter_version: env!("CARGO_PKG_VERSION").to_owned(),
+            credential_mode: input.credential_mode,
+        }))
+        .await;
+
+    let context = AgentExecutionContext {
+        events: EventSink::new(events.clone()),
+        spawner: AgentSpawner {
+            workspace: start.workspace.clone(),
+            egress_proxy_url: start.egress_proxy_url.clone(),
+            control: control.clone(),
+            transcript: transcript.clone(),
+            redactor: redactor.clone(),
+            used: AtomicBool::new(false),
+        },
+        cancel: control.cancelled(),
+        tool_timeout: Duration::from_secs(snapshot.limits.tool_call_timeout_seconds),
+        max_events: snapshot.limits.max_events,
+        max_event_bytes: snapshot.limits.max_event_bytes,
+    };
+    let mut cancelled = control.cancelled();
+    let output = {
+        let cancel = async {
+            if cancelled.wait_for(|c| *c).await.is_ok() {
+                let _ = adapter.cancel(execution).await;
+            }
+            std::future::pending::<AgentExecutionOutput>().await
+        };
+        tokio::select! {
+            output = adapter.execute(input, context) => output,
+            output = cancel => output,
+        }
+    };
+    // From here on a `Cancel` changes nothing, and no process of the group is left to write.
+    control.claim_output();
+    control.kill_group();
+
+    let end = decide(control.reason(), &output);
+    let result = result_file(&end, &output, &redactor);
+    let stop = {
+        let control = control.clone();
+        move || control.stop_overdue()
+    };
+    let redactor = redactor.clone();
+    let evidence = scan(out_dir, result, transcript, redactor, max_bytes, stop).await;
+    // Only now: the run's own deadline bounds the scan too.
+    deadline.abort();
+    let result_sha256 = evidence
+        .iter()
+        .find(|e| e.logical_path == RESULT)
+        .map(|e| e.sha256.clone());
+    for file in evidence {
+        let Evidence {
+            logical_path,
+            sha256,
+            size,
+            media_type,
+        } = file;
+        let _ = events
+            .runtime(EventPayload::EvidenceCreated(EvidenceCreatedPayload {
+                logical_path,
+                sha256,
+                size_bytes: size,
+                media_type: media_type.to_owned(),
+            }))
+            .await;
+    }
+    finish(&events, execution, end, output, result_sha256).await
+}
+
+/// The evidence, gathered off the one runtime thread: `Cancel` and the end of stdin are heard while
+/// it runs.
+async fn scan(
+    out: OutDir,
+    result: Vec<u8>,
+    transcript: Arc<Mutex<Transcript>>,
+    redactor: Arc<Redactor>,
+    max_bytes: u64,
+    stop: impl Fn() -> bool + Send + 'static,
+) -> Vec<Evidence> {
+    let scan = tokio::task::spawn_blocking(move || {
+        let mut transcript = transcript.lock().unwrap_or_else(PoisonError::into_inner);
+        out.collect(&result, &mut transcript, &redactor, max_bytes, &stop)
+    });
+    // It can only fail by a panic, and that ends the process in the hook.
+    scan.await.unwrap_or_default()
+}
+
+/// What the daemon says after `Start`. An end of the pipe or a bad frame ends the process at once.
+async fn listen(mut frames: Frames, control: Arc<Control>) {
+    let code = loop {
+        match frames.recv().await {
+            Some(Ok(Frame::Cancel(cancel))) => match ipc::parse_cancel(&cancel) {
+                Some((reason, grace, kill_grace)) => control.request(reason, grace, kill_grace),
+                None => break PROTOCOL,
+            },
+            // Approval is M5.
+            Some(Ok(Frame::ResolveApproval(_))) => {}
+            Some(Err(FrameError::Eof)) | None => break DAEMON_GONE,
+            Some(_) => break PROTOCOL,
+        }
+    };
+    process::kill_live_group();
+    std::process::exit(code);
+}
+
+/// The checks before the adapter (2.3 step 4). The messages are fixed: none quotes the input.
+fn check(start: &Start) -> Result<(AgentExecutionInput, PolicySnapshot), AgentError> {
+    let snapshot = PolicySnapshot::from_json(&start.policy_snapshot)
+        .map_err(|_| invalid("the policy snapshot is not valid"))?;
+    if snapshot.hash != start.policy_snapshot_hash || !snapshot.hash_matches() {
+        return Err(invalid("the hash of the policy snapshot does not match"));
+    }
+    // Never the message of serde: it can quote the input.
+    let input: AgentExecutionInput = serde_json::to_value(&start.input)
+        .and_then(serde_json::from_value)
+        .map_err(|_| invalid("the input does not parse"))?;
+    if input.policy_snapshot_id != snapshot.id || input.credential_mode != snapshot.credential.mode
+    {
+        return Err(invalid("the input does not match the policy snapshot"));
+    }
+    if snapshot.shell.mode == ShellMode::Approval {
+        return Err(error(
+            ErrorCode::PolicyUnsupported,
+            "shell approval is not supported",
+        ));
+    }
+    if snapshot.credential.mode == CredentialMode::CliLogin {
+        return Err(error(
+            ErrorCode::PolicyUnsupported,
+            "cli-login is not supported",
+        ));
+    }
+    if !input.tools.iter().all(|t| tool_allowed(&snapshot, &t.name)) {
+        return Err(invalid("a tool is not allowed by the policy snapshot"));
+    }
+    let wall_clock = snapshot.limits.wall_clock_seconds;
+    if input.timeout_ms > wall_clock.saturating_mul(1000) {
+        return Err(invalid(
+            "timeoutMs is above the wall clock limit of the policy snapshot",
+        ));
+    }
+    let all = &input.permissions;
+    if !all
+        .iter()
+        .all(|p| covered(&snapshot, &start.workspace, all, p))
+    {
+        return Err(invalid(
+            "a permission is not allowed by the policy snapshot",
+        ));
+    }
+    Ok((input, snapshot))
+}
+
+fn tool_allowed(snapshot: &PolicySnapshot, name: &str) -> bool {
+    let tools = &snapshot.tools;
+    tools.allow.iter().any(|t| t == name)
+        && !tools.deny.iter().any(|t| t == name)
+        && (name != "agent.delegate" || snapshot.subagents.allowed)
+        && (name != "shell.exec" || snapshot.shell.mode != ShellMode::Deny)
+}
+
+/// The subset check of docs/specs/WB-010-tasks.md 2.3 step 4, over the projection of 08 section 3:
+/// what is not named there is refused. It follows no link; the sandbox enforces `filesystem.deny`.
+fn covered(
+    snapshot: &PolicySnapshot,
+    workspace: &Path,
+    all: &[Permission],
+    p: &Permission,
+) -> bool {
+    // It only narrows.
+    if p.effect == Effect::Deny {
+        return true;
+    }
+    let target = p.target.as_str();
+    match p.resource {
+        ResourceKind::Tool => p.access == Access::Use && tool_allowed(snapshot, target),
+        ResourceKind::Shell => {
+            // An argument with a space would read as two words: `["echo", "a b"]` is not `echo a b`.
+            let written = |argv: &Vec<String>| {
+                argv.iter().all(|word| !word.contains(' ')) && argv.join(" ") == target
+            };
+            p.access == Access::Execute
+                && snapshot.shell.mode != ShellMode::Deny
+                && snapshot.shell.allow.iter().any(written)
+        }
+        ResourceKind::Network => {
+            let is_target = |host: &str, port: &u16| format!("{host}:{port}") == target;
+            p.access == Access::Connect
+                && snapshot
+                    .network
+                    .allow
+                    .iter()
+                    .any(|a| a.ports.iter().any(|port| is_target(&a.host, port)))
+        }
+        ResourceKind::Filesystem => file_covered(snapshot, workspace, all, p),
+        ResourceKind::Secret => false,
+    }
+}
+
+/// A relative target is inside the workspace, which is `rw`; an absolute one is a `readOnly` entry.
+/// Both are subject to the deny rule, on whole path segments.
+fn file_covered(
+    snapshot: &PolicySnapshot,
+    workspace: &Path,
+    all: &[Permission],
+    p: &Permission,
+) -> bool {
+    let target = p.target.as_str();
+    let fs = &snapshot.filesystem;
+    let path = if target.starts_with('/') {
+        if p.access != Access::Read || !fs.read_only.iter().any(|r| r == target) {
+            return false;
+        }
+        PathBuf::from(target)
+    } else {
+        let inside = !target.starts_with('~') && target.split('/').all(|s| s != "..");
+        if !matches!(p.access, Access::Read | Access::Write) || !inside {
+            return false;
+        }
+        // Up to the first pattern segment.
+        let fixed = target.split('/').take_while(|s| !s.contains(['*', '?']));
+        fixed.fold(workspace.to_path_buf(), |path, s| path.join(s))
+    };
+    let narrowed = |entry: &str| {
+        all.iter().any(|d| {
+            d.resource == ResourceKind::Filesystem
+                && d.effect == Effect::Deny
+                && d.access == p.access
+                && d.target == entry
+        })
+    };
+    fs.deny.iter().all(|entry| {
+        // Equal to the path or above it: refused. Below it: only next to its own `deny` rule.
+        !path.starts_with(entry) && (!Path::new(entry).starts_with(&path) || narrowed(entry))
+    })
+}
+
+/// How the run ends.
+enum End {
+    Completed(Value),
+    Failed(AgentError),
+    Cancelled,
+}
+
+/// The table of 2.3. The first reason wins: a cancel or a deadline that came before the agent ended
+/// decides, whatever the adapter returned.
+fn decide(reason: Option<Reason>, output: &AgentExecutionOutput) -> End {
+    match reason {
+        Some(Reason::User) => End::Cancelled,
+        Some(Reason::Timeout) => End::Failed(error(
+            ErrorCode::LimitWallClock,
+            "the execution reached its time limit",
+        )),
+        Some(Reason::Shutdown) => End::Failed(AgentError {
+            retryable: true,
+            ..error(ErrorCode::NodeShutdown, "the node is shutting down")
+        }),
+        Some(Reason::Output) | None => match (output.status, &output.error) {
+            (OutputStatus::Completed, _) => {
+                End::Completed(output.result.clone().unwrap_or_else(|| json!({})))
+            }
+            (_, Some(e)) => End::Failed(e.clone()),
+            (_, None) => End::Failed(error(
+                ErrorCode::FrameworkCrashed,
+                "the adapter returned no result and no error",
+            )),
+        },
+    }
+}
+
+/// `out/result.json`. A `policy.violation` of the adapter is always in it, also when a cancel
+/// decided the event: the evidence of such a run must not look good.
+fn result_file(end: &End, output: &AgentExecutionOutput, redactor: &Redactor) -> Vec<u8> {
+    let violation = output
+        .error
+        .as_ref()
+        .filter(|e| e.code == ErrorCode::PolicyViolation);
+    let (status, error) = match (violation, end) {
+        (Some(e), _) | (None, End::Failed(e)) => (OutputStatus::Failed, Some(e)),
+        (None, End::Completed(_)) => (OutputStatus::Completed, None),
+        (None, End::Cancelled) => (OutputStatus::Cancelled, None),
+    };
+    let mut document = json!({"status": status.as_str()});
+    if let Some(error) = error {
+        document["error"] = json!(error);
+    }
+    if let Some(result) = &output.result {
+        document["result"] = result.clone();
+    }
+    redactor.json(&mut document);
+    document.to_string().into_bytes()
+}
+
+async fn failed(events: &Events, e: &AgentError) {
+    let _ = events
+        .runtime(EventPayload::ExecutionFailed(ExecutionFailedPayload {
+            error: ExecutionError {
+                code: e.code.as_str().to_owned(),
+                message: e.message.clone(),
+            },
+            worker_spawned: None,
+            final_worker_seq: None,
+            exit_code: None,
+            signal: None,
+            reason: None,
+        }))
+        .await;
+}
+
+/// The final event, and the exit code that goes with it.
+async fn finish(
+    events: &Events,
+    execution: wb_domain::ids::AgentExecutionId,
+    end: End,
+    output: AgentExecutionOutput,
+    result_sha256: Option<String>,
+) -> i32 {
+    match end {
+        End::Completed(result) => {
+            let completed = |output_value| {
+                EventPayload::ExecutionCompleted(ExecutionCompletedPayload {
+                    output: output_value,
+                    usage: output.usage.clone(),
+                })
+            };
+            let sent = events
+                .emit(execution, SourceType::Worker, completed(result))
+                .await;
+            if sent == Err(Refused::TooLarge) {
+                // 03 section 3.2: the whole result is in `result.json`.
+                let mut reference = json!({"truncated": true});
+                if let Some(sha256) = result_sha256 {
+                    reference["evidencePath"] = json!(RESULT);
+                    reference["sha256"] = json!(sha256);
+                }
+                let _ = events.runtime(completed(reference)).await;
+            } else if sent.is_err() {
+                log("the final event was refused and is not sent");
+            }
+            COMPLETED
+        }
+        End::Failed(e) => {
+            failed(events, &e).await;
+            FAILED
+        }
+        End::Cancelled => {
+            let _ = events
+                .runtime(EventPayload::ExecutionCancelled(
+                    ExecutionCancelledPayload {
+                        confirmed: true,
+                        final_worker_seq: None,
+                    },
+                ))
+                .await;
+            CANCELLED
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

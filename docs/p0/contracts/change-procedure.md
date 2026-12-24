@@ -90,7 +90,7 @@ Each entry names the contract, why it is additive, the hash it changes, and who 
    - Additive for data: no row or column changes. For behaviour, the triggers refuse less, for the owner role only; the revoke removes a right that no code uses.
    - Reviewed by: the solution-architect against 07 and 08; the security-reviewer (triggers and grants), before the merge; the code-reviewer for the diff.
    - Not changed: C1 to C6.
-6. **C1 and C2, WB-010 part A (10-T-4; spec approved by the PM on 2026-12-24, "Duyệt lần 37").** Status: built on 2026-12-24 by A-01 and A-02 of `docs/specs/WB-010-tasks.md`; hashes copied the same day; not committed. Caused by contradiction 10-C-6: 06 §2.1 wants organization, workspace and project in every worker event, and no message carries them. Content:
+6. **C1 and C2, WB-010 part A (10-T-4; spec approved by the PM on 2026-12-24, "Duyệt lần 37").** Status: built on 2026-12-24 by A-01 and A-02 of `docs/specs/WB-010-tasks.md`; hashes copied the same day; accepted by the PM with part A on 2026-12-24 ("Duyệt lần 45"). Caused by contradiction 10-C-6: 06 §2.1 wants organization, workspace and project in every worker event, and no message carries them. Content:
    - C1, `command.proto`, `DispatchTaskPayload` (last used number 9): `string organization_id = 10; string workspace_id = 11; string project_id = 12;`.
    - C1, `worker_ipc.proto`, `IpcStart` (last used number 10): `string organization_id = 11; string workspace_id = 12; string project_id = 13; uint64 grace_ms = 14; uint64 kill_grace_ms = 15; string sandbox_check_address = 16;`. The descriptor baseline is re-blessed.
    - C2, `crates/wb-domain/src/command.rs`, `DispatchTaskPayload`: `organization_id: OrganizationId`, `workspace_id: WorkspaceId`, `project_id: ProjectId`, all required. C2, `crates/wb-domain/src/lib.rs`: one line `pub mod adapter;`. The new file `adapter.rs` belongs to C7 and is outside C2 until G2.
@@ -102,6 +102,13 @@ Each entry names the contract, why it is additive, the hash it changes, and who 
    - As built (read by the solution-architect on 2026-12-24 in both proto files, `command.rs` and `lib.rs`): names, types and numbers match this entry. `command.rs` also gained a unit test for the three ids. The solution-architect had no shell to diff the files. The EM reports 12 proto lines added and none removed, and `proto_check` 28 of 28 against the old baseline before the single re-bless. The baseline is binary and was not read.
    - Reviewed by: the solution-architect against 06, 04 (C1) and 02, 05, 09 (C2): 06 §2.1, §7.2, §9 and 04 §4.2, §9.4 are updated; 02, 05 and 09 need no change. The security-reviewer for `sandbox_check_address` and for the code of A-01: accepted on 2026-12-24 (EM report). The code-reviewer for the diff: pending. The architect decides (additive, not forced by R1 to R4), and the EM informs the PM.
    - Not changed: C3, C4, C5, C6.
+7. **C2, WB-010 part B (shared redaction).** Status: recorded on 2026-12-24, not built. Task B-01 of `docs/specs/WB-010-tasks.md`. Content:
+   - One line `pub mod redact;` in `crates/wb-domain/src/lib.rs`. The new file `redact.rs` moves there from `wb-worker` and is outside the C2 file list: it holds rules of 08 §9, not a contract type.
+   - Reason: worker and daemon must redact by the same rules, and neither may depend on the other (02 §3). A copy would put security code in two places.
+   - Additive under the C2 rule: a new module; no existing type, value or transition changes. No new dependency of `wb-domain`.
+   - Hash it changes: C2 only. Planned red window: from the merge of B-01 until the solution-architect copies the C2 hash from the output of the freeze test. If another hash differs, stop.
+   - Reviewed by: the solution-architect against 02, 05, 09 (no text change needed); the security-reviewer for the module; the code-reviewer for the diff.
+   - Not changed: C1, C3, C4, C5, C6.
 
 ## Review by the owning section
 

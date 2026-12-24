@@ -10,8 +10,8 @@
 //! targets one execution attempt (06 section 7.1, D-17). The payloads do not repeat them. A wire
 //! message that carries them in both places must be checked for equality by the conversion.
 //!
-//! `AgentExecutionInput` is owned by `docs/p0/03` (C7) and is not a domain type yet, so
-//! `DispatchTaskPayload::input` is a JSON object.
+//! `AgentExecutionInput` is owned by `docs/p0/03` (C7, `crate::adapter`), which is not frozen yet,
+//! so `DispatchTaskPayload::input` stays a JSON object.
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -19,8 +19,8 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::ids::{
-    AgentExecutionId, ApprovalId, CommandId, ExecutionPolicySnapshotId, NodeId, SecretRefId,
-    UserId, WorkerId,
+    AgentExecutionId, ApprovalId, CommandId, ExecutionPolicySnapshotId, NodeId, OrganizationId,
+    ProjectId, SecretRefId, UserId, WorkerId, WorkspaceId,
 };
 use crate::policy::{PolicyError, PolicySnapshot, Timestamp, is_safe_abs_path};
 use crate::values::str_enum;
@@ -184,6 +184,10 @@ pub struct WorkspaceDescriptor {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DispatchTaskPayload {
+    /// The scope of the execution, which every event of it carries (06 section 2.1).
+    pub organization_id: OrganizationId,
+    pub workspace_id: WorkspaceId,
+    pub project_id: ProjectId,
     /// `AgentExecutionInput` (03 section 3.1), a JSON object. Contains no secret.
     pub input: Value,
     pub policy_snapshot: PolicySnapshot,
@@ -425,6 +429,9 @@ mod tests {
     fn dispatch() -> DispatchTaskPayload {
         let s = snapshot();
         DispatchTaskPayload {
+            organization_id: OrganizationId::from_uuid(id(10)),
+            workspace_id: WorkspaceId::from_uuid(id(11)),
+            project_id: ProjectId::from_uuid(id(12)),
             input: serde_json::json!({"prompt": "run tests", "attempt": 1}),
             policy_hash: s.hash.clone(),
             policy_snapshot: s,
@@ -616,6 +623,28 @@ mod tests {
     }
 
     // ---- DISPATCH_TASK
+
+    #[test]
+    fn a_dispatch_payload_needs_the_three_ids_of_its_scope() {
+        let full = serde_json::to_value(dispatch()).unwrap();
+        for (field, n) in [
+            ("organizationId", 10),
+            ("workspaceId", 11),
+            ("projectId", 12),
+        ] {
+            assert_eq!(full[field], id(n).to_string(), "{field}");
+            for bad in [None, Some("")] {
+                let mut v = full.clone();
+                let object = v.as_object_mut().unwrap();
+                match bad {
+                    Some(text) => object.insert(field.to_owned(), text.into()),
+                    None => object.remove(field),
+                };
+                let parsed = serde_json::from_value::<DispatchTaskPayload>(v);
+                assert!(parsed.is_err(), "{field} {bad:?}");
+            }
+        }
+    }
 
     fn dispatch_with(f: impl FnOnce(&mut DispatchTaskPayload)) -> Result<Command, CommandError> {
         let mut p = dispatch();

@@ -294,6 +294,10 @@ Câu trả lời này KHÔNG duyệt:
 - Điều kiện còn lại: khoá lặp do bản sao khoá và PH-04 phải được giải quyết, hoặc trình lại PM, trước khi M4 giao việc cho node.
 - KHÔNG duyệt: phát hành; dùng hosted cho khách; nghiệm thu WB-010 phần A; commit mã WB-010 lên `main`.
 
+**Duyệt lần 45 (2026-12-24): nghiệm thu WB-010 phần A.** EM trình kết quả và giới hạn, nêu câu trả lời "chấp nhận WB-010 phần A"; PM trả lời nguyên văn: "chấp nhận WB-010 phần A".
+- DUYỆT: nghiệm thu WB-010 phần A; commit lên `main` và push cùng tài liệu đóng M2; bắt đầu phần B theo spec đã duyệt.
+- KHÔNG duyệt: nhánh thử hay nghiệm thu phần B; chạy Claude CLI thật; dùng API key; phát hành.
+
 ## Khoảng trống
 
 **G-01. "12 component" nhưng digest liệt kê 16.** Đã giải quyết bằng văn bản gốc (source-details.md §1): 12 là bảng trách nhiệm (API Gateway, Project Service, Workflow Orchestrator, Task Dispatcher, Agent Registry, Policy Engine, Workflow Backend, Event Store, Message Transport, Node Daemon, Worker Runtime, Framework Adapter). Artifact Storage và 3 nhóm adapter còn lại (LLM Provider, Tool, Testing) không được đếm. Cách đọc trước đây của kiến trúc sư (4 nhóm Extensibility là extension point) bị thay. P0 vẫn cần Artifact Storage cho AC-13: là module `artifacts` của `wb-server`, không phải component thứ 13.

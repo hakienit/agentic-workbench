@@ -8,3 +8,9 @@ publish.workspace = true
 [dependencies]
 wb-domain.workspace = true
 wb-proto.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+serde_json.workspace = true
+sha2.workspace = true
+uuid = { workspace = true, features = ["v7"] }
+time.workspace = true
+rustix = { workspace = true, features = ["fs", "process"] }
