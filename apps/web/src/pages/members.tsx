@@ -25,8 +25,8 @@ import {
   TableHeader,
 } from "@workbench/ui";
 import { useRef, useState, type FormEvent } from "react";
-import { api, PAGE_LIMIT, unwrap, type ApiFailure } from "../api/client";
-import { errorText, toFailure } from "../api/errors";
+import { api, PAGE_LIMIT, unwrap } from "../api/client";
+import { actionFailureText, toFailure } from "../api/errors";
 import type { components } from "../api/schema";
 import { useAnnounce } from "../components/live-region";
 import { ListRegion } from "../components/list-region";
@@ -65,18 +65,6 @@ export function removeConfirmText(
   return m.userId === meId
     ? messages.members.removeSelfConfirm(label)
     : messages.members.removeConfirm(label);
-}
-
-/**
- * Text of a failed write. Any 403 is "not allowed" (5A-37), except the Origin refusal, whose own
- * text says what to do. A 404 on `userId` of a role write is a user who is not active.
- * 409 `conflict.last_admin` and `conflict.concurrent_change` use their catalogue texts.
- */
-export function actionFailureText(f: ApiFailure, setsMember = false): string {
-  if (f.status === 403 && f.code !== "request.origin_mismatch")
-    return messages.errors["auth.forbidden"];
-  if (setsMember && f.status === 404 && f.field === "userId") return messages.members.userNotActive;
-  return errorText(f);
 }
 
 /** The cached pages with one member's row replaced by the server's answer; other rows untouched. */

@@ -15,7 +15,13 @@ const LOGIN = "/login";
 export const queryClient = new QueryClient({
   defaultOptions: {
     // No retries: a 4xx never improves, and the states of a list region must show at once (5A-53).
-    queries: { retry: false, staleTime: 30_000, refetchOnWindowFocus: false },
+    // A reconnect is not user input: it must not keep an idle session alive (8E-11).
+    queries: {
+      retry: false,
+      staleTime: 30_000,
+      refetchOnWindowFocus: false,
+      refetchOnReconnect: false,
+    },
   },
 });
 
@@ -131,7 +137,8 @@ function tell(type: SessionMessage): void {
  * this tab too). Everything this tab holds belongs to the old session: drop it.
  * - `signed-out`: go to the login page, keeping the current page as `next`.
  * - `signed-in`: the cookie is valid now, so do not show a login form. Navigate to the page the tab
- *   is on (replace) so the session guard asks /me again; a tab already on /login follows its `next`.
+ *   is on (replace); a tab already on /login follows its `next`. The data is reset, not cleared:
+ *   `clear()` tells no mounted observer, so the session guard would go on showing the old user.
  * The channel never delivers a tab's own posts. Returns the cleanup.
  */
 export function listenForSessionChanges(): () => void {
@@ -141,7 +148,9 @@ export function listenForSessionChanges(): () => void {
     const type = (event.data as { type?: unknown } | null)?.type;
     if (type !== "signed-in" && type !== "signed-out") return;
     startNewSessionGeneration();
-    queryClient.clear();
+    // A sign-out leaves the page, which unmounts the guard; a sign-in may stay on it.
+    if (type === "signed-in") void queryClient.resetQueries();
+    else queryClient.clear();
     const { pathname, search } = window.location;
     if (type === "signed-in") {
       // A "Sign out again" on this tab would end the new session of the other tab.

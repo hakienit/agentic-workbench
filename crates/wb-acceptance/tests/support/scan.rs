@@ -179,21 +179,56 @@ impl std::fmt::Display for Finding {
     }
 }
 
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+/// The byte forms of all seeds, looked up by their first bytes, as many as the shortest form has.
+/// One pass per line: an e2e run has thousands of forms, and one search per form took minutes.
+struct Needles {
+    all: Vec<(String, Vec<u8>)>,
+    by_start: HashMap<Vec<u8>, Vec<usize>>,
+    start_len: usize,
+}
+
+impl Needles {
+    fn new(seeds: &Seeds) -> Needles {
+        let mut all = seeds.needles();
+        all.retain(|(_, needle)| !needle.is_empty());
+        let start_len = all.iter().map(|(_, n)| n.len()).min().unwrap_or(1);
+        let mut by_start: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
+        for (i, (_, needle)) in all.iter().enumerate() {
+            let start = needle[..start_len].to_vec();
+            by_start.entry(start).or_default().push(i);
+        }
+        Needles {
+            all,
+            by_start,
+            start_len,
+        }
+    }
+
+    /// The label of every form in `line`, in the order of the seeds.
+    fn labels_in(&self, line: &[u8]) -> Vec<&str> {
+        let mut hits = BTreeSet::new();
+        for (at, start) in line.windows(self.start_len).enumerate() {
+            for &i in self.by_start.get(start).into_iter().flatten() {
+                if line[at..].starts_with(&self.all[i].1) {
+                    hits.insert(i);
+                }
+            }
+        }
+        hits.into_iter().map(|i| self.all[i].0.as_str()).collect()
+    }
 }
 
 /// Scans raw bytes line by line (a log need not be UTF-8). `place` is the file name for messages.
 pub fn scan_bytes(place: &str, data: &[u8], seeds: &Seeds) -> Vec<Finding> {
-    let needles = seeds.needles();
+    let needles = Needles::new(seeds);
     let mut found = Vec::new();
     for (i, line) in data.split(|b| *b == b'\n').enumerate() {
-        for (label, needle) in &needles {
+        for label in needles.labels_in(line) {
             let finding = Finding {
                 place: format!("{place}:{}", i + 1),
-                label: label.clone(),
+                label: label.to_string(),
             };
-            if contains(line, needle) && !found.contains(&finding) {
+            if !found.contains(&finding) {
                 found.push(finding);
             }
         }
@@ -244,7 +279,7 @@ pub fn scan_dir(dir: &Path, seeds: &Seeds) -> Result<Vec<Finding>, String> {
 /// Scans the text of `pg_dump --data-only`. A hit inside a `COPY <table> ... FROM stdin;` block
 /// names the table; a row is never printed.
 pub fn scan_dump(dump: &str, seeds: &Seeds) -> Vec<Finding> {
-    let needles = seeds.needles();
+    let needles = Needles::new(seeds);
     let mut table: Option<String> = None;
     let mut found = Vec::new();
     for line in dump.lines() {
@@ -256,18 +291,16 @@ pub fn scan_dump(dump: &str, seeds: &Seeds) -> Vec<Finding> {
             table = None;
             continue;
         }
-        for (label, needle) in &needles {
-            if contains(line.as_bytes(), needle) {
-                let finding = Finding {
-                    place: match &table {
-                        Some(t) => format!("table {t}"),
-                        None => "the dump, outside any table".to_string(),
-                    },
-                    label: label.clone(),
-                };
-                if !found.contains(&finding) {
-                    found.push(finding);
-                }
+        for label in needles.labels_in(line.as_bytes()) {
+            let finding = Finding {
+                place: match &table {
+                    Some(t) => format!("table {t}"),
+                    None => "the dump, outside any table".to_string(),
+                },
+                label: label.to_string(),
+            };
+            if !found.contains(&finding) {
+                found.push(finding);
             }
         }
     }

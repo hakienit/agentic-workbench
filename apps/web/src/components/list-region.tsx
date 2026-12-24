@@ -3,7 +3,8 @@
 // does not jump between loading, empty, error and data.
 import type { InfiniteData, UseInfiniteQueryResult } from "@tanstack/react-query";
 import { Button } from "@workbench/ui";
-import { useId, useMemo, type ReactNode } from "react";
+import { useId, useMemo, useState, type ReactNode } from "react";
+import type { ApiFailure } from "../api/client";
 import { toFailure } from "../api/errors";
 import { messages } from "../messages";
 import { ErrorState, FailureState, LoadingState } from "./states";
@@ -26,10 +27,24 @@ export interface ListRegionProps<T> {
   actions?: ReactNode;
 }
 
+/**
+ * The failure to show: the first one of a run of failures with the same status and code, null after a
+ * success. A list that refreshes itself would else change the alert (a new request id) and have it
+ * read out every time.
+ */
+export function firstFailure(held: ApiFailure | null, error: Error | null): ApiFailure | null {
+  if (error === null) return null;
+  const next = toFailure(error);
+  return held?.status === next.status && held.code === next.code ? held : next;
+}
+
 export function ListRegion<T>({ title, query, empty, renderRows, actions }: ListRegionProps<T>) {
   const headingId = useId();
   const items = useMemo(() => query.data?.pages.flatMap((p) => p.items) ?? [], [query.data]);
   const { fetchNextPage, refetch, isFetchNextPageError } = query;
+  const [held, setHeld] = useState<ApiFailure | null>(null);
+  const failure = firstFailure(held, query.error);
+  if (failure !== held) setHeld(failure);
 
   let body: ReactNode;
   if (query.data === undefined) {
@@ -44,9 +59,9 @@ export function ListRegion<T>({ title, query, empty, renderRows, actions }: List
     body = (
       <div className="flex flex-col gap-3">
         {renderRows(items)}
-        {query.isError && (
+        {failure !== null && (
           <ErrorState
-            failure={toFailure(query.error)}
+            failure={failure}
             onRetry={() => void (isFetchNextPageError ? fetchNextPage() : refetch())}
           />
         )}

@@ -5,8 +5,11 @@
 // seeds file (WB_E2E_SEEDS), which the CI-10 scan (5A-64) reads. An error text never holds a
 // request body, a cookie or a password: only the method, the path, the status and the code.
 import { request, type APIRequestContext } from "@playwright/test";
-import { randomBytes } from "node:crypto";
-import { appendFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { randomBytes, randomUUID } from "node:crypto";
+import { appendFileSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 
 export const ROLES = ["admin", "maintainer", "operator", "viewer"] as const;
 export type Role = (typeof ROLES)[number];
@@ -195,5 +198,108 @@ export class Api {
 
   async removeMember(scope: Scope, scopeId: string, userId: string): Promise<void> {
     await this.call("DELETE", `/api/v1/${scope}/${scopeId}/members/${userId}`);
+  }
+}
+
+// WB-008 E-02 -----------------------------------------------------------------------------------
+
+export type NodeKind = "personal" | "shared";
+export type NodeStatus = "pending" | "online" | "unreachable" | "disabled";
+
+const literal = (value: string) => `'${value.replaceAll("'", "''")}'`;
+
+/** One SQL script in the database of this run. The password goes in the environment, never argv. */
+export function sql(statements: string): void {
+  const url = new URL(requireEnv("WB_E2E_DATABASE_URL"));
+  const result = spawnSync(
+    path.join(requireEnv("WB_E2E_PG_BIN"), "psql"),
+    ["-X", "-q", "-v", "ON_ERROR_STOP=1"],
+    {
+      env: {
+        PGHOST: url.hostname,
+        PGPORT: url.port,
+        PGUSER: decodeURIComponent(url.username),
+        PGPASSWORD: decodeURIComponent(url.password),
+        PGDATABASE: url.pathname.slice(1),
+        PGCLIENTENCODING: "UTF8",
+      },
+      input: statements,
+      encoding: "utf8",
+    },
+  );
+  if (result.status !== 0) {
+    throw new Error(`psql failed: ${result.stderr?.split("\n")[0] ?? "did not start"}`);
+  }
+}
+
+/**
+ * Node rows in any status, with their `node` event stream (no route can make `unreachable`).
+ * One row per name. A personal node needs `ownerUserId`.
+ */
+export function seedNodes(fields: {
+  organizationId: string;
+  names: string[];
+  kind?: NodeKind;
+  status?: NodeStatus;
+  ownerUserId?: string;
+}): void {
+  const { organizationId, names, kind = "shared", status = "pending", ownerUserId } = fields;
+  if (kind === "personal" && ownerUserId === undefined) throw new Error("personal: no owner");
+  const owner = kind === "personal" ? literal(ownerUserId ?? "") : "NULL";
+  const at = (yes: boolean) => (yes ? "now()" : "NULL");
+  const statements = names.map((name) => {
+    const id = literal(randomUUID());
+    return `
+      INSERT INTO execution_node (id, organization_id, name, kind, owner_user_id, status,
+        enrolled_at, activated_at, last_heartbeat_at, disabled_at)
+      VALUES (${id}, ${literal(organizationId)}, ${literal(name)}, ${literal(kind)}, ${owner},
+        ${literal(status)}, now(), ${at(status !== "pending")}, ${at(status === "online")},
+        ${at(status === "disabled")});
+      INSERT INTO event_stream (stream_id, kind, organization_id, node_id)
+      VALUES (${id}, 'node', ${literal(organizationId)}, ${id});`;
+  });
+  sql(`BEGIN;${statements.join("")}\nCOMMIT;`);
+}
+
+/** A second installation admin, by `wb-server admin create`: it belongs to no organization. */
+export async function createAdminAccount(): Promise<ApiUser> {
+  const suffix = unique();
+  const user = {
+    email: `admin-${suffix}@e2e.test`,
+    displayName: `E2E Admin ${suffix}`,
+    password: newPassword(),
+  };
+  recordSeed(user.password);
+  const result = spawnSync(
+    requireEnv("WB_SERVER_BIN"),
+    ["admin", "create", "--email", user.email, "--display-name", user.displayName],
+    {
+      env: { WB_DATABASE_URL: requireEnv("WB_E2E_DATABASE_URL") },
+      input: `${user.password}\n`,
+      encoding: "utf8",
+    },
+  );
+  if (result.status !== 0) throw new Error(`admin create: exit ${String(result.status)}`);
+  const api = await Api.signIn({ email: user.email, password: user.password });
+  const { id } = await api.call<{ id: string }>("GET", "/api/v1/me");
+  await api.dispose();
+  return { ...user, id };
+}
+
+/** `wb-daemon enroll` with the token on stdin, in a directory of its own that is removed after. */
+export function enrollDaemon(token: string): void {
+  const root = mkdtempSync(path.join(tmpdir(), "wb-e2e-daemon-"));
+  try {
+    const result = spawnSync(
+      requireEnv("WB_E2E_DAEMON_BIN"),
+      ["enroll", "--data-dir", path.join(root, "data")],
+      { env: { HOME: root }, cwd: root, input: `${token}\n`, encoding: "utf8", timeout: 60_000 },
+    );
+    if (result.status !== 0) {
+      const why = (result.stderr ?? "").replaceAll(token, "[token]").trim();
+      throw new Error(`wb-daemon enroll: exit ${String(result.status)}: ${why}`);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 }

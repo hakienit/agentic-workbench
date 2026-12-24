@@ -364,22 +364,49 @@ describe("session", () => {
     });
   });
 
+  it("a network reconnect refetches nothing, so it keeps no idle session alive (8E-11)", () => {
+    expect(session.queryClient.getDefaultOptions().queries?.refetchOnReconnect).toBe(false);
+  });
+
   describe("other tabs (M-1, L-4)", () => {
     /** The "other tab": a second channel of the same name, which only posts. */
     const otherTab = () => new FakeChannel("wb-session");
     const tabMessage = (type: string) => otherTab().postMessage({ type });
 
-    it("signed-in elsewhere: clears the cache and reloads the CURRENT page for the guard (no login form)", () => {
+    it("signed-in elsewhere: drops the cached data and reloads the CURRENT page for the guard (no login form)", () => {
       const stop = session.listenForSessionChanges();
       session.queryClient.setQueryData(session.ME_KEY, me);
       session.queryClient.setQueryData(["organizations"], { items: [{ name: "OldUser" }] });
       tabMessage("signed-in");
-      expect(session.queryClient.getQueryCache().getAll()).toHaveLength(0);
+      expect(session.queryClient.getQueryData(session.ME_KEY)).toBeUndefined();
+      expect(session.queryClient.getQueryData(["organizations"])).toBeUndefined();
       expect(navigate).toHaveBeenCalledTimes(1);
       expect(navigate).toHaveBeenCalledWith("/organizations/o1?a=1", {
         replace: true,
         state: undefined,
       });
+      stop();
+    });
+
+    it("signed-in elsewhere: the mounted guard drops the old user and asks /me again", async () => {
+      const { QueryObserver } = await import("@tanstack/react-query");
+      const stop = session.listenForSessionChanges();
+      session.queryClient.setQueryData(session.ME_KEY, me);
+      // What the session guard is (useMe): a mounted reader of ME_KEY.
+      const guard = new QueryObserver(session.queryClient, {
+        queryKey: session.ME_KEY,
+        queryFn: () => client.unwrap(client.api.GET("/api/v1/me")),
+        staleTime: 300_000,
+      });
+      const seen: (string | undefined)[] = [];
+      const unsubscribe = guard.subscribe((r) => seen.push(r.data?.displayName));
+      fetchMock.mockResolvedValueOnce(jsonResponse(200, { ...me, id: "2", displayName: "Bob" }));
+      tabMessage("signed-in");
+      await vi.waitFor(() => expect(guard.getCurrentResult().data?.displayName).toBe("Bob"));
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      // Without the old user before the new one: the guard unmounts the page and all its state.
+      expect(seen[0]).toBeUndefined();
+      unsubscribe();
       stop();
     });
 

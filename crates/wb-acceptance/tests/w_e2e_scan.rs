@@ -145,6 +145,51 @@ fn t5a64_the_e2e_output_holds_no_seed() {
     );
 }
 
+/// 8E-44 (WB-008 E-02): given a token made through the page and recorded as a seed, when the scan
+/// reads the server logs, the Playwright output and the dump, then it finds no token. `t5a64_`
+/// above scans every seed; this one also fails when the run recorded no token at all, so that a
+/// run without the token tests is never a pass.
+#[test]
+#[ignore = "reads target/e2e after a Playwright run; scripts/check-web.sh runs it with --ignored"]
+fn t8e44_the_e2e_output_holds_no_enrollment_token() {
+    let dir = e2e_dir();
+    let text = std::fs::read_to_string(dir.join(SEEDS_FILE))
+        .unwrap_or_else(|e| panic!("cannot read {SEEDS_FILE}: {e}"));
+    let seeds = Seeds::new();
+    let mut tokens = 0;
+    for line in text.lines().filter(|l| l.starts_with("wbenroll1.")) {
+        tokens += 1;
+        seeds.add(&format!("token {tokens}"), line);
+        let secret = line.rsplit('.').next().unwrap_or("");
+        assert!(
+            secret.len() >= scan::MIN_SEED_LEN,
+            "token {tokens} is short"
+        );
+        seeds.add(&format!("secret of token {tokens}"), secret);
+    }
+    assert!(
+        tokens > 0,
+        "no enrollment token among the seeds of this run"
+    );
+
+    let files = scanned_file_count(&dir);
+    assert!(files > 0, "no file to scan under {}", dir.display());
+    let mut problems = scan_files(&dir, &seeds);
+    let dump = std::fs::read_to_string(dir.join(DUMP_FILE))
+        .unwrap_or_else(|e| panic!("cannot read {DUMP_FILE}: {e}"));
+    assert!(dump.contains("COPY "), "{DUMP_FILE} holds no table data");
+    problems.extend(
+        scan::scan_dump(&dump, &seeds)
+            .iter()
+            .map(|f| format!("database {f}")),
+    );
+    assert!(
+        problems.is_empty(),
+        "8E-44: the e2e run leaked a token ({files} files and the dump scanned):\n{}",
+        problems.join("\n")
+    );
+}
+
 /// A temp directory removed on drop (also when an assertion fails).
 struct Tmp(PathBuf);
 

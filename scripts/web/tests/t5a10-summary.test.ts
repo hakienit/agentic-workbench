@@ -15,6 +15,12 @@ const ids = (from: number, to: number) =>
 const VITEST_IDS = [...ids(1, 4), "5A-07", "5A-08"];
 const PLAYWRIGHT_IDS = [...ids(20, 63), ...ids(65, 68), "5A-70"];
 
+// WB-008 step E1.
+const IDS_8E = [
+  ...Array.from({ length: 23 }, (_, i) => `8E-${String(i + 1).padStart(2, "0")}`),
+  ...[36, 37, 38, 40, 41, 42, 43].map((n) => `8E-${n}`),
+];
+
 type Outcome = { title: string; status: string; project?: string };
 const vitestReport = (tests: Outcome[]) => ({
   testResults: [{ assertionResults: tests }],
@@ -39,7 +45,7 @@ const playwrightReport = (tests: Outcome[]) => ({
 const allVitest = (status = "passed") => VITEST_IDS.map((id) => ({ title: `${id} case`, status }));
 // One test per id in chromium, plus one test in each other required project (firefox, webkit, chrome).
 const allPlaywright = (status = "expected"): Outcome[] => [
-  ...PLAYWRIGHT_IDS.map((id) => ({ title: `${id} case`, status })),
+  ...[...PLAYWRIGHT_IDS, ...IDS_8E].map((id) => ({ title: `${id} case`, status })),
   { title: "5A-28 firefox case", status, project: "firefox" },
   { title: "5A-34 webkit case", status, project: "webkit" },
   { title: "5A-63 chrome case", status, project: "chrome" },
@@ -77,6 +83,19 @@ describe("5A-10 web summary", () => {
     expect(r.code).toBe(0);
     expect(r.out).toContain("5A (web) 55/55 criteria");
     expect(r.err).toBe("");
+  });
+
+  it("5A-10 the 8E criteria of WB-008 have their own line and are required", () => {
+    const all = run(allVitest(), allPlaywright());
+    expect(all.out).toContain("8E (web) 30/30 criteria");
+    const r = run(
+      allVitest(),
+      allPlaywright().filter((t) => !t.title.startsWith("8E-11 ")),
+    );
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("8E (web) 29/30 criteria");
+    expect(r.out).toContain("5A (web) 55/55 criteria");
+    expect(r.err).toContain("no passing test for: 8E-11");
   });
 
   it("5A-10 a failing test among passing ones of the same id fails the gate, with its title", () => {

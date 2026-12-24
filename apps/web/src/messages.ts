@@ -27,7 +27,7 @@ export const messages = {
     signOut: "Sign out",
     signedInAs: (name: string) => `Signed in as ${name}`,
   },
-  nav: { label: "Main", organizations: "Organizations", users: "Users" },
+  nav: { label: "Main", organizations: "Organizations", nodes: "Nodes", users: "Users" },
   org: {
     listTitle: "Organizations",
     new: "New organization",
@@ -98,6 +98,40 @@ export const messages = {
     status: "Status",
     active: "Active",
     disabled: "Disabled",
+  },
+  nodes: {
+    title: "Nodes",
+    listTitle: "Registered nodes",
+    empty: "No nodes yet. Create an enrollment token to register one.",
+    kind: "Kind",
+    organization: "Organization",
+    status: "Status",
+    kinds: { personal: "Personal", shared: "Shared" },
+    statuses: {
+      pending: "Waiting for activation",
+      online: "Online",
+      unreachable: "Unreachable",
+      disabled: "Disabled",
+    },
+    token: {
+      create: "Create enrollment token",
+      submit: "Create token",
+      organizationPlaceholder: "Choose an organization",
+      chooseOrganization: "Choose an organization first.",
+      noOrganizationMember:
+        "You do not belong to any organization. Ask an administrator to add you to one.",
+      noOrganizationAdmin: "You do not belong to any organization. Create an organization first.",
+      created: "Enrollment token created.",
+      tokenLabel: "Enrollment token",
+      expires: (when: string) => `It works once and expires ${when}.`,
+      closeWarning:
+        "Closing this dialog loses the token. The token stays valid until it is used or expires.",
+      runIntro: "On the machine to register, run:",
+      command: "wb-daemon enroll",
+      paste:
+        "Paste the token when asked. Give it on standard input only, never as a command argument.",
+      close: "Close",
+    },
   },
   field: {
     slug: "Slug",

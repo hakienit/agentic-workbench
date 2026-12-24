@@ -7,6 +7,7 @@ import { toFailure } from "./api/errors";
 import { Layout } from "./components/layout";
 import { ErrorState, LoadingState } from "./components/states";
 import { LoginPage } from "./pages/login";
+import { NodesPage } from "./pages/nodes";
 import { NotFoundPage } from "./pages/not-found";
 import { OrganizationPage } from "./pages/organization";
 import { OrganizationsPage } from "./pages/organizations";
@@ -78,6 +79,7 @@ export function App() {
             />
             <Route path="projects/:projectId" element={<ProjectPage tab="details" />} />
             <Route path="projects/:projectId/members" element={<ProjectPage tab="members" />} />
+            <Route path="nodes" element={<NodesPage />} />
             <Route path="users" element={<UsersPage />} />
             <Route path="*" element={<NotFoundPage />} />
           </Route>

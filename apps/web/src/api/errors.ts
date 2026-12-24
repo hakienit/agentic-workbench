@@ -46,6 +46,18 @@ export function errorText(f: ApiFailure): string {
   return messages.errors[code];
 }
 
+/**
+ * Text of a failed write. Any 403 is "not allowed" (5A-37), except the Origin refusal, whose own
+ * text says what to do. A 404 on `userId` of a role write is a user who is not active.
+ * 409 `conflict.last_admin` and `conflict.concurrent_change` use their catalogue texts.
+ */
+export function actionFailureText(f: ApiFailure, setsMember = false): string {
+  if (f.status === 403 && f.code !== "request.origin_mismatch")
+    return messages.errors["auth.forbidden"];
+  if (setsMember && f.status === 404 && f.field === "userId") return messages.members.userNotActive;
+  return errorText(f);
+}
+
 /** Anything thrown by a request becomes an ApiFailure (a programming error reads as a generic one). */
 export function toFailure(e: unknown): ApiFailure {
   return e instanceof ApiFailure ? e : new ApiFailure({ status: 0 });
