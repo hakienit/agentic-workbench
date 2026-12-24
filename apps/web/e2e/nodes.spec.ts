@@ -176,8 +176,87 @@ async function signInInAnotherTab(
   const other = await context.newPage();
   await signedIn(other, user);
   await expect(signOutButton(other)).toBeVisible();
+  const cookie = (await other.context().cookies()).find((c) => c.name === "wb_session");
+  if (cookie) recordSeed(cookie.value);
   await other.close();
 }
+
+interface Hold {
+  hold(): void;
+  release(): void;
+  /** The id of the user the query cache holds. */
+  cachedUser(): string | undefined;
+  /** Whether the cache got its user after `hold` (also when it is the same user). */
+  answeredSinceHold(): boolean;
+  /** True once the signed-in header was missing from the document after `hold`. */
+  gap: boolean;
+}
+
+/**
+ * Lets a test keep React from rendering while the page goes on handling messages and answers: the
+ * timers (TanStack Query tells its observers in one) and the MessagePort of React's scheduler are
+ * queued from `hold` to `release`. Without it the order "the new /me answer before any render" is
+ * luck. Add it before the page is opened; it acts on this page only.
+ */
+async function canHoldRendering(page: Page) {
+  await page.addInitScript(() => {
+    let holding = false;
+    const queued: (() => void)[] = [];
+    const timer = window.setTimeout.bind(window) as (...args: unknown[]) => number;
+    window.setTimeout = ((...args: unknown[]) => {
+      if (!holding) return timer(...args);
+      queued.push(() => timer(...args));
+      return 0;
+    }) as typeof window.setTimeout;
+    const post = MessagePort.prototype.postMessage as (...args: unknown[]) => void;
+    MessagePort.prototype.postMessage = function (this: MessagePort, ...args: unknown[]) {
+      if (holding) queued.push(() => post.apply(this, args));
+      else post.apply(this, args);
+    };
+    interface Client {
+      getQueryData?: (key: string[]) => { id: string } | undefined;
+      getQueryState(key: string[]): { dataUpdatedAt: number } | undefined;
+    }
+    interface Fiber {
+      memoizedProps?: { client?: Client };
+      child?: Fiber;
+      sibling?: Fiber;
+    }
+    let heldAt = Infinity;
+    function queryClient(): Client {
+      const root = document.getElementById("root") as unknown as Record<string, Fiber>;
+      const queue = [root[Object.keys(root).find((k) => k.startsWith("__reactContainer"))!]!];
+      while (queue.length > 0) {
+        const fiber = queue.pop()!;
+        const client = fiber.memoizedProps?.client;
+        if (client?.getQueryData) return client;
+        if (fiber.child) queue.push(fiber.child);
+        if (fiber.sibling) queue.push(fiber.sibling);
+      }
+      throw new Error("the query client was not found");
+    }
+    const hold: Hold = {
+      gap: false,
+      hold() {
+        holding = true;
+        heldAt = Date.now();
+        new MutationObserver(() => {
+          if (!document.querySelector("header")) hold.gap = true;
+        }).observe(document.body, { subtree: true, childList: true });
+      },
+      release() {
+        holding = false;
+        queued.splice(0).forEach((run) => run());
+      },
+      cachedUser: () => queryClient().getQueryData!(["me"])?.id,
+      answeredSinceHold: () => (queryClient().getQueryState(["me"])?.dataUpdatedAt ?? 0) > heldAt,
+    };
+    (window as unknown as { wbHold: Hold }).wbHold = hold;
+  });
+}
+
+const holding = <T>(page: Page, run: (hold: Hold) => T) =>
+  page.evaluate(`(${run.toString()})(window.wbHold)`) as Promise<T>;
 
 // 8E-01, 8E-02: the page and who reaches it --------------------------------------------------
 
@@ -869,32 +948,186 @@ test("8E-21 a sign-out in another tab shows the login page without the token @en
   expect(await tokenInPage(page, token)).toBe(false);
 });
 
-test("8E-21 a sign-in as another user in another tab drops the token and the first user's name @engines", async ({
+// A failed premise is not the result under test: the order the test needs did not happen. The hold
+// is measured in Chromium and WebKit; only the hosted run has Firefox.
+const PREMISE =
+  "PREMISE, not the result under test (holding timers and MessagePort is measured in Chromium and WebKit only; check the hold in this browser first)";
+
+// The second user's /me is answered before React renders anything: the order in which the guard
+// sees one user replaced by another with nothing in between. How fast /me is decides it by itself
+// only by luck, so the rendering is held and both sides of the premise are checked.
+for (const events of ["a sign-in", "a sign-out and a sign-in", "a 401 and a sign-in"] as const) {
+  test(`8E-21 ${events} as another user in another tab, handled before React renders, drops the token and the first user's name @engines`, async ({
+    page,
+    context,
+    api,
+    signedIn,
+  }) => {
+    // An installation admin with one organization of their own, so that a token can be made.
+    const first = await createAdminAccount();
+    const firstOrg = await api.createOrganization();
+    await api.setMember("organizations", firstOrg.id, first.id, "viewer");
+    const { user: second, orgs } = await member(api);
+    await canHoldRendering(page);
+    await openNodes(page, signedIn, first);
+    await openDialog(page);
+    const { token } = await createToken(page);
+    const firstHeader = page.getByText(messages.header.signedInAs(first.displayName));
+
+    await holding(page, (h) => h.hold());
+    if (events === "a 401 and a sign-in") {
+      // The next background refresh (within 10 s) learns that the session ended.
+      await page.route(
+        (url) => url.pathname === NODES_API,
+        failWith(401, "auth.unauthenticated", "req-8e21"),
+        { times: 1 },
+      );
+      await expect
+        .poll(() => holding(page, (h) => h.cachedUser()), {
+          message: `${PREMISE}: the 401 emptied the cache`,
+          timeout: 15_000,
+        })
+        .toBeUndefined();
+    }
+    if (events === "a sign-out and a sign-in") {
+      const other = await context.newPage();
+      await other.goto("/");
+      await signOutButton(other).click();
+      await expect(
+        other.getByRole("heading", { level: 1, name: messages.login.title }),
+      ).toBeVisible();
+      await other.close();
+    }
+    await signInInAnotherTab(context, signedIn, second);
+
+    // The premise: the page has the second user's /me and has rendered nothing of it.
+    await expect
+      .poll(() => holding(page, (h) => h.cachedUser()), {
+        message: `${PREMISE}: the cache holds the second user`,
+      })
+      .toBe(second.id);
+    await expect(firstHeader, `${PREMISE}: nothing of the second user is rendered yet`).toHaveCount(
+      1,
+    );
+    await expect(dialogOf(page), `${PREMISE}: the dialog is still rendered`).toHaveCount(1);
+    await holding(page, (h) => h.release());
+
+    await expect(page.getByText(messages.header.signedInAs(second.displayName))).toBeVisible();
+    expect(
+      await holding(page, (h) => h.gap),
+      `${PREMISE}: no render between the two users took the signed-in page away`,
+    ).toBe(false);
+    await expect(dialogOf(page)).toHaveCount(0);
+    await expect(page.locator("body")).not.toContainText(first.displayName);
+    await expect(page.locator("body")).not.toContainText(firstOrg.name);
+    expect(await tokenInPage(page, token), "the first user's token is still in the page").toBe(
+      false,
+    );
+    // The dialog is the second user's: their one organization, and no shared kind.
+    await openDialog(page);
+    await expect(organizationSelect(page)).toContainText(orgs[0]!.name);
+    expect(await optionsOf(page, kindSelect(page))).toEqual([messages.nodes.kinds.personal]);
+  });
+}
+
+// The slow order (/me is kept back until the page has rendered the empty state), and the same user
+// signing in again, on either timing.
+for (const [who, order] of [
+  ["another user", "after the empty state is rendered"],
+  ["the same user", "after the empty state is rendered"],
+  ["the same user", "handled before React renders"],
+] as const) {
+  test(`8E-21 a sign-in as ${who} in another tab, ${order}, drops the dialog and the token @engines`, async ({
+    page,
+    context,
+    api,
+    signedIn,
+  }) => {
+    const { user } = await member(api);
+    const next = who === "the same user" ? user : (await member(api)).user;
+    const held = order === "handled before React renders";
+    await canHoldRendering(page);
+    await openNodes(page, signedIn, user);
+    await openDialog(page);
+    const { token } = await createToken(page);
+    const header = page.getByText(messages.header.signedInAs(user.displayName));
+
+    let release = () => {};
+    if (held) await holding(page, (h) => h.hold());
+    else release = await hold(page, "/api/v1/me");
+    await signInInAnotherTab(context, signedIn, next);
+    if (held) {
+      await expect
+        .poll(() => holding(page, (h) => h.answeredSinceHold()), {
+          message: `${PREMISE}: /me was answered again`,
+        })
+        .toBe(true);
+      await expect(dialogOf(page), `${PREMISE}: the dialog is still rendered`).toHaveCount(1);
+      await holding(page, (h) => h.release());
+    } else {
+      await expect(header, "premise: the empty state is rendered").toHaveCount(0);
+      release();
+    }
+
+    await expect(page.getByText(messages.header.signedInAs(next.displayName))).toBeVisible();
+    if (held) {
+      expect(
+        await holding(page, (h) => h.gap),
+        `${PREMISE}: no render took the signed-in page away`,
+      ).toBe(false);
+    }
+    await expect(dialogOf(page)).toHaveCount(0);
+    if (next !== user) await expect(page.locator("body")).not.toContainText(user.displayName);
+    expect(await tokenInPage(page, token), "the token is still in the page").toBe(false);
+  });
+}
+
+test("8E-16 a failed reload of the organizations shows an alert with Retry above a form that stays usable @engines", async ({
   page,
-  context,
   api,
   signedIn,
 }) => {
-  // An installation admin with one organization of their own, so that a token can be made.
-  const first = await createAdminAccount();
-  const firstOrg = await api.createOrganization();
-  await api.setMember("organizations", firstOrg.id, first.id, "viewer");
-  const { user: second, orgs } = await member(api);
-  await openNodes(page, signedIn, first);
+  const { user, orgs } = await member(api);
+  await openNodes(page, signedIn, user);
   await openDialog(page);
-  const { token } = await createToken(page);
-
-  await signInInAnotherTab(context, signedIn, second);
-
-  await expect(page.getByText(messages.header.signedInAs(second.displayName))).toBeVisible();
+  await dialogOf(page).getByRole("button", { name: messages.form.cancel }).click();
   await expect(dialogOf(page)).toHaveCount(0);
-  await expect(page.locator("body")).not.toContainText(first.displayName);
-  await expect(page.locator("body")).not.toContainText(firstOrg.name);
-  expect(await tokenInPage(page, token), "the first user's token is still in the page").toBe(false);
-  // The dialog is the second user's: their one organization, and no shared kind.
+
+  // From here the first page says there is a second one, and the second one fails.
+  let fail = true;
+  await stub(page, "/api/v1/organizations", "GET", async (route) => {
+    if (!new URL(route.request().url()).searchParams.has("cursor")) {
+      const answer = await route.fetch();
+      await route.fulfill({
+        response: answer,
+        json: { ...((await answer.json()) as object), nextCursor: "page-2" },
+      });
+    } else if (fail) await failWith(500, "internal.error", "req-8e16")(route);
+    else await route.fulfill({ json: { items: [] } });
+  });
   await openDialog(page);
+  const alert = dialogOf(page).getByRole("alert");
+  const retry = dialogOf(page).getByRole("button", { name: messages.state.retry });
+  await expect(alert).toHaveText(messages.errors.generic("req-8e16"));
+  await expect(retry).toBeVisible();
   await expect(organizationSelect(page)).toContainText(orgs[0]!.name);
-  expect(await optionsOf(page, kindSelect(page))).toEqual([messages.nodes.kinds.personal]);
+  await expect(submitButton(page)).toBeVisible();
+  const top = async (of: Locator) => (await of.boundingBox())!.y;
+  expect(await top(alert)).toBeLessThan(await top(organizationSelect(page)));
+
+  fail = false;
+  // By keyboard: the button holds the focus when it goes away with its alert. (A click does not
+  // focus a button in WebKit, so it would prove nothing.)
+  await tabTo(page, retry);
+  await page.keyboard.press("Enter");
+  await expect(alert).toHaveCount(0);
+  await expect(retry).toHaveCount(0);
+  await expect(submitButton(page)).toBeVisible();
+  // At once, not polled: without the move to the dialog, WebKit has the focus on <body> here and
+  // gets it back only later.
+  expect(await focusInDialog(page), "focus left the dialog").toBe(true);
+  await page.keyboard.press("Escape");
+  await expect(dialogOf(page)).toHaveCount(0);
 });
 
 for (const way of ["a double click", "two presses of Enter"] as const) {

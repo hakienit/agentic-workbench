@@ -70,6 +70,10 @@ let onUnauthorized: (() => void) | null = null;
 let generation = 0;
 const startedUnder = new WeakMap<Request, number>();
 
+export function sessionGeneration(): number {
+  return generation;
+}
+
 /** session.ts calls this whenever the signed-in identity changes (sign-in, sign-out, other tab). */
 export function startNewSessionGeneration(): void {
   generation += 1;

@@ -373,13 +373,12 @@ describe("session", () => {
     const otherTab = () => new FakeChannel("wb-session");
     const tabMessage = (type: string) => otherTab().postMessage({ type });
 
-    it("signed-in elsewhere: drops the cached data and reloads the CURRENT page for the guard (no login form)", () => {
+    it("signed-in elsewhere: clears the cache and reloads the CURRENT page for the guard (no login form)", () => {
       const stop = session.listenForSessionChanges();
       session.queryClient.setQueryData(session.ME_KEY, me);
       session.queryClient.setQueryData(["organizations"], { items: [{ name: "OldUser" }] });
       tabMessage("signed-in");
-      expect(session.queryClient.getQueryData(session.ME_KEY)).toBeUndefined();
-      expect(session.queryClient.getQueryData(["organizations"])).toBeUndefined();
+      expect(session.queryClient.getQueryCache().getAll()).toHaveLength(0);
       expect(navigate).toHaveBeenCalledTimes(1);
       expect(navigate).toHaveBeenCalledWith("/organizations/o1?a=1", {
         replace: true,
@@ -404,11 +403,101 @@ describe("session", () => {
       tabMessage("signed-in");
       await vi.waitFor(() => expect(guard.getCurrentResult().data?.displayName).toBe("Bob"));
       expect(fetchMock).toHaveBeenCalledTimes(1);
-      // Without the old user before the new one: the guard unmounts the page and all its state.
+      // The old user is dropped first. A render may miss that step: app.test.ts covers the switch.
       expect(seen[0]).toBeUndefined();
       unsubscribe();
       stop();
     });
+
+    /** The session guard as useMe mounts it, with a signed-in first user. */
+    async function mountedGuard() {
+      const { QueryObserver } = await import("@tanstack/react-query");
+      session.queryClient.setQueryData(session.ME_KEY, me);
+      const guard = new QueryObserver(session.queryClient, {
+        queryKey: session.ME_KEY,
+        queryFn: () => client.unwrap(client.api.GET("/api/v1/me")),
+        staleTime: 300_000,
+      });
+      return { guard, unmount: guard.subscribe(() => {}) };
+    }
+
+    it("signed-out then signed-in with no wait: the mounted guard asks /me and gets the second user", async () => {
+      const stop = session.listenForSessionChanges();
+      const { guard, unmount } = await mountedGuard();
+      fetchMock.mockImplementation(() =>
+        Promise.resolve(jsonResponse(200, { ...me, id: "2", displayName: "Bob" })),
+      );
+      tabMessage("signed-out");
+      tabMessage("signed-in");
+      await vi.waitFor(() => expect(guard.getCurrentResult().data?.displayName).toBe("Bob"));
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(navigate.mock.calls.map(([, o]) => o.state)).toEqual([undefined, undefined]);
+      unmount();
+      stop();
+    });
+
+    it("signed-out elsewhere: the mounted guard drops the user and nothing is asked again", async () => {
+      const stop = session.listenForSessionChanges();
+      const { guard, unmount } = await mountedGuard();
+      tabMessage("signed-out");
+      expect(guard.getCurrentResult().data).toBeUndefined();
+      await new Promise((resolve) => setTimeout(resolve, 0)); // a request would be out by now
+      expect(fetchMock).not.toHaveBeenCalled();
+      unmount();
+      stop();
+    });
+
+    // No render between two events: what counts is what each one tells the mounted guard.
+    const EVENTS = ["401", "signed-out", "signed-in", "own sign-out"] as const;
+    it.each(EVENTS.flatMap((a) => EVENTS.map((b) => [a, b] as const)))(
+      "%s then %s ends with the right user",
+      async (first, second) => {
+        const stop = session.listenForSessionChanges();
+        const answerMe: (() => void)[] = [];
+        fetchMock.mockImplementation((request: Request) => {
+          const { pathname } = new URL(request.url);
+          if (pathname === "/api/v1/me")
+            return new Promise<Response>((resolve) =>
+              answerMe.push(() => resolve(jsonResponse(200, { ...me, displayName: "Bob" }))),
+            );
+          if (pathname === "/api/v1/auth/logout")
+            return Promise.resolve(new Response(null, { status: 204 }));
+          return Promise.resolve(unauthenticated());
+        });
+        const { guard, unmount } = await mountedGuard();
+        session.queryClient.setQueryData(["workspaces", "old-id"], { items: [] });
+        session.queryClient.getMutationCache().build(session.queryClient, {});
+        const fire = {
+          "401": () => client.api.GET("/api/v1/organizations").catch(() => {}),
+          "signed-out": () => tabMessage("signed-out"),
+          "signed-in": () => tabMessage("signed-in"),
+          "own sign-out": () => session.signOut(),
+        };
+        const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+        await fire[first]();
+        await fire[second]();
+        await settle();
+        answerMe.forEach((answer) => answer());
+        await settle();
+
+        const signedIn = second === "signed-in";
+        expect(guard.getCurrentResult().data?.displayName).toBe(signedIn ? "Bob" : undefined);
+        // Only a sign-in asks for /me: an emptied query asks for nothing by itself.
+        expect(answerMe).toHaveLength([first, second].filter((e) => e === "signed-in").length);
+        expect(location.pathname === "/login").toBe(!signedIn);
+        const targets = navigate.mock.calls.map(([to]) => to);
+        expect(targets.filter((to) => to.includes("next=%2Flogin"))).toEqual([]);
+        // "Your session has ended" only where the request of a signed-in user was refused.
+        expect(navigate.mock.calls.some(([, o]) => o.state?.ended)).toBe(first === "401");
+        // Nothing but the watched query is left: no old id in a key, no mutation.
+        const keys = session.queryClient.getQueryCache().getAll();
+        expect(keys.map((q) => q.queryKey)).toEqual([session.ME_KEY]);
+        expect(session.queryClient.getMutationCache().getAll()).toHaveLength(0);
+        unmount();
+        stop();
+      },
+    );
 
     it("signed-in elsewhere while on the login page: follows a safe next, else /", () => {
       const stop = session.listenForSessionChanges();

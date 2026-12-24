@@ -92,7 +92,7 @@ function EnrollBody({ organizations, onClose }: BodyProps) {
   );
 }
 
-function EnrollForm({
+export function EnrollForm({
   organizations,
   onClose,
   onIssued,
@@ -125,6 +125,12 @@ function EnrollForm({
     });
   }
 
+  // Retry goes away with its alert. The dialog takes the focus first: on <body>, Escape has no effect.
+  function retryList() {
+    document.activeElement?.closest<HTMLElement>('[role="dialog"]')?.focus();
+    retry();
+  }
+
   const cancel = (
     <Button variant="secondary" type="button" onPress={onClose}>
       {messages.form.cancel}
@@ -135,7 +141,7 @@ function EnrollForm({
     return (
       <div className="flex flex-col gap-4">
         {listFailure ? (
-          <ErrorState failure={listFailure} onRetry={retry} />
+          <ErrorState failure={listFailure} onRetry={retryList} />
         ) : !complete ? (
           <LoadingState />
         ) : (
@@ -150,6 +156,8 @@ function EnrollForm({
 
   return (
     <form method="post" noValidate onSubmit={(e) => void submit(e)} className="flex flex-col gap-4">
+      {/* A later reload failed: what was loaded stays usable, and the list may be incomplete. */}
+      {listFailure && <ErrorState failure={listFailure} onRetry={retryList} />}
       <Select
         label={messages.nodes.organization}
         placeholder={t.organizationPlaceholder}
