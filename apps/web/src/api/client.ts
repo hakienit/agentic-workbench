@@ -6,6 +6,9 @@ import type { paths } from "./schema";
 /** Page size of every list request (5A-41: at most 200). */
 export const PAGE_LIMIT = 50;
 
+/** How long a confirmed write may take: its dialog cannot be closed while it runs. */
+export const WRITE_TIMEOUT_MS = 30_000;
+
 const LOGIN_PATH = "/api/v1/auth/login";
 
 export interface ApiFailureInit {

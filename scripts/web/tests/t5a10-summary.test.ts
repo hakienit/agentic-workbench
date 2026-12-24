@@ -15,11 +15,10 @@ const ids = (from: number, to: number) =>
 const VITEST_IDS = [...ids(1, 4), "5A-07", "5A-08"];
 const PLAYWRIGHT_IDS = [...ids(20, 63), ...ids(65, 68), "5A-70"];
 
-// WB-008 step E1.
-const IDS_8E = [
-  ...Array.from({ length: 23 }, (_, i) => `8E-${String(i + 1).padStart(2, "0")}`),
-  ...[36, 37, 38, 40, 41, 42, 43].map((n) => `8E-${n}`),
-];
+// WB-008: 8E-01 to 8E-54 without 8E-44 (the seed scan).
+const IDS_8E = Array.from({ length: 54 }, (_, i) => i + 1)
+  .filter((n) => n !== 44)
+  .map((n) => `8E-${String(n).padStart(2, "0")}`);
 
 type Outcome = { title: string; status: string; project?: string };
 const vitestReport = (tests: Outcome[]) => ({
@@ -87,13 +86,13 @@ describe("5A-10 web summary", () => {
 
   it("5A-10 the 8E criteria of WB-008 have their own line and are required", () => {
     const all = run(allVitest(), allPlaywright());
-    expect(all.out).toContain("8E (web) 30/30 criteria");
+    expect(all.out).toContain("8E (web) 53/53 criteria");
     const r = run(
       allVitest(),
       allPlaywright().filter((t) => !t.title.startsWith("8E-11 ")),
     );
     expect(r.code).toBe(1);
-    expect(r.out).toContain("8E (web) 29/30 criteria");
+    expect(r.out).toContain("8E (web) 52/53 criteria");
     expect(r.out).toContain("5A (web) 55/55 criteria");
     expect(r.err).toContain("no passing test for: 8E-11");
   });

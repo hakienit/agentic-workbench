@@ -6,7 +6,7 @@ import type { Locator, Page } from "@playwright/test";
 import { messages } from "../src/messages";
 import type { ApiUser, Role } from "./support/api";
 import { expect, test } from "./support/fixtures";
-import { liveRegion, openAs, reveal } from "./support/ui";
+import { hold, liveRegion, openAs, reveal, timeoutsFollowClock } from "./support/ui";
 
 const membersGrid = (page: Page) =>
   page.getByRole("grid", { name: messages.members.listTitle, exact: true });
@@ -97,6 +97,45 @@ test("5A-46 an installation admin picks a user and a role and the table shows th
   ).toContainText(messages.role.maintainer);
 });
 
+test("5A-46 an added member whose answer is lost is said so and the list is read again", async ({
+  page,
+  api,
+  admin,
+  signedIn,
+}) => {
+  test.setTimeout(120_000);
+  const org = await api.createOrganization();
+  const user = await api.createUser();
+  await openAs(page, signedIn, admin, `/organizations/${org.id}/members`);
+  await page.getByRole("button", { name: messages.members.add }).click();
+  const dialog = page.getByRole("dialog", { name: messages.members.add });
+  const row = dialog
+    .getByRole("grid", { name: messages.members.user, exact: true })
+    .getByRole("row", { name: user.email });
+  await reveal(dialog, row);
+  await row.click();
+  await chooseRole(page, dialog.getByRole("button", { name: messages.field.role }), "maintainer");
+  // The server does it; the answer does not arrive.
+  await page.route(
+    (url) => url.pathname === `/api/v1/organizations/${org.id}/members/${user.id}`,
+    async (route) => {
+      await route.fetch();
+      await route.abort("failed");
+    },
+  );
+  const reload = page.waitForRequest(
+    (r) =>
+      r.method() === "GET" &&
+      new URL(r.url()).pathname === `/api/v1/organizations/${org.id}/members`,
+  );
+  await dialog.getByRole("button", { name: messages.members.addSubmit, exact: true }).click();
+  await expect(dialog.getByRole("alert")).toHaveText(messages.form.noAnswer);
+  await reload;
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(membersGrid(page).getByRole("row", { name: user.email })).toBeVisible();
+});
+
 test("5A-47 a role changed in the row shows the new role after the answer", async ({
   page,
   api,
@@ -140,6 +179,42 @@ test("5A-48 Remove and a confirmed dialog that names the user removes the row", 
   await expect(row).toHaveCount(0);
   const members = await api.call<MembersAnswer>("GET", `/api/v1/organizations/${org.id}/members`);
   expect(members.items.some((m) => m.userId === user.id)).toBe(false);
+});
+
+test("5A-48 a removal in flight cannot be dismissed and ends after 30 s with an alert", async ({
+  page,
+  api,
+  admin,
+  signedIn,
+}) => {
+  const org = await api.createOrganization();
+  const user = await api.createUser();
+  await api.setMember("organizations", org.id, user.id, "viewer");
+  await openAs(page, signedIn, admin);
+  await timeoutsFollowClock(page);
+  await page.clock.install();
+  await page.goto(`/organizations/${org.id}/members`);
+  await membersGrid(page)
+    .getByRole("row", { name: user.email })
+    .getByRole("button", { name: messages.members.removeNamed(labelOf(user)), exact: true })
+    .click();
+  const dialog = page.getByRole("alertdialog");
+  await hold(page, `/api/v1/organizations/${org.id}/members/${user.id}`, "DELETE");
+  const sent = page.waitForRequest((r) => r.method() === "DELETE");
+  await dialog.getByRole("button", { name: messages.members.confirm, exact: true }).click();
+  await sent;
+  await page.mouse.click(5, 5);
+  await expect
+    .poll(() => page.evaluate(() => !!document.activeElement?.closest('[role="alertdialog"]')))
+    .toBe(true);
+  await page.keyboard.press("Escape");
+  await page.clock.runFor(25_000);
+  await expect(dialog, "still waiting after 25 s").toBeVisible();
+
+  await page.clock.runFor(6_000);
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveText(messages.form.noAnswer);
+  await expect(membersGrid(page).getByRole("row", { name: user.email })).toBeVisible();
 });
 
 test("5A-49 Remove and a cancelled dialog sends no DELETE and the row stays", async ({

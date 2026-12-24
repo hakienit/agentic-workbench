@@ -25,7 +25,7 @@ import {
   TableHeader,
 } from "@workbench/ui";
 import { useRef, useState, type FormEvent } from "react";
-import { api, PAGE_LIMIT, unwrap } from "../api/client";
+import { api, PAGE_LIMIT, unwrap, WRITE_TIMEOUT_MS } from "../api/client";
 import { actionFailureText, toFailure } from "../api/errors";
 import type { components } from "../api/schema";
 import { useAnnounce } from "../components/live-region";
@@ -130,15 +130,16 @@ function putMember(scope: MemberScope, id: string, userId: string, role: Role): 
 
 async function removeMember(scope: MemberScope, id: string, userId: string): Promise<void> {
   const params = { path: { id, userId } };
+  const signal = AbortSignal.timeout(WRITE_TIMEOUT_MS);
   switch (scope) {
     case "organizations":
-      await api.DELETE("/api/v1/organizations/{id}/members/{userId}", { params });
+      await api.DELETE("/api/v1/organizations/{id}/members/{userId}", { params, signal });
       return;
     case "workspaces":
-      await api.DELETE("/api/v1/workspaces/{id}/members/{userId}", { params });
+      await api.DELETE("/api/v1/workspaces/{id}/members/{userId}", { params, signal });
       return;
     case "projects":
-      await api.DELETE("/api/v1/projects/{id}/members/{userId}", { params });
+      await api.DELETE("/api/v1/projects/{id}/members/{userId}", { params, signal });
       return;
   }
 }
@@ -318,7 +319,11 @@ function AddMemberForm({
         void queryClient.invalidateQueries({ queryKey: ["members", scope, scopeId] });
         onClose();
       } catch (e) {
-        setFailure(actionFailureText(toFailure(e), true));
+        const f = toFailure(e);
+        setFailure(actionFailureText(f, true));
+        // The text asks to check the list: it may hold the member now.
+        if (f.status === 0)
+          void queryClient.invalidateQueries({ queryKey: ["members", scope, scopeId] });
       }
     });
   }

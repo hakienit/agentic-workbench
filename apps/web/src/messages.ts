@@ -113,6 +113,49 @@ export const messages = {
       unreachable: "Unreachable",
       disabled: "Disabled",
     },
+    actions: "Actions",
+    nodeId: "Node ID",
+    shortId: (id: string) => `ID ${id}`,
+    nameWithId: (name: string, id: string) => `${name} (ID ${id})`,
+    keyHash: "Public key SHA-256",
+    action: {
+      activate: {
+        label: "Activate",
+        named: (name: string) => `Activate ${name}`,
+        title: "Activate node",
+        done: (name: string) => `Activated node ${name}.`,
+        conflict:
+          "The node changed and was not activated. The list is being reloaded; check the node again.",
+      },
+      disable: {
+        label: "Disable",
+        named: (name: string) => `Disable ${name}`,
+        title: "Disable node",
+        done: (name: string) => `Disabled node ${name}.`,
+        conflict: "The node changed and was not disabled. The list is being reloaded.",
+      },
+      enable: {
+        label: "Enable",
+        named: (name: string) => `Enable ${name}`,
+        title: "Enable node",
+        done: (name: string) => `Enabled node ${name}.`,
+        conflict: "The node changed and was not enabled. The list is being reloaded.",
+      },
+    },
+    compareHash:
+      "Compare this hash with the one wb-daemon status prints on the machine. Activate only if they are the same.",
+    changedWhileOpen:
+      "The node changed while this dialog was open. Close it and check the node again.",
+    noHash: "This node has no public key hash, so it cannot be activated.",
+    cutAtOnce: "Its connection is cut at once.",
+    enableShared: "It will wait for activation again.",
+    enablePersonal: "It is allowed back online.",
+    startDaemon: "Start its daemon again on the machine.",
+    keyCopied:
+      "Do not enable a node whose key may have been copied. Leave it disabled and register it again.",
+    systemDisabled: "The system disabled this node because its key may have been copied.",
+    reenrollRequired:
+      "The system disabled this node because its key may have been copied. It must be registered again first.",
     token: {
       create: "Create enrollment token",
       submit: "Create token",
@@ -122,6 +165,8 @@ export const messages = {
         "You do not belong to any organization. Ask an administrator to add you to one.",
       noOrganizationAdmin: "You do not belong to any organization. Create an organization first.",
       created: "Enrollment token created.",
+      noAnswer:
+        "No answer from the server. A token may have been created; it stays valid until it expires. Check your connection before you create another.",
       tokenLabel: "Enrollment token",
       expires: (when: string) => `It works once and expires ${when}.`,
       closeWarning:
@@ -156,7 +201,13 @@ export const messages = {
     memberSet: (name: string, role: string) => `${name} is now ${role}.`,
     memberRemoved: (name: string) => `Removed ${name}.`,
   },
-  form: { submit: "Create", cancel: "Cancel" },
+  form: {
+    submit: "Create",
+    cancel: "Cancel",
+    // A write without an answer (a timeout, a lost connection): the server may have done it.
+    noAnswer:
+      "No answer from the server. The action may have been applied; check the list before you try again.",
+  },
   // One text per DEP-6 code, plus the two functions. `internal.error` shares the generic text.
   errors: {
     "input.invalid": "Some input was not accepted. Check what you typed and try again.",
