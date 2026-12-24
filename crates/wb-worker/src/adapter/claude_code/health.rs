@@ -44,6 +44,9 @@ pub fn judge(output: &str) -> (HealthStatus, Option<String>) {
     (status, Some(format!("{major}.{minor}.{patch}")))
 }
 
+/// The sandbox gives the agent an empty, read-only file in the place of each.
+const READ_ONLY_HOME_FILES: [&str; 1] = [".claude/settings.json"];
+
 /// `None`: no answer. `home`: an empty directory that stands for `HOME` and `TMPDIR`.
 async fn version(
     binary: &Path,
@@ -108,6 +111,7 @@ pub async fn check(framework_id: AgentFrameworkId, binary: Option<&Path>) -> Ada
         // Fails only for a clock outside the years 0 to 9999.
         checked_at: Timestamp::new(OffsetDateTime::now_utc()).expect("a clock in range"),
         repo_config_paths: REPO_CONFIG_PATHS.map(String::from).to_vec(),
+        read_only_home_files: READ_ONLY_HOME_FILES.map(String::from).to_vec(),
     }
 }
 
@@ -160,6 +164,7 @@ mod tests {
         let good = script("good", r#"echo "2.1.346 (x)""#);
         let health = check(id.clone(), Some(&good)).await;
         assert_eq!(health.status, HealthStatus::Healthy);
+        assert_eq!(health.read_only_home_files, [".claude/settings.json"]);
         // `--bare` has no delegate tool (SP-02 question 4).
         assert!(!health.capabilities.contains(&AdapterCapability::Subagents));
         assert_eq!(health.runtime_version.as_deref(), Some("2.1.346"));

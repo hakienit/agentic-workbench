@@ -92,6 +92,7 @@ struct Attempt {
     temp: Temp,
     start: pb::IpcStart,
     snapshot: PolicySnapshot,
+    launch: Launch,
 }
 
 fn attempt(script: &str) -> Attempt {
@@ -119,10 +120,21 @@ fn attempt(script: &str) -> Attempt {
     start.kill_grace_ms = 600;
     start.sandbox_check_paths = vec![temp.path("no-such-folder/x").display().to_string()];
     start.sandbox_check_address = "127.0.0.1:1".into();
+    // A test process is in no sandbox: items 2 to 6 of the self-check are left out, as by a daemon
+    // that skips the isolation.
+    let switches = Switches {
+        skip_self_check: true,
+        ..Switches::default()
+    };
+    let launch = Launch {
+        switches,
+        ..Launch::default()
+    };
     let mut attempt = Attempt {
         temp,
         start,
         snapshot,
+        launch,
     };
     attempt.seal();
     attempt
@@ -130,6 +142,8 @@ fn attempt(script: &str) -> Attempt {
 
 struct Ran {
     code: i32,
+    /// All frames that went to the daemon.
+    frames: usize,
     events: Vec<PlatformEvent>,
 }
 
@@ -171,7 +185,7 @@ impl Attempt {
             .unwrap();
         let redactor = Arc::new(Redactor::new(None));
         let select = |_: &AgentFrameworkId| Some(Shell);
-        let run = run(received, out, select, redactor);
+        let run = run(received, out, select, redactor, self.launch.clone());
         let cancelling = async {
             if let Some(reason) = cancel {
                 while !self.temp.path("out/ready").exists() {
@@ -191,8 +205,18 @@ impl Attempt {
             code = run => code,
             code = cancelling => code,
         };
+        let mut sent = Vec::new();
+        while let Ok(frame) = written.try_recv() {
+            sent.push(frame);
+        }
+        let count = sent.len();
+        let (again, mut written) = mpsc::channel(count.max(1));
+        for frame in sent {
+            again.try_send(frame).unwrap();
+        }
         Ran {
             code,
+            frames: count,
             events: frames(&mut written),
         }
     }
@@ -599,6 +623,84 @@ async fn an_open_sandbox_ends_with_exit_30_and_no_event() {
     a.start.sandbox_check_paths = vec![a.temp.path("out/x").display().to_string()];
     let ran = a.run(None).await;
     assert_eq!((ran.code, ran.events.len()), (SANDBOX, 0));
+}
+
+#[tokio::test]
+async fn a_start_for_another_worker_ends_with_exit_31() {
+    let mut a = attempt(r#"echo '{"text":"done"}'"#);
+    a.launch.worker_id = Some(a.start.worker_id.clone());
+    assert_eq!(a.run(None).await.code, COMPLETED);
+    a.launch.worker_id = Some("0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b".into());
+    let ran = a.run(None).await;
+    assert_eq!((ran.code, ran.events.len()), (PROTOCOL, 0));
+}
+
+#[tokio::test]
+async fn the_probe_takes_a_start_without_a_snapshot_and_sends_nothing() {
+    let mut a = attempt("echo x > ../out/ran");
+    a.launch.probe = true;
+    a.launch.worker_id = Some(a.start.worker_id.clone());
+    a.start = pb::IpcStart {
+        ipc_version: a.start.ipc_version,
+        worker_id: a.start.worker_id,
+        sandbox_check_paths: a.start.sandbox_check_paths,
+        sandbox_check_address: a.start.sandbox_check_address,
+        ..Default::default()
+    };
+    // A test process is in no sandbox. So on Linux the probe fails here, although this attempt has
+    // the switch that skips items of a run; on macOS only the targets are tried. The pass inside a
+    // sandbox is the probe of the daemon.
+    let outside = if cfg!(target_os = "linux") {
+        SANDBOX
+    } else {
+        COMPLETED
+    };
+    let ran = a.run(None).await;
+    assert_eq!((ran.code, ran.events.len(), ran.frames), (outside, 0, 0));
+    assert!(!a.temp.path("out/ran").exists());
+    a.start.sandbox_check_paths = vec![a.temp.path("out/x").display().to_string()];
+    // By name: on Linux every item ends with the same code here.
+    assert_eq!(probed(&a.start, &a.launch), Err("blocked_path"));
+    assert_eq!(a.run(None).await.code, SANDBOX);
+    let good = a.start.clone();
+    a.start.worker_id = "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b".into();
+    assert_eq!(a.run(None).await.code, PROTOCOL);
+    a.start = good;
+    a.start.ipc_version += 1;
+    assert_eq!(a.run(None).await.code, PROTOCOL);
+}
+
+#[tokio::test]
+async fn the_probe_without_a_frame_ends_with_exit_31() {
+    let (send, received) = mpsc::channel(1);
+    drop(send);
+    let (out, _written) = mpsc::channel(1);
+    let launch = Launch {
+        probe: true,
+        ..Launch::default()
+    };
+    let redactor = Arc::new(Redactor::new(None));
+    let code = run(received, out, |_| None::<Shell>, redactor, launch).await;
+    assert_eq!(code, PROTOCOL);
+}
+
+#[tokio::test]
+async fn a_snapshot_with_a_wrong_hash_is_refused_before_the_self_check() {
+    let mut a = attempt("true");
+    a.start.policy_snapshot_hash = "0".repeat(64);
+    a.start.sandbox_check_paths = vec![a.temp.path("out/x").display().to_string()];
+    let ran = a.run(None).await;
+    assert_eq!((ran.code, ran.failure()), (REFUSED, "input.invalid"));
+}
+
+#[tokio::test]
+async fn a_relay_that_cannot_start_fails_the_run_before_the_agent() {
+    let mut a = attempt("echo x > ../out/ran");
+    a.start.egress_proxy_url = "http://192.0.2.1:3128".into();
+    let ran = a.run(None).await;
+    assert_eq!((ran.code, ran.failure()), (FAILED, "runtime.unavailable"));
+    assert_eq!(ran.types().len(), 1);
+    assert!(!a.temp.path("out/ran").exists());
 }
 
 #[tokio::test]

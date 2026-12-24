@@ -211,6 +211,10 @@ Subagent dùng chung snapshot của parent (G-13); không có snapshot riêng, n
 
 Giới hạn của `filesystem.deny` (rà soát bảo mật 2026-12-24): nó chặn một đường dẫn, không chặn một nội dung. File đã được git theo dõi vẫn đọc được qua `.git` của bản sao workspace, kể cả các phiên bản cũ. Secret nằm trong repo phải được gỡ khỏi repo và đổi giá trị; `deny` không thay việc đó. Sandbox cưỡng chế `deny` từ phần C của WB-010; trước đó chưa có gì cưỡng chế nó.
 
+Nghĩa của `filesystem.deny` trên Linux (bổ sung 2026-12-25, WB-010 phần C; luật đầy đủ ở `docs/specs/WB-010-tasks-c.md` 3.3): một mục viết theo đường dẫn trên máy node hoặc theo `/work/repo/...` đều chặn cùng một chỗ, ở mọi nơi nó hiện ra trong sandbox (bản sao, và dưới mỗi `readOnly`). Mục không cưỡng chế được thì execution bị từ chối, không bao giờ bị bỏ qua (một ngoại lệ: mục không có chỗ trong sandbox mà daemon không có quyền xem, mục 16). Hiện tại mục trỏ vào bản sao hoặc vào một `readOnly` mà không tồn tại cũng bị từ chối.
+
+Địa chỉ mà không cờ nào mở (bổ sung 2026-12-25; chặt hơn chú thích của `allowPrivateRanges` ở trên): loopback, link-local, các địa chỉ metadata và các dải đặc biệt ở mục 8. `allowPrivateRanges` chỉ mở các dải riêng còn lại và địa chỉ trên giao diện mạng của chính node.
+
 **`secrets` trong P0 và sau P0** (SR-04). P0 không có loại secret nào được inject vào sandbox: key nhà cung cấp đi qua relay (ADR-0016) và token git chỉ dùng ngoài sandbox (mục 9a), nên mảng `secrets` luôn rỗng và Validating từ chối phần tử bất kỳ. Khi mở mảng này sau P0, luật lúc đóng băng là: mỗi `ref` là id (không theo tên), thuộc chính project của execution hoặc được chia sẻ tường minh cho nó, có mục đích inject hợp lệ, nằm trong trần của organization; `model_api_key` và `git_token` không bao giờ được inject qua `secrets`. `FetchSecret` kiểm lại cùng luật.
 
 ## 4. Policy Engine đánh giá
@@ -296,11 +300,15 @@ ngược lại isolation = container
 
 Mã lỗi và lớp retry của từng hàng thuộc mục `09-error-handling-observability.md`.
 
+Bổ sung 2026-12-25 (WB-010 phần C): với cgroup, `maxProcesses` là `pids.max`, nên nó đếm cả thread. Chạm mức đó thì `fork` bị từ chối và agent nhận lỗi; execution không kết thúc vì vậy. Watchdog (khi không có cgroup) đếm tiến trình và kill khi vượt. `maxProcesses` là phần của agent: daemon cộng thêm phần của launcher và worker (160 cho `pids.max`, 1 cho watchdog). Watchdog còn có trần cho tổng số thread của attempt: 4096, hoặc `maxProcesses` + 160 nếu lớn hơn; vượt là `limit.processes`. `memoryMb` dưới 64 bị từ chối với `policy_unsatisfiable`.
+
 ## 6. Hồ sơ cô lập theo OS
 
 Chung cho mọi hồ sơ: daemon áp hồ sơ rồi mới exec worker; worker và tiến trình agent thừa hưởng; worker không có lời gọi nào để nới quyền (ADR-0003 quyết định 1). Không core dump (`RLIMIT_CORE = 0`) vì bộ nhớ chứa secret. Môi trường của worker được dựng từ rỗng: chỉ `PATH`, `HOME` (trỏ thư mục home riêng của execution; với `cli-login`, chỉ có trên Linux, thư mục đó chứa các file bind mount của mục 6.1), `TMPDIR` riêng, biến proxy, base URL của relay credential và giá trị giữ chỗ (chế độ `api-key`, ADR-0016), `DISABLE_AUTOUPDATER=1`, biến tắt traffic không thiết yếu nếu SP-02 xác nhận nó tồn tại (mục 8), biến định danh `WB_*`. Không có giá trị secret nào. Biến môi trường của daemon không lọt xuống.
 
 **Bổ sung 2026-12-24 (SP-08, ADR-0029; ghi chú `docs/p0/spikes/sp-08-linux-sandbox.md`).** Trên Linux, daemon dựng namespace, Landlock và bộ lọc seccomp rồi mới exec worker. Worker đặt lại cùng bộ lọc đó, cùng `no_new_privs` và `PR_SET_DUMPABLE = 0` (`exec` xoá cờ này), ngay đầu `main`, trước mọi thread và trước khi đọc stdin. Một bộ luật, gọi hai lần; trong `container` chỉ có lần của worker, chồng lên profile của runtime. Đặt không được thì worker thoát mã 30. Thiếu `PR_SET_DUMPABLE = 0`, agent đọc được bộ nhớ và descriptor của worker trong mọi hồ sơ đã thử. Agent thừa hưởng nhãn AppArmor của ta, vốn cho phép `userns`, nên seccomp là lớp duy nhất chặn nó mở user namespace mới. Tự kiểm: mục 04 §9.4.
+
+**Bổ sung 2026-12-25 (WB-010 phần C).** Trên Linux `RLIMIT_CORE` là 1, không phải 0: theo mã nguồn kernel, 0 không chặn được máy chuyển core dump cho một chương trình, còn 1 chặn cả hai cách (chưa đo).
 
 ### 6.1 `process` trên Linux
 
@@ -315,6 +323,13 @@ Chung cho mọi hồ sơ: daemon áp hồ sơ rồi mới exec worker; worker v�
 - seccomp-bpf và `no_new_privs`: chặn nhóm `ptrace`, `process_vm_readv/writev`, `mount`, `unshare`/`setns`/`clone` có cờ namespace (CLI không tự lồng sandbox), `bpf`, `perf_event_open`, `keyctl`, nạp module, `kexec`, `reboot`; socket chỉ `AF_UNIX`, `AF_INET`, `AF_INET6`. Crate: `seccompiler`, thêm đoạn chặn x32 viết tay; `clone3` trả `ENOSYS`, lời gọi bị chặn khác trả `EPERM`; `io_uring` bị từ chối (SP-08, ADR-0029). Thêm theo rà soát bảo mật 2026-12-24: `kexec_file_load`, `pidfd_getfd`, `fspick`, `userfaultfd`. Đây là danh sách chặn: lời gọi mà kernel mới thêm vào vẫn qua, nên danh sách được đọc lại khi đổi kernel hoặc image. Mount chỉ đọc đặt đệ quy (`mount_setattr`), nên mount con cũng chỉ đọc. Năm tập capability của worker và agent rỗng. Netlink bị từ chối nên `os.networkInterfaces()` của Node báo lỗi; CLI thật chịu được không là **Chưa xác minh**.
 - Tài nguyên: cgroup v2 khi daemon có subtree được ủy quyền (ví dụ unit systemd với `Delegate=yes`): `memory.max`, `pids.max`, `cpu.max`, kill bằng `cgroup.kill`. Không có subtree: watchdog của daemon cho bộ nhớ và số tiến trình. Không dùng `RLIMIT_AS` vì runtime V8 của CLI dựa trên Node đặt trước nhiều bộ nhớ ảo (SP-08: Node hỏng từ 8 GiB trở xuống, chạy từ 16 GiB; chưa đo với CLI thật). `Delegate=yes` được thêm vào hai unit systemd ở phần C của WB-010, không phải WB-009; daemon tự chuyển vào một cgroup lá trước khi bật controller.
 - Điều kiện capability: kernel cho phép user namespace không đặc quyền. Ubuntu 24.04 chặn việc này bằng AppArmor (SP-08, đã xác nhận trên một máy). Người quản trị máy cài một lần, bằng quyền root, một profile AppArmor chỉ cho `/usr/local/bin/wb-daemon` quyền `userns` (ADR-0029 điểm 4, PM duyệt 2026-12-24). Hệ quả phải ghi trong hướng dẫn cài: có thể mọi chương trình trên máy đó dùng được quyền này (qua `aa-exec`; suy luận, chưa thử), nên hạn chế user namespace của Ubuntu không còn chặn chương trình cục bộ; chúng không có root, không đọc được dữ liệu của ta, nhưng chạm được nhiều phần kernel hơn. Daemon không tự cài profile và không đổi sysctl. Lúc khởi động daemon dựng thử sandbox thật và chạy tự kiểm; hỏng thì không báo `process`, `status` nêu lý do và bước cần làm, và không lùi về chỉ Landlock và seccomp. Node đó báo `container` nếu có runtime hợp lệ, không thì không nhận việc của agent.
+- Bổ sung 2026-12-25 (WB-010 phần C; phần launcher đang dựng):
+  - Đã đo trên runner Ubuntu 24.04: một chương trình cục bộ mượn được quyền `userns` qua `aa-exec -p wb-daemon`. Câu "suy luận, chưa thử" ở trên không còn đúng. PM đã chấp nhận rủi ro này cùng ADR-0029.
+  - Bộ lọc: `prlimit64` với pid khác 0 bị từ chối, vì nếu không agent đổi được giới hạn của worker (cắt transcript hoặc làm worker chết). Luật về họ socket áp cho cả `socketpair`. Mọi số hiệu lời gọi lớn hơn số cao nhất đã đọc (462, bảng của Linux v6.12) trả `ENOSYS`; các số còn trống bên dưới cũng vậy (x86_64: 336 đến 423; aarch64: 244 đến 259 và 295 đến 423; làm và kiểm ở C-04), nên lời gọi mà kernel mới thêm vào không còn đi qua cho tới khi có người đọc nó (trừ 335 và 336 trên x86_64, mục 16).
+  - Chương trình của adapter được mount là đúng một file, không phải cả thư mục cài đặt.
+  - Chỗ bị `filesystem.deny` được che bằng một file hoặc thư mục không có bit quyền nào, trên mount chỉ đọc. Dưới một `readOnly`, các thư mục trên đường tới chỗ bị chặn là thư mục của launcher, và từng mục anh em được mount riêng, nên việc thay file từ ngoài không làm mất lớp che.
+  - Mỗi `readOnly` được duyệt một lần trước khi chạy; có socket hoặc FIFO thì execution bị từ chối.
+  - `repo-agent-config/` luôn bị che.
 
 ### 6.2 `process` trên macOS
 
@@ -415,6 +430,14 @@ Hành vi:
 - Proxy tự phân giải DNS, chỉ cho host đã khớp allowlist; bỏ kết quả rơi vào dải private trừ khi `allowPrivateRanges` (chặn SSRF tới metadata cloud và dịch vụ nội bộ, kể cả khi host được phép trỏ DNS về IP nội bộ).
 - Đọc ClientHello sau `CONNECT`: SNI phải trùng host của `CONNECT`, nếu không thì đóng. Không kiểm được header `Host` bên trong TLS (mục 16).
 - Mỗi quyết định ghi log có cấu trúc (host, port, quyết định, byte, `execution_id`, `correlation_id`); mỗi denial tính vào `maxPolicyDenials`.
+- Bổ sung 2026-12-25 (WB-010 phần C; luật đầy đủ ở `docs/specs/WB-010-tasks-c.md` mục 5):
+  - Giới hạn mỗi execution: 64 kết nối; 16 KiB phần đầu request; 10 s cho phần đầu, phân giải tên và kết nối.
+  - Một tên phân giải ra nhiều địa chỉ mà một địa chỉ không được phép thì cả kết nối bị từ chối (thay cho "bỏ kết quả" ở trên).
+  - Luôn từ chối, kể cả khi `allowPrivateRanges`: loopback, link-local, 0.0.0.0/8, `::`, multicast, broadcast, 240.0.0.0/4, 64:ff9b:1::/48, và địa chỉ metadata fd00:ec2::/32, fd20:ce::254 (hai mục này chưa xác minh), 100.100.100.200, 168.63.129.16, 192.0.0.192.
+  - Chỉ khi có cờ: RFC 1918, 100.64.0.0/10, 198.18.0.0/15, ULA, và mọi địa chỉ trên giao diện mạng của node. Địa chỉ IPv4 nằm trong IPv6 được tách ra và kiểm như IPv4.
+  - Log của node (thay cho "mỗi quyết định ghi log" ở trên): mỗi lời từ chối một dòng, và mỗi kết nối được phép một dòng khi kết thúc. Mỗi loại tối đa 100 dòng trong 10 s mỗi execution, phần hơn gộp vào một dòng có tổng số. Trong event `policy.denied`, `denials` là số lời từ chối từ event trước (06 §4); tổng là phép cộng qua các event. `maxPolicyDenials` tính mọi lời từ chối.
+  - Daemon chết đột ngột thì mất các lời từ chối sau event cuối (thường tối đa khoảng 10 s; lâu hơn nếu spool đang đầy), nên tổng chỉ là cận dưới. Dấu hiệu: `WORKER_EXITED` không có cả `exitCode` lẫn `signal`. Điều này xảy ra được cả với execution Completed, khi event kết thúc đã vào spool trước lúc daemon chết.
+  - Hai giới hạn đã biết: `CONNECT` tới cổng 80 được phép vẫn mang được HTTP thường cho tới khi có bước đọc ClientHello (chưa làm ở phần C, hạn là trước khi đóng M4); địa chỉ công khai mà cloud gán cho node qua NAT không được nhận ra là của node.
 
 | Lớp vượt rào | Ví dụ | Chặn bằng |
 |---|---|---|
@@ -706,10 +729,21 @@ Thêm sau SP-01:
 - Side effect bên ngoài của task không idempotent khi policy cho phép (ADR-0005).
 - macOS `process` (chỉ khi hồ sơ này được mở lại cho `api-key`; hiện không có, mục 7): tiến trình tự tách khỏi cây (`setsid` + double fork) sống sót sau khi worker bị kill (S-07 đã xác nhận). Nó vẫn bị profile giữ; daemon tìm nó bằng dấu riêng của attempt trong env và `lsof +D <workspace>`, cả hai là heuristic mà tiến trình xoá `environ` rồi `chdir` ra ngoài workspace vượt được (mục 6.2). Survivor như vậy chạy tiếp trong profile tới khi máy khởi động lại hoặc chủ node kill nó; daemon không theo link khi xoá workspace nên việc đua không vượt ra ngoài workspace (mục 04 §12); giới hạn bộ nhớ và số tiến trình chỉ qua watchdog lấy mẫu; `cpuCores` không được ép; dựa vào `sandbox-exec` đã deprecated.
 - macOS Seatbelt, cùng điều kiện trên: agent biết tên một đường dẫn dưới chỗ bị chặn phân biệt được "có" với "không có" qua `errno` (`EPERM` khi có, `ENOENT` khi không), dù `file-read-metadata` bị chặn; kernel tra đường dẫn trước khi kiểm chính sách nên SBPL không chặn được (SP-01 §10.8b, đo bằng chương trình thay thế). Ảnh hưởng thấp: phải đoán đúng tên; không lộ kích thước hay mtime.
-- Linux không có cgroup được ủy quyền: giới hạn bộ nhớ và số tiến trình chỉ qua watchdog; `cpuCores` không được ép.
+- Linux không có cgroup được ủy quyền: giới hạn bộ nhớ và số tiến trình chỉ qua watchdog; `cpuCores` không được ép. Watchdog cộng bộ nhớ mà các tiến trình đang map, nên không thấy bộ nhớ của một `memfd` không được map, cũng như file trong tmpfs (bổ sung 2026-12-25, WB-010 phần C). Nó cũng không đếm huge page, vì `status` ghi chúng riêng, ngoài `RssAnon`; điều này chỉ đáng kể trên máy mà người quản trị đã dành sẵn các trang đó.
 - Watchdog lấy mẫu mỗi 2 s: fork bomb hay cấp phát bộ nhớ nhanh vượt giới hạn trong khoảng giữa hai lần lấy mẫu, có thể làm chậm cả máy node trước khi bị kill. Chỉ cgroup hoặc container ép cứng được (node cá nhân Linux không có `Delegate=yes`, mọi node macOS `process`).
 - Secret đã lọt vào event hay audit chỉ xoá được bằng lệnh break-glass (mục 12a; ĐX-64, PM duyệt 2026-12-14; sửa 2026-12-24, WB-009, trước ghi "trừ khi PM duyệt"). Lệnh không với tới bản sao lưu, WAL, log, spool trên node, bảng khác và thứ đã có người đọc. Evidence chưa xoá được cho tới ticket M4 dựng kho artifact. `hash` cũ của bản ghi audit vẫn giúp xác nhận một lần đoán secret yếu.
 - Bản sao danh tính node chép cả `bootId`: hai tiến trình luân phiên nối lại trông như một daemon nối lại, luật hai phiên của ADR-0017 điểm 4 không bắt được (ticket PH-04, mục 10 §13). Thu hồi node vẫn chặn cả hai.
+- Hồ sơ `process` trên Linux, giới hạn đã biết của `filesystem.deny` và `readOnly` (bổ sung 2026-12-25, WB-010 phần C):
+  - Socket hoặc FIFO mà chương trình khác tạo dưới một `readOnly` sau lúc kiểm thì agent chạm tới được.
+  - File bị chặn mà máy chủ dời, chép hoặc link sang một thư mục anh em trong lúc chạy thì đọc được dưới tên mới: `deny` che đường dẫn, không che nội dung (security-reviewer chấp nhận). Cùng lý do, nội dung bị chặn vẫn có thể nằm trong `.git`.
+  - Cạnh một chỗ bị chặn dưới `readOnly`, agent không thấy file mà máy chủ thêm hoặc thay sau lúc bắt đầu.
+  - Thư mục bị chặn mà daemon không liệt kê được: hard link tới file bên trong nó không được phát hiện.
+  - Mục `deny` không có chỗ trong sandbox mà user của daemon không có quyền xem (ví dụ `/root/.ssh`) được coi như không tồn tại; log ghi số mục như vậy, một dòng mỗi execution. Còn hai khe hở: (a) file trong thư mục đóng có tên thứ hai ở một thư mục thấy được thì không bị phát hiện; tạo tên đó cần root hoặc chủ của file (với `protected_hardlinks=1` như thường lệ), và agent không làm được từ bên trong; (b) mục đi xuyên qua thư mục đóng, bằng link hoặc mount, rồi trở lại một chỗ thấy được thì không có hiệu lực ở chỗ đó.
+  - File mà git bỏ qua (như `.env`) nằm trong bản sao cho tới khi quyết định của PM được dựng; hạn là trước phần E và trước khi M4 giao việc.
+- Xác nhận quyền local áp cho cả thư mục; shell và mạng thì theo policy, mà policy đến từ control plane (bổ sung 2026-12-25). Control plane bị chiếm vì vậy đọc được một thư mục đã xác nhận và gửi nội dung tới bất kỳ host công khai nào mà policy của nó cho phép. Nó không mở được thư mục chưa xác nhận hay danh sách luôn chặn.
+- Trên x86_64, kernel có `uretprobe` (335) và `uprobe` (336) cho hai lời gọi này đi qua mọi bộ lọc seccomp (`seccomp_uprobe_exception`, đọc trong v6.18, v7.0 và master; bổ sung 2026-12-25). Gọi từ ngoài trampoline của kernel thì chúng chỉ báo lỗi hoặc kết thúc tiến trình gọi.
+- Hồ sơ `process` trên Linux: agent đọc được đường dẫn nguồn của `/work` trong `/proc/self/mountinfo`, nên thấy đường dẫn thư mục dữ liệu trên node (thường có tên người dùng); không tuỳ chọn mount nào che được và overlayfs cũng để lộ, nhưng người vận hành có thể đặt thư mục dữ liệu trên một hệ thống file riêng (bổ sung 2026-12-25).
+- Trên kernel tự đặt thiết bị tunnel dự phòng (`sit0`, `tunl0`, `ip6tnl0`) vào network namespace mới, hồ sơ `process` không có cho tới khi người quản trị đặt `net.core.fb_tunnels_only_for_init_net`, vì tự kiểm chỉ chấp nhận `lo` (suy luận, chưa thử; bổ sung 2026-12-25).
 - Windows: không có hồ sơ `process`.
 - Artifact nhị phân không được quét secret.
 - Chuỗi cung ứng của binary CLI đã cài trên node: P0 kiểm phiên bản tối thiểu, không kiểm chữ ký.

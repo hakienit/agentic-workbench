@@ -7,6 +7,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use rustix::fs::{FlockOperation, OFlags};
 use uuid::Uuid;
 
 use crate::Failure;
@@ -214,15 +215,27 @@ impl Drop for Lock {
     }
 }
 
-/// `None`: somebody else holds it.
-fn try_lock(data: &Path, name: &str) -> io::Result<Option<Lock>> {
-    let file = OpenOptions::new()
+fn lock_file(data: &Path, name: &str) -> io::Result<File> {
+    OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .open(data.join(name))?;
-    let lock = rustix::fs::FlockOperation::NonBlockingLockExclusive;
+        .custom_flags(OFlags::NOFOLLOW.bits().cast_signed())
+        .open(data.join(name))
+}
+
+/// Waits until nobody else holds it.
+pub fn wait_lock(data: &Path, name: &str) -> io::Result<Lock> {
+    let file = lock_file(data, name)?;
+    rustix::fs::flock(&file, FlockOperation::LockExclusive)?;
+    Ok(Lock(file))
+}
+
+/// `None`: somebody else holds it.
+fn try_lock(data: &Path, name: &str) -> io::Result<Option<Lock>> {
+    let file = lock_file(data, name)?;
+    let lock = FlockOperation::NonBlockingLockExclusive;
     Ok(locked(rustix::fs::flock(&file, lock))?.then(|| Lock(file)))
 }
 
@@ -280,6 +293,42 @@ pub fn lock_enroll(data: &Path) -> Result<Lock, Failure> {
         "enroll.lock",
         "an enroll or a renewal is running on this data directory, try again",
     )
+}
+
+/// The most that `read_own` takes.
+pub const OWN_FILE_MAX: usize = 64 * 1024;
+
+/// The text of a file that only this user may have written: a regular file of this user, not a
+/// link, with mode 0600, or also 0644 if it may be `readable`. `None`: there is no file.
+pub fn read_own(path: &Path, readable: bool) -> Result<Option<String>, &'static str> {
+    let flags = (OFlags::NOFOLLOW | OFlags::NONBLOCK).bits();
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.cast_signed())
+        .open(path);
+    let file = match file {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("cannot be opened (a symbolic link is not accepted)"),
+    };
+    let meta = file.metadata().map_err(|_| "cannot be read")?;
+    let mode = meta.mode() & 0o7777;
+    let euid = rustix::process::geteuid().as_raw();
+    if !meta.is_file() || meta.uid() != euid || !(mode == 0o600 || readable && mode == 0o644) {
+        return Err(if readable {
+            "must be a regular file of this user with mode 0600 or 0644"
+        } else {
+            "must be a regular file of this user with mode 0600"
+        });
+    }
+    let mut text = String::new();
+    file.take(OWN_FILE_MAX as u64 + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| "cannot be read as UTF-8 text")?;
+    if text.len() > OWN_FILE_MAX {
+        return Err("is larger than 64 KiB");
+    }
+    Ok(Some(text))
 }
 
 /// At most `max` bytes of a text file.
@@ -369,6 +418,12 @@ pub mod testing {
     impl TempDir {
         pub fn new() -> Self {
             Self::under(&std::env::temp_dir())
+        }
+
+        /// Below `/tmp`, for a test that binds a Unix socket: its path holds about 100 bytes, and
+        /// the temporary directory of macOS is long already.
+        pub fn short() -> Self {
+            Self::under(Path::new("/tmp"))
         }
 
         /// Next to the test binary: on Linux everyone can write the temporary directory, and no

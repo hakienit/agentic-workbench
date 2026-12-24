@@ -7,7 +7,9 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use support::{API_KEY, Run, WORKER, Worker, fake_agent, files_below, index_of, lines, recording};
+use support::{
+    API_KEY, Run, SWITCHES, WORKER, Worker, fake_agent, files_below, index_of, lines, recording,
+};
 use wb_domain::event::{EventPayload, PolicyDecision};
 use wb_domain::policy::ShellMode;
 
@@ -41,7 +43,7 @@ fn t10a02_run_on_a_terminal_exits_non_zero_and_writes_no_frame() {
     let dir = &run.attempt.root;
     // The terminal takes stdout and the two `script` programs pass the status on differently, so the
     // shell inside writes both to files.
-    let shell = r#"test -t 0 && : > "$DIR/tty"; "$WORKER" run > "$DIR/stdout" 2> "$DIR/stderr"; echo $? > "$DIR/code""#;
+    let shell = r#"test -t 0 && : > "$DIR/tty"; "$WORKER" run $SWITCHES > "$DIR/stdout" 2> "$DIR/stderr"; echo $? > "$DIR/code""#;
     let mut script = Command::new("/usr/bin/script");
     if cfg!(target_os = "linux") {
         script.args(["-qec", shell, "/dev/null"]);
@@ -54,6 +56,7 @@ fn t10a02_run_on_a_terminal_exits_non_zero_and_writes_no_frame() {
         .env("SHELL", "/bin/sh")
         .env("DIR", dir)
         .env("WORKER", WORKER)
+        .env("SWITCHES", SWITCHES.join(" "))
         .env("WB_ADAPTER_CLAUDE_CODE_BINARY", fake_agent())
         .env("ANTHROPIC_API_KEY", API_KEY)
         .stdin(Stdio::piped())

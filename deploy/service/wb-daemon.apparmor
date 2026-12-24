@@ -1,0 +1,18 @@
+# AppArmor profile that lets the installed wb-daemon create a user namespace (ADR-0029, point 4).
+# Ubuntu 24.04 refuses user namespaces to every unconfined program; this profile is the one
+# permission that the sandbox needs from the machine. It is installed by an administrator, as root,
+# with mode 0644, to /etc/apparmor.d/wb-daemon, and loaded with `apparmor_parser -r`.
+#
+# THIS PROFILE CONFINES NOTHING. The flag "unconfined" keeps the daemon as free as it is without a
+# profile; the only rule is the permission "userns". The profile is tied to the path
+# /usr/local/bin/wb-daemon, not to the program: any local program can borrow the permission through
+# `aa-exec -p wb-daemon` (measured on Ubuntu 24.04, 2026-12-25), and probably by running that path with
+# a preloaded library or under ptrace (believed; not tried). It is narrower than a profile on a general tool such
+# as bubblewrap, and it is not tight. A machine where other users run untrusted programs should not
+# install it before the owner of the machine has accepted that risk (SP-08, question 1).
+#
+# Keep this file to the three lines below: one path, no pattern, no other rule, and no change of any
+# kernel setting.
+abi <abi/4.0>,
+include <tunables/global>
+profile wb-daemon /usr/local/bin/wb-daemon flags=(unconfined) { userns, }

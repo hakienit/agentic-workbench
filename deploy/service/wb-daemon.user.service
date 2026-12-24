@@ -14,6 +14,34 @@ RestartSec=10
 # Exit 3 (node disabled) and exit 4 (enroll again) are final: no restart.
 RestartPreventExitStatus=3 4
 UMask=0077
+# --- Stop, signals, limits (WB-010 part C, docs/specs/WB-010-tasks-c.md sections 6 and 8) ---------------
+# The daemon moves itself into a leaf of its own cgroup and makes one leaf for each worker, so the unit
+# must own its cgroup subtree.
+Delegate=yes
+# On a stop, SIGTERM goes to the daemon only, and it stops its workers. After 75 s systemd sends SIGKILL
+# to everything that is left in the unit.
+KillMode=mixed
+TimeoutStopSec=75
+# systemctl reload sends SIGHUP: the daemon probes and reports its sandbox profile and its grants at once.
+ExecReload=/bin/kill -HUP $MAINPID
+# Descriptors: each execution holds several sockets and files. The same value as the plist.
+LimitNOFILE=16384
+# The egress proxy needs about 130 threads for each execution, and the processes of the workers count in
+# the unit too. The process limit of a worker is its maxProcesses (256 by default) + 160 of our own, so
+# 64 workers need up to 64 x (130 threads + 256 + 160) = 34,944. The value leaves room above that.
+TasksMax=65536
+# A worker killed for its memory (the group kill of its own cgroup) must not end the unit: the daemon sees the
+# exit of the worker and records it.
+OOMPolicy=continue
+#
+# DO NOT ADD a directive of hardening or of a sandbox to this unit. The daemon builds the sandbox of
+# the worker itself, and these directives would break it:
+#   NoNewPrivileges= and RestrictNamespaces=: the launcher creates user and mount namespaces;
+#   any directive that hides a part of /proc: the launcher mounts a new /proc, which then fails (believed);
+#   any directive that makes the cgroup tree read-only: no limits can be set;
+#   any directive that hides the home folders: the repository cannot be copied.
+#   OOMScoreAdjust=: the workers would inherit it, and the kernel then leaves them out of the group kill.
+# A check of scripts/pipeline-check.sh refuses the usual names. Ask the architect before any change here.
 
 [Install]
 WantedBy=default.target

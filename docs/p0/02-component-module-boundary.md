@@ -107,6 +107,7 @@ Thư viện bên thứ ba có cùng luật (đề xuất của kiến trúc sư)
 - Chỉ `wb-proto`, `wb-server` và `wb-daemon` phụ thuộc `tonic`. Mã service gRPC trong `wb-proto` nằm sau cargo feature `grpc`; `wb-worker` không bật feature này, nên chỉ nhận kiểu message (prost) cho IPC, không nhận `tonic` kể cả gián tiếp.
 - Chỉ `wb-server` phụ thuộc framework HTTP.
 - `wb-worker` không phụ thuộc client HTTP: mọi mạng của agent do tiến trình agent tự làm, qua egress proxy.
+- Bổ sung 2026-12-25 (WB-010 phần C, ADR-0029): `wb-domain` giữ bộ lọc seccomp dùng chung (`seccomp.rs`), chỉ trên Linux và sau cargo feature `seccomp`, mặc định tắt. Hàm này không IO và không gọi hệ thống; nơi gọi tự cài kết quả. Chỉ `wb-daemon` và `wb-worker` (và test) bật feature; `wb-server` không bật, nên không nhận `seccompiler`. Crate mới, chỉ cho Linux: `seccompiler` và `libc` (`wb-domain` sau feature, `wb-daemon`, `wb-worker`), `landlock` (chỉ `wb-daemon`).
 
 ## 4. Cách kiểm luật
 

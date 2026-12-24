@@ -58,6 +58,7 @@ pub struct Dispatch {
     /// Replaces the hash of the sealed snapshot.
     pub hash: Option<String>,
     pub snapshot: PolicySnapshot,
+    pub project: String,
 }
 
 impl Dispatch {
@@ -73,6 +74,9 @@ impl Dispatch {
         snapshot.tools.deny.clear();
         snapshot.tools.mcp_servers.clear();
         snapshot.subagents.max_depth = 1;
+        // The paths of the fixture are not on this machine and in no grant.
+        snapshot.filesystem.read_only.clear();
+        snapshot.filesystem.deny.clear();
         let execution = id();
         snapshot.agent_execution_id = execution.parse().expect("an id");
         Dispatch {
@@ -87,6 +91,7 @@ impl Dispatch {
             secret_ref_ids: Vec::new(),
             hash: None,
             snapshot,
+            project: id(),
         }
     }
 
@@ -150,7 +155,7 @@ impl Dispatch {
                     credential_injection: "env".to_owned(),
                     organization_id: id(),
                     workspace_id: id(),
-                    project_id: id(),
+                    project_id: self.project.clone(),
                 },
             )),
             ..Default::default()
@@ -165,6 +170,20 @@ impl Dispatch {
         }
         command
     }
+}
+
+/// The consent of the user for one project and everything below `path`, as `wb-daemon grant`
+/// writes it (WB-010-tasks-c.md section 4; the format is that of `grants.rs`).
+pub fn grant(data: &Path, project: &str, path: &Path) {
+    let path = path.canonicalize().expect("the granted path");
+    let user = std::fs::metadata(data).expect("the data directory");
+    let user = std::os::unix::fs::MetadataExt::uid(&user);
+    let text = format!(
+        "[project.{project}]\npath = \"{}\"\ngranted_at = \"2026-12-25T00:00:00.000000Z\"\n\
+         user = {user}\nscope = \"policy\"\n",
+        path.display()
+    );
+    private_file(&data.join("grants.toml"), text.as_bytes());
 }
 
 /// `tools` and `permissions` of the input by the table of 08 section 3, written here on its own:

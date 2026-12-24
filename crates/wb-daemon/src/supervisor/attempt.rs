@@ -3,14 +3,16 @@
 //! writes too much never stops the clocks.
 
 use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::fs::{Mode, OFlags};
 use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
 use uuid::Uuid;
 use wb_domain::event::{EventType, EvidenceCreatedPayload};
@@ -20,14 +22,24 @@ use wb_proto::Message as _;
 use wb_proto::pb::{self, worker_ipc::Frame};
 
 use super::admit::Request;
+use super::deny;
 use super::frames::{Broken, Check, EVENT_MAX, Good, RESULT};
 use super::journal::{self, Ended, Entry, Facts, Failure, Record};
+use super::network::Egress;
 use super::{STOP_LIMIT, Shared, Sink, Space, fatal, full, lock, tree};
 use crate::adapters::Adapter;
 use crate::evidence::Refused;
+use crate::grants::Source;
+use crate::limits::{Leaf, Usage, Watch};
+use crate::sandbox::{self, Launch};
+use crate::workspace::{Deny, is_second_name};
 
 const TRANSCRIPT: &str = "transcript.ndjson";
+/// What the relay inside the sandbox listens at. The namespace is new and nothing else is in it,
+/// so the port is free and one number does for every attempt.
+const PROXY_URL: &str = "http://127.0.0.1:3128";
 const IPC_VERSION: u32 = 1;
+const VIOLATION: &str = "policy.violation";
 /// An event and the bytes around it.
 const FRAME_MAX: usize = EVENT_MAX + 16;
 /// Events of one write, and the most that wait in memory.
@@ -75,8 +87,10 @@ impl Default for Timing {
     }
 }
 
-pub fn run(shared: &Shared, entry: Entry, request: Request, adapter: Adapter) {
-    match start(shared, &entry, &request, &adapter) {
+pub fn run(shared: &Shared, entry: Entry, mut request: Request, adapter: Adapter) {
+    // It holds the user's repository open: only until the copy.
+    let source = request.source.take();
+    match start(shared, &entry, &request, source, &adapter) {
         Ok((space, run)) => run.supervise(space),
         Err((space, failure)) => {
             let ended = Ended {
@@ -102,6 +116,7 @@ fn start<'a>(
     shared: &'a Shared,
     entry: &Entry,
     request: &'a Request,
+    source: Option<Source>,
     adapter: &Adapter,
 ) -> Result<Started<'a>, Refusal> {
     let dir = shared.dir_of(&entry.name());
@@ -121,10 +136,34 @@ fn start<'a>(
         })?;
     crate::failpoint::hit(crate::failpoint::Point::CrashInWorkspacePrep);
     let stopped = || shared.stop.get().is_some();
+    let filesystem = &request.snapshot.filesystem;
     let prepared = (|| {
         let repo = request.repo_path.as_deref().ok_or_else(spawn_failed)?;
-        let copied = space.copy_repo(repo, &stopped).and_then(|()| {
-            if request.snapshot.filesystem.repo_agent_config == RepoAgentConfig::Ignore {
+        // One folder for the set, the copy and the walk: the resolved one. With a consent it is the
+        // one that is held, and the copy is made from that descriptor.
+        let repo = match &source {
+            Some(source) => source.path.clone(),
+            None => repo.canonicalize().unwrap_or_else(|_| repo.to_owned()),
+        };
+        let repo = repo.as_path();
+        let held = source.as_ref().map(Source::open).transpose();
+        let held = held.map_err(|e| {
+            log!("cannot open the repository that was compared: {e}");
+            spawn_failed()
+        })?;
+        drop(source);
+        let unsandboxed = |e: &io::Error| {
+            log!("cannot keep the denied files out: {e}");
+            setup_failed()
+        };
+        let places = &request.places;
+        // Before the copy (step 2 of 1.1).
+        let deny = Deny {
+            files: deny::denied_files(&places.hosts).map_err(|e| unsandboxed(&e))?,
+            places: places.copy.clone(),
+        };
+        let copied = space.copy_repo(repo, held, &deny, &stopped).and_then(|()| {
+            if filesystem.repo_agent_config == RepoAgentConfig::Ignore {
                 space.move_config(&adapter.health.repo_config_paths)?;
             }
             Ok(())
@@ -133,17 +172,58 @@ fn start<'a>(
             return Err(stop);
         }
         copied.map_err(|e| {
+            if is_second_name(&e) {
+                return unsandboxed(&e);
+            }
             log!("cannot prepare a workspace: {e}");
             spawn_failed()
         })?;
-        // A build without targets starts nothing (10.1).
-        let targets = shared.parts.targets(&dir).ok_or_else(setup_failed)?;
+        // Step 3 of 1.1: the `readOnly` entries and the places, looked at again.
+        let read_only = deny::read_only(&filesystem.read_only).ok_or_else(setup_failed)?;
+        deny::walk(&read_only, repo, &places.read_only, &deny.files)
+            .and_then(|()| deny::places_stand(&dir.join("repo"), repo, &deny.places))
+            .and_then(|()| {
+                let root = Path::new("/");
+                deny::places_stand(root, root, &places.read_only)
+            })
+            .map_err(|e| unsandboxed(&e))?;
+        let launcher = shared.parts.launcher();
+        // Step 4 of 1.1: only inside the sandbox is there a network to take away. `run/` is new
+        // with each attempt.
+        let egress = match &launcher {
+            Some(_) => Some(proxy(shared, entry, request, &dir).map_err(|e| {
+                log!("cannot start the egress proxy: {e}");
+                setup_failed()
+            })?),
+            None => None,
+        };
+        // Step 5 of 1.1. Without a sandbox, a build without targets starts nothing (10.1).
+        let (targets, held_targets) = if launcher.is_some() {
+            let made = Targets::new(&shared.data, entry.worker).map_err(|e| {
+                log!("cannot prepare the targets of the self-check: {e}");
+                setup_failed()
+            })?;
+            ((made.file.clone(), made.address), Some(made))
+        } else {
+            (shared.parts.targets(&dir).ok_or_else(setup_failed)?, None)
+        };
         let skip = shared.parts.isolation_off();
         let binaries = shared.parts.variables();
         if skip && !binaries.iter().all(|(_, b)| shared.parts.may_skip(b)) {
             log!("isolation cannot be skipped for a configured agent");
             return Err(setup_failed());
         }
+        // Step 6 of 1.1: only with a delegated subtree.
+        let cgroup = match shared.parts.cgroups() {
+            Some(cgroups) if launcher.is_some() => {
+                let leaf = cgroups.leaf(entry.worker, &request.snapshot.limits);
+                Some(Cgroup(leaf.map_err(|e| {
+                    log!("cannot make the cgroup of a worker: {e}");
+                    setup_failed()
+                })?))
+            }
+            _ => None,
+        };
         let stream = shared
             .parts
             .stream(&shared.spool, entry.stream, entry.worker);
@@ -153,12 +233,21 @@ fn start<'a>(
             }
             spawn_failed()
         })?;
-        Ok((targets, binaries, stream))
+        Ok((
+            targets,
+            held_targets,
+            launcher,
+            egress,
+            binaries,
+            cgroup,
+            stream,
+        ))
     })();
-    let ((blocked_path, blocked_address), binaries, stream) = match prepared {
-        Ok(prepared) => prepared,
-        Err(failure) => return Err((Some(space), failure)),
-    };
+    let ((blocked_path, blocked_address), targets, launcher, egress, binaries, cgroup, stream) =
+        match prepared {
+            Ok(prepared) => prepared,
+            Err(failure) => return Err((Some(space), failure)),
+        };
 
     let mut record = Record {
         boot_id: shared.boot_id,
@@ -179,22 +268,19 @@ fn start<'a>(
         return Err((Some(space), stop));
     }
 
-    let mut command = Command::new(&shared.worker);
-    command
-        .arg("run")
-        .env_clear()
-        .envs(["PATH", "LANG"].iter().filter_map(|name| {
-            let value = std::env::var_os(name)?;
-            Some((*name, value))
-        }))
-        .env("HOME", dir.join("home"))
-        .env("TMPDIR", dir.join("tmp"))
-        .env("WB_OUTPUT_DIR", dir.join("out"))
-        .envs(binaries)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+    let mut command = if let Some(daemon) = &launcher {
+        // Its environment is empty, and it builds the one of the worker itself (1.4).
+        let launch = Launch {
+            id: entry.worker.to_string(),
+            parent: std::process::id(),
+            faults: crate::failpoint::sandbox_faults(&|name| std::env::var_os(name)),
+            cgroup: cgroup.as_ref().map(|c| c.0.dir().to_owned()),
+            ..request.launch.clone()
+        };
+        launch.command(daemon)
+    } else {
+        direct(shared, entry, &dir, binaries)
+    };
     let spawned = command
         .spawn()
         .map_err(|e| log!("cannot start the worker: {e}"))
@@ -208,6 +294,9 @@ fn start<'a>(
             Some((child, pipes))
         });
     let Some((child, (mut stdin, stdout, stderr))) = spawned else {
+        if launcher.is_some() {
+            shared.parts.withdraw("sandbox_setup_failed");
+        }
         return Err((Some(space), setup_failed()));
     };
     let pid = child.id();
@@ -256,12 +345,20 @@ fn start<'a>(
         node_id: entry.node.to_string(),
         correlation_id: entry.correlation.to_string(),
         input: Some(pb::AgentExecutionInput {
-            workspace_path: dir.to_string_lossy().into_owned(),
+            // `/work` is the attempt directory inside.
+            workspace_path: match launcher {
+                Some(_) => "/work".to_owned(),
+                None => dir.to_string_lossy().into_owned(),
+            },
             ..request.input.clone()
         }),
         policy_snapshot: request.snapshot_bytes.clone(),
         policy_snapshot_hash: request.snapshot_hash.clone(),
-        egress_proxy_url: String::new(),
+        // Empty without a sandbox: there is then nothing to relay.
+        egress_proxy_url: match egress {
+            Some(_) => PROXY_URL.to_owned(),
+            None => String::new(),
+        },
         sandbox_check_paths: vec![blocked_path.to_string_lossy().into_owned()],
         sandbox_check_address: blocked_address.to_string(),
         organization_id: entry.organization.to_string(),
@@ -280,6 +377,11 @@ fn start<'a>(
             .saturating_add(request.grace_ms)
             .saturating_add(request.kill_grace_ms),
     );
+    // Without a cgroup the daemon watches the processes below the launcher.
+    let watch = (launcher.is_some() && cgroup.is_none())
+        .then(|| shared.parts.proc())
+        .flatten()
+        .map(|proc| Watch::new(proc, pid, limits));
     let run = Run {
         shared,
         entry: *entry,
@@ -297,7 +399,7 @@ fn start<'a>(
         send_again: now,
         unrecorded: Some(record),
         record_again: now,
-        table: shared.parts.table(),
+        table: shared.parts.table(entry.worker),
         roots: tree::Roots::new(),
         held: None,
         announced: Vec::new(),
@@ -310,8 +412,121 @@ fn start<'a>(
         cancel_by: None,
         kill_again: None,
         facts: Facts::default(),
+        launched: launcher.is_some(),
+        _targets: targets,
+        cgroup,
+        egress,
+        watch,
+        unlimited: false,
+        used: Usage::default(),
     };
     Ok((space, run))
+}
+
+/// The start without a sandbox, which only a test build asks for.
+fn direct(shared: &Shared, entry: &Entry, dir: &Path, binaries: Vec<(String, PathBuf)>) -> Command {
+    let mut command = Command::new(&shared.worker);
+    // The search of a later start goes by the arguments (WB-010 part C, section 7).
+    if cfg!(target_os = "linux") {
+        command.arg0(crate::sandbox::WORKER_ARG0);
+    }
+    command
+        .args(["run", "--id", &entry.worker.to_string()])
+        .args(crate::failpoint::worker_switches(
+            shared.parts.isolation_off(),
+        ))
+        .env_clear()
+        .envs(["PATH", "LANG"].iter().filter_map(|name| {
+            let value = std::env::var_os(name)?;
+            Some((*name, value))
+        }))
+        .env("HOME", dir.join("home"))
+        .env("TMPDIR", dir.join("tmp"))
+        .env("WB_OUTPUT_DIR", dir.join("out"))
+        .envs(binaries)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    command
+}
+
+/// Step 5 of 1.1: what the self-check of the worker must not reach, proven from outside to be
+/// there. The listener stays open until the worker has ended.
+struct Targets {
+    file: PathBuf,
+    address: SocketAddr,
+    _listener: TcpListener,
+}
+
+impl Targets {
+    fn new(data: &Path, worker: Uuid) -> io::Result<Targets> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        TcpStream::connect_timeout(&address, Duration::from_secs(1))?;
+        // A name of the probe's kind, so that the next start removes what a crash leaves.
+        let file = data.join(format!("probe-{worker}"));
+        std::fs::write(&file, "outside")?;
+        Ok(Targets {
+            file,
+            address,
+            _listener: listener,
+        })
+    }
+}
+
+impl Drop for Targets {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.file);
+    }
+}
+
+/// The proxy on a socket in the `run/` of the attempt, bound through the held folder (section 5).
+fn proxy(shared: &Shared, entry: &Entry, request: &Request, dir: &Path) -> io::Result<Egress> {
+    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let run = rustix::fs::open(dir.join("run"), flags, Mode::empty())?;
+    Egress::start(
+        &run,
+        *entry,
+        request.snapshot.network.clone(),
+        request.snapshot.limits.max_policy_denials,
+        Arc::clone(&shared.redactor),
+    )
+}
+
+/// The leaf of one worker. Removed, with all that is still in it, however the attempt ends.
+struct Cgroup(Leaf);
+
+impl Drop for Cgroup {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.remove() {
+            log!("cannot remove the cgroup of a worker: {e}");
+        }
+    }
+}
+
+/// Section 6: the leaf names the outer process of the launcher and its child. Without that the
+/// limits of the leaf hold nothing.
+fn joined(leaf: &Path, outer: u32, proc: &Path) -> bool {
+    let procs = std::fs::read_to_string(leaf.join("cgroup.procs")).unwrap_or_default();
+    let pids: Vec<u32> = procs
+        .split_ascii_whitespace()
+        .filter_map(|pid| pid.parse().ok())
+        .collect();
+    let parent = |pid: &u32| {
+        let stat = std::fs::read(proc.join(pid.to_string()).join("stat")).ok()?;
+        Some(tree::parse_stat(&stat)?.1)
+    };
+    pids.contains(&outer) && pids.iter().any(|pid| parent(pid) == Some(outer))
+}
+
+/// Exit 71 is the launcher's alone: the sandbox was not built, and no worker ran (1.2).
+fn launched_result(facts: &Facts) -> Option<Failure> {
+    let not_built = facts.exit_code == Some(i32::from(sandbox::SETUP_FAILED));
+    if not_built && !facts.end_stored {
+        return Some(Failure::new("sandbox.setup_failed", "setup", false));
+    }
+    journal::result(facts)
 }
 
 struct Run<'a> {
@@ -356,6 +571,16 @@ struct Run<'a> {
     kill_again: Option<Instant>,
     /// `full` stands for a cut here; `exit_code` and `signal` come at the end.
     facts: Facts,
+    /// Started through the launcher.
+    launched: bool,
+    /// Kept until the worker has ended.
+    _targets: Option<Targets>,
+    cgroup: Option<Cgroup>,
+    egress: Option<Egress>,
+    watch: Option<Watch>,
+    /// The launcher did not join its cgroup: no limit holds (section 6).
+    unlimited: bool,
+    used: Usage,
 }
 
 impl Run<'_> {
@@ -369,6 +594,8 @@ impl Run<'_> {
             self.tell_started(now);
             self.record_pid(now);
             self.clocks(now);
+            self.watched(now);
+            self.watched_proxy();
             self.flush(now);
             if self.dead.is_some()
                 && self.frames.is_none()
@@ -392,6 +619,96 @@ impl Run<'_> {
             }
         }
         self.finish(space);
+    }
+
+    /// The look of the watchdog; it reads only every 2 s. After a stop there is nothing to add.
+    fn watched(&mut self, now: Instant) {
+        if self.dead.is_some() || self.kill_again.is_some() {
+            return;
+        }
+        let Some(watch) = &mut self.watch else {
+            return;
+        };
+        match watch.look(now) {
+            Ok(None) => {}
+            Ok(Some((code, reason))) => {
+                let worker = self.entry.worker;
+                log!("worker {worker}: stopped by the watchdog: {code} {reason}");
+                self.facts
+                    .stopped_for
+                    .get_or_insert((code.as_str(), reason));
+                self.stop_worker();
+            }
+            // The first two failed looks in a row; the third stops the worker.
+            Err(e) => log!("worker {}: cannot watch its limits: {e}", self.entry.worker),
+        }
+    }
+
+    /// Writes what the proxy reported, and stops the worker at `maxPolicyDenials`.
+    fn watched_proxy(&mut self) {
+        if self.tick_proxy() && self.over_denials() && self.dead.is_none() {
+            self.frames = None;
+            self.stop_worker();
+        }
+    }
+
+    /// Writes what the proxy reported. `true`: `maxPolicyDenials` is reached.
+    fn tick_proxy(&mut self) -> bool {
+        let shared = self.shared;
+        self.egress
+            .as_mut()
+            .is_some_and(|egress| egress.tick(shared))
+    }
+
+    /// At `maxPolicyDenials` no success counts. A first reason to stop stays; `true`: this is it.
+    fn over_denials(&mut self) -> bool {
+        self.held = None;
+        let first = self.facts.stopped_for.is_none() && self.facts.shutdown.is_none();
+        if first {
+            self.facts.stopped_for = Some((VIOLATION, ""));
+        }
+        first
+    }
+
+    /// Whether the limits of the leaf hold the worker that just said `Hello`.
+    fn held_by_its_limits(&self) -> bool {
+        let Some(cgroup) = &self.cgroup else {
+            return true;
+        };
+        let proc = self.shared.parts.proc();
+        proc.is_some_and(|proc| joined(cgroup.0.dir(), self.child.id(), proc))
+    }
+
+    /// The leaf does not list the launcher.
+    fn without_limits(&mut self) {
+        // The kernel killed the whole leaf already, and that is why it lists nothing.
+        if let Some(code) = self.cgroup.as_ref().and_then(|c| c.0.passed()) {
+            self.break_off(code.as_str(), "");
+            return;
+        }
+        log!("a worker is not in its cgroup");
+        self.unlimited = true;
+        self.break_off("sandbox.setup_failed", "setup");
+    }
+
+    /// When the worker is collected: what a limit did, what it used, and the leaf goes.
+    fn end_limits(&mut self) {
+        let Some(cgroup) = self.cgroup.take() else {
+            self.used = self.watch.as_ref().map(Watch::usage).unwrap_or_default();
+            return;
+        };
+        // With a reason of the daemon's own to stop it, its kill is no passed limit.
+        if self.facts.stopped_for.is_none()
+            && self.facts.shutdown.is_none()
+            && let Some(code) = cgroup.0.passed()
+        {
+            self.facts.stopped_for = Some((code.as_str(), ""));
+        }
+        self.used = cgroup.0.usage();
+    }
+
+    fn hello_pid(&self) -> u32 {
+        if self.launched { 1 } else { self.child.id() }
     }
 
     fn worker(&self) -> tree::Worker {
@@ -547,8 +864,11 @@ impl Run<'_> {
         }
         if self.start.is_some() {
             return match frame {
-                Frame::Hello(h) if h.ipc_version == IPC_VERSION && h.pid == self.child.id() => {
-                    if let Some(start) = self.start.take() {
+                // Process 1 of its namespace inside the sandbox.
+                Frame::Hello(h) if h.ipc_version == IPC_VERSION && h.pid == self.hello_pid() => {
+                    if !self.held_by_its_limits() {
+                        self.without_limits();
+                    } else if let Some(start) = self.start.take() {
                         self.send(Frame::Start(start));
                     }
                 }
@@ -653,11 +973,18 @@ impl Run<'_> {
                 if shared.stop.get().is_some() {
                     return;
                 }
+                // The proxy still serves what survives.
+                self.tick_proxy();
                 thread::sleep(TICK);
             }
         }
         let status = self.child.wait();
         let status = status.unwrap_or_else(|e| fatal("cannot collect the worker", &e));
+        self.end_limits();
+        // The tree is gone, so the count is final: before the success that is held gets written.
+        if self.tick_proxy() {
+            self.over_denials();
+        }
         if !self.evidence(space.as_ref()) {
             log!(
                 "worker {}: the stop left no time for its files",
@@ -667,6 +994,13 @@ impl Run<'_> {
         }
         let name = self.entry.name();
         let mut space = Some(space);
+        // The proxy stops; the last count stands before `WORKER_EXITED`.
+        if let Some(egress) = self.egress.take()
+            && egress.finish(shared, &mut space)
+            && !self.facts.end_stored
+        {
+            self.over_denials();
+        }
         self.conclude(status, &mut space);
         if let Some(space) = space {
             shared.drop_workspace(name, space);
@@ -752,11 +1086,30 @@ impl Run<'_> {
         let mut facts = self.facts;
         facts.exit_code = status.code();
         facts.signal = status.signal().map(signal_name);
-        let failure = journal::result(&facts);
+        let failure = if self.unlimited {
+            // No limit held: as a sandbox that was not built.
+            Some(Failure::new("sandbox.setup_failed", "setup", false))
+        } else if self.launched {
+            launched_result(&facts)
+        } else {
+            journal::result(&facts)
+        };
+        // Code 71 or exit 30: the sandbox itself may be the fault (1.1).
+        if let Some(f) = &failure
+            && self.launched
+            && f.code == "sandbox.setup_failed"
+        {
+            self.shared.parts.withdraw(match f.reason.as_str() {
+                "self_check" => "self_check_failed",
+                _ => "sandbox_setup_failed",
+            });
+        }
         if failure.is_none() && status.code().is_none_or(|c| !matches!(c, 0 | 10 | 11)) {
             log!("worker {}: ended with {status}", self.entry.worker);
         }
         let ended = Ended {
+            cpu_ms: self.used.cpu_ms,
+            max_rss_bytes: self.used.max_memory_bytes,
             exited_event: Some(Uuid::now_v7()),
             failed_event: failure.as_ref().map(|_| Uuid::now_v7()),
             occurred_at: journal::now(),
@@ -924,7 +1277,7 @@ mod tests {
     use std::cell::Cell;
     use std::fs;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, OnceLock};
 
     use serde_json::json;
 
@@ -1083,6 +1436,539 @@ mod tests {
             replay(&node, &[events.started()], rest);
             assert_eq!(ran(&node)[2..], ["exited", expected], "{rest}");
         }
+    }
+
+    /// A node whose "launcher" is the worker script: it gets the arguments of the launcher, and
+    /// speaks as process 1.
+    fn launched(body: &str) -> Node {
+        launched_with(body, Options::default())
+    }
+
+    fn launched_with(body: &str, options: Options) -> Node {
+        // The proxy of a launched attempt binds a socket in `run/`.
+        let node = Node::with(Options {
+            short: true,
+            ..options
+        });
+        node.stand.proven.store(true, Ordering::SeqCst);
+        node.worker(body);
+        *node.stand.launcher.lock().unwrap() = Some(node.tmp.path().join("worker"));
+        node
+    }
+
+    #[test]
+    fn an_attempt_starts_through_the_launcher_with_its_arguments_and_targets() {
+        let node = launched(
+            "spit(\"$dir/args\", join(\"\\n\", @ARGV)); hello(1); spit(\"$dir/start\", start());
+             spit(\"$dir/probes\", join(\"\\n\", glob(\"$dir/probe-*\"))); exit 0;",
+        );
+        let told = ran(&node);
+        assert_eq!(
+            told.last().unwrap(),
+            "failed worker.crashed exit_without_result true"
+        );
+        let tmp = node.tmp.path();
+        let args = fs::read_to_string(tmp.join("args")).unwrap();
+        let args: Vec<&str> = args.lines().collect();
+        let after = |flag: &str| args[args.iter().position(|a| *a == flag).unwrap() + 1];
+        assert_eq!(args[..2], ["sandbox-launcher", "--id"]);
+        assert_eq!(after("--parent"), std::process::id().to_string());
+        assert!(Path::new(after("--dir")).starts_with(tmp.join("work")));
+        assert!(args.contains(&"--max-file-bytes"));
+        let start = fs::read(tmp.join("start")).unwrap();
+        let has = |text: &[u8]| start.windows(text.len()).any(|w| w == text);
+        // `/work` is the workspace inside; the path of the host is not in the frame.
+        assert!(has(b"\x05/work"));
+        assert!(!has(after("--dir").as_bytes()));
+        // The target of the self-check stood while the worker ran, and is gone after it.
+        let probe = fs::read_to_string(tmp.join("probes")).unwrap();
+        assert!(Path::new(&probe).starts_with(tmp), "{probe}");
+        assert!(!Path::new(&probe).exists());
+        assert!(node.stand.withdrawn.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn inside_the_sandbox_only_process_1_says_hello() {
+        let node = launched("hello(); start(); exit 0;");
+        let told = ran(&node);
+        assert_eq!(told.last().unwrap(), "failed worker.crashed protocol true");
+    }
+
+    /// 1.1: after code 71, exit 30 or a launcher that does not start, the profile is out.
+    #[test]
+    fn a_failure_of_the_sandbox_itself_withdraws_the_profile() {
+        let (built, checked) = ("sandbox_setup_failed", "self_check_failed");
+        let setup = "failed sandbox.setup_failed setup false";
+        let self_check = "failed sandbox.setup_failed self_check false";
+        for (body, expected, withdrawn) in [
+            ("exit 71;", setup, vec![built]),
+            ("exit 30;", self_check, vec![checked]),
+            ("exit 31;", "failed worker.crashed exit false", vec![]),
+        ] {
+            let node = launched(body);
+            assert_eq!(ran(&node).last().unwrap(), expected, "{body}");
+            assert_eq!(*node.stand.withdrawn.lock().unwrap(), withdrawn, "{body}");
+        }
+        let node = launched("exit 0;");
+        *node.stand.launcher.lock().unwrap() = Some(node.tmp.path().join("missing"));
+        let told = ran(&node);
+        assert_eq!(
+            told.last().unwrap(),
+            "failed sandbox.setup_failed setup false"
+        );
+        assert_eq!(*node.stand.withdrawn.lock().unwrap(), [built]);
+        // Without the launcher the code says nothing of a sandbox.
+        let node = Node::new();
+        node.worker("exit 71;");
+        assert_eq!(
+            ran(&node).last().unwrap(),
+            "failed worker.crashed exit true"
+        );
+    }
+
+    /// A launched node with a subtree in folders. The script gets `$leaf` and writes there what
+    /// the kernel would.
+    fn limited(body: &str) -> Node {
+        let prelude = "my %a = (map { $ARGV[$_] => $ARGV[$_ + 1] } grep { $ARGV[$_] =~ /^--/ } 0 .. $#ARGV - 1);
+             my $leaf = $a{'--cgroup'};
+             sub join_with_child {
+                 mkdir \"$dir/proc/999999\";
+                 spit(\"$dir/proc/999999/stat\", \"999999 (w) S $$ \" . ('1 ' x 20));
+                 spit(\"$leaf/cgroup.procs\", \"$$\\n999999\\n\");
+             }";
+        let node = launched(&format!("{prelude}\n{body}"));
+        let unit = node.tmp.path().join("cgroup/unit");
+        let proc = node.tmp.path().join("proc");
+        fs::create_dir_all(&unit).unwrap();
+        fs::create_dir_all(proc.join("self")).unwrap();
+        fs::write(unit.join("cgroup.controllers"), "memory pids cpu").unwrap();
+        fs::write(proc.join("self/cgroup"), "0::/unit\n").unwrap();
+        let cgroups =
+            crate::limits::Cgroups::start(&node.tmp.path().join("cgroup"), &proc).unwrap();
+        assert!(node.stand.cgroups.set(cgroups).is_ok());
+        node.stand.proc.set(proc).unwrap();
+        node
+    }
+
+    /// The folder of the one leaf that was made.
+    fn leaf_of(node: &Node) -> PathBuf {
+        let unit = node.tmp.path().join("cgroup/unit");
+        let leaves: Vec<PathBuf> = fs::read_dir(unit)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .starts_with("worker-")
+            })
+            .collect();
+        assert_eq!(leaves.len(), 1, "{leaves:?}");
+        leaves[0].clone()
+    }
+
+    const OOM: &str = "spit(\"$leaf/memory.events\", \"oom 1\\noom_kill 1\\n\");
+        spit(\"$leaf/cpu.stat\", \"usage_usec 5000\\n\");
+        spit(\"$leaf/memory.peak\", \"77\\n\");";
+
+    #[test]
+    fn a_worker_in_its_cgroup_gets_the_limits_and_its_usage_is_reported() {
+        let node = limited(&format!(
+            "join_with_child(); hello(1); start(); {OOM} kill 'KILL', $$;"
+        ));
+        assert_eq!(ran(&node).last().unwrap(), "failed limit.memory - true");
+        let leaf = leaf_of(&node);
+        let memory = fs::read_to_string(leaf.join("memory.max")).unwrap();
+        assert!(memory.parse::<u64>().unwrap() >= 64 << 20, "{memory}");
+        let usage = exit_of(&node.daemon_events())
+            .resource_usage
+            .clone()
+            .unwrap();
+        assert_eq!((usage.cpu_ms, usage.max_rss_bytes), (Some(5), Some(77)));
+        // The folder stands in for the kernel and cannot be removed; the kill was asked for.
+        assert_eq!(fs::read_to_string(leaf.join("cgroup.kill")).unwrap(), "1");
+    }
+
+    /// The daemon had its own reason first: what the kernel counted is not the reason.
+    #[test]
+    fn a_stop_of_the_daemon_is_not_recorded_as_a_passed_limit() {
+        let node = limited(&format!(
+            "join_with_child(); hello(1); start(); {OOM} hello(1); sleep 60;"
+        ));
+        assert_eq!(
+            ran(&node).last().unwrap(),
+            "failed worker.crashed protocol true"
+        );
+    }
+
+    #[test]
+    fn a_launcher_that_is_not_in_its_cgroup_gets_no_start() {
+        // No child of it is listed, or it is not listed itself.
+        for listed in ["$$", "999999"] {
+            let node = limited(&format!(
+                "join_with_child(); spit(\"$leaf/cgroup.procs\", \"{listed}\\n\"); hello(1);
+                 start(); spit(\"$dir/started\", ''); sleep 60;"
+            ));
+            let told = ran(&node);
+            assert_eq!(
+                told.last().unwrap(),
+                "failed sandbox.setup_failed setup false",
+                "{listed}"
+            );
+            assert!(!node.tmp.path().join("started").exists(), "{listed}");
+            assert_eq!(
+                *node.stand.withdrawn.lock().unwrap(),
+                ["sandbox_setup_failed"]
+            );
+        }
+    }
+
+    /// Step 6: one policy must not turn the node off.
+    #[test]
+    fn a_cgroup_that_cannot_be_made_refuses_the_execution_only() {
+        let node = limited("spit(\"$dir/started\", ''); exit 0;");
+        fs::remove_dir_all(node.tmp.path().join("cgroup/unit")).unwrap();
+        // The workspace stays, so that its socket can be asked.
+        lock(&node.stand.refuse).insert("delete".to_owned(), "stuck");
+        node.stand.sweep_hangs.store(true, Ordering::SeqCst);
+        assert_eq!(
+            ran(&node).last().unwrap(),
+            "failed sandbox.setup_failed setup false"
+        );
+        assert!(!node.tmp.path().join("started").exists());
+        assert!(node.stand.withdrawn.lock().unwrap().is_empty());
+        // The proxy ran already: its socket is there, and nobody listens any more.
+        let name = super::super::testing::entry(1).name();
+        let socket = node
+            .tmp
+            .path()
+            .join("work")
+            .join(name)
+            .join("run/proxy.sock");
+        let refused = std::os::unix::net::UnixStream::connect(socket).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
+    }
+
+    #[test]
+    fn three_failed_looks_of_the_watchdog_stop_the_worker() {
+        let node = launched("hello(1); start(); sleep 60;");
+        node.stand
+            .proc
+            .set(node.tmp.path().join("no-proc"))
+            .unwrap();
+        let began = Instant::now();
+        assert_eq!(
+            ran(&node).last().unwrap(),
+            "failed worker.crashed watchdog true"
+        );
+        // Three looks, 2 s apart.
+        assert!(began.elapsed() >= Duration::from_secs(4));
+    }
+
+    /// One refused connection through the socket in `run/`, as the relay makes it. The path of the
+    /// socket is long, so the script goes into the folder.
+    const REFUSED: &str = "use Socket;
+        chdir(\"$a{'--dir'}/run\") or die;
+        socket(my $to, PF_UNIX, SOCK_STREAM, 0) or die;
+        connect($to, sockaddr_un('proxy.sock')) or die \"connect: $!\";
+        syswrite($to, \"CONNECT refused.example:443 HTTP/1.1\\r\\n\\r\\n\") or die;
+        sysread($to, my $answer, 100) or die;
+        spit(\"$dir/answer\", $answer);
+        close $to;";
+
+    const ARGUMENTS: &str =
+        "my %a = (map { $ARGV[$_] => $ARGV[$_ + 1] } grep { $ARGV[$_] =~ /^--/ } 0 .. $#ARGV - 1);";
+
+    /// `limit`: `maxPolicyDenials`. The kinds of the daemon's events and what the last one says.
+    fn refused_by_the_proxy(limit: u64, then: &str) -> (Node, Vec<String>) {
+        let body = format!("{ARGUMENTS} hello(1); spit(\"$dir/start\", start()); {REFUSED} {then}");
+        let node = launched(&body);
+        let order = Order {
+            limit: Some(("maxPolicyDenials", limit)),
+            ..Order::default()
+        };
+        node.dispatch(super::super::testing::order(1, &order));
+        node.wait();
+        let told = node.told();
+        (node, told)
+    }
+
+    /// The place of the one `policy.denied` event among the daemon's events, and its count.
+    fn denied(node: &Node) -> (usize, Option<u32>) {
+        let found: Vec<(usize, Option<u32>)> = node
+            .daemon_events()
+            .iter()
+            .enumerate()
+            .filter_map(|(at, event)| match &event.payload {
+                Some(pb::platform_event::Payload::ExecutionProgress(p)) => Some((at, p.denials)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(found.len(), 1, "{found:?}");
+        found[0]
+    }
+
+    #[test]
+    fn a_launched_worker_gets_a_proxy_and_its_denials_are_told_before_its_exit() {
+        let (node, told) = refused_by_the_proxy(20, "exit 0;");
+        let answer = fs::read_to_string(node.tmp.path().join("answer")).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+        let start = fs::read(node.tmp.path().join("start")).unwrap();
+        let url = PROXY_URL.as_bytes();
+        assert!(start.windows(url.len()).any(|w| w == url));
+        let (at, count) = denied(&node);
+        assert_eq!(count, Some(1));
+        let exited = told.iter().position(|t| t == "exited").unwrap();
+        assert!(at < exited, "{told:?}");
+        assert_eq!(
+            told.last().unwrap(),
+            "failed worker.crashed exit_without_result true"
+        );
+    }
+
+    #[test]
+    fn at_max_policy_denials_the_worker_is_stopped() {
+        // While it lives, and also when it is gone before the daemon looks.
+        for then in ["sleep 60;", "exit 0;"] {
+            let (node, told) = refused_by_the_proxy(1, then);
+            assert_eq!(
+                told.last().unwrap(),
+                "failed policy.violation - true",
+                "{then}"
+            );
+            assert_eq!(denied(&node).1, Some(1), "{then}");
+        }
+    }
+
+    /// Section 5: the count is final when the tree is gone. A refusal after the last tick of the
+    /// loop still stands before the success that is held.
+    #[test]
+    fn a_refusal_after_the_last_tick_drops_the_held_success() {
+        let body = format!(
+            "{ARGUMENTS} hello(1); start(); events('run');
+             if (!fork()) {{
+                 close STDIN; close STDOUT; close STDERR;
+                 select(undef, undef, undef, 0.01) until -e \"$dir/go\";
+                 {REFUSED}
+             }}
+             exit 0;"
+        );
+        let node = launched(&body);
+        node.file("run", &frames(&success(&mut Events::new())));
+        refuse_at_the_kill(&node);
+        let order = Order {
+            limit: Some(("maxPolicyDenials", 1)),
+            ..Order::default()
+        };
+        node.dispatch(super::super::testing::order(1, &order));
+        node.wait();
+        assert_eq!(
+            node.told().last().unwrap(),
+            "failed policy.violation - true"
+        );
+        let stored = node.worker_events();
+        assert_eq!(numbers(&stored), [1, 2, 3, 4], "the success is not stored");
+    }
+
+    /// The kill of the tree lets the script's child make its refused connection, and waits for it.
+    fn refuse_at_the_kill(node: &Node) {
+        let (go, answer) = (node.tmp.path().join("go"), node.tmp.path().join("answer"));
+        *node.stand.on_kill.lock().unwrap() = Some(Box::new(move || {
+            fs::write(&go, "").unwrap();
+            let limit = Instant::now() + Duration::from_secs(20);
+            while !answer.exists() && Instant::now() < limit {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }));
+    }
+
+    /// The proxy still serves a process that survives its kill: its refusals are told meanwhile.
+    #[test]
+    fn the_proxy_is_heard_while_a_process_survives_its_kill() {
+        let body = format!(
+            "{ARGUMENTS} hello(1); start();
+             if (!fork()) {{
+                 close STDIN; close STDOUT; close STDERR;
+                 select(undef, undef, undef, 0.01) until -e \"$dir/go\";
+                 {REFUSED}
+             }}
+             exit 0;"
+        );
+        let options = Options {
+            timing: quick(),
+            ..Options::default()
+        };
+        let node = launched_with(&body, options);
+        refuse_at_the_kill(&node);
+        node.stand.tree_fails.store(u32::MAX, Ordering::SeqCst);
+        node.dispatch(command(1));
+        node.until("the event of the refusal", || {
+            node.daemon_events().iter().any(|event| {
+                let payload = &event.payload;
+                matches!(
+                    payload,
+                    Some(pb::platform_event::Payload::ExecutionProgress(_))
+                )
+            })
+        });
+        node.stand.tree_fails.store(0, Ordering::SeqCst);
+        node.wait();
+    }
+
+    /// The kernel killed the whole leaf before the daemon looked: a passed limit, and no fault of
+    /// the sandbox.
+    #[test]
+    fn a_leaf_that_is_empty_after_a_kill_at_its_limit_is_a_passed_limit() {
+        let node = limited(&format!(
+            "spit(\"$leaf/cgroup.procs\", ''); {OOM} hello(1); sleep 60;"
+        ));
+        assert_eq!(ran(&node).last().unwrap(), "failed limit.memory - true");
+        assert!(node.stand.withdrawn.lock().unwrap().is_empty());
+    }
+
+    /// The refusals that the daemon's events tell, one by one summed.
+    fn refusals(node: &Node) -> u32 {
+        let events = node.daemon_events();
+        let told = events.iter().filter_map(|event| match &event.payload {
+            Some(pb::platform_event::Payload::ExecutionProgress(p)) => p.denials,
+            _ => None,
+        });
+        told.sum()
+    }
+
+    /// 10C-04: a refusal is told while the agent does nothing, not only at its end.
+    #[test]
+    fn a_refusal_is_told_while_the_agent_is_idle() {
+        let body = format!(
+            "{ARGUMENTS} hello(1); start(); {REFUSED}
+             select(undef, undef, undef, 0.01) until -e \"$dir/seen\";
+             {REFUSED} exit 0;"
+        );
+        let node = launched(&body);
+        node.dispatch(command(1));
+        node.until("the first refusal", || refusals(&node) == 1);
+        fs::write(node.tmp.path().join("seen"), "").unwrap();
+        node.wait();
+        assert_eq!(refusals(&node), 2);
+    }
+
+    /// The last `policy.denied` stands before `WORKER_EXITED`, also when the spool has no room.
+    #[test]
+    fn the_last_refusal_stands_before_the_exit_when_the_spool_is_full() {
+        use pb::platform_event::Payload as P;
+        const CAP: u64 = 4 << 20;
+        let body = format!(
+            "{ARGUMENTS} hello(1); start();
+             select(undef, undef, undef, 0.01) until -e \"$dir/full\";
+             {REFUSED} exit 0;"
+        );
+        let options = Options {
+            cap: CAP,
+            old_bytes: CAP / 2,
+            ..Options::default()
+        };
+        let node = launched_with(&body, options);
+        node.dispatch(command(1));
+        node.until("the start", || {
+            let events = node.daemon_events();
+            events
+                .iter()
+                .any(|e| matches!(e.payload, Some(P::WorkerStarted(_))))
+        });
+        for size in [10_000, 500, 0] {
+            let filler = pb::PlatformEvent {
+                event_id: "x".repeat(size),
+                ..Default::default()
+            };
+            while lock(&node.spool).append(vec![filler.clone()]).is_ok() {}
+        }
+        fs::write(node.tmp.path().join("full"), "").unwrap();
+        node.until("the workspace is deleted", || logged(&node, "delete"));
+        assert_eq!(refusals(&node), 0);
+        lock(&node.spool).ack(node.old.0, node.old.1);
+        node.wait();
+        let events = node.daemon_events();
+        let at = |wanted: fn(&P) -> bool| {
+            events
+                .iter()
+                .position(|e| e.payload.as_ref().is_some_and(wanted))
+                .unwrap()
+        };
+        let denied = at(|p| matches!(p, P::ExecutionProgress(_)));
+        assert!(denied < at(|p| matches!(p, P::WorkerExited(_))));
+    }
+
+    /// A reason that stands already stays, when the limit is reached as well.
+    #[test]
+    fn an_earlier_reason_stays_when_the_limit_of_refusals_is_reached() {
+        let body = format!(
+            "{ARGUMENTS} hello(1); start();
+             if (!fork()) {{
+                 close STDIN; close STDOUT; close STDERR;
+                 select(undef, undef, undef, 0.01) until -e \"$dir/go\";
+                 {REFUSED}
+                 exit 0;
+             }}
+             hello(1); sleep 60;"
+        );
+        let node = launched(&body);
+        refuse_at_the_kill(&node);
+        let order = Order {
+            limit: Some(("maxPolicyDenials", 1)),
+            ..Order::default()
+        };
+        node.dispatch(super::super::testing::order(1, &order));
+        node.wait();
+        let told = node.told();
+        assert_eq!(told.last().unwrap(), "failed worker.crashed protocol true");
+        assert_eq!(refusals(&node), 1);
+    }
+
+    /// 08 section 8: an exit with neither code nor signal says that the count of refusals is a
+    /// lower bound.
+    #[test]
+    fn a_restart_after_a_stored_end_event_tells_neither_exit_code_nor_signal() {
+        let node = Node::new();
+        let entry = super::super::testing::entry(1);
+        let mut journal = Journal::open(node.tmp.path()).unwrap();
+        journal.entry(&entry).unwrap();
+        journal.spawned(entry.command).unwrap();
+        drop(journal);
+        let mut stream =
+            crate::spool::WorkerStream::create(&node.spool, entry.stream, entry.worker).unwrap();
+        stream.append(&success(&mut Events::new())).unwrap();
+        *lock(&node.shared.journal) = Journal::open(node.tmp.path()).unwrap();
+        node.shared.recover().unwrap();
+        node.wait();
+        let exited = exit_of(&node.daemon_events());
+        assert_eq!(exited.final_worker_seq, 5);
+        assert_eq!(exited.exit_code, None);
+        assert_eq!(exited.signal, None);
+    }
+
+    /// A repository on a mount that hangs must not stop the attempts that run: admission holds no
+    /// lock of `commands.log`.
+    #[test]
+    fn admission_holds_no_lock_of_the_journal() {
+        let node = Node::new();
+        let (shared, free) = (Arc::downgrade(&node.shared), Arc::new(OnceLock::new()));
+        let first = Arc::clone(&free);
+        *lock(&node.stand.on_adapter) = Some(Box::new(move || {
+            if let Some(shared) = shared.upgrade() {
+                first.get_or_init(|| shared.journal.try_lock().is_ok());
+            }
+        }));
+        ran(&node);
+        assert_eq!(free.get(), Some(&true));
+    }
+
+    #[test]
+    fn without_a_proven_profile_nothing_starts() {
+        let node = launched("spit(\"$dir/started\", ''); exit 0;");
+        node.stand.proven.store(false, Ordering::SeqCst);
+        assert_eq!(ran(&node), ["rejected isolation_unavailable"]);
+        assert!(!node.tmp.path().join("started").exists());
     }
 
     #[test]
@@ -1629,7 +2515,7 @@ mod tests {
         // A killed child can stay a zombie where the first process does not reap, as in a CI
         // container, so a zombie counts as dead.
         node.until("the child dies", || {
-            let rows = tree::read(node.tmp.path().as_os_str()).unwrap();
+            let rows = tree::read(node.tmp.path().as_os_str(), Uuid::nil()).unwrap();
             !rows.iter().any(|r| r.pid == child && !r.zombie)
         });
     }
@@ -2031,6 +2917,183 @@ mod tests {
         node.until("the sweep takes it", || {
             logged(&node, &format!("sweep {name}"))
         });
+    }
+
+    /// The arguments are what a later start of the daemon finds the worker by.
+    #[test]
+    fn the_worker_gets_its_id_and_the_switch_only_without_isolation() {
+        let node = Node::new();
+        node.worker("spit(\"$dir/args\", \"@ARGV\"); exit 30;");
+        ran(&node);
+        let id = node.log()[0]["workerId"].as_str().unwrap().to_owned();
+        // The stand-in runs without isolation; a normal build has no switch to say so.
+        let switch = if cfg!(feature = "failpoints") {
+            " --failpoint-skip-self-check"
+        } else {
+            ""
+        };
+        let args = fs::read_to_string(node.tmp.path().join("args")).unwrap();
+        assert_eq!(args, format!("run --id {id}{switch}"));
+        assert!(crate::failpoint::worker_switches(false).is_empty());
+    }
+
+    /// Section 7: the test looks at the process table before the first evidence file is copied.
+    #[test]
+    fn the_copy_of_the_evidence_passes_the_stop_first() {
+        use super::super::Space as _;
+        use crate::failpoint::{PASSED, Stop};
+        let tmp = crate::identity::testing::TempDir::new();
+        let work = tmp.path().join("work");
+        let attempt = crate::workspace::Attempt::create(&work, "e-1").unwrap();
+        PASSED.take();
+        let redactor = Arc::new(wb_domain::redact::Redactor::new(None));
+        let artifacts = tmp.path().join("artifacts");
+        attempt
+            .evidence(&artifacts, Uuid::nil(), redactor, 1024)
+            .unwrap();
+        assert_eq!(PASSED.take(), [Stop::Evidence]);
+    }
+
+    /// The folder that was compared with the grant is what gets copied, by its descriptor.
+    #[test]
+    fn the_copy_is_made_from_the_folder_that_the_consent_holds() {
+        let node = Node::new();
+        node.worker("exit 30;");
+        let outside = crate::identity::testing::TempDir::new();
+        let repo = outside.path().canonicalize().unwrap().join("repo");
+        fs::create_dir(&repo).unwrap();
+        let _home = grant(&node, &repo);
+        let mut command = command(1);
+        if let Some(pb::command::Payload::DispatchTask(task)) = &mut command.payload {
+            task.workspace.as_mut().unwrap().repo_path = Some(repo.to_str().unwrap().to_owned());
+        }
+        node.dispatch(command);
+        node.wait();
+        let copied = format!("copy held {}", repo.display());
+        let log = node.stand.log.lock().unwrap();
+        assert!(log.contains(&copied), "{log:?} {:?}", node.told());
+    }
+
+    /// Section 3.3: what the consent holds is judged and copied, also when the path of the command
+    /// leads elsewhere by then.
+    #[test]
+    fn a_link_that_is_pointed_elsewhere_after_the_consent_changes_nothing() {
+        // Not in the temporary folder: on Linux that lies below `/tmp`, which no entry may touch.
+        let outside = crate::identity::testing::TempDir::beside_the_tests();
+        let root = outside.path().canonicalize().unwrap();
+        let (repo, other, link) = (root.join("repo"), root.join("other"), root.join("link"));
+        fs::create_dir(&repo).unwrap();
+        fs::create_dir(&other).unwrap();
+        fs::write(repo.join("secret"), "x").unwrap();
+        std::os::unix::fs::symlink(&repo, &link).unwrap();
+        let node = launched("spit(\"$dir/args\", \"@ARGV\"); hello(1); start(); exit 0;");
+        let _home = grant(&node, &repo);
+        let (pointed, elsewhere) = (link.clone(), other.clone());
+        *lock(&node.stand.after_consent) = Some(Box::new(move || {
+            fs::remove_file(&pointed).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &pointed).unwrap();
+        }));
+        let order = Order {
+            deny: vec![repo.join("secret").to_str().unwrap().to_owned()],
+            ..Order::default()
+        };
+        let mut command = super::super::testing::order(1, &order);
+        if let Some(pb::command::Payload::DispatchTask(task)) = &mut command.payload {
+            task.workspace.as_mut().unwrap().repo_path = Some(link.to_str().unwrap().to_owned());
+        }
+        // The test's workspace copies nothing: the file of the copy is put there while it "copies".
+        node.stand.slow_copy.store(true, Ordering::SeqCst);
+        node.dispatch(command);
+        node.until("the copy", || {
+            lock(&node.stand.log)
+                .iter()
+                .any(|line| line.starts_with("copy held"))
+        });
+        let name = super::super::testing::entry(1).name();
+        let copy = node.tmp.path().join("work").join(name).join("repo");
+        fs::write(copy.join("secret"), "").unwrap();
+        node.stand.slow_copy.store(false, Ordering::SeqCst);
+        node.wait();
+        assert_eq!(fs::read_link(&link).unwrap(), other);
+        let copied = format!("copy held {}", repo.display());
+        assert!(lock(&node.stand.log).contains(&copied), "{:?}", node.told());
+        // The place in the copy, known only to who judges the held folder.
+        let args = fs::read_to_string(node.tmp.path().join("args")).unwrap();
+        assert!(args.contains("/work/repo/secret"), "{args}");
+    }
+
+    /// Grants the project of the commands of the tests `repo`, in the real grants file. The folder
+    /// is the home folder of the daemon.
+    fn grant(node: &Node, repo: &std::path::Path) -> crate::identity::testing::TempDir {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = crate::identity::testing::TempDir::new();
+        *node.stand.home.lock().unwrap() = Some(home.path().to_owned());
+        // The project of the commands of the tests.
+        let grant = format!(
+            "[project.00000000-0000-0000-0000-000000000004]\npath = \"{}\"\n\
+             granted_at = \"2026-12-25T00:00:00.000000Z\"\nuser = 0\nscope = \"policy\"\n",
+            repo.display()
+        );
+        let file = node.tmp.path().join("grants.toml");
+        fs::write(&file, grant).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        home
+    }
+
+    /// 10C: without a consent nothing is made, not even a workspace.
+    #[test]
+    fn a_refused_consent_makes_nothing() {
+        let node = Node::new();
+        node.worker("spit(\"$dir/started\", '');");
+        *node.stand.consent.lock().unwrap() = Some("grant");
+        node.dispatch(command(1));
+        node.wait();
+        assert_eq!(node.told(), ["rejected consent_missing"]);
+        assert!(!node.tmp.path().join("started").exists());
+        assert!(!node.tmp.path().join("work").exists());
+    }
+
+    /// Step 3 of 1.1: what the copy and the walk find ends the attempt before a process.
+    #[test]
+    fn a_hit_of_the_copy_or_of_the_walk_starts_no_worker() {
+        // Not the temporary folder: on Linux that lies below `/tmp`, which admission refuses.
+        let beside = std::env::current_exe().unwrap().canonicalize().unwrap();
+        let folder = beside
+            .parent()
+            .unwrap()
+            .join(format!("wb-walk-{}", Uuid::now_v7()));
+        fs::create_dir(&folder).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(folder.join("fifo"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let read_only = vec![folder.to_str().unwrap().to_owned()];
+        let failed = ["accepted", "failed sandbox.setup_failed setup false"];
+        for second_name in [false, true] {
+            let node = Node::new();
+            node.worker("spit(\"$dir/started\", ''); exit 30;");
+            node.stand.second_name.store(second_name, Ordering::SeqCst);
+            let o = Order {
+                // The walk reads the repository, which the stand-in for the copy does not.
+                read_only: if second_name {
+                    Vec::new()
+                } else {
+                    read_only.clone()
+                },
+                ..Order::default()
+            };
+            let mut command = order(1, &o);
+            let repo = node.tmp.path().to_str().unwrap().to_owned();
+            if let Some(pb::command::Payload::DispatchTask(task)) = &mut command.payload {
+                task.workspace.as_mut().unwrap().repo_path = Some(repo);
+            }
+            node.dispatch(command);
+            node.wait();
+            assert_eq!(node.told(), failed, "{second_name}");
+            assert!(!node.tmp.path().join("started").exists(), "{second_name}");
+        }
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

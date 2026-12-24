@@ -1,8 +1,8 @@
 //! The test double of the agent CLI (docs/specs/WB-010-tasks.md 2.9).
 //!
-//! A test tool: it opens no connection and reads no home directory. It is not in a release image: the
-//! Dockerfile builds and copies `wb-server` only, and CI-01 refuses a product crate that depends on
-//! this one.
+//! A test tool: it opens a connection, or reads outside its workspace, only where the mode of a test
+//! asks for it (`try`). It is not in a release image: the Dockerfile builds and copies `wb-server`
+//! only, and CI-01 refuses a product crate that depends on this one.
 //!
 //! `--version` as the only argument: the version line of the CLI that the recordings are of, and
 //! exit 0; the health check of the adapter asks for it. Any other arguments are ignored. It reads
@@ -24,10 +24,25 @@
 //! - `["replace", path]`, `["replace", path, "dir"]`, `["replace", path, "link", target]`: removes
 //!   what is at the path (from `out/`; `.` is `out/` itself), puts a directory or a link there, then a
 //!   success.
+//! - `["try", kind, ...]`: one action of the sandbox tests, reported in `out/try.json`; see
+//!   `probe.rs`. Then a success; exit 2 if the action could not be tried. The kinds:
+//!   - files: `read path`, `write path`, `create path`, `rename from to`, `link from to`;
+//!   - connections: `tcp ip:port`, `unix path`, `abstract name`, `proxy host:port` (`CONNECT`
+//!     through `HTTP_PROXY`; `status` instead of `errno`);
+//!   - processes: `scan environ|cmdline marker` (`found`, `read`, `unreadable`), `caps`;
+//!   - the worker, which is the parent: `worker-mem`, `worker-fd number bytes`, `fds`;
+//!   - `syscall name...` (`calls`): the entries of the filter, `above-highest` as `above-highest:N`;
+//!   - `detach mark` or `detach mark hang` (`pid`, `group`, `session`);
+//!   - `child kind ...`: the same file action, made by a child of the agent.
+
+// `probe::raw_call` is the one exception.
+#![deny(unsafe_code)]
+
+mod probe;
 
 use std::fs;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::Duration;
 
@@ -40,9 +55,14 @@ const CALL_ID: &str = "toolu_fake_1";
 const MAX_WAIT: Duration = Duration::from_secs(600);
 const SPLIT_PAUSE: Duration = Duration::from_millis(100);
 
+fn main() -> ExitCode {
+    // Before the runtime, which opens descriptors of its own.
+    start(probe::open_above_two(Path::new("/proc/self/fd")))
+}
+
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
-    match run().await {
+async fn start(fds: Option<Vec<Value>>) -> ExitCode {
+    match run(fds.as_deref()).await {
         Ok(code) => ExitCode::from(code),
         Err(why) => {
             eprintln!("wb-fake-agent: {why}");
@@ -51,7 +71,7 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn run() -> Result<u8, String> {
+async fn run(fds: Option<&[Value]>) -> Result<u8, String> {
     if std::env::args_os().skip(1).collect::<Vec<_>>() == ["--version"] {
         let out = writeln!(std::io::stdout(), "2.1.346 (Claude Code)");
         return out.map(|()| 0).map_err(|e| format!("stdout: {e}"));
@@ -195,6 +215,10 @@ async fn run() -> Result<u8, String> {
             });
             made.map_err(|e| format!("{}: {e}", at.display()))?;
             say(&init);
+        }
+        "try" => {
+            say(&init);
+            probe::run(&mode[1..], fds, &out_dir()?)?;
         }
         other => return Err(format!("unknown mode `{other}`")),
     }

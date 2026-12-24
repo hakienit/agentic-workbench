@@ -110,6 +110,16 @@ Each entry names the contract, why it is additive, the hash it changes, and who 
    - As built (read by the solution-architect on 2026-12-24): `lib.rs` holds the module lines known before plus `pub mod redact;`, and nothing else. `redact.rs` uses only the standard library and `serde_json`, which `wb-domain` already had. The solution-architect had no shell to diff the files.
    - Reviewed by: the solution-architect against 02, 05, 09 (no text change needed): done on 2026-12-24. The security-reviewer for the module and the code-reviewer for the diff: finished and accepted (EM report, 2026-12-24).
    - Not changed: C1, C3, C4, C5, C6.
+8. **C2, WB-010 part C (filter of the Linux sandbox).** Status: recorded on 2026-12-25, built by C-01 of `docs/specs/WB-010-tasks-c.md`; hash copied the same day; not merged. Content:
+   - One module in `crates/wb-domain/src/lib.rs`: `pub mod seccomp;`, with the line `#[cfg(all(target_os = "linux", feature = "seccomp"))]` above it. The new file `seccomp.rs` is outside the C2 file list: it holds rules of 08 §6.1, not a contract type.
+   - Reason: ADR-0029 point 3 wants one function for daemon and worker, and neither may depend on the other (02 §3).
+   - Additive under the C2 rule: a new module; no existing type, value or transition changes. The feature is off by default; only `wb-daemon`, `wb-worker` and the tests of `wb-acceptance` switch it on. It brings `seccompiler` and `libc` into `wb-domain` (02 §3), so `wb-server` does not get them.
+   - Hash it changes: C2 only. Planned red window: from C-01 until this update. The solution-architect copied the value that the engineer of C-01 computed and did not recompute it (no shell in that task). The live freeze test passes with the updated record (EM's run, 2026-12-25: 21 of 21); no other hash changed.
+   - As read by the solution-architect on 2026-12-25: `lib.rs` holds the module lines of entry 7 plus the two lines above, and nothing else. The files were not diffed.
+   - Reviewed by: the solution-architect against 02 (§3 updated), 05 and 09 (no change needed). The security-reviewer for `seccomp.rs`: accepted at commit c28a373, no critical or high finding (EM report, 2026-12-25). The code-reviewer for the diff: accepted at commit 52314da, no critical or high finding (EM report, 2026-12-25). The later change of the test in `seccomp.rs` for the call numbers 336 and 337: accepted by the security-reviewer at commit 3e7292c (EM report, 2026-12-25). A further change in `seccomp.rs` refuses `prlimit64` with a pid other than 0. The security-reviewer and the code-reviewer both accept it, and the change for 336 and 337, at commit 4af8d49 (EM report, 2026-12-25). The C2 hash does not change through it, because `seccomp.rs` is not in the file list of C2. This entry is complete.
+   - After that review `seccomp.rs` gets one more entry, for the gaps in the call tables (built with C-04). The file is outside C2, so the hash stays; the security-reviewer reads the change with C-04.
+   - In the same task, outside C1 to C6: C7 (`crates/wb-domain/src/adapter.rs`, open until G2, no hash) gets the field `readOnlyHomeFiles` in `AdapterHealth` (03 §3.3). A missing field reads as an empty list.
+   - Not changed: C1, C3, C4, C5, C6.
 
 ## Review by the owning section
 

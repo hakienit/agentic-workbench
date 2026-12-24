@@ -16,8 +16,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, getpgrp, getpid};
+use uuid::Uuid;
 
 use super::journal::Record;
+#[cfg(any(target_os = "linux", test))]
+use crate::failpoint;
+#[cfg(any(target_os = "linux", test))]
+use crate::sandbox::{LAUNCHER_ARG0, MODE, WORKER_ARG0};
 
 /// How long the tree may take to be gone.
 const DEAD_WITHIN: Duration = Duration::from_secs(5);
@@ -115,8 +120,9 @@ impl Table {
         }
     }
 
-    pub fn real() -> Table {
-        Table::new(Arc::new(read))
+    /// The process table of this machine, for the attempt of the worker `worker`.
+    pub fn real(worker: Uuid) -> Table {
+        Table::new(Arc::new(move |out_dir| read(out_dir, worker)))
     }
 
     fn read(&mut self, out_dir: &OsStr, limit: Duration) -> io::Result<Vec<Row>> {
@@ -303,8 +309,7 @@ pub fn start_of(pid: u32) -> Option<String> {
 }
 
 /// State, parent, group and start time of `/proc/<pid>/stat`. The name in it can hold anything.
-#[cfg(any(target_os = "linux", test))]
-fn parse_stat(stat: &[u8]) -> Option<(bool, u32, u32, String)> {
+pub(super) fn parse_stat(stat: &[u8]) -> Option<(bool, u32, u32, String)> {
     let text = String::from_utf8_lossy(stat);
     let mut fields = text.get(text.rfind(')')? + 1..)?.split_ascii_whitespace();
     let state = fields.next()?;
@@ -324,21 +329,84 @@ fn parse_uid(status: &[u8]) -> Option<u32> {
     ids.split_ascii_whitespace().nth(1)?.parse().ok()
 }
 
+/// Whether these are the arguments of the launcher or of the worker of this id (1.4 and section
+/// 7), argument by argument. `any_pid`: a test build, where a run without isolation has a worker
+/// that is not process 1 of a namespace of its own.
+#[cfg(any(target_os = "linux", test))]
+fn of_attempt(args: &[&[u8]], id: &[u8], process_1: bool, any_pid: bool) -> bool {
+    let [zero, mode, flag, found, rest @ ..] = args else {
+        return false;
+    };
+    if *flag != b"--id" || *found != id {
+        return false;
+    }
+    // Of the launcher the start does not know what follows.
+    let launcher = *zero == LAUNCHER_ARG0.as_bytes() && *mode == MODE.as_bytes();
+    let worker = *zero == WORKER_ARG0.as_bytes()
+        && *mode == b"run"
+        && (process_1 || any_pid)
+        && failpoint::only_worker_switches(rest);
+    launcher || worker
+}
+
+/// Whether it is process 1 of a pid namespace below the daemon's: `NSpid` of its `status`.
+#[cfg(any(target_os = "linux", test))]
+fn inner_process_1(status: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(status);
+    let Some(ids) = text.lines().find_map(|line| line.strip_prefix("NSpid:")) else {
+        return false;
+    };
+    let mut ids = ids.split_ascii_whitespace();
+    // A lone number is the namespace of the daemon, whose process 1 is the init of the machine.
+    ids.next().is_some() && ids.next_back() == Some("1")
+}
+
 #[cfg(target_os = "linux")]
-pub(super) fn read(out_dir: &OsStr) -> io::Result<Vec<Row>> {
+pub(super) fn read(out_dir: &OsStr, worker: Uuid) -> io::Result<Vec<Row>> {
+    read_proc(Path::new("/proc"), out_dir, worker, me().uid)
+}
+
+/// `None`: the process has ended while it was read. Every other error fails the look: a process
+/// that is left out counts as dead. The rule of `limits.rs`.
+#[cfg(any(target_os = "linux", test))]
+fn unless_ended(read: io::Result<Vec<u8>>) -> io::Result<Option<Vec<u8>>> {
+    match read {
+        Ok(read) => Ok(Some(read)),
+        Err(e)
+            if e.kind() == io::ErrorKind::NotFound
+                || e.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The table below `proc`. A process is of the attempt by the marker in its environment or by its
+/// arguments: the environment of the worker cannot be read, since it is not dumpable.
+#[cfg(any(target_os = "linux", test))]
+fn read_proc(
+    proc: &Path,
+    out_dir: &OsStr,
+    worker: Uuid,
+    uid_of_daemon: u32,
+) -> io::Result<Vec<Row>> {
     use std::os::unix::ffi::OsStrExt as _;
 
     let marker = [MARKER.as_bytes(), out_dir.as_bytes()].concat();
+    let id = worker.to_string();
+    // A look must see a process of another user: else `/proc` may hide them (`hidepid`), and
+    // finding nothing would say nothing.
+    std::fs::read(proc.join("1/stat"))?;
     let mut rows = Vec::new();
-    for entry in std::fs::read_dir("/proc")? {
+    for entry in std::fs::read_dir(proc)? {
         let entry = entry?;
         let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse().ok()) else {
             continue;
         };
-        // A process that ends while it is read is not listed.
-        let (Ok(status), Ok(stat)) = (
-            std::fs::read(entry.path().join("status")),
-            std::fs::read(entry.path().join("stat")),
+        let (Some(status), Some(stat)) = (
+            unless_ended(std::fs::read(entry.path().join("status")))?,
+            unless_ended(std::fs::read(entry.path().join("stat")))?,
         ) else {
             continue;
         };
@@ -349,6 +417,18 @@ pub(super) fn read(out_dir: &OsStr) -> io::Result<Vec<Row>> {
         };
         let marked = std::fs::read(entry.path().join("environ"))
             .is_ok_and(|env| env.split(|b| *b == 0).any(|e| e == marker));
+        let cmdline = std::fs::read(entry.path().join("cmdline")).unwrap_or_default();
+        let args: Vec<&[u8]> = cmdline
+            .strip_suffix(&[0])
+            .unwrap_or(&cmdline)
+            .split(|b| *b == 0)
+            .collect();
+        let process_1 = inner_process_1(&status);
+        let any_pid = cfg!(feature = "failpoints");
+        let marked = marked || of_attempt(&args, id.as_bytes(), process_1, any_pid);
+        // A process that is ending has no arguments any more, and its namespace may still be
+        // emptied. An agent can empty its own arguments, but is never process 1.
+        let unsure = uid == uid_of_daemon && process_1 && !zombie && cmdline.is_empty();
         rows.push(Row {
             pid,
             ppid,
@@ -357,7 +437,7 @@ pub(super) fn read(out_dir: &OsStr) -> io::Result<Vec<Row>> {
             start,
             zombie,
             marked,
-            unsure: false,
+            unsure,
         });
     }
     Ok(rows)
@@ -388,7 +468,7 @@ fn ps(args: &[&str]) -> io::Result<String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(super) fn read(out_dir: &OsStr) -> io::Result<Vec<Row>> {
+pub(super) fn read(out_dir: &OsStr, _: Uuid) -> io::Result<Vec<Row>> {
     let path = out_dir.to_string_lossy();
     let tail = plain_tail(&path);
     let columns = "pid=,ppid=,pgid=,uid=,stat=,lstart=,command=";
@@ -571,6 +651,159 @@ mod tests {
 
     fn held(pid: u32) -> Worker {
         Worker { pid, start: None }
+    }
+
+    /// One process of a made-up `/proc`. `args`: `None` for a `cmdline` that cannot be read.
+    fn process(proc: &Path, pid: u32, uid: u32, ns: &str, state: char, args: Option<&[&str]>) {
+        let dir = proc.join(pid.to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let status = format!("Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nNSpid:\t{ns}\n");
+        std::fs::write(dir.join("status"), status).unwrap();
+        let zeros = "0 ".repeat(16);
+        let stat = format!("{pid} (x) {state} 1 {pid} {zeros}{pid}00");
+        std::fs::write(dir.join("stat"), stat).unwrap();
+        match args {
+            Some(args) => {
+                let line: String = args.iter().map(|a| format!("{a}\0")).collect();
+                std::fs::write(dir.join("cmdline"), line).unwrap();
+            }
+            None => std::fs::create_dir(dir.join("cmdline")).unwrap(),
+        }
+    }
+
+    /// WB-010 part C, section 7: what a later start of the daemon finds by the arguments.
+    #[test]
+    fn launcher_and_worker_are_found_by_their_arguments() {
+        let tmp = TempDir::new();
+        let proc = tmp.path();
+        let id = Uuid::from_u128(5);
+        let (w, longer) = (id.to_string(), format!("{id}x"));
+        let launcher = [
+            LAUNCHER_ARG0,
+            "sandbox-launcher",
+            "--id",
+            w.as_str(),
+            "17",
+            "/a",
+        ];
+        let worker = [WORKER_ARG0, "run", "--id", w.as_str()];
+        let other_id = [WORKER_ARG0, "run", "--id", longer.as_str()];
+        let more = [WORKER_ARG0, "run", "--id", w.as_str(), "extra"];
+        let path = ["/usr/local/bin/wb-worker", "run", "--id", w.as_str()];
+        let within = format!("wb-worker run --id {w}");
+        let shell = ["sh", "-c", within.as_str()];
+        std::fs::create_dir(proc.join("1")).unwrap();
+        std::fs::write(proc.join("1/stat"), "1 (init) S 0 1 0").unwrap();
+        // Of the attempt: the outer process of the launcher, and the worker as process 1.
+        process(proc, 100, 501, "100", 'S', Some(&launcher));
+        process(proc, 101, 501, "101\t1", 'S', Some(&worker));
+        // Unsure: process 1 of a namespace of this user without arguments.
+        process(proc, 103, 501, "103\t1", 'S', Some(&[]));
+        process(proc, 104, 501, "104\t4\t1", 'R', None);
+        // None of these: another user, the daemon's own namespace, no process 1, a zombie.
+        process(proc, 105, 502, "105\t1", 'S', Some(&[]));
+        process(proc, 106, 501, "106", 'S', Some(&[]));
+        process(proc, 107, 501, "107\t3", 'S', Some(&[]));
+        process(proc, 108, 501, "108\t1", 'Z', Some(&[]));
+        process(proc, 109, 502, "109", 'S', None);
+        // The daemon's own namespace with its lone number, also when that number is 1.
+        process(proc, 115, 501, "1", 'S', Some(&[]));
+        // None of these has the arguments.
+        process(proc, 110, 501, "110\t1", 'S', Some(&other_id));
+        process(proc, 111, 501, "111\t1", 'S', Some(&more));
+        process(proc, 112, 501, "112\t1", 'S', Some(&path));
+        process(proc, 113, 501, "113\t1", 'S', Some(&shell));
+        // The marker in the environment still counts.
+        process(proc, 114, 501, "114", 'S', Some(&shell));
+        std::fs::write(proc.join("114/environ"), "A=1\0WB_OUTPUT_DIR=/o\0").unwrap();
+
+        let rows = read_proc(proc, OsStr::new("/o"), id, 501).unwrap();
+        let of = |pick: fn(&Row) -> bool| {
+            let mut pids: Vec<u32> = rows.iter().filter(|r| pick(r)).map(|r| r.pid).collect();
+            pids.sort_unstable();
+            pids
+        };
+        assert_eq!(of(|r| r.marked), [100, 101, 114]);
+        assert_eq!(of(|r| r.unsure), [103, 104]);
+
+        // The record holds the outer process, which is dead: the arguments still find the two.
+        let dead = Worker {
+            pid: 99,
+            start: Some("9900".to_owned()),
+        };
+        let mine = Me {
+            pid: 7,
+            pgid: 7,
+            uid: 501,
+        };
+        let chosen = select(
+            &rows,
+            Some(&dead),
+            &Roots::new(),
+            mine,
+            &mut BTreeSet::new(),
+        );
+        // In the order of `read_dir`, which has none. The order of the kills does not matter: each
+        // process gets SIGKILL, and the end of process 1 takes its namespace with it.
+        let mut pids: Vec<u32> = chosen.into_iter().map(|t| t.0).collect();
+        pids.sort_unstable();
+        assert_eq!(pids, [100, 101, 114]);
+
+        // A process that is gone is left out. One that cannot be read for another reason fails the
+        // look: left out, it would count as dead.
+        std::fs::create_dir(proc.join("120")).unwrap();
+        assert!(read_proc(proc, OsStr::new("/o"), id, 501).is_ok());
+        for file in ["status", "stat"] {
+            let _ = std::fs::remove_file(proc.join("120/status"));
+            let path = proc.join("120").join(file);
+            std::fs::create_dir(&path).unwrap();
+            if file == "stat" {
+                std::fs::write(proc.join("120/status"), "Uid:\t501\t501\n").unwrap();
+            }
+            assert!(
+                read_proc(proc, OsStr::new("/o"), id, 501).is_err(),
+                "{file}"
+            );
+            std::fs::remove_dir(&path).unwrap();
+        }
+        let ended = io::Error::from_raw_os_error(rustix::io::Errno::SRCH.raw_os_error());
+        assert_eq!(unless_ended(Err(ended)).unwrap(), None);
+
+        // `hidepid`: a look that sees no process of another user has failed.
+        std::fs::remove_file(proc.join("1/stat")).unwrap();
+        assert!(read_proc(proc, OsStr::new("/o"), id, 501).is_err());
+    }
+
+    #[test]
+    fn the_worker_is_process_1_except_in_a_test_build() {
+        let of = |args: &[&str], process_1, any_pid| {
+            let args: Vec<&[u8]> = args.iter().map(|a| a.as_bytes()).collect();
+            of_attempt(&args, b"w", process_1, any_pid)
+        };
+        let worker = [WORKER_ARG0, "run", "--id", "w"];
+        assert!(of(&worker, true, false));
+        assert!(!of(&worker, false, false));
+        assert!(of(&worker, false, true));
+        let launcher = [LAUNCHER_ARG0, "sandbox-launcher", "--id", "w"];
+        assert!(of(&launcher, false, false));
+        for args in [
+            &[WORKER_ARG0, "sandbox-launcher", "--id", "w"][..],
+            &[LAUNCHER_ARG0, "run", "--id", "w"],
+            &[WORKER_ARG0, "run", "--i", "w"],
+            &[WORKER_ARG0, "run", "--id", "v"],
+            &[WORKER_ARG0, "run", "--id"],
+        ] {
+            assert!(!of(args, true, true), "{args:?}");
+        }
+        // The switches of a test build, and only those.
+        let switched = [
+            WORKER_ARG0,
+            "run",
+            "--id",
+            "w",
+            "--failpoint-skip-self-check",
+        ];
+        assert_eq!(of(&switched, true, false), cfg!(feature = "failpoints"));
     }
 
     fn after_restart(pid: u32, start: &str) -> Worker {
@@ -920,7 +1153,7 @@ mod tests {
             .unwrap();
         let worker = held(leader.id());
         thread::sleep(Duration::from_millis(500));
-        let mut table = Table::real();
+        let mut table = Table::real(Uuid::nil());
         assert!(kill(&mut table, &out, Some(&worker), &mut Roots::new()));
         assert_eq!(stranger.try_wait().unwrap(), None);
         stranger.kill().unwrap();
@@ -928,7 +1161,7 @@ mod tests {
         assert!(leader.try_wait().unwrap().is_some() || leader.wait().is_ok());
         assert!(!marked.wait().unwrap().success());
         assert_eq!(bystander.try_wait().unwrap(), None);
-        let group = read(out.as_os_str()).unwrap();
+        let group = read(out.as_os_str(), Uuid::nil()).unwrap();
         assert!(!group.iter().any(|r| r.pgid == worker.pid && !r.zombie));
         bystander.kill().unwrap();
         bystander.wait().unwrap();

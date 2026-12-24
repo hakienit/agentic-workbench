@@ -11,3 +11,11 @@ serde_json.workspace = true
 sha2.workspace = true
 uuid = { workspace = true, features = ["serde"] }
 time = { workspace = true, features = ["serde", "formatting", "parsing"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+seccompiler = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
+
+[features]
+# The filter of the Linux sandbox (`seccomp.rs`). Only `wb-daemon` and `wb-worker` switch it on.
+seccomp = ["dep:seccompiler", "dep:libc"]

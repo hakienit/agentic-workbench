@@ -65,7 +65,7 @@
         "crates/wb-domain/src/command.rs",
         "crates/wb-domain/src/state"
       ],
-      "sha256": "cb9ba2ce5670cbc586d9700f8e99f777de92ab2f95659b1bdad52ad9a3b58fe0"
+      "sha256": "b579a99a1e0562e1dfc4ee3ea5e3d147ba90b2c8e285227d23daa0370ab31eda"
     },
     {
       "id": "C3",

@@ -73,7 +73,7 @@ Ký hiệu: **PK** khoá chính, **UQ** duy nhất, **FK** khoá ngoại, **IX**
 
 **`node_capability`** (entity NodeCapability)
 - Cột: `node_id`, `key`, `value` (`jsonb`), `reported_at`.
-- PK `(node_id, key)`. Ví dụ khoá: `framework/claude-code` (phiên bản), `isolation/process`, `isolation/container`, `runtime/node`, `credential/cli-login`.
+- PK `(node_id, key)`. Ví dụ khoá: `framework/claude-code` (phiên bản), `isolation/process`, `isolation/container`, `runtime/node`, `credential/cli-login`, `consent/projects` (mảng `project_id` đã được chủ node xác nhận, 04 §7.2; bổ sung 2026-12-25).
 - Mỗi `CapabilityReport` thay toàn bộ tập của node trong một transaction.
 
 **`enrollment_token`** (ĐX-07-5: bảng thêm, cần cho Q-11)

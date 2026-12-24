@@ -38,8 +38,13 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {
+        // The daemon asks the worker that it starts for its version (WB-010 part C, 1.5).
+        ["--version"] => println!("wb-worker {}", env!("CARGO_PKG_VERSION")),
         ["--capabilities"] => capabilities(),
-        ["run"] => run(),
+        // As `wb-worker run`, whose id and test switches this program only accepts.
+        ["run", rest @ ..] if rest.is_empty() || rest[0].starts_with("--") => run(),
+        // It checks nothing: the probe of the daemon passes.
+        ["--self-check", ..] => {}
         ["sleeper", _] => std::thread::sleep(MAX_SLEEP),
         ["swap-parent", path, target, pid_file] => {
             // Its child has another parent once this process is gone.

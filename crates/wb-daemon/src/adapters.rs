@@ -5,6 +5,7 @@ use std::io::{Read as _, Write as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -13,20 +14,34 @@ use wb_domain::adapter::{AdapterHealth, HealthStatus};
 use wb_domain::values::AgentFrameworkId;
 use wb_proto::{Message as _, pb};
 
+use crate::state;
+
 const CHECK_LIMIT: Duration = Duration::from_secs(10);
+/// How long after a check that failed the next one is made, instead of after the hour.
+pub const CHECK_AGAIN: Duration = Duration::from_secs(60);
+/// What `--version` of the worker of this installation prints.
+const WORKER_VERSION: &str = concat!("wb-worker ", env!("CARGO_PKG_VERSION"));
+/// The word of `status` for a worker that does not print it.
+pub const OTHER_VERSION: &str = "worker_version";
 const OUTPUT_MAX: usize = 64 * 1024;
 /// What the control plane takes for one capability, and for one report less the three of the host.
 const VALUE_MAX: usize = 4 * 1024;
-const ADAPTERS_MAX: usize = 61;
+const ADAPTERS_MAX: usize = 59;
 /// All adapter entries of one report as they are encoded, with keys and framing: beside the 1,000
 /// streams of a `Hello` the message stays within what the control plane takes (10.8).
-const ENTRIES_MAX: usize = 16 * 1024;
+const ENTRIES_MAX: usize = 11 * 1024;
 
 /// A configured adapter that can be used.
 #[derive(Clone)]
 pub struct Adapter {
     /// Holds `repo_config_paths`.
     pub health: AdapterHealth,
+}
+
+/// The environment variable that names the program of an adapter for `wb-worker`.
+pub fn variable(id: &AgentFrameworkId) -> String {
+    let id = id.as_str().to_ascii_uppercase().replace('-', "_");
+    format!("WB_ADAPTER_{id}_BINARY")
 }
 
 /// One report of the worker, as far as it concerns configured adapters.
@@ -54,6 +69,9 @@ pub struct Adapters {
     renamed: BTreeSet<AgentFrameworkId>,
     /// `None` until the check is done.
     found: Mutex<Option<BTreeMap<AgentFrameworkId, Found>>>,
+    other_version: AtomicBool,
+    /// The last check learned nothing from the worker.
+    failed: AtomicBool,
 }
 
 impl Adapters {
@@ -63,6 +81,8 @@ impl Adapters {
             binaries,
             renamed: BTreeSet::new(),
             found: Mutex::default(),
+            other_version: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
         }
     }
 
@@ -75,22 +95,56 @@ impl Adapters {
         self.found.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Runs the worker once. Blocks for at most 10 s. Without a configured adapter nothing is
-    /// started.
+    /// [`Adapters::check`], then the word for `status` about why nothing is reported.
+    pub fn check_for(&self, data: &Path) {
+        self.check();
+        if let Err(e) = state::say_adapters(data, self.refused()) {
+            // Only `status` misses it. Not `eprintln!`: it panics when the reader of stderr is gone.
+            let line = "wb-daemon: cannot keep the word about the adapters";
+            let _ = writeln!(std::io::stderr(), "{line}: {e}");
+        }
+    }
+
+    /// Runs the worker twice: for its version, then for its adapters. Blocks for at most 20 s.
+    /// Without a configured adapter nothing is started.
     pub fn check(&self) {
         self.check_into(&mut |line| {
             let _ = writeln!(std::io::stderr(), "wb-daemon: warning: {line}");
         });
     }
 
+    /// Only a version that was read and is another one takes the adapters away. After any other
+    /// failure the result of the last check stays; the first check has none to keep.
     fn check_into(&self, warn: &mut dyn FnMut(String)) {
-        let answer = if self.binaries.is_empty() {
-            Answer::default()
+        let first = !self.checked();
+        let version = match self.binaries.is_empty() {
+            true => Ok(true),
+            false => self.same_version(CHECK_LIMIT),
+        };
+        // 01 section 10: a worker of another version gets no work, so nothing of it is reported.
+        let other = match version {
+            Ok(same) => !same,
+            Err(_) if first => true,
+            Err(why) => return self.keep(why, warn),
+        };
+        self.other_version.store(other, Ordering::SeqCst);
+        let answer = if other {
+            warn("no adapter is reported: wb-worker is not of this version".to_owned());
+            Ok(Answer::default())
+        } else if self.binaries.is_empty() {
+            Ok(Answer::default())
         } else {
-            self.ask(CHECK_LIMIT).unwrap_or_else(|why| {
+            self.ask(CHECK_LIMIT)
+        };
+        let failed = version.is_err() || answer.is_err();
+        self.failed.store(failed, Ordering::SeqCst);
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(why) if first => {
                 warn(format!("no adapter is reported: {why}"));
                 Answer::default()
-            })
+            }
+            Err(why) => return self.keep(why, warn),
         };
         for id in &answer.left_out {
             // An id of the fixed format, never a text of the worker.
@@ -109,12 +163,49 @@ impl Adapters {
         }
     }
 
+    fn keep(&self, why: &str, warn: &mut dyn FnMut(String)) {
+        self.failed.store(true, Ordering::SeqCst);
+        let again = CHECK_AGAIN.as_secs();
+        warn(format!(
+            "the adapters of the last check stay, the next one is in {again} s: {why}"
+        ));
+    }
+
+    /// The last check failed: the next one is due after [`CHECK_AGAIN`].
+    pub fn failed(&self) -> bool {
+        self.failed.load(Ordering::SeqCst)
+    }
+
+    /// `wb-worker --version` by its absolute path, in an empty environment. `Err`: no version was
+    /// read, so nothing is known of it.
+    fn same_version(&self, limit: Duration) -> Result<bool, &'static str> {
+        let out = run(&self.worker, "--version", std::iter::empty(), &[], limit)?;
+        let out = out.trim_ascii();
+        if !out.starts_with(b"wb-worker ") {
+            return Err("the worker did not print its version");
+        }
+        Ok(out == WORKER_VERSION.as_bytes())
+    }
+
+    /// Why the last check reports no adapter, as a word for `status`.
+    pub fn refused(&self) -> Option<&'static str> {
+        self.other_version
+            .load(Ordering::SeqCst)
+            .then_some(OTHER_VERSION)
+    }
+
     /// `wb-worker --capabilities`, in an environment built from empty.
     fn ask(&self, limit: Duration) -> Result<Answer, &'static str> {
         let inherited = ["PATH", "LANG"]
             .into_iter()
             .filter_map(|name| Some((name, std::env::var_os(name)?)));
-        let output = run(&self.worker, inherited, &self.variables(), limit)?;
+        let output = run(
+            &self.worker,
+            "--capabilities",
+            inherited,
+            &self.variables(),
+            limit,
+        )?;
         let report: serde_json::Value =
             serde_json::from_slice(&output).map_err(|_| "the worker did not print its adapters")?;
         let list = report["adapters"]
@@ -171,10 +262,7 @@ impl Adapters {
     pub fn variables(&self) -> Vec<(String, PathBuf)> {
         self.binaries
             .iter()
-            .map(|(id, binary)| {
-                let id = id.as_str().to_ascii_uppercase().replace('-', "_");
-                (format!("WB_ADAPTER_{id}_BINARY"), binary.clone())
-            })
+            .map(|(id, binary)| (variable(id), binary.clone()))
             .collect()
     }
 
@@ -192,12 +280,13 @@ impl Adapters {
 /// killed at the end, so that a child of the worker does not stay.
 fn run<'a>(
     worker: &Path,
+    command: &str,
     inherited: impl Iterator<Item = (&'a str, std::ffi::OsString)>,
     variables: &[(String, PathBuf)],
     limit: Duration,
 ) -> Result<Vec<u8>, &'static str> {
     let mut child = Command::new(worker)
-        .arg("--capabilities")
+        .arg(command)
         .env_clear()
         .envs(inherited)
         .envs(variables.iter().map(|(name, value)| (name, value)))
@@ -256,6 +345,17 @@ pub mod testing {
     /// open for writing when it is started.
     pub fn script(dir: &Path, body: &str) -> PathBuf {
         let path = dir.join("worker");
+        // It answers `--version` as the worker of this installation does.
+        let version = format!(
+            "[ \"$1\" = --version ] && {{ echo '{}'; exit 0; }}",
+            super::WORKER_VERSION
+        );
+        raw_script(&path, &format!("{version}\n{body}"));
+        path
+    }
+
+    /// A script that is `body` and nothing else.
+    pub fn raw_script(path: &Path, body: &str) {
         let made = Command::new("/bin/sh")
             .args([
                 "-c",
@@ -263,11 +363,10 @@ pub mod testing {
                 "sh",
             ])
             .arg(body)
-            .arg(&path)
+            .arg(path)
             .status()
             .unwrap();
         assert!(made.success());
-        path
     }
 }
 
@@ -277,7 +376,7 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::testing::script;
+    use super::testing::{raw_script, script};
     use super::*;
     use crate::identity::testing::TempDir;
 
@@ -303,6 +402,58 @@ mod tests {
             .iter()
             .map(|n| (id(n), PathBuf::from(format!("/bin/{n}"))));
         Adapters::new(worker, binaries.collect())
+    }
+
+    #[test]
+    fn a_later_check_that_fails_keeps_what_the_last_one_found() {
+        let tmp = TempDir::new();
+        let report = json!({"adapters": [health("fake-one", "healthy")]}).to_string();
+        let good = format!("echo '{report}'");
+        let worker = script(tmp.path(), &good);
+        let adapters = adapters(worker.clone(), &["fake-one"]);
+        adapters.check();
+        assert!(!adapters.failed());
+        let found = |why: &str| {
+            assert_eq!(adapters.capabilities().len(), 1, "{why}");
+            assert!(adapters.usable(&id("fake-one")).is_some(), "{why}");
+            assert_eq!(adapters.refused(), None, "{why}");
+        };
+
+        // Each failure after a check that was fine.
+        let fails = |why: &str, fail: &dyn Fn()| {
+            fail();
+            adapters.check();
+            found(why);
+            assert!(adapters.failed(), "{why}");
+            script(tmp.path(), &good);
+            adapters.check();
+            found(why);
+            assert!(!adapters.failed(), "well again after: {why}");
+        };
+        fails("no adapters printed", &|| {
+            script(tmp.path(), "exit 1");
+        });
+        fails("no version printed", &|| raw_script(&worker, "exit 1"));
+        fails("it cannot be started", &|| {
+            std::fs::remove_file(&worker).unwrap();
+        });
+
+        raw_script(&worker, "echo 'wb-worker 0.0.0-other'");
+        adapters.check();
+        assert!(adapters.capabilities().is_empty());
+        assert_eq!(adapters.refused(), Some(OTHER_VERSION));
+        assert!(!adapters.failed());
+    }
+
+    /// There is nothing to keep, so it is taken for another version; the next check comes soon.
+    #[test]
+    fn a_first_check_that_reads_no_version_reports_nothing() {
+        let tmp = TempDir::new();
+        let adapters = adapters(tmp.path().join("no-such-worker"), &["fake-one"]);
+        adapters.check();
+        assert!(adapters.checked() && adapters.failed());
+        assert!(adapters.capabilities().is_empty());
+        assert_eq!(adapters.refused(), Some(OTHER_VERSION));
     }
 
     #[test]
@@ -399,6 +550,58 @@ mod tests {
         assert_eq!(ask(fine).map(|a| a.found.len()), Ok(1), "the control");
     }
 
+    /// 01 section 10. The answer depends on an empty environment.
+    #[test]
+    fn a_worker_of_another_version_has_no_adapter() {
+        let tmp = TempDir::new();
+        let report = json!({ "adapters": [health("fake-good", "healthy")] });
+        let longer = format!("{WORKER_VERSION} x");
+        for (answer, taken) in [
+            (WORKER_VERSION, true),
+            ("wb-worker 0.0.0", false),
+            (&longer, false),
+        ] {
+            let path = tmp.path().join("worker");
+            let body = format!(
+                "[ \"$1\" = --version ] && {{ [ -z \"$HOME\" ] && echo '{answer}'; exit 0; }}\n\
+                 echo '{report}'"
+            );
+            raw_script(&path, &body);
+            let adapters = adapters(path, &["fake-good"]);
+            let mut lines = Vec::new();
+            adapters.check_into(&mut |line| lines.push(line));
+            assert_eq!(
+                adapters.capabilities().len(),
+                usize::from(taken),
+                "{answer}"
+            );
+            assert_eq!(
+                adapters.usable(&id("fake-good")).is_some(),
+                taken,
+                "{answer}"
+            );
+            assert_eq!(adapters.refused(), (!taken).then_some(OTHER_VERSION));
+            assert_eq!(lines.len(), usize::from(!taken), "{lines:?}");
+        }
+        // The word is kept for `status`, and goes with the next good check.
+        let data = tmp.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let path = tmp.path().join("worker");
+        for (body, word) in [
+            ("exit 1", Some(OTHER_VERSION)),
+            (&format!("echo '{WORKER_VERSION}'"), None),
+        ] {
+            raw_script(&path, body);
+            adapters(path.clone(), &["fake-good"]).check_for(&data);
+            let kept = std::fs::read_to_string(data.join("adapters")).ok();
+            assert_eq!(kept.as_deref(), word, "{body}");
+        }
+        // Without a configured adapter nothing is started.
+        let none = adapters(tmp.path().join("absent"), &[]);
+        none.check();
+        assert_eq!(none.refused(), None);
+    }
+
     #[test]
     fn a_renamed_binary_that_is_not_usable_gets_one_line() {
         let tmp = TempDir::new();
@@ -433,9 +636,9 @@ mod tests {
         }
     }
 
-    /// Each entry passes the limit for one value; four of them pass the limit for all.
+    /// Each entry passes the limit for one value; three of them pass the limit for all.
     #[test]
-    fn the_entries_together_stay_within_16_kib_and_what_is_left_out_is_named() {
+    fn the_entries_together_stay_within_11_kib_and_what_is_left_out_is_named() {
         let tmp = TempDir::new();
         let names = ["fake-a", "fake-b", "fake-c", "fake-d", "fake-e"];
         let entries: Vec<Value> = names
@@ -451,8 +654,8 @@ mod tests {
         let worker = script(tmp.path(), &format!("cat <<'END'\n{report}\nEND"));
         let adapters = adapters(worker, &names);
         let taken = adapters.ask(CHECK_LIMIT).unwrap();
-        assert_eq!(taken.found.len(), 4);
-        assert_eq!(taken.left_out, [id("fake-e")]);
+        assert_eq!(taken.found.len(), 2);
+        assert_eq!(taken.left_out, ["fake-c", "fake-d", "fake-e"].map(id));
         let size = encoded(taken.found.values().map(|f| f.capability.clone()).collect());
         assert!(
             size <= ENTRIES_MAX && size > ENTRIES_MAX - VALUE_MAX,
@@ -460,7 +663,7 @@ mod tests {
         );
         // What is left out cannot be used.
         adapters.check();
-        assert!(adapters.usable(&id("fake-d")).is_some());
-        assert!(adapters.usable(&id("fake-e")).is_none());
+        assert!(adapters.usable(&id("fake-b")).is_some());
+        assert!(adapters.usable(&id("fake-c")).is_none());
     }
 }

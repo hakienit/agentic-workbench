@@ -109,6 +109,11 @@ pub struct Daemon {
     pub data_dir: PathBuf,
     log_dir: PathBuf,
     seeds: Seeds,
+    /// The program that `run` and the commands start.
+    pub program: PathBuf,
+    /// Words in front of the program of `run`: a wrapper that ends with `--`. It gets the
+    /// variables as `--env name=value`, because `sudo` drops the environment.
+    pub under: Vec<String>,
 }
 
 impl Daemon {
@@ -138,12 +143,14 @@ impl Daemon {
             root,
             log_dir: log_dir.to_path_buf(),
             seeds,
+            program: bin(),
+            under: Vec::new(),
         }
     }
 
     /// `wb-daemon <args>` as given: no `--data-dir` is added. `stdin` is written and closed.
     pub async fn exec(&self, args: &[&str], stdin: Option<&str>) -> Output {
-        let mut child = tokio::process::Command::new(bin())
+        let mut child = tokio::process::Command::new(&self.program)
             .args(args)
             .env_clear()
             .env("HOME", self.root.join("home"))
@@ -244,17 +251,25 @@ impl Daemon {
         let log = self.log_dir.join(format!("daemon-{}.log", next_id()));
         let out = std::fs::File::create(&log)
             .unwrap_or_else(|e| panic!("cannot create {}: {e}", log.display()));
-        let mut command = match held {
-            None => tokio::process::Command::new(bin()),
-            // `exec` keeps the pid.
-            Some(file) => {
-                let mut sh = tokio::process::Command::new("/bin/sh");
-                sh.args(["-c", "exec 9<\"$0\"; exec \"$@\""])
-                    .arg(file)
-                    .arg(bin());
-                sh
-            }
-        };
+        let mut words: Vec<std::ffi::OsString> = Vec::new();
+        // `exec` keeps the pid.
+        if let Some(file) = held {
+            words = ["/bin/sh", "-c", "exec 9<\"$0\"; exec \"$@\""]
+                .map(Into::into)
+                .to_vec();
+            words.push(file.into());
+        }
+        if !self.under.is_empty() {
+            words.extend(self.under.iter().map(Into::into));
+            let home = self.root.join("home");
+            let home = format!("HOME={}", home.display());
+            let all = std::iter::once(home).chain(vars.iter().map(|(k, v)| format!("{k}={v}")));
+            words.extend(all.flat_map(|v| ["--env".into(), v.into()]));
+            words.push("--".into());
+        }
+        words.push((&self.program).into());
+        let mut command = tokio::process::Command::new(&words[0]);
+        command.args(&words[1..]);
         let child = command
             .args(["run", "--data-dir", self.dir_arg()])
             .env_clear()

@@ -57,6 +57,14 @@ use wb_proto::pb;
 use wb_proto::pb::worker_ipc::Frame;
 
 pub const WORKER: &str = env!("CARGO_BIN_EXE_wb-worker");
+/// Outside a sandbox the self-check of Linux fails (WB-010-tasks-c.md section 12, choice 2): there
+/// these tests need the `failpoints` build, and leave the check out as a daemon without isolation
+/// does.
+pub const SWITCHES: &[&str] = if cfg!(all(target_os = "linux", feature = "failpoints")) {
+    &["--failpoint-skip-self-check"]
+} else {
+    &[]
+};
 /// Not a key of any format: the worker redacts it as the exact value of the variable.
 pub const API_KEY: &str = "wb-test-api-key-0001";
 /// Longest wait for a frame or for the end of the worker.
@@ -644,6 +652,7 @@ impl Worker {
     pub fn spawn(extra: &[(&str, &str)]) -> Worker {
         let mut child = Command::new(WORKER)
             .arg("run")
+            .args(SWITCHES)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("LANG", "C.UTF-8")

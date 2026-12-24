@@ -255,8 +255,12 @@ pub struct AdapterHealth {
     pub capabilities: Vec<AdapterCapability>,  // Subagents | StructuredOutput | InBandApproval | TokenUsage
     pub detail: Option<String>,
     pub checked_at: Timestamp,
+    pub repo_config_paths: Vec<String>,    // mục 11.6
+    pub read_only_home_files: Vec<String>, // thêm 2026-12-25, WB-010 phần C; thiếu = rỗng
 }
 ```
+
+`readOnlyHomeFiles` (thêm 2026-12-25, WB-010 phần C): các file trong `HOME` của agent, đường dẫn tương đối với `HOME`, mà sandbox đặt sẵn thành file rỗng chỉ đọc. Lý do: `HOME` ghi được, và CLI đọc settings cấp user ở đó, nên agent có thể tự ghi settings cho mình. Daemon nhận danh sách này từ adapter vì nó không được biết tên của framework.
 
 `Degraded` khi phiên bản runtime mới hơn phiên bản cao nhất đã có bản ghi contract test. Dispatcher vẫn giao được cho node `Degraded`; UI hiện cảnh báo. `Unavailable` thì node không quảng bá `frameworkId` đó.
 
@@ -440,6 +444,8 @@ Quyết định:
 | Settings, hook, MCP cấp user của chủ node | không | settings và hook có chạy; là cấu hình của chính chủ, vẫn bị sandbox giới hạn. MCP cấp user không nạp (`--strict-mcp-config`) |
 | Node | `shared`; `personal` chỉ khi admin bật (ADR-0007 điểm 3) | chỉ `personal`, chỉ task của chủ node |
 
+Bổ sung 2026-12-25 (WB-010 phần C): trong hồ sơ `process` trên Linux, `.claude/settings.json` trong `HOME` của chế độ `api-key` là một file rỗng chỉ đọc. Adapter khai báo tên file đó qua `readOnlyHomeFiles` (mục 3.3); việc khai báo làm ở C-04.
+
 Hai hệ quả quyết định khả năng của chế độ `api-key`:
 - `--bare` có còn cho dùng subagent không. SP-02 câu 4 (`claude` 2.1.346): **không**. Với mọi bộ tool đã thử (mặc định, `--tools default`, `--tools Read,Task,Agent`), request gửi đi không có tool delegate, dù `--agents` vẫn hiện trong `init.agents`. Bằng chứng là danh sách tool gửi tới stub; chưa thấy phản hồi của mô hình vì không có API key thử. Điều kiện của ĐX-10 (PM duyệt có điều kiện 2026-12-14) vì vậy được quan sát: AC-08 chứng minh được với `cli-login` trên node cá nhân (sau SP-01 chỉ còn node Linux, và `cli-login` trên Linux còn chờ SP-02 câu 11, 13); với `api-key` (node dùng chung) **chưa chốt**, cần một API key thử để xác nhận bằng phản hồi của mô hình. Tới lúc đó collaboration test chạy với `cli-login`.
 - `--bare` có còn tự nạp project context (file hướng dẫn của repo) không. Chưa quan sát (SP-02 giới hạn 1). Kịch bản tham chiếu không phụ thuộc điều này: agent đọc project context bằng tool đọc file, coi là dữ liệu. Đây cũng là hành vi mong muốn theo luật "nội dung repo là dữ liệu".
@@ -498,6 +504,8 @@ Kết quả là ghi chú cộng bộ bản ghi đầu tiên cho contract test, k
 Khi `filesystem.repoAgentConfig = ignore`, daemon dời các đường dẫn sau, ở gốc repo và ở mọi thư mục con, ra khỏi `repo/` sang `repo-agent-config/` cạnh `repo/` trong thư mục attempt (giữ đường dẫn tương đối; luật mở không theo link, không vượt mount và `renameat` ở 04 §9.1). Đích nằm ngoài cây mà CLI duyệt từ cwd `repo/`, và repo không chiếm trước được tên đích. SP-02 câu 9 (`claude` 2.1.346): khi cwd là gốc repo git, `settings.json`, hook và `.claude/agents` của thư mục cha **không** nạp; còn file hướng dẫn thì CLI **dò ở mọi thư mục tổ tiên tới `/`** các tên `CLAUDE.md`, `.claude/CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.claude/AGENTS.md` (mới thấy dò, chưa thấy nạp, vì luật scratchpad của CLI chặn nạp trong phiên spike). Hệ quả (luật ở 04 §9.1): daemon không tạo các tên đó trong thư mục attempt và các thư mục do daemon tạo phía trên nó; file mang các tên đó ở thư mục tổ tiên ngoài vùng daemon quản lý là cấu hình của chủ node (hoặc của admin trên node dùng chung), không phải nội dung repo; `repo-agent-config/` là thư mục anh em, không nằm trên đường tổ tiên nên không bị dò. **Chưa xác minh**: CLI có nạp `CLAUDE.md` của `../repo-agent-config/` khi agent đọc file ở đó không (nếu có, S-03 phải chứng minh lại và daemon đổi sang đặt `repo-agent-config/` ngoài vùng sandbox đọc được), và `CLAUDE.md` ở thư mục con nạp khi nào. Phạm vi: chỉ file có sẵn lúc chuẩn bị workspace; agent tạo lại giữa lúc chạy thì không bị dời (08 §13 ghi giới hạn này):
 - `claude-code`: `.claude/` (settings có hook, agents, commands, skills, `.claude/CLAUDE.md`, `.claude/AGENTS.md`), `.mcp.json`, `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md` (thêm sau SP-02 câu 9: CLI dò tên này).
 - `codex` (spike): `AGENTS.md`, `.codex/`.
+
+Bổ sung 2026-12-25 (WB-010 phần C): trong hồ sơ `process` trên Linux, `repo-agent-config/` luôn bị che trong sandbox (08 §6.1), nên CLI không đọc được file nào ở đó. Câu "Chưa xác minh" về `../repo-agent-config/` ở trên vì vậy không còn quan trọng với hồ sơ này.
 
 **Chưa xác minh**: danh sách đủ của từng CLI (SP-02 suy ra từ log và ảnh hưởng, không theo dõi được file mở), và CLI tìm file hướng dẫn ở thư mục con khi nào. S-03a ghi lại bằng cách theo dõi file mà CLI mở. Mỗi adapter khai báo danh sách này như một hằng. Daemon nhận danh sách qua kết quả `wb-worker --capabilities`, nên daemon không tự biết tên framework (luật của `02-component-module-boundary.md`).
 

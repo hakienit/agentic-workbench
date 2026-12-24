@@ -352,17 +352,101 @@ fn release_with_failpoints_fails(package: &str) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-/// The feature that holds every test switch cannot be in a release build of the daemon, and the
-/// worker has none. The search of the release binaries for the switches is in
-/// `scripts/check-extra.sh` (B-06).
+/// The feature that holds every test switch cannot be in a release build of the daemon or of the
+/// worker. The search of the release binaries for the switches is in `scripts/check-extra.sh`
+/// (B-06).
 #[test]
 fn t10b02_a_release_build_of_daemon_or_worker_with_failpoints_does_not_compile() {
     let daemon = release_with_failpoints_fails("wb-daemon");
     let guard = "the failpoints feature is for debug and test builds only";
     assert!(daemon.contains(guard), "another failure: {daemon}");
     let worker = release_with_failpoints_fails("wb-worker");
+    assert!(worker.contains(guard), "another failure: {worker}");
+}
+
+// ---- WB-010 part C ----------------------------------------------------------------------------
+
+/// docs/specs/WB-010-tasks-c.md section 2: the filter of the sandbox comes in only with the two
+/// programs that install it. The listing covers every target, so it sees what Linux alone needs.
+#[test]
+fn ci11_wb010_only_the_programs_of_a_node_have_seccompiler() {
+    let has = |bin: &str| {
+        let listing = cargo_tree(&["-p", bin], &[]);
+        let lines = package_lines(&listing);
+        lines
+            .iter()
+            .any(|(_, package, _)| *package == "seccompiler")
+    };
+    assert!(!has("wb-server"));
+    // Control: the same listing shows it where it is wanted.
+    assert!(has("wb-daemon"));
+    assert!(has("wb-worker"));
+}
+
+/// The live control for the third binary, as for server and daemon (security review of part C).
+#[test]
+fn ci11_wb010_control_a_failpoints_build_of_the_worker_is_flagged() {
+    let listing = cargo_tree(&["-p", "wb-worker"], &["-F", "failpoints"]);
+    let v = check("wb-worker", &listing);
     assert!(
-        worker.contains("does not contain this feature: failpoints"),
-        "another failure: {worker}"
+        v.iter()
+            .any(|m| m.contains("wb-worker enables feature `failpoints`")),
+        "the worker's own feature is not found in cargo's output: {v:?}"
     );
+    let ws = cargo_tree(&["--workspace"], &["--features", "wb-worker/failpoints"]);
+    let v = check_workspace(&ws);
+    assert!(
+        v.iter()
+            .any(|m| m.contains("wb-worker enables feature `failpoints`")),
+        "the workspace listing does not flag the worker: {v:?}"
+    );
+}
+
+/// A debug build of the worker in a target directory of its own.
+fn built_worker(directory: &str, features: &[&str]) -> std::path::PathBuf {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let target = root.join("target").join(directory);
+    let out = Command::new(env!("CARGO"))
+        .args(["build", "--locked", "-p", "wb-worker"])
+        .args(features)
+        .arg("--target-dir")
+        .arg(&target)
+        .current_dir(root)
+        .output()
+        .expect("spawn cargo");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    target.join("debug").join("wb-worker")
+}
+
+/// WB-010-tasks-c.md section 12, choice 2: the three switches exist in the test build only.
+#[test]
+fn ci11_wb010_a_normal_worker_refuses_each_test_switch() {
+    let exit = |worker: &Path, args: &[&str]| {
+        Command::new(worker)
+            .arg("run")
+            .args(args)
+            .env_clear()
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("wb-worker")
+            .status
+            .code()
+    };
+    let normal = built_worker("wb-release-check", &[]);
+    let test = built_worker("wb-test-worker", &["--features", "failpoints"]);
+    // Control: without a switch the arguments are accepted, so exit 2 is about the switch.
+    assert_ne!(exit(&normal, &[]), Some(2));
+    for switch in [
+        "--failpoint-skip-self-check",
+        "--failpoint-keep-dumpable",
+        "--failpoint-no-filter",
+    ] {
+        assert_eq!(exit(&normal, &[switch]), Some(2), "{switch}");
+        // Control: the name is right, the test build takes it.
+        assert_ne!(exit(&test, &[switch]), Some(2), "{switch}");
+    }
 }

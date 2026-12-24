@@ -6,7 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-wb-domain.workspace = true
+wb-domain = { workspace = true, features = ["seccomp"] }
 wb-proto = { workspace = true, features = ["grpc"] }
 tonic.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time", "macros", "signal", "sync"] }
@@ -15,7 +15,7 @@ rcgen.workspace = true
 x509-parser = { workspace = true, features = ["verify"] }
 rustls.workspace = true
 tokio-rustls.workspace = true
-rustix = { workspace = true, features = ["fs", "process", "system"] }
+rustix = { workspace = true, features = ["fs", "process", "system", "mount", "thread"] }
 sha2.workspace = true
 base64.workspace = true
 # `evidence.rs`: JSON is rewritten as it is parsed, without a tree.
@@ -24,6 +24,11 @@ serde_json.workspace = true
 uuid = { workspace = true, features = ["v7"] }
 time.workspace = true
 rpassword.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock.workspace = true
+libc.workspace = true
+seccompiler.workspace = true
 
 [dev-dependencies]
 # `test-util`: the clock of the test of the renewal call limit.
