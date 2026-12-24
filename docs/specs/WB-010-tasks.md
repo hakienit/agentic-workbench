@@ -166,6 +166,8 @@ One module, pure functions, no new crate. Formats of 08 §9: provider keys (`sk-
 - Limits of the scan: at most 10,000 entries, and 100 MiB per file. What is above them is left out and logged once.
 - The scan runs off the runtime thread. After a `Cancel` or the deadline it ends at the time of that request + grace + two thirds of kill grace, so before the daemon's own kill. The run's own deadline limits the scan too. `result.json` and the transcript are always taken.
 - After the SIGKILL, the waits for the end of stdout and of stderr share one second.
+- What a short kill grace costs. From the SIGKILL to the end of the scan there is one third of kill grace, and that second comes out of it. With grace and kill grace of 3 s, an agent that ignores the signals and leaves a detached child with the pipe open uses all of it. Then only `result.json` and the transcript are sure; the agent's own files may be missing. The default of 15 s leaves about 4 s for the scan.
+- Lower limit: `kill_grace_ms` is at least 3000, because below it the second does not fit. The worker keeps refusing only 0, since its unit tests use shorter times. The daemon refuses less than 3000 before the start (part B, section 7), and `wb-server` refuses such a `WB_KILL_GRACE_MS` at start in the ticket that first reads it (M4). 3000 is the test value of `docs/p0/10` §7.1, so a test that expects the agent's own files after a forced stop (AT-15) sets a longer one.
 - A name that starts with `.wb-removed-` at the top level of `out/` is refused as evidence.
 - `result.json` and the transcript are redacted when they are written, and not a second time in the scan.
 - `EVIDENCE_CREATED` for each file, sorted by path, also after a failure or a cancel. Then the final event.
@@ -332,7 +334,7 @@ The other modes of `docs/p0/10` §7.4 come with the parts that need them.
 ## 7. Decided here, and open points for part B
 
 - Result schema: part A trusts the CLI's own check and only requires `structured_output`. A second check in the worker (03 §11.1) needs a JSON Schema crate; decide it before AT-11 (h) (M5). Until then this is a gap, not a pass, and no code may assume that the output matches its schema.
-- Part B, daemon: a `DISPATCH_TASK` with a missing id starts nothing and logs an error (06 §7.2). A `graceMs` or `killGraceMs` of 0 would make the worker exit 31, so the daemon must refuse it before the start; the closed list of `TASK_REJECTED` reasons has no fitting word. Settle this in the split of part B.
+- Part B, daemon: a `DISPATCH_TASK` with a missing id starts nothing and logs an error (06 §7.2). A `graceMs` or `killGraceMs` of 0 would make the worker exit 31, so the daemon must refuse it before the start, and also a `killGraceMs` below 3000 (2.7); the closed list of `TASK_REJECTED` reasons has no fitting word. Settle this in the split of part B.
 - Part B or C, daemon: a `filesystem.deny` entry equal to the workspace root or above it makes the worker refuse every run with `input.invalid` (2.3). The daemon knows the path first and should answer `TASK_REJECTED` `policy_unsatisfiable`. Part C must also show that the sandbox enforces a deny entry inside the workspace.
 - Part B, daemon, three duties from the code review of A-03 (2026-12-24):
   - A run that ends without the evidence of `result.json` is an error for the daemon, not a success, also when the worker sent `EXECUTION_COMPLETED` and exited with 0 (2.7: the agent can delete `out/`). The split of part B names the error code and how it reaches the control plane.

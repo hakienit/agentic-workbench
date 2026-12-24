@@ -174,7 +174,7 @@ ExecutionPolicySnapshot:
     cpuCores: 2                     # chỉ ép được trên cgroup và container
     maxFileBytes: 1073741824
     maxEventBytes: 52428800         # tổng payload event + log của attempt; daemon và control plane cùng đếm (mục 06 §5.1)
-    maxEvents: 100000               # tổng số event của stream worker trong attempt; cùng hai điểm đếm
+    maxEvents: 100000               # tổng số event của stream worker trong attempt; cùng hai điểm đếm; worker đếm thêm mỗi lượt và mỗi tool call, nên một tool call có thể tốn 3: đừng đặt quá thấp
     maxArtifactBytes: 1073741824    # tổng mỗi execution; mỗi file tối đa 100 MiB (mục 06 §10)
     maxPolicyDenials: 20            # vượt = vi phạm policy (mục 09)
 ```

@@ -289,6 +289,11 @@ Câu trả lời này KHÔNG duyệt:
 - DUYỆT: đẩy phần A của WB-010 lên một nhánh thử kèm pull request nháp, chỉ khi lượt kiểm trên máy đã xanh. Chỉ dùng agent giả, không Claude thật, không API key.
 - KHÔNG duyệt: nghiệm thu WB-010 phần A; commit mã WB-010 lên `main`; đóng M2; phát hành.
 
+**Duyệt lần 44 (2026-12-24): đóng M2.** EM trình kết quả đối chiếu, các bước hoãn và giới hạn; PM trả lời nguyên văn: "đóng m2".
+- DUYỆT: đóng M2 theo PM-17 (a). AC-02 chứng minh từng bước, chạy trọn ở M4; mười bước hoãn sang M3 đến M5 vẫn là "chưa chạy".
+- Điều kiện còn lại: khoá lặp do bản sao khoá và PH-04 phải được giải quyết, hoặc trình lại PM, trước khi M4 giao việc cho node.
+- KHÔNG duyệt: phát hành; dùng hosted cho khách; nghiệm thu WB-010 phần A; commit mã WB-010 lên `main`.
+
 ## Khoảng trống
 
 **G-01. "12 component" nhưng digest liệt kê 16.** Đã giải quyết bằng văn bản gốc (source-details.md §1): 12 là bảng trách nhiệm (API Gateway, Project Service, Workflow Orchestrator, Task Dispatcher, Agent Registry, Policy Engine, Workflow Backend, Event Store, Message Transport, Node Daemon, Worker Runtime, Framework Adapter). Artifact Storage và 3 nhóm adapter còn lại (LLM Provider, Tool, Testing) không được đếm. Cách đọc trước đây của kiến trúc sư (4 nhóm Extensibility là extension point) bị thay. P0 vẫn cần Artifact Storage cho AC-13: là module `artifacts` của `wb-server`, không phải component thứ 13.
