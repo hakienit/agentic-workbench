@@ -32,7 +32,7 @@ Trên dây, lỗi chỉ mang `code` (dạng `nhóm.tên`), `message` đã redact
 | `event.integrity`, `event.quarantined` | control plane | không áp dụng (mã của audit và metric, không gắn vào execution; event bị cách ly hoặc `Rejected` theo mục 06 §5). Khi stream worker của chính node bị `Rejected` ở fence hiện tại, execution kết thúc với mã lớp `policy` của hàng 11 (`limit.output` cho quota của attempt, `policy.violation` với lý do khác), không phải mã này | không | 9 |
 | `policy.revoked` | control plane (dispatcher, E3 và T9(b) của mục 05) | policy | không bao giờ | 11 |
 | `policy.violation`, `policy.unsupported` | worker, daemon, adapter (03) | policy | không bao giờ | 11 |
-| `limit.memory`, `limit.processes`, `limit.output` | daemon | policy | không bao giờ | 11 |
+| `limit.memory`, `limit.processes`, `limit.output` | daemon; `limit.output` cũng do worker (WB-010, 2026-12-24) | policy | không bao giờ | 11 |
 | `agent.no_result` | adapter (03) | agent_reasoning | có | 12 |
 | `agent.output_invalid`, `evidence.missing` | control plane | agent_reasoning | có | 12 |
 

@@ -1,6 +1,6 @@
 # WB-010 tasks, part A: the worker and the `claude-code` adapter
 
-Spec: `docs/specs/WB-010.md` (approved 2026-12-24). Architect: 2026-12-24. Scope: criteria 10A-01 to 10A-20 only; parts B to E get their split later. Security review of this split: 2026-12-24, its findings are in the text. Status (2026-12-24): A-01, A-02, A-03 and A-05 built, security review of A-01 accepted; the subset check of 2.3 was fixed after A-03 was built and needs a change there; the rest open. No new ADR, crate, route, migration or process. Contracts: C1 and C2 change once (entry 6 of `docs/p0/contracts/change-procedure.md`); C3 to C6 stay.
+Spec: `docs/specs/WB-010.md` (approved 2026-12-24). Architect: 2026-12-24. Scope: criteria 10A-01 to 10A-20 only; parts B to E get their split later. Security review of this split: 2026-12-24, its findings are in the text. Status (2026-12-24): A-01 to A-05 built; security review of A-01, A-03 and A-04 accepted, code review of A-03 done; the rest open. No new ADR, crate, route, migration or process. Contracts: C1 and C2 change once (entry 6 of `docs/p0/contracts/change-procedure.md`); C3 to C6 stay.
 
 "Believed" marks a fact that nobody checked. The task that needs it proves it.
 
@@ -56,7 +56,7 @@ Commands: `run`, `--capabilities`, `--version`. Anything else, or `run` with a t
 `run`, in this order:
 1. Write `Hello`.
 2. Read `Start`. Another first frame, a frame above 4 MiB, a wrong `ipc_version`, a missing or malformed id, or `grace_ms` or `kill_grace_ms` of 0: exit 31, no event. An empty or relative `workspacePath`: exit 31. stderr names the field, never its value. A parse error is reported as a fixed text, never serde's message. No type of `adapter.rs` and no IPC frame is printed with `{:?}`.
-3. Self-check: try to open each of `sandbox_check_paths` for writing (create, never truncate) and to connect to `sandbox_check_address` (`std::net::SocketAddr`, limit 1 s). One success, an empty list, a relative path or an unreadable address: exit 30, no event. `sandbox_check_address` with port 0, an unspecified or a multicast address: exit 30. The checks of ADR-0029 come in part C.
+3. Self-check: try to open each of `sandbox_check_paths` for writing (create, never truncate) and to connect to `sandbox_check_address` (`std::net::SocketAddr`, limit 1 s). One success, an empty list, a relative path or an unreadable address: exit 30, no event. `sandbox_check_address` with port 0, an unspecified or a multicast address: exit 30. `NotFound` and `ConnectionRefused` count as blocked, so the daemon first proves outside the sandbox that each path is writable and that the address listens (part B). The checks of ADR-0029 come in part C.
 4. Checks before the adapter: hash of the snapshot, input equal to the snapshot (`policySnapshotId`, `credentialMode`), `tools` and `permissions` a subset of it. Then the adapter's `validate`. A failure: `EXECUTION_FAILED`, exit 12. `shell.mode = approval` and `cli-login` are `policy.unsupported` (approval is M5, 10-PM-6 (a)).
 5. `EXECUTION_STARTED`, the adapter, evidence, final event, exit.
 
@@ -86,9 +86,9 @@ Exit codes: 04 §11. A panic is 70 and prints the place, never the message. EOF 
 
 The first reason wins; a later `Cancel` changes nothing. `resolve_approval` is ignored in part A.
 
-Envelope: three ids, node, worker and stream from `IpcStart`; run = `correlation_id`; task, execution and fence from the input. Build every event with `PlatformEvent::new`, so a wrong event cannot leave. One writer gives `sequence` from 1. Nothing but frames goes to stdout; logs go to stderr, redacted.
+Envelope: three ids, node, worker and stream from `IpcStart`; run = `correlation_id`; task, execution and fence from the input. Build every event with `PlatformEvent::new`, so a wrong event cannot leave. One writer gives `sequence` from 1. Nothing but frames goes to stdout; logs go to stderr, redacted. A line of the agent's stderr carries the prefix `agent: `.
 
-The worker reads two kinds of variables of its own: `WB_ADAPTER_CLAUDE_CODE_BINARY` (absolute path of the CLI; unset: `claude` from `PATH`), read under `adapter/` only, and those it passes on (2.5). The daemon fills the first from `[adapters.claude-code] binary` in part B. The CLI is resolved once, to an absolute path, and that path is used for every start. Empty and relative entries of `PATH` are ignored, and the agent gets `PATH` without them. A relative value of the variable means `Unavailable`.
+The worker reads two kinds of variables of its own: `WB_ADAPTER_CLAUDE_CODE_BINARY` (absolute path of the CLI), read under `adapter/` only, and those it passes on (2.5). `run` needs the first; without it the run ends with `runtime.unavailable`. Only `--capabilities` may search `claude` in `PATH` when it is unset. In part B the daemon always sets it, from `[adapters.claude-code] binary` or from the path that it found itself. The CLI is resolved once, to an absolute path, and that path is used for every start. Empty and relative entries of `PATH` are ignored, and the agent gets `PATH` without them. A relative value of the variable means `Unavailable`.
 
 `--capabilities` prints `{"adapters": [<AdapterHealth>]}` and exits 0, also when an adapter is `Unavailable`. It runs `<binary> --version`, limit 5 s, with the environment of 2.5 but without `ANTHROPIC_API_KEY`. Below 2.1.346 or no answer: `Unavailable`. Equal: `Healthy`. Above: `Degraded`. `credentialModes` is `["api-key"]`; `capabilities` is `structured_output` and `token_usage`. `in_band_approval` is absent (M5), and so is `subagents`: `api-key` runs use `--bare`, which gave no delegate tool in SP-02 (question 4). It is added only when a real `api-key` run has shown a delegation (part E records it), or together with `cli-login`.
 
@@ -139,6 +139,7 @@ impl AgentProcess {
 - The payloads of `AgentEvent` are the existing payload types of `wb_domain::event`.
 - The trait keeps the shape of 03 §2. Native `async fn` replaces `async-trait`: there is one adapter, chosen by a `match`. SP-05 decides again when a second one exists.
 - No `ToolGate`, MCP server or `ArtifactSink` in part A: approval is M5, and the runtime alone scans `out/`.
+- Events go through a queue between the reader of the agent's stdout and the daemon, so a slow daemon does not stop the tripwire. The bounds are `limits.maxEvents` and `limits.maxEventBytes` of the snapshot. The worker counts an event when it joins the queue, after redaction and cut; each new turn and each new call also counts towards `maxEvents`. Above either limit the run is killed with `limit.output`. The reader is never blocked and no event is dropped. If the daemon reads nothing until its own kill, `result.json` may be missing; that is accepted (decided with both reviewers, 2026-12-24).
 - One thread (`tokio` `current_thread`).
 
 ### 2.5 The agent process (A-03)
@@ -158,16 +159,21 @@ One module, pure functions, no new crate. Formats of 08 §9: provider keys (`sk-
 ### 2.7 Evidence (A-03)
 
 - Before the agent starts, the worker opens `out/` and keeps that descriptor; every later step starts from it, never from the path. It also creates the transcript file in `run/`, removes its name at once and keeps the descriptor, so the agent cannot open it by name.
-- After the agent's group is dead, the worker writes `result.json` and `transcript.ndjson` into `out/`. It first removes whatever stands at these two names, directories too, without following links; then it creates them new (`O_EXCL`, `O_NOFOLLOW`).
+- After the agent's group is dead, the worker writes `result.json` and `transcript.ndjson` into `out/`. It first moves whatever stands at these two names, directories too, to `.wb-removed-<uuid>` in `out/`, without following links; then it creates them new (`O_EXCL`, `O_NOFOLLOW`). Nothing named `.wb-removed-*` at the top level of `out/` is evidence, for the worker or the daemon.
 - If the agent deleted `out/` itself, writing there fails. The worker logs that, sends no `EVIDENCE_CREATED` for what it could not write, and still sends its final event with the normal exit code.
 - `result.json` is `{"status", "error"?, "result"?}`. So a run that ended as `policy.violation` is marked in its evidence; the event payload has no field for that, and C1 and C3 stay as they are. Such a run never counts as a good result.
 - One scan of `out/`, `O_NOFOLLOW | O_NONBLOCK`: only regular files with one link; at most `limits.maxArtifactBytes` in total. `result.json`, then the transcript count first; a transcript that does not fit is cut after a whole line, and the cut is logged; names that break the rules of 06 §2.1 or start with `_daemon/` are skipped and logged. A redacted file is replaced by a new one, never written through.
+- Limits of the scan: at most 10,000 entries, and 100 MiB per file. What is above them is left out and logged once.
+- The scan runs off the runtime thread. After a `Cancel` or the deadline it ends at the time of that request + grace + two thirds of kill grace, so before the daemon's own kill. The run's own deadline limits the scan too. `result.json` and the transcript are always taken.
+- After the SIGKILL, the waits for the end of stdout and of stderr share one second.
+- A name that starts with `.wb-removed-` at the top level of `out/` is refused as evidence.
+- `result.json` and the transcript are redacted when they are written, and not a second time in the scan.
 - `EVIDENCE_CREATED` for each file, sorted by path, also after a failure or a cancel. Then the final event.
 - Output above 64 KiB: the reference of 03 §3.2.
 
 ### 2.8 The adapter (A-04)
 
-Arguments, `api-key`: `-p --output-format stream-json --verbose --bare --no-session-persistence --setting-sources user --strict-mcp-config --mcp-config {"mcpServers":{}} --settings {"sandbox":{"enabled":false}} --permission-prompts none --tools <list> --allowedTools <list>`; if set `--model`, `--max-turns`, `--json-schema`; `--agents <file>` and `--append-system-prompt-file <file>`, both files in `run/`, mode 0600, so no prompt is in an argument. The last flag was seen in `--help`, not tried: part E proves it. The task prompt goes to stdin: prompt, `context` JSON-encoded in a block marked as data, the platform line about `out/` (03 §8a).
+Arguments, `api-key`: `-p --output-format stream-json --verbose --bare --no-session-persistence --setting-sources user --strict-mcp-config --mcp-config {"mcpServers":{}} --settings {"sandbox":{"enabled":false},"disableAllHooks":true} --permission-prompts none --tools <list> --allowedTools <list>`; if set `--model`, `--max-turns`, `--json-schema`; `--agents <file>` and `--append-system-prompt-file <file>`, both files in `run/`, mode 0600, so no prompt is in an argument. The last flag was seen in `--help`, not tried: part E proves it. The task prompt goes to stdin: the fixed first line `Your task follows.` (so a prompt that starts with `/` is not at the start), the prompt, `context` JSON-encoded in a block marked as data with every `@` written as `\u0040`, the platform line about `out/` (03 §8a).
 
 Tool names, closed table; a tool outside it is forbidden:
 
@@ -181,7 +187,7 @@ Tool names, closed table; a tool outside it is forbidden:
 
 One exception: `StructuredOutput`, which the CLI calls itself for `--json-schema` (seen in recording `json-schema`). It is allowed only when `outputSchema` is set, and gives no `AGENT_TOOL_CALL`.
 
-A shell permission becomes `Bash(<exact command>)`. A word with a character outside `A-Za-z0-9_@%+=:,./-` is not translated, so that command stays forbidden.
+A shell permission becomes `Bash(<exact command>)`. A word with a character outside `A-Za-z0-9_@%+=:,./-` is not translated, so that command stays forbidden. A `Bash` call with `run_in_background: true` is forbidden, also for an allowed command; `false` stays allowed. The CLI probably runs such a call instead of refusing it, so it ends in `policy.violation`.
 
 **Tripwire** (security review, 2026-12-24; field names checked in the 17 recordings). Every kill here is `policy.violation`.
 
@@ -214,9 +220,16 @@ Four more, decided on 2026-12-24 after A-04 was built:
 - **`init.capabilities` is copied into `AGENT_STARTED` and not checked.** The recordings name features of other interfaces (interrupts by control message, UI, voice), none that the adapter uses. The exact version and the tripwire on `tools` and `mcp_servers` do that work.
 - **An unknown CLI flag is `framework.crashed`**, because the adapter gets no stderr and 10A-09 wants that code for exit 1. The text is in the worker's stderr. With version 2.1.346 the flags are fixed, so this can only happen with a `Degraded` CLI, except for `--append-system-prompt-file`, which part E still has to prove.
 
+Rules added by the two reviews of A-04 (2026-12-24):
+- A message of the agent before the first `init` (`assistant`, `user`, `result`, `task_started`): kill, `protocol.error`.
+- A version in `init` that is below 2.1.346 or cannot be read: kill, `runtime.unavailable` (09 §1: may be retried, because another node can have a newer CLI).
+- More events, turns and calls than `limits.maxEvents`, or more bytes than `limits.maxEventBytes`: kill, `limit.output` (2.4).
+- A success needs a good last `result` and exit code 0. Otherwise it is `framework.crashed`.
+- A `result` after which the parent goes on is not the end. Its `num_turns` is added to the total. Tokens and cost come from the last `result` alone, because the CLI already accumulates them.
+
 A shell permission is one string, and the adapter needs no second check: the worker accepts it only if it equals an allowed argv without a space in any word (2.3), so `["echo", "a b"]` never becomes `Bash(echo a b)`. The adapter must therefore never run on an input that did not pass 2.3.
 
-`validate`: `input.invalid` for an unknown tool, a subagent tool outside the parent's or equal to `agent.delegate`, an unknown key in `frameworkOptions`, a `model` that starts with `-`, `context` above 256 KiB. `validate` refuses a subagent without tools; `--agents` always states `tools`.
+`validate`: `input.invalid` for an unknown tool, a subagent tool outside the parent's or equal to `agent.delegate`, an unknown key in `frameworkOptions`, a `model` that starts with `-`, `context` above 256 KiB. `validate` refuses a subagent without tools, also when its list becomes empty only after the policy is applied (`input.invalid`); `--agents` always states `tools`.
 
 ### 2.9 `wb-fake-agent` (A-05)
 
@@ -329,7 +342,10 @@ The other modes of `docs/p0/10` §7.4 come with the parts that need them.
   - A missing `transcript.ndjson` is an error like a missing `result.json`.
   - It redacts NDJSON line by line, and in each line every parsed string and key, never the file as one text: an escape can hide a key from a search in the text.
   - It hashes every evidence file again and never trusts the worker's hash.
-  - Before it starts the worker, it proves that the paths and the address of the self-check are reachable outside the sandbox. Otherwise a blocked target proves nothing.
+  - Before it starts the worker, it proves outside the sandbox that each path of the self-check is writable and that its address listens. Otherwise a blocked target proves nothing, because `NotFound` and `ConnectionRefused` count as blocked.
+  - It never takes `.wb-removed-*` at the top level of `out/` as evidence (2.7).
+  - Open for the split: the daemon and the control plane count the evidence events and the final event towards the same limits (06 §5.1). A run that ends just below a limit can therefore still be refused there with `limit.output`. Decide whether the worker keeps a reserve for them.
+  - It always sets `WB_ADAPTER_CLAUDE_CODE_BINARY` for `run`, to an absolute path (2.3).
   - The switch that skips isolation (10-T-3) works only when the agent binary is `wb-fake-agent`.
 - Part C, duties from the same review:
   - Before `collect`, the worker sends SIGKILL to all processes and reaps them, but only if `getpid() == 1`. Anywhere else that call would kill every process of the user.
@@ -352,6 +368,9 @@ The other modes of `docs/p0/10` §7.4 come with the parts that need them.
     - Whether refusals arrive within 2 s.
     - Whether the children of `Bash` see the key.
     - Whether `--bare` ignores `CLAUDE.md`, skills and plugins.
+    - Whether `--max-budget-usd` counts the cost of children.
+    - Whether a broad `Ask` rule such as `"Bash"` sends every shell command to the approval gate (R3). This test joins the moved items of B-01 and B-03 in `WB-002.md` and, like them, runs before the run of part E.
+  - Part E, two fixed limits in the adapter, built before the run: `--max-budget-usd` for each run, and a cap on the number of children of a run (one more child stops the run). The PM decides both numbers before part E starts. No snapshot field and no contract change.
 - M4, dispatcher: a definition with subagents goes only to a node whose adapter reports the capability `subagents`; without such a node the user gets a clear refusal. Until then no `api-key` node reports it. M4 also tells the user when an allowed argv is left out of the projection because a word has a space (08 §3).
 - Part C: from then on the harness must start the worker inside the sandbox on Linux (WB-010, "What SP-08 changes").
 
