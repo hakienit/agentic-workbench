@@ -338,8 +338,7 @@ Câu trả lời này KHÔNG duyệt:
 
 **Quyết định thay PM (advisor) 7 (2026-12-25): đưa bản sửa bấm đúp (5A-23) lên `main`.** Lượt chạy của `main` sau phần C đỏ ở một bài: bấm đúp nút đăng nhập gửi hai yêu cầu. Khoá chống bấm đúp mở ra khi form vẫn còn trên màn hình. Bốn form dùng chung khoá này đã được sửa; ở form tạo mã đăng ký máy, bấm đúp có thể đã tạo mã thứ hai.
 - Bằng chứng: commit `c9b1a04`, run 51713165004 lần 3, mười job xanh. Chỉ job `service-macos` được chạy lại, vì hai lần trước không có máy và chưa chạy bước nào. Các bài kiểm đơn vị đỏ trước khi sửa; một lượt macOS xanh tự nó không chứng minh lỗi đã hết.
-- Còn mở (thấp): nếu một tab khác đăng xuất đúng lúc tab này vừa đăng nhập xong, form đăng nhập có thể bị khoá tới khi tải lại trang. Hướng sửa: đặt key của trang theo `location.key`.
-- Còn mở (thấp): hai cách viết trang đăng nhập (`/.//login`, `/x/..//login`) vẫn được nhận làm `next`; form cũng bị khoá tới khi tải lại. Hướng sửa: so khớp trên `resolvePath(url.pathname).pathname`.
+- Hai điểm thấp của hai người duyệt (form bị khoá khi một tab khác đăng xuất đúng lúc vừa đăng nhập xong; `/.//login` và `/x/..//login` vẫn được nhận làm `next`) đã sửa trong commit tiếp theo, đi cùng phần D. Còn lại, chấp nhận: `/http://../login` vẫn được nhận, nhưng chỉ dẫn tới một form đăng nhập dùng được, cùng origin.
 - Trên `main` là commit `48c737e`: cùng cây với `c9b1a04`, chỉ sửa lời ghi commit cho đúng.
 
 ## Khoảng trống

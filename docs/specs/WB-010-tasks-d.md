@@ -41,6 +41,10 @@ The mode does this, in order:
    - pid, UTS and user namespace are `private`; Docker shows an empty text. "Host" is refused for both.
    - The image is `Image` at the top level; `Config.Image` can be a name.
    - Not shown rightly: `StdinOnce` is `false` although it was asked for, and masked and read-only paths are empty. The first is accepted for podman (1.6). The masks are checked from inside (1.5), for both runtimes.
+   - Not shown at all: an added device, the host's cgroup namespace and a sysctl (measured in run 51720954219: a container created with each of them looks the same in `inspect`. Asked from inside, run 51727377642: the device and the sysctl are there and only not shown; the request for the host's cgroup namespace is dropped, the container keeps its own). So on podman the comparison cannot find them. We never ask for them; only root or the user that podman runs as can add them, in `containers.conf`. What is left for each:
+     - A device: without root podman binds it like a file, so it is a mount point (seen in the same run, in a privileged container). One that is not on the list of 1.5 fails the self-check (`mounts`) and ends the run. A device put at a place that is on the list is not found. Not proven with a device from `containers.conf`.
+     - The host's cgroup namespace: believed to fail the self-check (`memory_events`), because `/sys/fs/cgroup` would then show the top of the tree, which has no `memory.events`. Not proven: a request through this API is dropped, and `containers.conf` was not tried.
+     - A sysctl: not detected. Believed to change only the container's own namespaces. Not proven.
 
    `Ulimits` are not sent to either runtime (1.3), so the field must be empty for both. Every tmpfs is in `HostConfig.Tmpfs`. The options there are compared as a set. Docker shows them as sent. Podman shows them without `notmpcopyup` and adds `rprivate`, `nosuid` and `nodev` to each (measured, 2.4); `tmpcopyup` there is a failure.
 
@@ -162,7 +166,9 @@ For podman each one also gets `notmpcopyup`; Docker does not copy and refuses th
   - runtime: `runtime_no_answer`, `unknown_runtime`, `rootless_docker`, `rootful_podman`, `rootful_not_accepted`, `seccomp_not_named`;
   - image: `image_missing`, `version_differs`, `no_adapter`, `home_file_name`, and `too_many_images` for each one after the first 16 (in the order of the adapter ids), which is not probed;
   - container: `bind_source`, `create_call`, `create_warning`, `create_answer`, `inspect_call`, `differs_` with the field of 1.2 step 3, `attach`, `start_call`; before the create call also `workspace_path`, `root_user` and `limit_zero`;
-  - result: `limit_not_set`, `self_check_` with its item (`self_check_failed` for an item that is not on our list), `probe_timeout`, `probe_protocol`, `probe_failed`.
+  - result: `limit_not_set`, `self_check_` with its item (`self_check_failed` for an item that is not on our list), `probe_timeout`, `probe_protocol`, `probe_failed`;
+  - adapter of an image that passed: `adapter_unavailable` (its health is neither `healthy` nor `degraded`, for example because the agent program is missing) and `report_too_big` (the control plane would refuse its entry). The profile is reported; only this adapter is not offered;
+  - withdrawal after a run, without an adapter behind it, until the probe that follows has ended: `sandbox_setup_failed`, `self_check_failed`.
 - After `no_socket`, `runtime_no_answer`, `probe_failed`, `probe_timeout`, `create_call`, `inspect_call`, `attach` and `start_call` the probe runs again after a minute, because these can go away by themselves. The other reasons wait for the next hour, a SIGHUP or a restart.
 - A limit that the runtime cannot set, for example CPU in a rootless session, is a failure of the probe. The profile is then absent; it is never reported with a limit missing.
 
@@ -375,7 +381,7 @@ No file has two owners at the same time.
 
 **Order.** At once, in parallel: D-01, D-02, D-04, D-05 (one devops-engineer takes D-01 first; D-05 is a second one or follows) and D-07. D-06 starts after D-02, against the signatures. The second measurement (2.2) belongs to D-01 and comes first. D-03 starts after D-02; the security-reviewer has read this file and agreed. All three measurements are done (2.1, 2.2, 2.4). D-08 follows D-01 and D-05. D-09 is last. Critical path: D-01, D-03, D-06, D-09.
 
-The architect's dated notes are written (2026-12-25): 01 §9.2, 02 §3, 04 §5, §7.2, §8.2, §9.3, §9.4 and §15, 08 §5, §6.4 and §16, 09 §1, ADR-0003, ADR-0016, ADR-0029, and 10.8. They say "being built, not accepted"; that wording changes with the acceptance. After the PM's answer to D-3, also: 01 §4.4 and §5.4, 04 §8.2 and §16, 05 (guard of E3), 08 §4 and §16, and a fourth note in ADR-0003. "Matching at dispatch" in 08 §4 has the same condition; it is a duty before M4 (section 8).
+The architect's dated notes are written (2026-12-25): 01 §9.2, 02 §3, 04 §5, §7.2, §8.2, §9.3, §9.4 and §15, 08 §5, §6.4 and §16, 09 §1, ADR-0003, ADR-0016, ADR-0029, and 10.8. They point to `WB-010.md` for the status, so the acceptance does not change them. After the PM's answer to D-3, also: 01 §4.4 and §5.4, 04 §8.2 and §16, 05 (guard of E3), 08 §4 and §16, and a fourth note in ADR-0003. "Matching at dispatch" in 08 §4 has the same condition; it is a duty before M4 (section 8).
 
 ## 5. The signatures between D-03 and D-06
 

@@ -764,7 +764,7 @@ binary = "/absolute/path/to/claude"
 
 Comments and empty lines are allowed. Any other line or key, also one planned in 01 §9.2, ends the start with exit 2 and names the line number.
 
-Added 2026-12-25 (part D, being built): the section `[container]` with `socket` and `accept_rootful`, and the key `image` of an adapter in place of `binary`. For such an adapter `--capabilities` runs in the image. Rules: `WB-010-tasks-d.md` 1.5 and 1.7.
+Added 2026-12-25 (part D, status in `WB-010.md`): the section `[container]` with `socket` and `accept_rootful`, and the key `image` of an adapter in place of `binary`. For such an adapter `--capabilities` runs in the image. Rules: `WB-010-tasks-d.md` 1.5 and 1.7.
 
 The daemon does not search for a CLI by itself: its name is framework knowledge, which CI-02 keeps out of the daemon. The variable name comes from the id: upper case, `-` as `_`.
 

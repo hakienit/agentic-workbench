@@ -1476,8 +1476,9 @@ async fn t10d03_the_running_container_has_what_was_asked_and_it_holds() {
     // - ulimits: this API drops them.
     // - runtime: it says `oci` whatever runs the container.
     // - masked and read-only paths: it shows neither list; `holds` reads the mounts instead.
-    // - devices, cgroup namespace, sysctls: whether the request is dropped or only not shown, the
-    //   copies are asked from inside below.
+    // - devices, sysctls: the container has them all the same (asked from inside below, run
+    //   51727377642). The self-check finds a device by its mount; nothing finds a sysctl.
+    // - cgroup namespace: dropped, the container keeps its own (same run).
     let one = json!([{"Name": "nofile", "Soft": 64, "Hard": 64}]);
     let namespace = ("/HostConfig/CgroupnsMode", json!("host"));
     let sysctls = (
@@ -1945,9 +1946,12 @@ async fn no_blocked_path(node: &mut Node) {
         let got = node.refused(&d).await;
         assert_eq!(got, reason, "{}, readOnly {read_only:?}", repo.display());
         assert_eq!(daemon_events(&node.data(), &d.execution).len(), 1);
+        // By its label: an earlier step of the key may still hold a worker of this node.
+        let id = d.execution.to_string();
+        let made = |c: &Value| c["Labels"]["wb.execution_id"] == *id;
+        assert!(!of_node(&node.id).iter().any(made), "a container");
     }
     assert_eq!(lines_of(&node.data(), "spawned"), spawned);
-    assert_eq!(of_node(&node.id), Vec::<Value>::new(), "no container");
     // Control: the plain command runs, also with the repository beside the list.
     for repo in [own, beside.join("repo")] {
         let d = command(node, &repo, None);
