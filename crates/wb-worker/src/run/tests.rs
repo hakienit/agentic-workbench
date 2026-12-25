@@ -396,7 +396,7 @@ async fn a_violation_stays_in_the_result_also_under_a_cancel() {
         error: Some(error(ErrorCode::PolicyViolation, "v")),
         usage: None,
     };
-    let end = decide(Some(Reason::User), &violation);
+    let end = decide(Some(Reason::User), &violation, Some(false));
     assert!(matches!(end, End::Cancelled));
     let file = result_file(&end, &violation, &Redactor::new(None));
     let file: Value = serde_json::from_slice(&file).unwrap();
@@ -658,10 +658,20 @@ async fn the_probe_takes_a_start_without_a_snapshot_and_sends_nothing() {
     let ran = a.run(None).await;
     assert_eq!((ran.code, ran.events.len(), ran.frames), (outside, 0, 0));
     assert!(!a.temp.path("out/ran").exists());
+    let good_paths = a.start.sandbox_check_paths.clone();
     a.start.sandbox_check_paths = vec![a.temp.path("out/x").display().to_string()];
     // By name: on Linux every item ends with the same code here.
     assert_eq!(probed(&a.start, &a.launch), Err("blocked_path"));
     assert_eq!(a.run(None).await.code, SANDBOX);
+    // The probe of a container that cannot read its cgroup is never a success. Not on Linux: there
+    // it would set the file size limit of this test process.
+    if !cfg!(target_os = "linux") {
+        a.launch.container = true;
+        a.start.sandbox_check_paths = good_paths;
+        assert_eq!(a.run(None).await.code, SANDBOX);
+        a.launch.container = false;
+        a.start.sandbox_check_paths = vec![a.temp.path("out/x").display().to_string()];
+    }
     let good = a.start.clone();
     a.start.worker_id = "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b".into();
     assert_eq!(a.run(None).await.code, PROTOCOL);
@@ -737,4 +747,95 @@ async fn a_start_that_is_refused_ends_with_exit_31_and_no_event() {
     a.start.kill_grace_ms = 0;
     let ran = a.run(None).await;
     assert_eq!((ran.code, ran.events.len()), (PROTOCOL, 0));
+}
+
+#[test]
+fn a_snapshot_of_one_profile_never_gets_the_rules_of_the_other() {
+    let mut snapshot = PolicySnapshot::from_json(SNAPSHOT.as_bytes()).unwrap();
+    snapshot.isolation = IsolationProfile::Process;
+    let deny = snapshot.filesystem.deny.clone();
+    assert_eq!(rules(&snapshot), Rules::Process { deny: &deny });
+    snapshot.isolation = IsolationProfile::Container;
+    let of_container = Rules::Container {
+        deny: &deny,
+        max_file_bytes: snapshot.limits.max_file_bytes,
+        probe: false,
+    };
+    assert_eq!(rules(&snapshot), of_container);
+}
+
+#[test]
+fn the_memory_events_are_read_in_a_container_only() {
+    use IsolationProfile::{Container, Process};
+    let on = Switches::default();
+    let skip = Switches {
+        skip_self_check: true,
+        ..Switches::default()
+    };
+    let not_read = || -> std::io::Result<String> { panic!("read") };
+    assert_eq!(memory_hit(Process, &on, not_read), Some(false));
+    assert_eq!(memory_hit(Container, &skip, not_read), Some(false));
+    let events = |text: &'static str| move || Ok(text.to_owned());
+    let podman = events("oom 0\noom_kill 1\n");
+    assert_eq!(memory_hit(Container, &on, podman), Some(true));
+    let docker = events("oom 1\noom_kill 1\n");
+    assert_eq!(memory_hit(Container, &on, docker), Some(true));
+    let calm = events("oom 0\noom_kill 0\n");
+    assert_eq!(memory_hit(Container, &on, calm), Some(false));
+    assert_eq!(memory_hit(Container, &on, events("")), None);
+    let gone = || Err(std::io::ErrorKind::NotFound.into());
+    assert_eq!(memory_hit(Container, &on, gone), None);
+}
+
+#[test]
+fn a_memory_kill_fails_the_run_unless_a_reason_goes_first() {
+    let output = |status, error: Option<ErrorCode>| AgentExecutionOutput {
+        execution_id: AgentExecutionId::from_uuid(uuid::Uuid::nil()),
+        status,
+        result: None,
+        error: error.map(|code| super::error(code, "x")),
+        usage: None,
+    };
+    let done = output(OutputStatus::Completed, None);
+    let crashed = output(OutputStatus::Failed, Some(ErrorCode::FrameworkCrashed));
+    let too_much = output(OutputStatus::Failed, Some(ErrorCode::LimitOutput));
+    let violation = output(OutputStatus::Failed, Some(ErrorCode::PolicyViolation));
+    let code = |end: End| match end {
+        End::Completed(_) => "completed",
+        End::Cancelled => "cancelled",
+        End::Failed(e) => e.code.as_str(),
+    };
+    let hit = Some(true);
+    for (reason, output, expected) in [
+        (None, &done, "limit.memory"),
+        (Some(Reason::Output), &done, "limit.memory"),
+        (None, &crashed, "limit.memory"),
+        (Some(Reason::Output), &too_much, "limit.memory"),
+        (Some(Reason::User), &done, "cancelled"),
+        (Some(Reason::Timeout), &done, "limit.wall_clock"),
+        (Some(Reason::Shutdown), &done, "node.shutdown"),
+        (None, &violation, "policy.violation"),
+    ] {
+        assert_eq!(code(decide(reason, output, hit)), expected);
+    }
+    assert_eq!(code(decide(None, &done, Some(false))), "completed");
+    // It cannot be told: no success, and a failure keeps its own code.
+    assert_eq!(code(decide(None, &done, None)), "sandbox.setup_failed");
+    assert_eq!(code(decide(None, &crashed, None)), "framework.crashed");
+
+    let end = decide(None, &done, hit);
+    let file = result_file(&end, &done, &Redactor::new(None));
+    let file: Value = serde_json::from_slice(&file).unwrap();
+    assert_eq!(file["status"], "failed");
+    assert_eq!(file["error"]["code"], "limit.memory");
+}
+
+#[test]
+fn only_the_probe_of_a_container_prints_a_line() {
+    let read = |name: &str| Some(format!("{name}\n"));
+    assert_eq!(probe_line(false, read), Ok(None));
+    assert_eq!(probe_line(false, |_| None), Ok(None));
+    let line = probe_line(true, read).unwrap().unwrap();
+    assert_eq!(line.find('\n'), Some(line.len() - 1), "{line}");
+    assert_eq!(probe_line(true, |_| None), Err("cgroup_limits"));
 }

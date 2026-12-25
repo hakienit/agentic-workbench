@@ -5,14 +5,16 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rustix::fs::{AtFlags, FileType, Mode};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 
 use crate::failpoint::{self, Stop};
 use crate::safe_fs::{self, CREATE, DIRECTORY, READ, device, kind, names, stat};
+use crate::sandbox;
 
 const REPO: &str = "repo";
 const CONFIG: &str = "repo-agent-config";
@@ -177,6 +179,13 @@ impl Attempt {
         })
     }
 
+    /// `home/` with an empty file for each of `files`, before a container is created (WB-010 part D,
+    /// 1.3): the runtime then makes nothing.
+    pub fn home_files(&self, files: &[PathBuf]) -> io::Result<()> {
+        let home = safe_fs::open_dir(&self.dir, OsStr::new("home"), self.dev)?;
+        make_files(&home, self.dev, files)
+    }
+
     /// `out/`, as it was made before the agent ran.
     pub fn out(&self) -> &OwnedFd {
         &self.out
@@ -232,6 +241,33 @@ impl Attempt {
         let until = Instant::now() + DELETE_LIMIT;
         delete_attempt(&self.work, &self.name, self.dev, until)
     }
+}
+
+/// Each of `files` as an empty file below `root`, with its folders: one part at a time from the
+/// descriptor, and no link is followed. The names come from an image, so all of them are checked
+/// before anything is made.
+pub fn make_files(root: &OwnedFd, dev: u64, files: &[PathBuf]) -> io::Result<()> {
+    if !files
+        .iter()
+        .all(|file| sandbox::clean_parts(file.as_os_str().as_bytes()))
+    {
+        return Err(invalid("the name of a file of the home folder"));
+    }
+    for file in files {
+        let mut folder = root.try_clone()?;
+        for part in file.parent().into_iter().flat_map(Path::iter) {
+            match safe_fs::make_dir(&folder, part) {
+                Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+                _ => folder = safe_fs::open_dir(&folder, part, dev)?,
+            }
+        }
+        let name = file.file_name().ok_or_else(|| invalid("no file name"))?;
+        // A folder, a link or a FIFO at the place is an error, and none blocks the open.
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        rustix::fs::openat(&folder, name, flags, Mode::RUSR | Mode::WUSR)?;
+    }
+    Ok(())
 }
 
 /// Removes an entry of `work/`; of a folder, `run/` before the rest.
@@ -439,6 +475,7 @@ mod tests {
 
     use super::*;
     use crate::failpoint::PASSED;
+    use crate::identity::testing::TempDir;
     use crate::safe_fs::hook;
     use crate::safe_fs::testing::{Temp, chmod, far, mode, tree};
 
@@ -1040,5 +1077,49 @@ mod tests {
                 attempt(&temp).copy_repo(&innocent, Some(held), &Deny::default(), &|| false);
             assert_eq!(refused.unwrap_err().to_string(), why, "{folder}");
         }
+    }
+
+    /// WB-010 part D, 1.3: the names come from an image.
+    #[test]
+    fn the_files_of_the_home_folder_are_made_without_following_anything() {
+        let tmp = TempDir::new();
+        let (home, outside) = (tmp.path().join("home"), tmp.path().join("outside"));
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let root = rustix::fs::open(&home, DIRECTORY, Mode::empty()).unwrap();
+        let dev = device(&rustix::fs::fstat(&root).unwrap());
+        let made = |names: &[&str]| {
+            let files: Vec<PathBuf> = names.iter().map(PathBuf::from).collect();
+            make_files(&root, dev, &files)
+        };
+        made(&[
+            ".claude/settings.json",
+            ".claude/other.json",
+            "a/b/c",
+            "top",
+        ])
+        .unwrap();
+        for file in [
+            ".claude/settings.json",
+            ".claude/other.json",
+            "a/b/c",
+            "top",
+        ] {
+            assert_eq!(fs::read(home.join(file)).unwrap(), b"", "{file}");
+        }
+        // One bad name, and nothing is made, also not what stands before it.
+        for bad in ["", "/etc/x", "a//b", "./a", "a/./b", "../x", "a/../b", "a/"] {
+            assert!(made(&["first", bad]).is_err(), "{bad:?}");
+            assert!(!home.join("first").exists(), "{bad:?}");
+        }
+        symlink(&outside, home.join("link")).unwrap();
+        assert!(
+            made(&["link/x"]).is_err(),
+            "a link in the place of a folder"
+        );
+        symlink(outside.join("y"), home.join("file")).unwrap();
+        assert!(made(&["file"]).is_err(), "a link in the place of the file");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        assert!(made(&["a/b"]).is_err(), "a folder in the place of the file");
     }
 }

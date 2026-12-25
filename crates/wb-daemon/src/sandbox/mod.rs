@@ -43,6 +43,10 @@ mod probe;
 #[cfg(target_os = "linux")]
 mod sys;
 
+/// For the launcher mode of a container, which ends as its worker ended, too.
+#[cfg(target_os = "linux")]
+pub(crate) use sys::die_by;
+
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
@@ -169,7 +173,7 @@ fn clean_absolute(path: &Path) -> bool {
         .is_some_and(clean_parts)
 }
 
-fn clean_parts(parts: &[u8]) -> bool {
+pub(crate) fn clean_parts(parts: &[u8]) -> bool {
     parts
         .split(|b| *b == b'/')
         .all(|part| !matches!(part, b"" | b"." | b".."))

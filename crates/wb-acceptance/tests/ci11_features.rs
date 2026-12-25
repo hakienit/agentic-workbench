@@ -98,11 +98,15 @@ fn check_workspace(listing: &str) -> Vec<String> {
 }
 
 fn cargo_tree(selection: &[&str], extra: &[&str]) -> String {
+    cargo_tree_for("all", selection, extra)
+}
+
+fn cargo_tree_for(target: &str, selection: &[&str], extra: &[&str]) -> String {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let out = Command::new(env!("CARGO"))
         .args(["tree", "--locked"])
         .args(selection)
-        .args(["-e", "normal,build", "--target", "all", "--prefix", "none"])
+        .args(["-e", "normal,build", "--target", target, "--prefix", "none"])
         .args(["--format", "{p} [{f}]"])
         .args(extra)
         .current_dir(root)
@@ -381,6 +385,27 @@ fn ci11_wb010_only_the_programs_of_a_node_have_seccompiler() {
     // Control: the same listing shows it where it is wanted.
     assert!(has("wb-daemon"));
     assert!(has("wb-worker"));
+}
+
+/// docs/specs/WB-010-tasks-d.md D-02: the client of the container runtime is in the daemon only,
+/// and only on Linux.
+#[test]
+fn ci11_wb010_only_the_daemon_on_linux_has_bollard() {
+    let ours = |target: &str| {
+        let listing = cargo_tree_for(target, &["--workspace", "-i", "bollard"], &[]);
+        let mut ours: Vec<String> = package_lines(&listing)
+            .iter()
+            .filter(|(_, package, _)| package.starts_with("wb-"))
+            .map(|(_, package, _)| (*package).to_owned())
+            .collect();
+        ours.sort();
+        ours.dedup();
+        ours
+    };
+    // The first is the control of the others: the listing shows it where it is wanted.
+    assert_eq!(ours("x86_64-unknown-linux-gnu"), ["wb-daemon"]);
+    assert_eq!(ours("aarch64-apple-darwin"), [""; 0]);
+    assert_eq!(ours("x86_64-pc-windows-msvc"), [""; 0]);
 }
 
 /// The live control for the third binary, as for server and daemon (security review of part C).

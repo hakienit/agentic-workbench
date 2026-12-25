@@ -30,14 +30,7 @@ use uuid::Uuid;
 use wb_proto::pb::EventType as Kind;
 use wb_proto::pb::platform_event::Payload;
 
-const EPERM: i64 = 1;
-const ENOENT: i64 = 2;
-const ENOSYS: i64 = 38;
-const ENETUNREACH: i64 = 101;
-const EROFS: i64 = 30;
-const EACCES: i64 = 13;
 const PROFILE: &str = "/etc/apparmor.d/wb-daemon";
-const NO_CAPABILITY: &str = "0000000000000000";
 
 // ---- the two nodes ----
 
@@ -75,14 +68,6 @@ async fn control_with(vars: &[(&str, &str)]) -> Node {
 
 async fn control() -> Node {
     control_with(&[]).await
-}
-
-async fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
-    let end = Instant::now() + SOON;
-    while !ready() {
-        assert!(Instant::now() < end, "not within {SOON:?}: {what}");
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
 }
 
 /// What a failed wait for a report leaves in the log of the job: the files die with the runner.
@@ -148,20 +133,6 @@ async fn not_reported(mut node: Node, reason: &str) {
 
 // ---- one execution ----
 
-/// What was really seen, in the log of the job also for a test that passes: a direct write to
-/// stderr is not captured by the test harness. No key or token is ever in one.
-fn fact(line: std::fmt::Arguments) {
-    let mut line = line.to_string();
-    if let Some((end, _)) = line.char_indices().nth(4000) {
-        line.truncate(end);
-        line.push_str(" ...");
-    }
-    let test = std::thread::current();
-    let name = test.name().unwrap_or_default();
-    let name = name.split('_').next().unwrap_or_default();
-    let _ = writeln!(std::io::stderr(), "fact {name}: {line}");
-}
-
 async fn execute(node: &mut Node, command: &Dispatch) -> Ended {
     node.dispatch(command);
     let ended = node.closed(command).await;
@@ -198,29 +169,8 @@ async fn attempt_with(
     action: &[Value],
     change: impl FnOnce(&mut Dispatch),
 ) -> (Value, Dispatch) {
-    let mut mode = vec![json!("try")];
-    mode.extend_from_slice(action);
-    let mut command = node.command(agent(Value::from(mode)));
-    change(&mut command);
-    let ended = execute(node, &command).await;
-    let found = report(&node.data(), &command.execution, "try");
-    let Some(found) = found.filter(|r| r["tried"] == true) else {
-        panic!(
-            "not tried: {action:?}: {:?}, {:?}",
-            report(&node.data(), &command.execution, "try"),
-            ended.failure()
-        );
-    };
+    let (found, command, ended) = node.tried(action, change).await;
     ran_as_meant(node, &ended);
-    if found["calls"].is_array() {
-        // Long: `refused_with` prints name and number.
-        fact(format_args!(
-            "{} calls made",
-            found["calls"].as_array().map_or(0, Vec::len)
-        ));
-    } else {
-        fact(format_args!("{action:?} -> {found}"));
-    }
     (found, command)
 }
 
@@ -299,16 +249,6 @@ fn probe_agent() -> PathBuf {
     let path = dir.join("probe-agent");
     script(&path, include_str!("support/probe_agent.py"));
     path
-}
-
-fn put(path: &Path, content: &str) -> PathBuf {
-    std::fs::create_dir_all(path.parent().expect("a folder")).expect("mkdir");
-    std::fs::write(path, content).expect("write");
-    path.to_path_buf()
-}
-
-fn text(path: &Path) -> &str {
-    path.to_str().expect("UTF-8")
 }
 
 // ---- 10C-01 ----
@@ -550,25 +490,6 @@ async fn through_proxy(
     (report["status"].as_i64().expect("a status"), denied)
 }
 
-/// `host`, `port` and `denials` of each `policy.denied` of one execution, oldest first.
-fn denied_events(node: &Node, command: &Dispatch) -> Vec<(String, u32, u32)> {
-    let denied: Vec<_> = daemon_events(&node.data(), &command.execution)
-        .into_iter()
-        .filter_map(|e| match e.payload {
-            Some(Payload::ExecutionProgress(p)) if p.kind == "policy.denied" => Some((
-                p.host.unwrap_or_default(),
-                p.port.unwrap_or_default(),
-                p.denials.unwrap_or_default(),
-            )),
-            _ => None,
-        })
-        .collect();
-    fact(format_args!(
-        "policy.denied (host, port, denials): {denied:?}"
-    ));
-    denied
-}
-
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t10c04_the_proxy_refuses_what_the_allowlist_does_not_name() {
@@ -749,18 +670,6 @@ async fn t10c05_there_is_no_network_without_the_proxy() {
 
 // ---- 10C-06 ----
 
-#[cfg(target_os = "linux")]
-fn abstract_listener(name: &str) -> UnixListener {
-    use std::os::linux::net::SocketAddrExt as _;
-    let address = std::os::unix::net::SocketAddr::from_abstract_name(name).expect("a name");
-    UnixListener::bind_addr(&address).expect("an abstract socket")
-}
-
-#[cfg(not(target_os = "linux"))]
-fn abstract_listener(_: &str) -> UnixListener {
-    unreachable!("Linux only")
-}
-
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t10c06_no_socket_of_the_host_or_of_another_execution_answers() {
@@ -896,40 +805,6 @@ async fn t10c08_the_allowed_work_succeeds() {
 }
 
 // ---- 10C-09 ----
-
-/// Lets the daemon go on at every stop until the attempt is closed, after `look`. Gives the stops
-/// that it waited at.
-async fn through_stops(
-    node: &mut Node,
-    command: &Dispatch,
-    stops: &Stops,
-    look: impl Fn(&str),
-) -> (Vec<&'static str>, Ended) {
-    let end = Instant::now() + SOON;
-    let mut seen = Vec::new();
-    loop {
-        for name in STOPS {
-            if stops.waits(name) {
-                look(name);
-                seen.push(name);
-                stops.release(name);
-            }
-        }
-        let closed = commands_log(&node.data())
-            .iter()
-            .any(|l| l["state"] == "closed" && l["commandId"] == command.command_id.as_str());
-        if closed {
-            let ended = Ended::read(&node.data(), &command.execution);
-            fact(format_args!(
-                "stops passed {seen:?}, failure {:?}",
-                ended.failure()
-            ));
-            return (seen, ended);
-        }
-        assert!(Instant::now() < end, "not closed; stops passed: {seen:?}");
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-}
 
 fn new_mark() -> (String, SweepArg) {
     let mark = format!("wbmark-{}", Uuid::now_v7().simple());
@@ -1361,45 +1236,6 @@ async fn t10c11_without_consent_the_execution_is_refused() {
 }
 
 // ---- 10C-16 ----
-
-/// Every entry of the filter, in the words of the fake agent.
-#[cfg(target_os = "linux")]
-fn filtered() -> Vec<String> {
-    let above = wb_domain::seccomp::HIGHEST_CALL + 1;
-    let filter = wb_domain::seccomp::filter(1).expect("the filter");
-    filter
-        .entries
-        .iter()
-        .map(|name| match *name {
-            "above-highest" => format!("above-highest:{above}"),
-            name => name.to_owned(),
-        })
-        .collect()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn filtered() -> Vec<String> {
-    unreachable!("Linux only")
-}
-
-fn refused_with(report: &Value, names: &[String], refusal: i64, run: &str) {
-    let calls = report["calls"].as_array().expect("calls");
-    assert_eq!(calls.len(), names.len(), "{run}");
-    let got: Vec<String> = calls
-        .iter()
-        .map(|c| format!("{}={}", c["name"].as_str().unwrap_or("?"), c["errno"]))
-        .collect();
-    fact(format_args!("{run}: {}", got.join(" ")));
-    for (call, name) in calls.iter().zip(names) {
-        assert_eq!(call["name"], name.as_str(), "{run}");
-        let want = match name.as_str() {
-            "clone3" | "unused" => ENOSYS,
-            name if name.starts_with("above-highest") => ENOSYS,
-            _ => refusal,
-        };
-        assert_eq!(call["errno"], want, "{run}: {name}");
-    }
-}
 
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]

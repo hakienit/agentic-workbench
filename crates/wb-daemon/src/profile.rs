@@ -1,9 +1,12 @@
-//! The probe of the `process` profile and what `status` says of it (WB-010 part C, section 1.5).
+//! The probes of the two profiles and what `status` says of them (WB-010 part C, section 1.5, and
+//! part D, section 1.5).
 //!
 //! What the rest of the daemon calls: [`proven`] at admission, [`withdraw`] after a failure that
 //! takes the profile away (1.1: the launcher ends with 71, the worker with 30), and [`cgroups`]
-//! for the limits of a worker.
+//! for the limits of a worker. For `container` the same: [`contained`], [`offered`] and
+//! [`withdraw_contained`].
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -11,9 +14,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
+use uuid::Uuid;
+use wb_domain::adapter::AdapterHealth;
+use wb_domain::values::AgentFrameworkId;
 use wb_proto::pb;
 
-use crate::adapters::{Adapters, CHECK_AGAIN};
+use crate::adapters::{self, Adapter, Adapters, CHECK_AGAIN};
+use crate::config::{Container, ImageId};
+use crate::container;
 use crate::failpoint::{self, Env};
 use crate::limits::{self, Cgroups};
 use crate::sandbox::{self, Proven, Refused};
@@ -26,8 +34,8 @@ const EVERY: Duration = Duration::from_secs(3600);
 /// The one reason that `status` says in other words.
 const NO_ADAPTER: &str = "no_adapter";
 
-struct State {
-    proven: Option<Proven>,
+struct State<T> {
+    proven: Option<T>,
     /// The next round is due now.
     due: bool,
     /// SIGHUP asked for it: the adapters are checked too.
@@ -38,20 +46,170 @@ struct State {
     unsaid: Option<&'static str>,
 }
 
-struct Profile {
-    state: Mutex<State>,
+struct Profile<T = Proven> {
+    state: Mutex<State<T>>,
     wake: Condvar,
     /// For the session: what it reports may have changed.
     changed: Notify,
 }
 
 static NODE: Profile = Profile::new();
+static CONTAINER: Profile<Contained> = Profile::empty();
+/// Held while an image is probed, and by the cleaning round of the supervisor: the containers of a
+/// running probe count as living (part D, 1.6).
+static PROBING: Mutex<()> = Mutex::new(());
 /// Empty without a delegated subtree.
 static CGROUPS: OnceLock<Cgroups> = OnceLock::new();
 
 /// The last probe passed and nothing has withdrawn the profile since. Never on macOS.
 pub fn proven() -> Option<Proven> {
     NODE.lock().proven
+}
+
+/// What the last round of `container` proved: the runtime, and each image that passed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Contained {
+    runtime: &'static str,
+    version: String,
+    rootless: bool,
+    images: BTreeMap<AgentFrameworkId, Image>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Image {
+    id: ImageId,
+    /// The adapter of the image and its entry of the report; `None`: it cannot be offered.
+    offered: Option<(AdapterHealth, pb::Capability)>,
+}
+
+/// `None`: no image has passed, or the profile was withdrawn since.
+pub fn contained() -> Option<Contained> {
+    CONTAINER.lock().proven.clone()
+}
+
+/// The adapter of a passed image, for an execution in `container`.
+pub fn offered(id: &AgentFrameworkId) -> Option<Adapter> {
+    let image = CONTAINER.lock().proven.as_ref()?.images.get(id)?.clone();
+    Some(Adapter {
+        health: image.offered?.0,
+        image: Some(image.id),
+    })
+}
+
+/// [`withdraw`] for `container`.
+pub fn withdraw_contained(reason: &'static str) {
+    CONTAINER.withdraw(reason);
+}
+
+/// No image is probed while this is held.
+pub fn no_probe() -> MutexGuard<'static, ()> {
+    PROBING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The `adapter/<id>` entries of the images.
+pub fn image_capabilities() -> Vec<pb::Capability> {
+    let proven = CONTAINER.lock().proven.clone();
+    let images = proven.into_iter().flat_map(|c| c.images.into_values());
+    images.filter_map(|i| Some(i.offered?.1)).collect()
+}
+
+pub fn contained_capability() -> Option<pb::Capability> {
+    contained().map(|c| contained_entry(&c))
+}
+
+fn contained_entry(contained: &Contained) -> pb::Capability {
+    let images: BTreeMap<&str, &str> = contained
+        .images
+        .iter()
+        .map(|(adapter, image)| (adapter.as_str(), image.id.as_str()))
+        .collect();
+    let value = serde_json::json!({
+        "runtime": contained.runtime,
+        "version": contained.version,
+        "rootless": contained.rootless,
+        "images": images,
+    });
+    pb::Capability {
+        key: "isolation/container".to_owned(),
+        value: serde_json::from_value(value).ok(),
+    }
+}
+
+/// Only so many images are probed and reported (1.5).
+const IMAGES_MAX: usize = 16;
+
+/// What the probe of one image gives.
+type Probed = Result<container::Proven, &'static str>;
+
+/// A reason that can go away without a change of the machine or of `daemon.toml`.
+fn comes_back(reason: &str) -> bool {
+    matches!(
+        reason,
+        "no_socket"
+            | "runtime_no_answer"
+            | "probe_failed"
+            | "probe_timeout"
+            // A call of the runtime that failed.
+            | "create_call"
+            | "inspect_call"
+            | "attach"
+            | "start_call"
+    )
+}
+
+/// One round of `container`: each image on its own. What is reported, the line of `status`, and
+/// whether a reason may pass by itself.
+fn contained_round(
+    images: &BTreeMap<AgentFrameworkId, ImageId>,
+    mut probe: impl FnMut(&AgentFrameworkId, &ImageId) -> Probed,
+) -> (Result<Contained, Refused>, String, bool) {
+    let mut found: Option<Contained> = None;
+    let (mut failed, mut again) = (Vec::new(), false);
+    let mut left_out = Vec::new();
+    for (adapter, image) in images.iter().take(IMAGES_MAX) {
+        let proven = match probe(adapter, image) {
+            Ok(passed) => passed,
+            Err(why) => {
+                again |= comes_back(why);
+                failed.push(format!("{why} ({})", adapter.as_str()));
+                continue;
+            }
+        };
+        let offered = adapters::offered(adapter, &proven.health)
+            .map(|entry| (proven.health, entry))
+            .map_err(|why| left_out.push(format!("{why} ({})", adapter.as_str())))
+            .ok();
+        let contained = found.get_or_insert_with(|| Contained {
+            runtime: match proven.runtime {
+                container::Runtime::Podman => "podman",
+                container::Runtime::Docker => "docker",
+            },
+            version: proven.version,
+            rootless: proven.rootless,
+            images: BTreeMap::new(),
+        });
+        let id = image.clone();
+        contained
+            .images
+            .insert(adapter.clone(), Image { id, offered });
+    }
+    failed.extend(
+        images
+            .keys()
+            .skip(IMAGES_MAX)
+            .map(|a| format!("too_many_images ({})", a.as_str())),
+    );
+    let line = match &found {
+        Some(_) => failed
+            .iter()
+            .chain(&left_out)
+            .fold("reported".to_owned(), |line, why| {
+                line + "\nnot offered, " + why
+            }),
+        None if failed.is_empty() => "not probed, no image".to_owned(),
+        None => format!("not reported, {}", failed.join(", ")),
+    };
+    (found.ok_or_else(|| refused("no_image")), line, again)
 }
 
 /// Takes the profile out at once; the probe runs again right away. `reason` is a word for
@@ -68,11 +226,15 @@ pub fn cgroups() -> Option<&'static Cgroups> {
 /// SIGHUP: probe now and report now, the grants too.
 pub fn probe_now() {
     NODE.probe_now();
+    CONTAINER.probe_now();
 }
 
 /// Ends when the capabilities may have changed.
 pub async fn changed() {
-    NODE.changed.notified().await;
+    tokio::select! {
+        () = NODE.changed.notified() => {}
+        () = CONTAINER.changed.notified() => {}
+    }
 }
 
 pub fn capability() -> Option<pb::Capability> {
@@ -111,6 +273,8 @@ fn proven_entry(proven: Option<Proven>, enforced: Option<(bool, bool)>) -> Optio
 pub fn prepare(data: &Path, log: &dyn Fn(&str)) {
     // What an earlier run said tells nothing of this one.
     let _ = state::say_profile(data, None);
+    let _ = state::say_contained(data, None);
+    let _ = state::say_unconfirmed(data, None);
     // Without an adapter no worker is started, and nothing changes (1.5).
     let adapters = config::read(data).is_ok_and(|config| !config.binaries.is_empty());
     if cfg!(target_os = "linux") && adapters {
@@ -130,6 +294,8 @@ pub struct Probe {
     daemon: PathBuf,
     adapters: Arc<Adapters>,
     isolation_off: bool,
+    node: Uuid,
+    boot: Uuid,
 }
 
 impl Probe {
@@ -141,6 +307,8 @@ impl Probe {
             daemon: daemon.unwrap_or_default(),
             adapters: Arc::clone(&setup.adapters),
             isolation_off: failpoint::skip_warning(setup.feed.as_ref()).is_some(),
+            node: setup.node_id,
+            boot: setup.boot_id,
         }
     }
 
@@ -154,6 +322,14 @@ impl Probe {
                 "warning: cannot remove what an earlier probe left: {}",
                 e.kind()
             ));
+        }
+        if let Some(runtime) = self.adapters.runtime().cloned() {
+            let (data, adapters) = (self.data.clone(), Arc::clone(&self.adapters));
+            let (node, boot) = (self.node, self.boot);
+            let serve = move || serve_contained(&runtime, &data, &adapters, node, boot);
+            if let Err(e) = thread::Builder::new().spawn(serve) {
+                log(&format!("cannot start the probe of the images: {e}"));
+            }
         }
         if let Err(e) = thread::Builder::new().spawn(move || self.serve()) {
             log(&format!("cannot start the probe: {e}"));
@@ -321,8 +497,46 @@ fn line(outcome: &Result<Proven, Refused>) -> String {
     line + hint
 }
 
+/// The thread of the probe of `container`: at the start, each hour, at SIGHUP, after a withdrawal,
+/// and after a minute when a reason may have passed. It lives as long as the daemon.
+fn serve_contained(runtime: &Container, data: &Path, adapters: &Adapters, node: Uuid, boot: Uuid) {
+    let mut said = String::new();
+    let mut say = |line: String| {
+        if line == said {
+            return;
+        }
+        log(&format!("isolation/container: {line}"));
+        match state::say_contained(data, Some(&line)) {
+            Ok(()) => said = line,
+            Err(e) => log(&format!("cannot keep the word about the container: {e}")),
+        }
+    };
+    loop {
+        let (begun, unsaid, _) = CONTAINER.begin();
+        if let Some(reason) = unsaid {
+            say(format!("not reported, {reason}"));
+        }
+        let (found, line, again) = contained_round(adapters.images(), |adapter, image| {
+            let _probing = no_probe();
+            // The name of its containers, new for each probe.
+            let worker = Uuid::now_v7();
+            container::probe(runtime, image, adapter, node, boot, worker, data)
+        });
+        if CONTAINER.finish(begun, &found) {
+            say(line);
+        }
+        CONTAINER.wait(if again { CHECK_AGAIN } else { EVERY });
+    }
+}
+
 impl Profile {
     const fn new() -> Profile {
+        Profile::empty()
+    }
+}
+
+impl<T: Clone + PartialEq> Profile<T> {
+    const fn empty() -> Profile<T> {
         Profile {
             state: Mutex::new(State {
                 proven: None,
@@ -336,7 +550,7 @@ impl Profile {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, State> {
+    fn lock(&self) -> MutexGuard<'_, State<T>> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -374,12 +588,12 @@ impl Profile {
     }
 
     /// False: the profile was withdrawn while the round ran, and the round counts for nothing.
-    fn finish(&self, begun: u64, outcome: &Result<Proven, Refused>) -> bool {
+    fn finish(&self, begun: u64, outcome: &Result<T, Refused>) -> bool {
         let mut state = self.lock();
         if state.withdrawn != begun {
             return false;
         }
-        let proven = outcome.as_ref().ok().copied();
+        let proven = outcome.as_ref().ok().cloned();
         if state.proven != proven {
             state.proven = proven;
             self.changed.notify_one();
@@ -518,6 +732,8 @@ mod tests {
             daemon: PathBuf::new(),
             adapters: Arc::new(Adapters::new(worker, binaries)),
             isolation_off: false,
+            node: Uuid::nil(),
+            boot: Uuid::nil(),
         }
     }
 
@@ -674,5 +890,135 @@ mod tests {
         assert_eq!(without.barred(&absolute), Some(NO_ADAPTER));
         ready.isolation_off = true;
         assert_eq!(ready.barred(&absolute), Some("isolation_skipped"));
+    }
+
+    fn images(adapters: &[&str]) -> BTreeMap<AgentFrameworkId, ImageId> {
+        let image = ImageId::parse(&format!("sha256:{}", "2".repeat(64))).unwrap();
+        adapters
+            .iter()
+            .map(|name| (AgentFrameworkId::parse(name).unwrap(), image.clone()))
+            .collect()
+    }
+
+    fn passed(adapter: &AgentFrameworkId, status: &str) -> container::Proven {
+        let health = serde_json::json!({
+            "frameworkId": adapter.as_str(), "implementation": "acp", "status": status,
+            "protocol": "p", "credentialModes": [], "capabilities": [],
+            "checkedAt": "2026-12-24T00:00:00.000000Z", "repoConfigPaths": [],
+        });
+        container::Proven {
+            runtime: container::Runtime::Podman,
+            version: "4.9.3".to_owned(),
+            rootless: true,
+            health: serde_json::from_value(health).unwrap(),
+        }
+    }
+
+    /// WB-010 part D, 1.5: one image that fails takes its own adapter only; with none left there
+    /// is no capability. `status` has the exact line `reported` and names each reason.
+    #[test]
+    fn a_round_of_container_reports_the_images_that_passed() {
+        let all = images(&["a-one", "b-two", "c-three"]);
+        let (found, line, again) = contained_round(&all, |adapter, _| match adapter.as_str() {
+            "a-one" => Ok(passed(adapter, "healthy")),
+            "b-two" => Err("no_image"),
+            _ => Ok(passed(adapter, "unavailable")),
+        });
+        let found = found.unwrap();
+        assert_eq!(
+            line,
+            "reported\nnot offered, no_image (b-two)\nnot offered, adapter_unavailable (c-three)"
+        );
+        assert!(!again);
+        let entry = contained_entry(&found);
+        assert_eq!(entry.key, "isolation/container");
+        let digest = format!("sha256:{}", "2".repeat(64));
+        let expected: pb::Capability = pb::Capability {
+            key: entry.key.clone(),
+            value: serde_json::from_value(serde_json::json!({
+                "runtime": "podman", "version": "4.9.3", "rootless": true,
+                "images": {"a-one": digest, "c-three": digest},
+            }))
+            .ok(),
+        };
+        assert_eq!(entry, expected);
+        let offered: Vec<bool> = found.images.values().map(|i| i.offered.is_some()).collect();
+        assert_eq!(offered, [true, false]);
+
+        let healthy = images(&["a-one"]);
+        let (_, line, _) = contained_round(&healthy, |a, _| Ok(passed(a, "healthy")));
+        assert_eq!(line, "reported");
+        let (found, line, again) = contained_round(&healthy, |_, _| Err("no_socket"));
+        assert!(found.is_err() && again);
+        assert_eq!(line, "not reported, no_socket (a-one)");
+        let (found, line, again) = contained_round(&images(&[]), |_, _| Err("never"));
+        assert!(found.is_err() && !again);
+        assert_eq!(line, "not probed, no image");
+    }
+
+    #[test]
+    fn no_more_than_16_images_are_probed() {
+        let names: Vec<String> = (10..30).map(|n| format!("a-{n}")).collect();
+        let all = images(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        let mut probed = 0;
+        let (found, ..) = contained_round(&all, |adapter, _| {
+            probed += 1;
+            Ok(passed(adapter, "healthy"))
+        });
+        assert_eq!((probed, found.unwrap().images.len()), (16, 16));
+        let (_, line, _) = contained_round(&all, |a, _| Ok(passed(a, "healthy")));
+        assert!(
+            line.starts_with("reported\nnot offered, too_many_images (a-26)\n"),
+            "{line}"
+        );
+        assert!(line.ends_with("too_many_images (a-29)"), "{line}");
+    }
+
+    /// Each of these can pass by itself, so the image is probed again soon.
+    #[test]
+    fn a_failed_call_of_the_runtime_comes_back() {
+        let all = images(&["a-one"]);
+        for word in ["create_call", "inspect_call", "attach", "start_call"] {
+            let (_, _, again) = contained_round(&all, |_, _| Err(word));
+            assert!(again, "{word}");
+        }
+        assert!(!contained_round(&all, |_, _| Err("image_missing")).2);
+    }
+
+    /// 1.2: a withdrawal takes the profile and the adapters of the images at once, and a round
+    /// that began before it does not bring them back.
+    #[test]
+    fn a_withdrawn_profile_of_container_offers_nothing() {
+        // The profiles are of the process, so this has one of its own.
+        const CHILD: &str = "WB_UNIT_CONTAINER";
+        if std::env::var_os(CHILD).is_none() {
+            let name = "profile::tests::a_withdrawn_profile_of_container_offers_nothing";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let printed = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && printed.contains("1 passed"),
+                "{printed}"
+            );
+            return;
+        }
+        let id = AgentFrameworkId::parse("a-one").unwrap();
+        let (found, ..) = contained_round(&images(&["a-one"]), |a, _| Ok(passed(a, "healthy")));
+        let (begun, _, _) = CONTAINER.begin();
+        assert!(CONTAINER.finish(begun, &found));
+        assert!(contained().is_some() && offered(&id).unwrap().image.is_some());
+        assert_eq!(image_capabilities()[0].key, "adapter/a-one");
+        assert!(contained_capability().is_some());
+        let (begun, _, _) = CONTAINER.begin();
+        withdraw_contained("self_check_failed");
+        assert!(contained().is_none() && offered(&id).is_none());
+        assert!(image_capabilities().is_empty() && contained_capability().is_none());
+        assert!(!CONTAINER.finish(begun, &found));
+        assert!(contained().is_none());
+        let (_, unsaid, _) = CONTAINER.begin();
+        assert_eq!(unsaid, Some("self_check_failed"));
     }
 }

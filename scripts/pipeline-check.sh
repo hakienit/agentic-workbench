@@ -447,6 +447,24 @@ chk_sandbox_job() {  # chk_sandbox_job <workflow> <job>
   grep -Eq '^scripts/sandbox-check\.sh[[:space:]]*$' <<<"$(job_runs "$1" "$2")" \
     || { reason="job $2 does not call scripts/sandbox-check.sh with no argument"; return 1; }
 }
+# The job sandbox-container (WB-010 part D, task D-08) is the same shape and calls scripts/container-check.sh with no argument.
+chk_container_job() {  # chk_container_job <workflow> <job>
+  chk_hosted_job "$1" "$2" 'scripts/container-check\.sh' ubuntu-24.04 || return 1
+  grep -Eq '^scripts/container-check\.sh[[:space:]]*$' <<<"$(job_runs "$1" "$2")" \
+    || { reason="job $2 does not call scripts/container-check.sh with no argument"; return 1; }
+}
+# The Debian digest of the worker image (deploy/worker-image/Containerfile) is the one of the Dockerfile (WB-010 part D 1.7):
+# one digest in the Dockerfile (both of its FROM lines), the same in the recipe. Bumped together (deploy/README.md, "Pin bumps").
+chk_debian_digest() {  # chk_debian_digest <Dockerfile> <Containerfile>
+  chk_file "$1" || return 1
+  chk_file "$2" || return 1
+  local a b
+  a=$(grep -oE '^FROM debian:trixie-slim@sha256:[0-9a-f]{64}' "$1" | sed 's/.*@//' | sort -u)
+  b=$(grep -oE '^FROM debian:trixie-slim@sha256:[0-9a-f]{64}' "$2" | sed 's/.*@//' | sort -u)
+  [ -n "$a" ] && [ "$(wc -l <<<"$a" | tr -d ' ')" -eq 1 ] || { reason="$1 does not have exactly one Debian digest"; return 1; }
+  [ -n "$b" ] && [ "$(wc -l <<<"$b" | tr -d ' ')" -eq 1 ] || { reason="$2 does not have exactly one Debian digest"; return 1; }
+  [ "$a" = "$b" ] || { reason="the Debian digest of $2 ($b) is not the one of $1 ($a)"; return 1; }
+}
 chk_hosted_job() {  # chk_hosted_job <workflow> <job> <regex of the call> <runs-on>
   chk_job_calls_only "$1" "$2" "$3" || return 1
   local blk
@@ -470,7 +488,7 @@ chk_service_var() {  # chk_service_var <workflow>
     injobs && /^  [A-Za-z0-9_-]+:[[:space:]]*(#.*)?$/ { cur = $1; sub(/:$/, "", cur); next }
     /^[[:space:]]*#/ { next }
     /WB_SERVICE_TESTS/ {
-      ok = injobs && (cur == "service-linux" || cur == "service-macos" || cur == "sandbox-linux")
+      ok = injobs && (cur == "service-linux" || cur == "service-macos" || cur == "sandbox-linux" || cur == "sandbox-container")
       if (!ok) print NR ":" (injobs ? cur : "top level")
     }' "$1")
   [ -z "$hits" ] || { reason="WB_SERVICE_TESTS outside the two service jobs of $1 (line:job $(tr '\n' ' ' <<<"$hits"))"; return 1; }
@@ -1562,6 +1580,33 @@ s_service() {
   st_bad chk_sandbox_job "$fx/sbx-good.yml" nosuchjob
   st_bad chk_sandbox_job "$fx/svc-good.yml" service-linux
   crit 4A-13 sandbox-linux chk_sandbox_job "$root/$ci" sandbox-linux
+  # the job sandbox-container (WB-010 part D): the same shape, calls scripts/container-check.sh with no argument
+  st_reset
+  sed 's/sandbox-linux/sandbox-container/; s|scripts/sandbox-check.sh|scripts/container-check.sh|' "$fx/sbx-good.yml" >"$fx/ctr-good.yml"
+  sed 's|scripts/container-check.sh|scripts/container-check.sh x|' "$fx/ctr-good.yml" >"$fx/ctr-arg.yml"
+  sed 's|scripts/container-check.sh|echo scripts/container-check.sh|' "$fx/ctr-good.yml" >"$fx/ctr-echo.yml"
+  sed 's|scripts/container-check.sh|sudo systemctl restart docker\n      - run: scripts/container-check.sh|' "$fx/ctr-good.yml" >"$fx/ctr-sudo.yml"
+  sed 's|scripts/container-check.sh|cargo test -p x\n      - run: scripts/container-check.sh|' "$fx/ctr-good.yml" >"$fx/ctr-cargo.yml"
+  awk '!d && /^    timeout-minutes: 60/ { d = 1; next } { print }' "$fx/ctr-good.yml" >"$fx/ctr-notimeout.yml"
+  awk '!d && /^      WB_SERVICE_TESTS: "1"/ { d = 1; next } { print }' "$fx/ctr-good.yml" >"$fx/ctr-novar.yml"
+  sed 's|    runs-on: ubuntu-24.04|    runs-on: macos-26|' "$fx/ctr-good.yml" >"$fx/ctr-wrongos.yml"
+  sed 's|    runs-on: ubuntu-24.04|    runs-on: ubuntu-24.04\n    container: debian|' "$fx/ctr-good.yml" >"$fx/ctr-container.yml"
+  st_ok chk_container_job "$fx/ctr-good.yml" sandbox-container
+  for j in arg echo sudo cargo notimeout novar wrongos container; do st_bad chk_container_job "$fx/ctr-$j.yml" sandbox-container; done
+  st_bad chk_container_job "$fx/ctr-good.yml" nosuchjob
+  st_bad chk_container_job "$fx/sbx-good.yml" sandbox-linux
+  crit 4A-13 sandbox-container chk_container_job "$root/$ci" sandbox-container
+  # the Debian digest of the worker image is the one of the Dockerfile
+  st_reset
+  st_ok chk_debian_digest "$root/Dockerfile" "$root/deploy/worker-image/Containerfile"
+  sed 's/\(^FROM debian:trixie-slim@sha256:\)[0-9a-f]/\1f/' "$root/deploy/worker-image/Containerfile" >"$fx/cf-other-digest"
+  grep -v '^FROM debian' "$root/deploy/worker-image/Containerfile" >"$fx/cf-no-from" || true
+  sed 's/^FROM debian:trixie-slim@sha256:[0-9a-f]*/FROM debian:trixie-slim/' "$root/deploy/worker-image/Containerfile" >"$fx/cf-no-digest"
+  st_bad chk_debian_digest "$root/Dockerfile" "$fx/cf-other-digest"
+  st_bad chk_debian_digest "$root/Dockerfile" "$fx/cf-no-from"
+  st_bad chk_debian_digest "$root/Dockerfile" "$fx/cf-no-digest"
+  st_bad chk_debian_digest "$root/Dockerfile" "$fx/nosuchfile"
+  crit 4A-13 debian-digest-worker-image chk_debian_digest "$root/Dockerfile" "$root/deploy/worker-image/Containerfile"
   # the split of the wb-worker tests in check.sh
   st_reset
   st_ok chk_worker_split "$root/scripts/check.sh"
@@ -1572,7 +1617,7 @@ s_service() {
   for k in noexclude nocount nofeature workspace; do st_bad chk_worker_split "$fx/split-$k.sh"; done
   crit 4A-13 worker-split chk_worker_split "$root/scripts/check.sh"
   # the one list of test-only texts, used by the three scripts that need it
-  for j in check check-extra sandbox-check; do
+  for j in check check-extra sandbox-check container-check; do
     st_reset
     st_ok chk_switch_texts "$root/scripts/$j.sh"
     grep -v 'switch-texts.sh$' "$root/scripts/$j.sh" >"$fx/st-nosource-$j.sh" || true
@@ -1582,7 +1627,7 @@ s_service() {
     crit 4A-13 "switch-texts-$j" chk_switch_texts "$root/scripts/$j.sh"
   done
   # 4A-16: the guard of the two scripts
-  for j in service sandbox; do
+  for j in service sandbox container; do
     st_reset
     st_ok chk_guard "$root/scripts/$j-check.sh"
     for k in nouser noenv and notfirst noexit; do st_bad chk_guard "$fx/guard-$k.sh"; done
@@ -2105,8 +2150,12 @@ s_lf() {
     list=""
     miss="git not found or $root is not a git work tree (the file list comes from git ls-files); "
   fi
+  # a name that git lists but that is deleted in the work tree (not yet committed) is no defect: only the required names
+  # must exist
   for f in $required $list; do
-    if [ ! -f "$root/$f" ]; then miss="${miss:+$miss, }$f"; elif grep -q $'\r' "$root/$f"; then cr="${cr:+$cr, }$f"; fi
+    if [ ! -f "$root/$f" ]; then
+      case " $required " in *" $f "*) miss="${miss:+$miss, }$f" ;; esac
+    elif grep -q $'\r' "$root/$f"; then cr="${cr:+$cr, }$f"; fi
   done
   if [ -n "$st_msg" ]; then bad 4A-30 "checker self-test failed: $st_msg"
   elif [ -n "$miss$cr" ]; then bad 4A-30 "${miss:+file(s) not found: $miss. }${cr:+carriage return in: $cr}"
@@ -2643,7 +2692,7 @@ run_static() {
   s_ignored
   s_chrome
   s_web_image
-  finish 95
+  finish 99
 }
 
 run_msrv() {

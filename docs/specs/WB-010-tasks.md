@@ -380,6 +380,8 @@ Settled on 2026-12-24 by the split of part B. The bullets below stay as the sour
   - Part E, two fixed limits in the adapter, built before the run: `--max-budget-usd` for each run, and a cap on the number of children of a run (one more child stops the run). The PM decides both numbers before part E starts. No snapshot field and no contract change.
 - Before M4 brings real keys, daemon: a stop deletes `home/`, `tmp/` and `out/` of each attempt within the 60 s of `STOP_LIMIT` (security review of part B, 2026-12-24).
 - **Before M4 dispatches anything, daemon: the submitter is the owner of the personal node** (04 §8.2 row 7, approved; security review of C-06, 2026-12-25). Not built: the daemon knows neither the kind nor the owner of its node. Design: `EnrollResponse` gets the kind of the node and, for a personal node, the user id of its owner (additive, C1, own entry in `change-procedure.md`); `enroll` writes both into `node.toml`. At step 7 a personal node refuses with `consent_missing` when `submitterUserId` of the snapshot is another user. A `node.toml` without the kind refuses every dispatch until the node is enrolled again. Limit: the submitter comes from the control plane, so this stops a wrong dispatch, not a compromised control plane.
+- Before M4 dispatches a task: files that git ignores stay out of the workspace (PM, "Duyệt lần 48"; also before part E). Design: `WB-010-tasks-ignored-files.md`.
+- Before M4, three duties from part D (added 2026-12-25, not built): the refusal of `credentialInjection = env` for `container`, the lock of `filesystem.deny` in the container, and the consent as a condition of the dispatcher in both profiles. Text: `WB-010-tasks-d.md` section 8, "Duties before M4".
 - M4, dispatcher: a definition with subagents goes only to a node whose adapter reports the capability `subagents`; without such a node the user gets a clear refusal. Until then no `api-key` node reports it. M4 also tells the user when an allowed argv is left out of the projection because a word has a space (08 §3).
 - Part C: from then on the harness must start the worker inside the sandbox on Linux (WB-010, "What SP-08 changes").
 
@@ -471,7 +473,7 @@ Before the line `accepted`, the slot is taken under the lock that `stop_all` als
 
 `commands.log` (0600): one JSON line per step, fsync before the daemon acts.
 - `{"state":"accepted"|"rejected", nodeId, commandId, executionId, fence, attempt, deadline, organizationId, workspaceId, projectId, correlationId, taskId, workerId, streamId, eventId}`. `eventId` is the id of `TASK_ACCEPTED` or `TASK_REJECTED`. These are all the ids an event needs, so events can be written after a restart. No prompt, path of the repository or policy.
-- `{"state":"spawned", commandId}`, before the start of the worker.
+- `{"state":"spawned", commandId, runtimeSocket?, acceptRootful?}`, before the start of the worker. The two optional fields (added 2026-12-25, part D) are there only for `container`, always together: the runtime that was used. A line without them means `process`. They count when the record of the worker cannot be read (`WB-010-tasks-d.md` 1.6).
 - `{"state":"ended", commandId, exitedEventId, failedEventId?, occurredAt, durationMs, exitCode?, signal?, finalWorkerSeq, lastReadSeq?, code?, reason?, workerSpawned?}` (`lastReadSeq` only after a cut, 10.6): the chosen result, before its events are appended. No `exitedEventId` when no worker was started.
 - `{"state":"closed", commandId}`, after the end events are in the spool.
 
@@ -654,7 +656,7 @@ pub enum Refused {
 
 **Start.** Workspace (10.7), `WorkerStream::create`, record, line `spawned`, then the worker: absolute path, argument `run`, own process group, stdio pipes. The path is `wb-worker` next to the daemon's own executable. The environment is built from empty: `PATH` and `LANG` of the daemon, `HOME` = `home/`, `TMPDIR` = `tmp/`, `WB_OUTPUT_DIR` = `out/`, `WB_ADAPTER_<ID>_BINARY`. No key, ever, in part B. Then `WORKER_STARTED`. A failure before the start: `worker.spawn_failed` (`workspace`; a worker that cannot be executed uses `sandbox.setup_failed`, `setup`), `workerSpawned` false.
 
-`Hello` must come within 10 s with `ipc_version` 1 and the pid of the child. Then `Start`: the ids and times of the command, `workspace_path` filled in, and the two blocked targets: a path below a folder that does not exist, and a loopback port that was just closed. (Duty "prove that each target works outside the sandbox": without a sandbox there is nothing to prove, so it is built with the sandbox, in part C, before any profile is reported.)
+`Hello` must come within 10 s (80 s in `container`: 10 s and seven calls of the runtime of at most 10 s each; added 2026-12-25, `WB-010-tasks-d.md` 1.2) with `ipc_version` 1 and the pid of the child. Then `Start`: the ids and times of the command, `workspace_path` filled in, and the two blocked targets: a path below a folder that does not exist, and a loopback port that was just closed. (Duty "prove that each target works outside the sandbox": without a sandbox there is nothing to prove, so it is built with the sandbox, in part C, before any profile is reported.)
 
 **Frames.** The reader accepts at most 64 KiB + 16 bytes per frame. For each event, in this order: `event_from_proto` as a worker event; number = previous + 1; stream, worker, node, run, fence, organization, workspace, project, correlation id, task; execution = the parent or a child announced before; the source (below); no daemon-only field or `policy.denied` (`host`, `port` and `denials` of `EXECUTION_PROGRESS` are daemon-only and refused; its token numbers never drive a limit); the first event is `EXECUTION_STARTED`, once, or `EXECUTION_FAILED` as the only event (the worker sends that when a check refuses the input or it cannot open its workspace); nothing after the end event; no logical path twice; no `eventId` twice in this stream (the daemon compares only within the stream; other streams are the duty of ingest, section 14). `APPROVAL_REQUIRED` is refused until M5. Then redaction (10.7), then conversion again. Any failure: stop reading, kill the tree, `worker.crashed` (`protocol`). One exception: if redaction makes `EXECUTION_COMPLETED` larger than 64 KiB, its output becomes the reference of 03 §3.2 (`truncated`, `evidencePath` `result.json`, its announced `sha256`), as the worker does.
 
@@ -761,6 +763,8 @@ binary = "/absolute/path/to/claude"
 ```
 
 Comments and empty lines are allowed. Any other line or key, also one planned in 01 §9.2, ends the start with exit 2 and names the line number.
+
+Added 2026-12-25 (part D, being built): the section `[container]` with `socket` and `accept_rootful`, and the key `image` of an adapter in place of `binary`. For such an adapter `--capabilities` runs in the image. Rules: `WB-010-tasks-d.md` 1.5 and 1.7.
 
 The daemon does not search for a CLI by itself: its name is framework knowledge, which CI-02 keeps out of the daemon. The variable name comes from the id: upper case, `-` as `_`.
 

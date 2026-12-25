@@ -278,7 +278,7 @@ The look for the marker in the environment stays for macOS and for the agent of 
 
 | Duty | Answer |
 |---|---|
-| Git (10C-18, 04 §9.1) | The daemon runs no git at all: the plain copy of part B stays. A program that is not started needs no sandbox. Effect: files that git ignores reach the workspace, which 04 §9.1 (approved) does not want. Part C runs only the fake agent, and `grant` warns (section 4). The copier has no list of names of its own: no approved spec names one, and it would also hide tracked files. The PM decides before a real agent runs (section 13) |
+| Git (10C-18, 04 §9.1) | The daemon runs no git at all: the plain copy of part B stays. A program that is not started needs no sandbox. Effect: files that git ignores reach the workspace, which 04 §9.1 (approved) does not want. Part C runs only the fake agent, and `grant` warns (section 4). The copier has no list of names of its own: no approved spec names one, and it would also hide tracked files. Decided by the PM on 2026-12-25, not built: they stay out, and the daemon still runs no git (section 13) |
 | `openat2` (10.7) | Not needed. Nobody can make a mount in the daemon's view: the agent's mounts are refused, and its mount namespace is gone before the daemon reads |
 | Deleting (10.7) | The rules stay. The sandbox makes the "detached process still alive" case impossible in `process`; the code does not rely on it |
 | Units (section 14) | `Delegate=yes`, `KillMode=mixed`, stop time 75 s; launchd: the same stop time. `ExecReload` sends SIGHUP. No `NoNewPrivileges=`, no `RestrictNamespaces=`, and no directive that hides a part of `/proc`: a new `/proc` could then not be mounted (believed). Read on 2026-12-25: both units have only `UMask=0077` and no directive for hardening, so nothing has to be removed. A later one that makes the cgroup tree read-only or hides homes would break the limits or the copy of the repository; the unit files get a comment that says so |
@@ -476,6 +476,8 @@ Decided on 2026-12-25: 1, 2, 3, 4, 5, 7 and 8 are (a), with the conditions of th
 8. **The probe without a configured adapter.** (a) Not run, nothing reported. (b) Always run.
 
 ## 13. For the PM or the EM, separately
+
+**Answered by the PM on 2026-12-25 ("Duyệt lần 48"): files that git ignores must not reach the workspace; the way is a technical matter.** Decided, not built. The design is in `WB-010-tasks-ignored-files.md`. It takes (b), not the (a) recommended below, and says why. The fixed list is not built. The text of the question, as it was:
 
 **Decision of the PM, a hard gate before part E and before M4 dispatches:** how files that git ignores stay out of the copy, as 04 §9.1 (approved) says. Part C does not do that; it only warns in `grant`. The EM writes this gate also where the two start: in the conditions of part E and in the M4 conditions of `WB-010.md`.
 - (a) Git runs inside the sandbox and lists the files. Exact, as git itself decides; a second use of the launcher.

@@ -1,0 +1,233 @@
+{
+ "AppArmorProfile": "",
+ "Args": [
+  "-c",
+  "/bin/sh /work/inner.sh >/work/out/result 2>&1"
+ ],
+ "Config": {
+  "AttachStderr": false,
+  "AttachStdin": false,
+  "AttachStdout": false,
+  "Cmd": [
+   "/bin/sh",
+   "-c",
+   "/bin/sh /work/inner.sh >/work/out/result 2>&1"
+  ],
+  "Domainname": "",
+  "Entrypoint": [],
+  "Env": [
+   "PATH=/usr/local/bin:/usr/bin:/bin",
+   "container=podman",
+   "WB_OUTPUT_DIR=/work/out"
+  ],
+  "Hostname": "7eae1100b74f",
+  "Image": "docker.io/library/debian@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0",
+  "Labels": {
+   "wb.boot_id": "measure",
+   "wb.execution_id": "measure",
+   "wb.node_id": "measure",
+   "wb.worker_id": "wb-m-q5-podman"
+  },
+  "OnBuild": null,
+  "OpenStdin": true,
+  "StdinOnce": false,
+  "StopSignal": "15",
+  "StopTimeout": 10,
+  "Tty": false,
+  "User": "1001:1001",
+  "Volumes": null,
+  "WorkingDir": "/work"
+ },
+ "Created": "2026-12-25T01:27:19.267323241Z",
+ "Driver": "overlay",
+ "ExecIDs": [],
+ "GraphDriver": {
+  "Data": {
+   "LowerDir": "/replaced",
+   "UpperDir": "/replaced",
+   "WorkDir": "/replaced"
+  },
+  "Name": "overlay"
+ },
+ "HostConfig": {
+  "AutoRemove": false,
+  "Binds": [
+   "/tmp/wb-m.UJ0Azp/bin:/opt/wb:ro,rprivate,rbind",
+   "/tmp/wb-m.UJ0Azp/work-q5-podman:/work:rw,rprivate,rbind"
+  ],
+  "BlkioDeviceReadBps": null,
+  "BlkioDeviceReadIOps": null,
+  "BlkioDeviceWriteBps": null,
+  "BlkioDeviceWriteIOps": null,
+  "BlkioWeight": 0,
+  "BlkioWeightDevice": null,
+  "CapAdd": [],
+  "CapDrop": [
+   "CHOWN",
+   "DAC_OVERRIDE",
+   "FOWNER",
+   "FSETID",
+   "KILL",
+   "NET_BIND_SERVICE",
+   "SETFCAP",
+   "SETGID",
+   "SETPCAP",
+   "SETUID",
+   "SYS_CHROOT"
+  ],
+  "Cgroup": "",
+  "CgroupParent": "user.slice",
+  "CgroupnsMode": "",
+  "ConsoleSize": [
+   0,
+   0
+  ],
+  "ContainerIDFile": "",
+  "CpuCount": 0,
+  "CpuPercent": 0,
+  "CpuPeriod": 100000,
+  "CpuQuota": 100000,
+  "CpuRealtimePeriod": 0,
+  "CpuRealtimeRuntime": 0,
+  "CpuShares": 0,
+  "CpusetCpus": "",
+  "CpusetMems": "",
+  "DeviceCgroupRules": null,
+  "DeviceRequests": null,
+  "Devices": [],
+  "Dns": [],
+  "DnsOptions": [],
+  "DnsSearch": [],
+  "ExtraHosts": [],
+  "GroupAdd": [],
+  "IOMaximumBandwidth": 0,
+  "IOMaximumIOps": 0,
+  "IpcMode": "none",
+  "Isolation": "",
+  "KernelMemory": 0,
+  "KernelMemoryTCP": 0,
+  "Links": null,
+  "LogConfig": {
+   "Config": null,
+   "Type": "none"
+  },
+  "MaskedPaths": null,
+  "Memory": 268435456,
+  "MemoryReservation": 0,
+  "MemorySwap": 268435456,
+  "MemorySwappiness": -1,
+  "NanoCpus": 1000000000,
+  "NetworkMode": "none",
+  "OomKillDisable": false,
+  "OomScoreAdj": 0,
+  "PidMode": "private",
+  "PidsLimit": 416,
+  "PortBindings": {},
+  "Privileged": false,
+  "PublishAllPorts": false,
+  "ReadonlyPaths": null,
+  "ReadonlyRootfs": true,
+  "RestartPolicy": {
+   "MaximumRetryCount": 0,
+   "Name": "no"
+  },
+  "Runtime": "oci",
+  "SecurityOpt": [
+   "no-new-privileges"
+  ],
+  "ShmSize": 65536000,
+  "Tmpfs": {
+   "/tmp": "size=67108864,mode=0,rw,rprivate,nosuid,nodev,tmpcopyup"
+  },
+  "UTSMode": "private",
+  "Ulimits": [],
+  "UsernsMode": "private",
+  "VolumeDriver": "",
+  "VolumesFrom": null
+ },
+ "HostnamePath": "",
+ "HostsPath": "",
+ "Id": "7eae1100b74f8e0b2f7ef27cfd911ee927053f9d905428dbfdc28e79eb36d072",
+ "Image": "sha256:cf7c9dcedc058a74762f2e1f01f6254e2376f3752452ddb347c1bb2a17618fd7",
+ "LogPath": "",
+ "MountLabel": "",
+ "Mounts": [
+  {
+   "Destination": "/work",
+   "Mode": "",
+   "Propagation": "rprivate",
+   "RW": true,
+   "Source": "/tmp/wb-m.UJ0Azp/work-q5-podman",
+   "Type": "bind"
+  },
+  {
+   "Destination": "/opt/wb",
+   "Mode": "",
+   "Propagation": "rprivate",
+   "RW": false,
+   "Source": "/tmp/wb-m.UJ0Azp/bin",
+   "Type": "bind"
+  }
+ ],
+ "Name": "/wb-m-q5-podman",
+ "NetworkSettings": {
+  "Bridge": "",
+  "EndpointID": "",
+  "Gateway": "",
+  "GlobalIPv6Address": "",
+  "GlobalIPv6PrefixLen": 0,
+  "HairpinMode": false,
+  "IPAddress": "",
+  "IPPrefixLen": 0,
+  "IPv6Gateway": "",
+  "LinkLocalIPv6Address": "",
+  "LinkLocalIPv6PrefixLen": 0,
+  "MacAddress": "",
+  "Networks": {
+   "none": {
+    "Aliases": null,
+    "DriverOpts": null,
+    "EndpointID": "",
+    "Gateway": "",
+    "GlobalIPv6Address": "",
+    "GlobalIPv6PrefixLen": 0,
+    "IPAMConfig": null,
+    "IPAddress": "",
+    "IPPrefixLen": 0,
+    "IPv6Gateway": "",
+    "Links": null,
+    "MacAddress": "",
+    "NetworkID": "none"
+   }
+  },
+  "Ports": {},
+  "SandboxID": "",
+  "SandboxKey": "",
+  "SecondaryIPAddresses": null,
+  "SecondaryIPv6Addresses": null
+ },
+ "Path": "/bin/sh",
+ "Platform": "linux",
+ "ProcessLabel": "",
+ "ResolvConfPath": "",
+ "RestartCount": 0,
+ "SizeRootFs": 0,
+ "State": {
+  "Dead": false,
+  "Error": "",
+  "ExitCode": 0,
+  "FinishedAt": "0001-01-01T00:00:00Z",
+  "Health": {
+   "FailingStreak": 0,
+   "Log": null,
+   "Status": ""
+  },
+  "OOMKilled": false,
+  "Paused": false,
+  "Pid": 0,
+  "Restarting": false,
+  "Running": false,
+  "StartedAt": "0001-01-01T00:00:00Z",
+  "Status": "created"
+ }
+}

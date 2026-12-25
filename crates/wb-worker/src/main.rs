@@ -64,11 +64,13 @@ fn main() {
             });
         }
         // `--self-check`: the probe of the daemon (docs/specs/WB-010-tasks-c.md 1.5). It always
-        // comes with an id.
+        // comes with an id; `--container` before it asks for the rules of that profile
+        // (WB-010-tasks-d.md 1.5). A run reads its profile from the snapshot.
         [Some(mode @ ("run" | "--self-check")), ref rest @ ..]
             if !std::io::stdin().is_terminal() =>
         {
             let probe = mode == "--self-check";
+            let (container, rest) = container_flag(probe, rest);
             let Some((id, switches)) = run_arguments(rest).filter(|(id, _)| !probe || id.is_some())
             else {
                 usage()
@@ -84,6 +86,7 @@ fn main() {
                 switches,
                 before,
                 probe,
+                container,
             }));
         }
         _ => usage(),
@@ -93,6 +96,17 @@ fn main() {
 fn usage() -> ! {
     eprint!("{USAGE}");
     std::process::exit(2);
+}
+
+/// A first argument `--container` of the probe, taken off. A run keeps it, and does not know it.
+fn container_flag<'a, 'b>(
+    probe: bool,
+    rest: &'b [Option<&'a str>],
+) -> (bool, &'b [Option<&'a str>]) {
+    match rest {
+        [Some("--container"), rest @ ..] if probe => (true, rest),
+        _ => (false, rest),
+    }
 }
 
 /// `[--id <worker id>]`, then, in a `failpoints` build, its switches. `None`: anything else.
@@ -200,6 +214,18 @@ mod testing {
         for mode in [None, Some("--version"), Some("--capabilities")] {
             assert_eq!(crate::unreadable_descriptors(mode), 70, "{mode:?}");
         }
+    }
+
+    #[test]
+    fn container_is_a_word_of_the_probe_only() {
+        let args = [Some("--container"), Some("--id"), Some("w")];
+        assert_eq!(crate::container_flag(true, &args), (true, &args[1..]));
+        // A run does not know it: its profile comes from the snapshot.
+        assert_eq!(crate::container_flag(false, &args), (false, &args[..]));
+        assert_eq!(crate::run_arguments(&args), None);
+        let late = [Some("--id"), Some("w"), Some("--container")];
+        assert_eq!(crate::container_flag(true, &late), (false, &late[..]));
+        assert_eq!(crate::run_arguments(&late), None);
     }
 
     #[test]

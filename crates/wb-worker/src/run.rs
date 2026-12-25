@@ -28,7 +28,7 @@ use crate::harden::Before;
 use crate::ipc::{self, Frame, FrameError, IPC_VERSION, Start};
 use crate::process::{self, AgentSpawner, Control, Reason};
 use crate::redact::Redactor;
-use crate::self_check::Rules;
+use crate::self_check::{MEMORY_EVENTS, Rules};
 use crate::{log, relay, self_check};
 
 const COMPLETED: i32 = 0;
@@ -38,6 +38,8 @@ const REFUSED: i32 = 12;
 const DAEMON_GONE: i32 = 20;
 pub const SANDBOX: i32 = 30;
 const PROTOCOL: i32 = 31;
+/// The file size limit of the probe of a container, which has no snapshot (D 1.5).
+const PROBE_FILE_BYTES: u64 = 1 << 20;
 
 pub type Frames = mpsc::Receiver<Result<Frame, FrameError>>;
 
@@ -62,17 +64,54 @@ pub struct Launch {
     pub before: Before,
     /// `--self-check`: the probe of the daemon instead of a run.
     pub probe: bool,
+    /// `--container`: the probe is that of the `container` profile.
+    pub container: bool,
+}
+
+/// The rules of the profile that the snapshot names, and of no other.
+fn rules(snapshot: &PolicySnapshot) -> Rules<'_> {
+    let deny = &snapshot.filesystem.deny;
+    match snapshot.isolation {
+        IsolationProfile::Process => Rules::Process { deny },
+        IsolationProfile::Container => Rules::Container {
+            deny,
+            max_file_bytes: snapshot.limits.max_file_bytes,
+            probe: false,
+        },
+    }
 }
 
 /// The checks of the probe over the targets of its frame. The error is the name of the item.
 fn probed(start: &pb::IpcStart, launch: &Launch) -> Result<(), &'static str> {
+    let rules = if launch.container {
+        Rules::Container {
+            deny: &[],
+            max_file_bytes: PROBE_FILE_BYTES,
+            probe: true,
+        }
+    } else {
+        Rules::Probe
+    };
     self_check::run(
         &start.sandbox_check_paths,
         &start.sandbox_check_address,
-        Rules::Probe,
+        rules,
         &launch.switches,
         launch.before,
     )
+}
+
+/// What the probe of a container prints when everything passed: one line. That of `process` prints
+/// nothing. `read` reads a file of the own cgroup.
+fn probe_line(
+    container: bool,
+    read: impl Fn(&str) -> Option<String>,
+) -> Result<Option<String>, &'static str> {
+    if !container {
+        return Ok(None);
+    }
+    let line = self_check::cgroup_line(read).ok_or("cgroup_limits")?;
+    Ok(Some(line + "\n"))
 }
 
 impl Launch {
@@ -91,7 +130,7 @@ pub async fn run<A: AgentFrameworkAdapter>(
     launch: Launch,
 ) -> i32 {
     if launch.probe {
-        return probe(frames, &launch).await;
+        return probe(frames, out, &launch).await;
     }
     let hello = Frame::Hello(pb::IpcHello {
         ipc_version: IPC_VERSION,
@@ -129,8 +168,8 @@ pub async fn run<A: AgentFrameworkAdapter>(
 
 /// `--self-check` (docs/specs/WB-010-tasks-c.md 1.5): one `Start` that holds the version, the
 /// worker id and the targets, and no snapshot, so it is not parsed as that of a run. No frame goes
-/// back; the answer is the exit code.
-async fn probe(mut frames: Frames, launch: &Launch) -> i32 {
+/// back; the answer is the exit code, and in a container one line before it.
+async fn probe(mut frames: Frames, out: Out, launch: &Launch) -> i32 {
     let start = match frames.recv().await {
         Some(Ok(Frame::Start(start)))
             if start.ipc_version == IPC_VERSION && launch.is_for(&start.worker_id) =>
@@ -142,8 +181,14 @@ async fn probe(mut frames: Frames, launch: &Launch) -> i32 {
             return PROTOCOL;
         }
     };
-    match probed(&start, launch) {
-        Ok(()) => COMPLETED,
+    let read = |name: &str| std::fs::read_to_string(Path::new("/sys/fs/cgroup").join(name)).ok();
+    match probed(&start, launch).and_then(|()| probe_line(launch.container, read)) {
+        Ok(None) => COMPLETED,
+        // Through the writer: it holds stdout.
+        Ok(Some(line)) => match out.send(Some(line.into_bytes())).await {
+            Ok(()) => COMPLETED,
+            Err(_) => DAEMON_GONE,
+        },
         Err(why) => {
             log(&format!("sandbox self-check: {why}"));
             SANDBOX
@@ -169,14 +214,10 @@ async fn execute<A: AgentFrameworkAdapter>(
             return REFUSED;
         }
     };
-    let rules = Rules::Run {
-        process: snapshot.isolation == IsolationProfile::Process,
-        deny: &snapshot.filesystem.deny,
-    };
     let checked = self_check::run(
         &start.sandbox_check_paths,
         &start.sandbox_check_address,
-        rules,
+        rules(&snapshot),
         &launch.switches,
         launch.before,
     );
@@ -275,7 +316,9 @@ async fn execute<A: AgentFrameworkAdapter>(
     // In the sandbox also what left the group.
     process::kill_and_collect();
 
-    let end = decide(control.reason(), &output);
+    let events_of_memory = || std::fs::read_to_string(MEMORY_EVENTS);
+    let memory = memory_hit(snapshot.isolation, &launch.switches, events_of_memory);
+    let end = decide(control.reason(), &output, memory);
     let result = result_file(&end, &output, &redactor);
     let stop = {
         let control = control.clone();
@@ -488,9 +531,22 @@ enum End {
     Cancelled,
 }
 
+/// Whether the memory limit of a container killed a process, the worker being alive (D 1.6). Always
+/// no for `process`, where the daemon reads it. `None`: it cannot be told.
+fn memory_hit(
+    profile: IsolationProfile,
+    switches: &Switches,
+    read: impl FnOnce() -> std::io::Result<String>,
+) -> Option<bool> {
+    if profile != IsolationProfile::Container || switches.skip_self_check {
+        return Some(false);
+    }
+    self_check::out_of_memory(&read().ok()?)
+}
+
 /// The table of 2.3. The first reason wins: a cancel or a deadline that came before the agent ended
-/// decides, whatever the adapter returned.
-fn decide(reason: Option<Reason>, output: &AgentExecutionOutput) -> End {
+/// decides, whatever the adapter returned. `memory`: [`memory_hit`].
+fn decide(reason: Option<Reason>, output: &AgentExecutionOutput, memory: Option<bool>) -> End {
     match reason {
         Some(Reason::User) => End::Cancelled,
         Some(Reason::Timeout) => End::Failed(error(
@@ -501,7 +557,19 @@ fn decide(reason: Option<Reason>, output: &AgentExecutionOutput) -> End {
             retryable: true,
             ..error(ErrorCode::NodeShutdown, "the node is shutting down")
         }),
+        // Also when the agent reports a success; only a violation goes before it.
+        Some(Reason::Output) | None if memory == Some(true) && !violated(output) => {
+            End::Failed(error(
+                ErrorCode::LimitMemory,
+                "the execution reached its memory limit",
+            ))
+        }
         Some(Reason::Output) | None => match (output.status, &output.error) {
+            // No success that nobody can vouch for.
+            (OutputStatus::Completed, _) if memory.is_none() => End::Failed(error(
+                ErrorCode::SandboxSetupFailed,
+                "the memory events of the sandbox cannot be read",
+            )),
             (OutputStatus::Completed, _) => {
                 End::Completed(output.result.clone().unwrap_or_else(|| json!({})))
             }
@@ -512,6 +580,11 @@ fn decide(reason: Option<Reason>, output: &AgentExecutionOutput) -> End {
             )),
         },
     }
+}
+
+fn violated(output: &AgentExecutionOutput) -> bool {
+    let error = output.error.as_ref();
+    error.is_some_and(|e| e.code == ErrorCode::PolicyViolation)
 }
 
 /// `out/result.json`. A `policy.violation` of the adapter is always in it, also when a cancel

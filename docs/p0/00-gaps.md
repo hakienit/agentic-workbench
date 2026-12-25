@@ -331,6 +331,17 @@ Câu trả lời này KHÔNG duyệt:
 - NOT RUN: thử phá mã trên Linux, aarch64, máy Linux thường, CLI thật.
 - PM có thể đảo quyết định này. Chưa có đường giao việc thật nào khởi động worker.
 
+**Duyệt lần 48 (PM, 2026-12-25): ba điểm của WB-010.** PM trả lời "cả 3" cho ba câu EM đã hỏi:
+- "container cũng cần đồng ý" (D-3 (a)): trên máy cá nhân, thư mục nguồn trên máy cần chủ máy xác nhận trong cả `container` lẫn `process`. Điều này thay ADR-0003 điểm 2 và các chỗ nói ngược lại trong 01, 04 và 08.
+- "đồng ý hai cách hiểu phần D" (R-1, R-2): "chỉ gắn thư mục làm việc và cổng proxy" nghĩa là không gắn chỗ nào khác của máy; "ảnh ghim bằng digest" nghĩa là ghim bằng mã định danh nội dung của ảnh (image id).
+- "không chép .env" (P5 của phần C): file mà git bỏ qua không được vào thư mục làm việc của agent. Cách làm là việc kỹ thuật; phải dựng xong trước phần E và trước khi M4 giao việc.
+
+**Quyết định thay PM (advisor) 7 (2026-12-25): đưa bản sửa bấm đúp (5A-23) lên `main`.** Lượt chạy của `main` sau phần C đỏ ở một bài: bấm đúp nút đăng nhập gửi hai yêu cầu. Khoá chống bấm đúp mở ra khi form vẫn còn trên màn hình. Bốn form dùng chung khoá này đã được sửa; ở form tạo mã đăng ký máy, bấm đúp có thể đã tạo mã thứ hai.
+- Bằng chứng: commit `c9b1a04`, run 51713165004 lần 3, mười job xanh. Chỉ job `service-macos` được chạy lại, vì hai lần trước không có máy và chưa chạy bước nào. Các bài kiểm đơn vị đỏ trước khi sửa; một lượt macOS xanh tự nó không chứng minh lỗi đã hết.
+- Còn mở (thấp): nếu một tab khác đăng xuất đúng lúc tab này vừa đăng nhập xong, form đăng nhập có thể bị khoá tới khi tải lại trang. Hướng sửa: đặt key của trang theo `location.key`.
+- Còn mở (thấp): hai cách viết trang đăng nhập (`/.//login`, `/x/..//login`) vẫn được nhận làm `next`; form cũng bị khoá tới khi tải lại. Hướng sửa: so khớp trên `resolvePath(url.pathname).pathname`.
+- Trên `main` là commit `48c737e`: cùng cây với `c9b1a04`, chỉ sửa lời ghi commit cho đúng.
+
 ## Khoảng trống
 
 **G-01. "12 component" nhưng digest liệt kê 16.** Đã giải quyết bằng văn bản gốc (source-details.md §1): 12 là bảng trách nhiệm (API Gateway, Project Service, Workflow Orchestrator, Task Dispatcher, Agent Registry, Policy Engine, Workflow Backend, Event Store, Message Transport, Node Daemon, Worker Runtime, Framework Adapter). Artifact Storage và 3 nhóm adapter còn lại (LLM Provider, Tool, Testing) không được đếm. Cách đọc trước đây của kiến trúc sư (4 nhóm Extensibility là extension point) bị thay. P0 vẫn cần Artifact Storage cho AC-13: là module `artifacts` của `wb-server`, không phải component thứ 13.

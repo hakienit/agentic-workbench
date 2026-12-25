@@ -179,7 +179,7 @@ Theo ADR-0007 (cơ chế: proposed) và Q-15, Q-19 (đã duyệt 2026-12-14). Q-
 | Dùng chung Linux | `container` | Không bao giờ | Có | Chạy được |
 
 Cách đọc các hàng "mặc định từ chối":
-- Trên node cá nhân, workload không tin cậy (repo chưa được chủ node xác nhận) cần `container`.
+- Trên node cá nhân, repo là thư mục trên máy, và chủ node phải xác nhận nó ở cả hai hồ sơ. Chưa xác nhận thì không chạy, kể cả trong `container`. (Sửa 2026-12-25, PM, "Duyệt lần 48", ADR-0003 lần bốn; trước đây dòng này cho repo chưa xác nhận chạy trong `container`.)
 - Với cấu hình mặc định, node cá nhân không có credential nào dùng được trong container, nên task bị từ chối thay vì chạy yếu hơn.
 - Admin muốn mở các ô này thì bật `WB_API_KEY_TO_PERSONAL_NODES` (mục 9.1). Rủi ro được chấp nhận theo ADR-0007: chủ node đọc được môi trường tiến trình trên máy mình.
 
@@ -236,7 +236,7 @@ Node không mở cổng nào nhận kết nối từ mạng. Tauri không mở c
 ### 5.4 Repo đi tới node như thế nào (đề xuất của kiến trúc sư)
 
 Kịch bản tham chiếu cần một repo. Chuẩn bị workspace thuộc mục 04; mục này chỉ chốt đường mạng và nơi giữ credential.
-- **Node cá nhân**: repo là đường dẫn cục bộ trên node, nằm trong phạm vi chủ node đã xác nhận cho project (ADR-0003). Không có lưu lượng git qua mạng do platform gây ra.
+- **Node cá nhân**: repo là đường dẫn cục bộ trên node, nằm trong phạm vi chủ node đã xác nhận cho project (ADR-0003), ở cả `process` lẫn `container` (PM, "Duyệt lần 48", 2026-12-25). Không có lưu lượng git qua mạng do platform gây ra.
 - **Node dùng chung**: daemon clone một URL git HTTPS vào workspace trước khi spawn worker.
   - Daemon chạy git ngoài sandbox của agent, trong hồ sơ hạn chế, qua egress proxy chỉ cho đúng host; luật đầy đủ (chỉ `https`, kiểm dải riêng, cấu hình git cố định, không redirect, credential helper theo host, runtime rootless) ở `08-security-sandbox.md` §9a.
   - Token git (nếu có) là một `SecretRef` theo project, đặt qua route ở `02-component-module-boundary.md` mục 6.2, và được lấy theo luật ở mục 5.2.
@@ -385,6 +385,8 @@ Ghi chú 2026-12-24 (WB-009, sửa cùng ngày theo WB-010 phần B): từ phầ
 Thư mục dữ liệu mặc định: `~/Library/Application Support/wb-daemon` (macOS), `$XDG_STATE_HOME/wb-daemon`, không có biến đó thì `$HOME/.local/state/wb-daemon` (Linux, user), `/var/lib/wb-daemon` (Linux, system unit, khi cả hai biến không có đường dẫn tuyệt đối). Heartbeat, lease, trần backoff kết nối lại và các mốc thời gian khác do control plane quyết và gửi trong `Welcome`, không nằm trong file này (ADR-0002, ADR-0005, ADR-0018). P0 không có khoá `transport`: chỉ có đường stream (ADR-0019, proposed, ĐX-63).
 
 Bổ sung 2026-12-25 (WB-010 phần C; file và hướng dẫn cài làm ở C-02 và C-09): node Linux muốn có hồ sơ `process` cần `wb-worker` nằm cạnh `wb-daemon`, và trên Ubuntu 24.04 cần một bước của người quản trị máy: cài một lần, bằng quyền root, file AppArmor `wb-daemon.apparmor` cho đúng đường dẫn `/usr/local/bin/wb-daemon` (ADR-0029 điểm 4). Binary ở đường dẫn khác không được file này cho phép. Khoá `upstream_proxy` ở bảng trên vẫn chưa được đọc: có nó thì daemon từ chối khởi động.
+
+Bổ sung 2026-12-25 (WB-010 phần D, đang dựng, chưa nghiệm thu): hồ sơ `container` dùng các khoá `[container] socket`, `[container] accept_rootful` (mặc định `false`) và `[adapters.<frameworkId>] image`. Khoá `image` thay cho `container.images` ở bảng trên, và chỉ nhận id của image (`sha256:` và 64 chữ số hex), không nhận tên hay tag. Một adapter có `binary` hoặc `image`, không có cả hai. Chi tiết: `docs/specs/WB-010-tasks-d.md` 1.7.
 
 ## 10. Phiên bản và nâng cấp trong P0 (đề xuất của kiến trúc sư)
 

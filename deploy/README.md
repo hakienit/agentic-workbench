@@ -151,7 +151,7 @@ security patches arrive only when you bump. The bump is manual:
    `docker buildx imagetools inspect <image>:<tag>` and copy the `Digest:` line (the multi-platform
    index digest) after `@sha256:`. Write the tag and the digest together. The `debian` image is on two
    `FROM` lines (the `web` stage and the runtime stage) with one string; change both (7B-01 fails when
-   they differ).
+   they differ). The same `debian` digest is in a second place, `deploy/worker-image/Containerfile` (the `product` stage, the image of the worker, WB-010 part D 1.7); change it in the same commit.
 2. The `rust` image appears twice with one digest: the Dockerfile build stage and the `container:`
    image of the `linux` job in `.github/workflows/ci.yml`. Change both in the same commit.
 3. `actions/checkout` in `ci.yml`: `git ls-remote https://github.com/actions/checkout refs/tags/<tag>`
