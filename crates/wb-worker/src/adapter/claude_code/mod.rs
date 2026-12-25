@@ -279,12 +279,11 @@ mod tests {
         let marker = temp.path("alive");
         let cli = temp.path("cli");
         let script = format!(
-            "#!/bin/sh\ncat '{}'\nsleep 4\ntouch '{}'\n",
+            "cat '{}'\nsleep 4\ntouch '{}'",
             temp.path("lines").display(),
             marker.display(),
         );
-        std::fs::write(&cli, script).unwrap();
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::testing::script(&cli, &script);
 
         // Room for one frame, and nobody reads it for now.
         let (out, mut frames) = mpsc::channel(1);

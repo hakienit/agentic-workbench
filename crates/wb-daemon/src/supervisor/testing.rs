@@ -7,7 +7,6 @@ use std::fs;
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -926,8 +925,7 @@ impl Node {
             1,
         );
         let path = self.tmp.path().join("worker");
-        fs::write(&path, format!("{script}{body}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::adapters::testing::program(&path, &format!("{script}{body}\n"));
     }
 
     pub fn file(&self, name: &str, bytes: &[u8]) {

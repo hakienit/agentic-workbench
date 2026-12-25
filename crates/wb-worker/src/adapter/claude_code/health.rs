@@ -117,8 +117,6 @@ pub async fn check(framework_id: AgentFrameworkId, binary: Option<&Path>) -> Ada
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt as _;
-
     use super::*;
 
     #[test]
@@ -149,8 +147,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let script = |name: &str, body: &str| {
             let path = dir.join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            crate::testing::script(&path, body);
             path
         };
         let id = AgentFrameworkId::parse("claude-code").unwrap();

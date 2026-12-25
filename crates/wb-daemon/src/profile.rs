@@ -616,9 +616,9 @@ mod tests {
         let mut rounds = Rounds::new(&tmp);
         rounds.run(Err("user_namespaces_refused"));
         let worker = tmp.path().join("worker");
-        let good = std::fs::read(&worker).unwrap();
-        let broken = format!("#!/bin/sh\necho >> '{}'\nexit 1\n", rounds.checks.display());
-        std::fs::write(&worker, broken).unwrap();
+        let good = std::fs::read_to_string(&worker).unwrap();
+        let broken = format!("echo >> '{}'\nexit 1", rounds.checks.display());
+        crate::adapters::testing::raw_script(&worker, &broken);
         rounds.node.probe_now();
         assert_eq!(rounds.run(Err("user_namespaces_refused")), MINUTE);
         assert_eq!(rounds.counts(), (1, 2));
@@ -629,7 +629,7 @@ mod tests {
         rounds.node.withdraw("self_check_failed");
         rounds.run(Err("user_namespaces_refused"));
         assert_eq!(rounds.counts(), (2, 3));
-        std::fs::write(&worker, good).unwrap();
+        crate::adapters::testing::program(&worker, &good);
         rounds.now += MINUTE;
         let left = rounds.run(PASSED);
         assert_eq!(rounds.counts(), (3, 4), "it answers again: probed at once");

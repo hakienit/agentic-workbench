@@ -240,6 +240,22 @@ mod testing {
         }
     }
 
+    /// A shell script at `path`. Written by a shell: a file that a thread of the tests holds open
+    /// for writing, also through a child of another test, cannot be executed (ETXTBSY).
+    pub fn script(path: &std::path::Path, body: &str) {
+        let made = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '#!/bin/sh\\n%s\\n' \"$1\" > \"$2\" && chmod 700 \"$2\"",
+                "sh",
+            ])
+            .arg(body)
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(made.success());
+    }
+
     /// An event writer over the ids of `ipc::tests::start`, and what it sends.
     pub fn events(redactor: Redactor) -> (Arc<Events>, mpsc::Receiver<Option<Vec<u8>>>) {
         let (out, received) = mpsc::channel(1024);

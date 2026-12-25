@@ -369,13 +369,18 @@ pub mod testing {
 
     /// A script that is `body` and nothing else.
     pub fn raw_script(path: &Path, body: &str) {
+        program(path, &format!("#!/bin/sh\n{body}\n"));
+    }
+
+    /// A program that is `text`, for any interpreter.
+    pub fn program(path: &Path, text: &str) {
         let made = Command::new("/bin/sh")
             .args([
                 "-c",
-                "printf '#!/bin/sh\\n%s\\n' \"$1\" > \"$2\" && chmod 700 \"$2\"",
+                "printf '%s' \"$1\" > \"$2\" && chmod 700 \"$2\"",
                 "sh",
             ])
-            .arg(body)
+            .arg(text)
             .arg(path)
             .status()
             .unwrap();

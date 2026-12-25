@@ -501,7 +501,7 @@ Decided on 2026-12-25: 1, 2, 3, 4, 5, 7 and 8 are (a), with the conditions of th
 
 ## 14. Changes that other documents need
 
-Made by the architect on 2026-12-25 with C-01, as dated notes that say what is still being built. The note in ADR-0003 and the list of differences in `WB-010.md` ("Part C, results") are written; the result of the final run is still to come in both.
+Made by the architect on 2026-12-25 with C-01, as dated notes that say what is still being built. The note in ADR-0003 and the list of differences in `WB-010.md` ("Part C, results") are written; the runs and their results stand in `WB-010.md` only.
 
 | Document | Change |
 |---|---|
