@@ -5,7 +5,8 @@
 #
 #   scripts/sandbox-check.sh              every key 10C-01 .. 10C-21; a missing or failed key fails the run
 #                                         After the 21 keys it also runs the two tests of wb-daemon on the installed
-#                                         programs, launcher_starts_worker and probe_passes: no criteria, but a failure fails the run.
+#                                         programs, launcher_starts_worker and probe_passes, and a last step (EXTRA normal_build) with the
+#                                         daemon and worker built with no feature: no criteria, but a failure fails the run.
 #   scripts/sandbox-check.sh <test name>  ONE test of wb-daemon, a first measurement: the exact name of the test,
 #                                         which is also the name of its file under crates/wb-daemon/tests/
 #                                         (today: proc_visibility). Exactly one test must pass. It says
@@ -257,9 +258,42 @@ for t in launcher_starts_worker probe_passes; do
 done
 restore_worker "after the extra tests"
 
+# The last step: the daemon and the worker that we ship, built with no feature, installed at the path of the profile.
+# Until now only the failpoints daemon built a sandbox. probe_passes takes the daemon from WB_DAEMON_BIN, starts the
+# launcher with no fault argument, and the worker next to the daemon runs its self-check in the sandbox: exit 0 only if
+# the sandbox was built and the self-check passed. This is the last step, so nothing is put back after it: the machine
+# ends with the normal build installed.
+step "normal build of wb-daemon and wb-worker (no criterion)"
+normal_ok=1
+cargo build -q -p wb-daemon -p wb-worker --target-dir "$repo/target/sandbox-normal" || normal_ok=0
+normal_daemon="$repo/target/sandbox-normal/debug/wb-daemon"
+if [ "$normal_ok" -eq 1 ]; then
+  # Neither program may hold a test-only text, or the proof below says nothing about the shipped build.
+  while IFS= read -r text; do
+    if grep -a -q -F -e "$text" "$normal_daemon"; then echo "sandbox-check: the normal wb-daemon holds the test-only text '$text'"; normal_ok=0; fi
+  done < <(switch_texts wb-daemon)
+fi
+if [ "$normal_ok" -eq 1 ]; then
+  sudo install -m 0755 -o root -g root "$normal_daemon" /usr/local/bin/wb-daemon
+  WB_WORKER_BIN=$worker_normal install_worker
+  secure_path /usr/local/bin/wb-daemon
+  secure_path /usr/local/bin/wb-worker
+  cmp -s "$normal_daemon" /usr/local/bin/wb-daemon || { echo "sandbox-check: the installed wb-daemon is not the normal build"; normal_ok=0; }
+fi
+if [ "$normal_ok" -eq 1 ]; then
+  WB_DAEMON_BIN=/usr/local/bin/wb-daemon run_tests "$work/extra-normal.log" -p wb-daemon --test probe_passes -- --include-ignored --exact probe_passes --test-threads=1
+  if [ "$rc" -ne 0 ] || [ "$passed" -ne 1 ]; then normal_ok=0; fi
+fi
+if [ "$normal_ok" -eq 1 ]; then
+  echo "sandbox-check: EXTRA normal_build PASS (no criterion)"
+else
+  echo "sandbox-check: EXTRA normal_build FAIL"
+  n_extra_fail=$((n_extra_fail + 1))
+fi
+
 step "summary"
 printf '%s' "$summary"
-echo "sandbox-check: KEYS pass=$n_pass fail=$n_fail missing=$n_missing of 21; extra tests failed: $n_extra_fail of 2"
+echo "sandbox-check: KEYS pass=$n_pass fail=$n_fail missing=$n_missing of 21; extra tests failed: $n_extra_fail of 3"
 if [ "$n_pass" -ne 21 ] || [ "$n_fail" -ne 0 ] || [ "$n_missing" -ne 0 ]; then die "not all 21 keys passed"; fi
-if [ "$n_extra_fail" -ne 0 ]; then die "$n_extra_fail of the 2 tests of wb-daemon (launcher_starts_worker, probe_passes) failed"; fi
+if [ "$n_extra_fail" -ne 0 ]; then die "$n_extra_fail of the 3 extra steps (launcher_starts_worker, probe_passes, normal_build) failed"; fi
 echo "sandbox-check: passed"

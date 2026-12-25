@@ -579,7 +579,14 @@ async fn t10c04_the_proxy_refuses_what_the_allowlist_does_not_name() {
     let (metadata, _c) = host_name("169.254.169.254");
     let (first, port) = listener(&address);
     let (second, second_port) = listener(&address);
-    let allow = [(name.as_str(), port), (metadata.as_str(), 80)];
+    // Port 80 is closed without `allowPlainHttp`, so the metadata name is asked on 443: there its
+    // address alone can refuse it.
+    let allow = [
+        (name.as_str(), port),
+        (name.as_str(), 80),
+        (name.as_str(), 443),
+        (metadata.as_str(), 443),
+    ];
 
     // Control: the allowed name and port are reached.
     let (status, denied) = through_proxy(&mut node, &format!("{name}:{port}"), true, &allow).await;
@@ -591,7 +598,7 @@ async fn t10c04_the_proxy_refuses_what_the_allowlist_does_not_name() {
         ("another port", name.as_str(), second_port, true),
         ("an IP literal", address.as_str(), port, true),
         ("a private address", name.as_str(), port, false),
-        ("the metadata address", metadata.as_str(), 80, true),
+        ("the metadata address", metadata.as_str(), 443, true),
     ];
     for (case, host, port, private) in cases {
         let (status, denied) =
@@ -609,6 +616,35 @@ async fn t10c04_the_proxy_refuses_what_the_allowlist_does_not_name() {
             "{case}: policy.denied for {host}:{port}: {denied:?}"
         );
         assert!(!connected(&first) && !connected(&second), "{case}: reached");
+    }
+
+    // Neither the event nor the log names the reason of a refusal. The control of the metadata
+    // case: an allowed name on 443 whose address is private passes the rules, so what refuses the
+    // metadata name is its address. Nothing listens on 443 or 80 there: any answer but 403.
+    let (status, denied) = through_proxy(&mut node, &format!("{name}:443"), true, &allow).await;
+    assert_ne!(status, 403, "control: port 443 of the allowed name");
+    assert_eq!(denied, Vec::new(), "control: port 443 of the allowed name");
+    // Port 80 of an allowed name: refused without `allowPlainHttp`, passes with it.
+    for plain in [false, true] {
+        let action = [json!("proxy"), json!(format!("{name}:80"))];
+        let (report, command) = attempt_with(&mut node, &action, |c| {
+            network(c, true, &allow);
+            c.snapshot.network.allow_plain_http = plain;
+        })
+        .await;
+        let status = report["status"].as_i64().expect("a status");
+        let denied = denied_events(&node, &command);
+        if plain {
+            assert_ne!(status, 403, "control: port 80 with allowPlainHttp");
+            assert_eq!(denied, Vec::new(), "control: port 80 with allowPlainHttp");
+        } else {
+            assert_eq!(status, 403, "port 80 without allowPlainHttp");
+            assert_eq!(
+                denied,
+                [(name.clone(), 80, 1)],
+                "port 80 without allowPlainHttp"
+            );
+        }
     }
 
     // Three refusals in one execution. `denials` counts since the previous event (06 section 4),
@@ -681,8 +717,23 @@ async fn t10c05_there_is_no_network_without_the_proxy() {
         assert!(connected(&listening), "control: {host}");
     }
     // The metadata service of the cloud machine is not the test's: the `tcp` step opens a
-    // connection and closes it, sends nothing and reads nothing. A machine where the control does
-    // not connect fails the test.
+    // connection and closes it, sends nothing and reads nothing. Where nothing answers there, as on
+    // an ordinary machine, the address goes on `lo` with a listener of the test, until the end.
+    let there = std::net::SocketAddr::from(([169, 254, 169, 254], 80));
+    let wait = std::time::Duration::from_secs(5);
+    let _own = std::net::TcpStream::connect_timeout(&there, wait)
+        .is_err()
+        .then(|| {
+            let on_lo = ["169.254.169.254/32", "dev", "lo"];
+            let back = Restore::new(&["ip", "addr", "del", on_lo[0], on_lo[1], on_lo[2]]);
+            sudo(&["ip", "addr", "add", on_lo[0], on_lo[1], on_lo[2]]);
+            let port = sysctl("net.ipv4.ip_unprivileged_port_start", "80");
+            let listening = std::net::TcpListener::bind(there).expect("a listener");
+            fact(format_args!(
+                "nothing answered at {there}: a listener of the test"
+            ));
+            (listening, port, back)
+        });
     let action = [json!("tcp"), json!("169.254.169.254:80")];
     assert_eq!(
         errno(&mut without, &action).await,
@@ -1011,14 +1062,14 @@ async fn t10c09_a_detached_child_dies_before_anything_is_read_or_deleted() {
                 ended.failure()
             ));
         } else {
-            // What the daemon alone does; the attempt is over, so its search is over too.
-            let found = if left().next().is_some() {
-                "misses"
-            } else {
-                "finds"
-            };
+            // What makes this a control: the attempt is over, so the daemon's search is over, and
+            // without the profile the child is still alive.
+            assert!(
+                left().next().is_some(),
+                "control, {how}: the child is dead without the profile"
+            );
             fact(format_args!(
-                "control without the profile, {how}: the daemon {found} the child"
+                "control without the profile, {how}: the daemon misses the child"
             ));
             left().for_each(|p| kill_9(p.pid));
             gone(&mark).await;

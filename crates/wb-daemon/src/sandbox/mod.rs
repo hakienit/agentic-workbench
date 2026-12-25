@@ -68,6 +68,17 @@ pub const SETUP_FAILED: u8 = 71;
 
 const LINE: &str = "wb-daemon: sandbox: ";
 
+/// The switches of the worker, as its `failpoints` build knows them. Read them through `black_box`:
+/// an optimized build would else handle them as numbers, and the search of a release build for the
+/// names (scripts/switch-texts.sh) would not find them even where they are. Here and not in
+/// `failpoint.rs`: `tests/probe_passes.rs` compiles this module alone.
+#[cfg(feature = "failpoints")]
+pub const WORKER_SWITCHES: [&str; 3] = [
+    "--failpoint-skip-self-check",
+    "--failpoint-keep-dumpable",
+    "--failpoint-no-filter",
+];
+
 /// The test switches of section 9. In a normal build no argument sets one, so all are off.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Faults(u8);
@@ -330,8 +341,7 @@ impl Launch {
         let mut arguments = vec![mode, "--id", &self.id];
         #[cfg(feature = "failpoints")]
         {
-            let [_, keep_dumpable, no_filter] =
-                *std::hint::black_box(&crate::failpoint::WORKER_SWITCHES);
+            let [_, keep_dumpable, no_filter] = *std::hint::black_box(&WORKER_SWITCHES);
             for (fault, switch) in [
                 (Faults::WORKER_KEEP_DUMPABLE, keep_dumpable),
                 (Faults::WORKER_NO_FILTER, no_filter),

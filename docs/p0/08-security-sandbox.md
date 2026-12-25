@@ -437,7 +437,7 @@ Hành vi:
   - Chỉ khi có cờ: RFC 1918, 100.64.0.0/10, 198.18.0.0/15, ULA, và mọi địa chỉ trên giao diện mạng của node. Địa chỉ IPv4 nằm trong IPv6 được tách ra và kiểm như IPv4.
   - Log của node (thay cho "mỗi quyết định ghi log" ở trên): mỗi lời từ chối một dòng, và mỗi kết nối được phép một dòng khi kết thúc. Mỗi loại tối đa 100 dòng trong 10 s mỗi execution, phần hơn gộp vào một dòng có tổng số. Trong event `policy.denied`, `denials` là số lời từ chối từ event trước (06 §4); tổng là phép cộng qua các event. `maxPolicyDenials` tính mọi lời từ chối.
   - Daemon chết đột ngột thì mất các lời từ chối sau event cuối (thường tối đa khoảng 10 s; lâu hơn nếu spool đang đầy), nên tổng chỉ là cận dưới. Dấu hiệu: `WORKER_EXITED` không có cả `exitCode` lẫn `signal`. Điều này xảy ra được cả với execution Completed, khi event kết thúc đã vào spool trước lúc daemon chết.
-  - Hai giới hạn đã biết: `CONNECT` tới cổng 80 được phép vẫn mang được HTTP thường cho tới khi có bước đọc ClientHello (chưa làm ở phần C, hạn là trước khi đóng M4); địa chỉ công khai mà cloud gán cho node qua NAT không được nhận ra là của node.
+  - Hai giới hạn đã biết: `CONNECT` tới một cổng được phép vẫn mang được HTTP thường cho tới khi có bước đọc ClientHello (chưa làm ở phần C, hạn là trước khi đóng M4); riêng cổng 80, `CONNECT` bị từ chối khi không có `allowPlainHttp`; địa chỉ công khai mà cloud gán cho node qua NAT không được nhận ra là của node.
 
 | Lớp vượt rào | Ví dụ | Chặn bằng |
 |---|---|---|

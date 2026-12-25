@@ -406,8 +406,8 @@ impl Proxy {
 
     /// Closes the socket and every connection, and reports what is due. After the return nothing is
     /// accepted and `count()` does not grow: a connection thread that decides late counts nothing.
-    /// A second call does nothing. A connect can still succeed for a moment: a child that the daemon
-    /// starts just then holds the listener until its exec, and nothing answers there.
+    /// A second call does nothing. While a child that another thread has just forked holds a copy of
+    /// the listener, until its exec, a connect still succeeds; nothing answers there.
     pub fn stop(&mut self) {
         {
             let mut open = lock(&self.shared.open);
@@ -963,7 +963,8 @@ fn labels(text: &str) -> bool {
 /// The rules before any address is known. The name that may be resolved, in lower case and without
 /// brackets; `None`: refused.
 fn permitted(rules: &Network, connect: bool, host: &str, port: u16) -> Option<String> {
-    if !connect && !rules.allow_plain_http {
+    // Port 80 is plain HTTP also inside a tunnel.
+    if (!connect || port == 80) && !rules.allow_plain_http {
         return None;
     }
     let bracketed = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
@@ -1084,9 +1085,11 @@ fn may_connect(ip: IpAddr, private: bool, own: &dyn Fn(IpAddr) -> Option<bool>) 
     }
 }
 
-/// Whether nothing at `socket` answers a request. Not "the connect fails": see [`Proxy::stop`], and
-/// the other tests of this binary start children all the time. A `shutdown` before the close would
-/// not help: macOS refuses it for a listener.
+/// Whether nothing at `socket` answers a request. A test cannot ask for a failed connect: the tests
+/// of this binary start children all the time, and a child holds a copy of the listener from its
+/// fork to its exec. Shown with a child held there, on macOS: the connect then succeeds after the
+/// stop, and nobody accepts. A `shutdown` of the listener fails there with `ENOTCONN` and changes
+/// nothing. That this is what failed full runs is likely and not proven.
 #[cfg(test)]
 pub(crate) fn unanswered(socket: &std::path::Path) -> bool {
     let Ok(mut stream) = UnixStream::connect(socket) else {
@@ -1161,6 +1164,14 @@ mod tests {
         assert_eq!(permitted(&r, false, "a.example", 443), None);
         r.allow_plain_http = true;
         assert!(permitted(&r, false, "a.example", 443).is_some());
+    }
+
+    #[test]
+    fn a_tunnel_to_port_80_needs_the_plain_http_flag() {
+        let mut r = rules(&[("a.example", &[80])]);
+        assert_eq!(permitted(&r, true, "a.example", 80), None);
+        r.allow_plain_http = true;
+        assert!(permitted(&r, true, "a.example", 80).is_some());
     }
 
     #[test]

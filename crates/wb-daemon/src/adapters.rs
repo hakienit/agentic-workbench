@@ -72,6 +72,8 @@ pub struct Adapters {
     other_version: AtomicBool,
     /// The last check learned nothing from the worker.
     failed: AtomicBool,
+    /// Why, so that a fault that lasts is warned about once.
+    said: Mutex<Option<&'static str>>,
 }
 
 impl Adapters {
@@ -83,6 +85,7 @@ impl Adapters {
             found: Mutex::default(),
             other_version: AtomicBool::new(false),
             failed: AtomicBool::new(false),
+            said: Mutex::default(),
         }
     }
 
@@ -129,15 +132,16 @@ impl Adapters {
         };
         self.other_version.store(other, Ordering::SeqCst);
         let answer = if other {
-            warn("no adapter is reported: wb-worker is not of this version".to_owned());
+            let why = version.err().unwrap_or("wb-worker is not of this version");
+            warn(format!("no adapter is reported: {why}"));
             Ok(Answer::default())
         } else if self.binaries.is_empty() {
             Ok(Answer::default())
         } else {
             self.ask(CHECK_LIMIT)
         };
-        let failed = version.is_err() || answer.is_err();
-        self.failed.store(failed, Ordering::SeqCst);
+        let failed = version.err().or_else(|| answer.as_ref().err().copied());
+        self.failed.store(failed.is_some(), Ordering::SeqCst);
         let answer = match answer {
             Ok(answer) => answer,
             Err(why) if first => {
@@ -146,6 +150,8 @@ impl Adapters {
             }
             Err(why) => return self.keep(why, warn),
         };
+        // `keep` has returned by now: this is the first check, or one that did not fail.
+        *self.said() = failed;
         for id in &answer.left_out {
             // An id of the fixed format, never a text of the worker.
             warn(format!("adapter {}: its report is too big", id.as_str()));
@@ -163,8 +169,15 @@ impl Adapters {
         }
     }
 
-    fn keep(&self, why: &str, warn: &mut dyn FnMut(String)) {
+    fn said(&self) -> MutexGuard<'_, Option<&'static str>> {
+        self.said.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn keep(&self, why: &'static str, warn: &mut dyn FnMut(String)) {
         self.failed.store(true, Ordering::SeqCst);
+        if self.said().replace(why) == Some(why) {
+            return;
+        }
         let again = CHECK_AGAIN.as_secs();
         warn(format!(
             "the adapters of the last check stay, the next one is in {again} s: {why}"
@@ -454,6 +467,46 @@ mod tests {
         assert!(adapters.checked() && adapters.failed());
         assert!(adapters.capabilities().is_empty());
         assert_eq!(adapters.refused(), Some(OTHER_VERSION));
+    }
+
+    #[test]
+    fn a_fault_is_warned_about_once_and_with_its_reason() {
+        let tmp = TempDir::new();
+        let worker = tmp.path().join("worker");
+        let adapters = adapters(worker.clone(), &["fake-one"]);
+        let check = || {
+            let mut lines = Vec::new();
+            adapters.check_into(&mut |line| lines.push(line));
+            lines
+        };
+        let kept = |why: &str| {
+            let again = CHECK_AGAIN.as_secs();
+            format!("the adapters of the last check stay, the next one is in {again} s: {why}")
+        };
+        // The first check names why, and a worker that is missing is not one of another version.
+        assert_eq!(
+            check(),
+            ["no adapter is reported: the worker cannot be started"]
+        );
+        assert!(check().is_empty(), "the same fault");
+        // Another reason is said, and once.
+        raw_script(&worker, "exit 0");
+        assert_eq!(check(), [kept("the worker did not print its version")]);
+        assert!(check().is_empty());
+        // It was fine in between: the same fault is news again.
+        script(tmp.path(), "echo '{\"adapters\": []}'");
+        assert!(check().is_empty());
+        std::fs::remove_file(&worker).unwrap();
+        assert_eq!(check(), [kept("the worker cannot be started")]);
+        // So for the report of the adapters, after a version that was read.
+        script(tmp.path(), "exit 0");
+        assert_eq!(check(), [kept("the worker did not print its adapters")]);
+        assert!(check().is_empty());
+        raw_script(&worker, "echo 'wb-worker 0.0.0-other'");
+        assert_eq!(
+            check(),
+            ["no adapter is reported: wb-worker is not of this version"]
+        );
     }
 
     #[test]

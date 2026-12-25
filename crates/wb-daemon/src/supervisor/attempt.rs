@@ -1292,6 +1292,7 @@ mod tests {
         shared, told,
     };
     use super::*;
+    use crate::egress::unanswered;
     use crate::identity::testing::TempDir;
 
     /// `hello`, `Start`, the frames of `run`, then `rest`.
@@ -1534,6 +1535,10 @@ mod tests {
     /// A launched node with a subtree in folders. The script gets `$leaf` and writes there what
     /// the kernel would.
     fn limited(body: &str) -> Node {
+        limited_with(body, Options::default())
+    }
+
+    fn limited_with(body: &str, options: Options) -> Node {
         let prelude = "my %a = (map { $ARGV[$_] => $ARGV[$_ + 1] } grep { $ARGV[$_] =~ /^--/ } 0 .. $#ARGV - 1);
              my $leaf = $a{'--cgroup'};
              sub join_with_child {
@@ -1541,7 +1546,7 @@ mod tests {
                  spit(\"$dir/proc/999999/stat\", \"999999 (w) S $$ \" . ('1 ' x 20));
                  spit(\"$leaf/cgroup.procs\", \"$$\\n999999\\n\");
              }";
-        let node = launched(&format!("{prelude}\n{body}"));
+        let node = launched_with(&format!("{prelude}\n{body}"), options);
         let unit = node.tmp.path().join("cgroup/unit");
         let proc = node.tmp.path().join("proc");
         fs::create_dir_all(&unit).unwrap();
@@ -1646,7 +1651,7 @@ mod tests {
         // The proxy ran already: its socket is there, and nobody answers any more.
         let socket = socket(&node);
         assert!(socket.exists());
-        assert!(!answers(&socket));
+        assert!(unanswered(&socket));
     }
 
     #[test]
@@ -1675,18 +1680,6 @@ mod tests {
             .join("run/proxy.sock")
     }
 
-    /// Whether a proxy answers there. A connect alone may tell nothing: a child that another test
-    /// spawns may hold a closed listener for a moment (not proven).
-    fn answers(socket: &std::path::Path) -> bool {
-        std::os::unix::net::UnixStream::connect(socket)
-            .and_then(|mut proxy| {
-                proxy.set_read_timeout(Some(Duration::from_secs(2)))?;
-                io::Write::write_all(&mut proxy, b"CONNECT a.example:443 HTTP/1.1\r\n\r\n")?;
-                io::Read::read_exact(&mut proxy, &mut [0])
-            })
-            .is_ok()
-    }
-
     /// Section 5: the proxy stops when the tree is dead, so nothing counts while the files are
     /// copied.
     #[test]
@@ -1696,12 +1689,12 @@ mod tests {
         let (socket, asked) = (socket(&node), Arc::new(Mutex::new(Vec::new())));
         let answered = Arc::clone(&asked);
         *lock(&node.stand.on_collect) = Some(Box::new(move || {
-            lock(&answered).push((socket.exists(), answers(&socket)));
+            lock(&answered).push((socket.exists(), unanswered(&socket)));
         }));
         node.dispatch(command(1));
         node.wait();
         let asked = lock(&asked);
-        assert_eq!(asked.first(), Some(&(true, false)), "{:?}", node.told());
+        assert_eq!(asked.first(), Some(&(true, true)), "{:?}", node.told());
     }
 
     /// One refused connection through the socket in `run/`, as the relay makes it. The path of the
@@ -1755,8 +1748,13 @@ mod tests {
     /// `maxPolicyDenials` arrives when it is dead: the limit of the kernel is the reason.
     #[test]
     fn a_refusal_after_a_kill_at_a_limit_leaves_the_limit_as_the_reason() {
-        // A child keeps stdout open, so the loop still turns when the refusal comes.
-        let node = limited(&format!(
+        // A child keeps stdout open, so the loop still turns when the refusal comes. The tree is not
+        // killed before the child is done, however slow the machine is: its exit ends the drain.
+        let timing = Timing {
+            drain: Duration::from_secs(30),
+            ..Timing::default()
+        };
+        let body = format!(
             "join_with_child(); hello(1); start();
              my $parent = $$;
              if (!fork()) {{
@@ -1766,7 +1764,12 @@ mod tests {
                  exit 0;
              }}
              {OOM} kill 'KILL', $$;"
-        ));
+        );
+        let options = Options {
+            timing,
+            ..Options::default()
+        };
+        let node = limited_with(&body, options);
         let order = Order {
             limit: Some(("maxPolicyDenials", 1)),
             ..Order::default()
