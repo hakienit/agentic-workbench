@@ -1,5 +1,5 @@
 // The `next` parameter of the login page: a same-origin relative path or "/" (5A-26, no open redirect).
-import { matchRoutes } from "react-router";
+import { matchRoutes, resolvePath } from "react-router";
 
 function hasControlCharacter(s: string): boolean {
   for (let i = 0; i < s.length; i++) {
@@ -17,9 +17,10 @@ export function safeNext(raw: string | null): string {
   try {
     const url = new URL(raw, location.origin);
     // The login page itself is no target: it would show the form to a signed-in user.
-    // By the router's own rule, so that "/login/", "/LOGIN" and "/%6Cogin" count too.
-    if (url.origin !== location.origin || matchRoutes([{ path: "/login" }], url.pathname))
-      return "/";
+    // By the router's own rules, so that "/login/", "/LOGIN" and "/%6Cogin" count too, and "/.//login":
+    // the router merges double slashes when it navigates.
+    const path = resolvePath(url.pathname).pathname;
+    if (url.origin !== location.origin || matchRoutes([{ path: "/login" }], path)) return "/";
   } catch {
     return "/";
   }

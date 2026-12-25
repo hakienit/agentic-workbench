@@ -19,13 +19,21 @@ import {
 
 export function LoginPage() {
   usePageTitle(messages.login.title);
+  useEffect(() => clearSignOutFailedWhenLoginLeft, []);
+  const { key } = useLocation();
+  // Each navigation here gets a fresh form. A sign-out in another tab can bring the router back before it
+  // has left, and the form that signed in keeps its guard: disabled until a reload.
+  // A hash change can give a new key too and clear the fields: add no #link to this page.
+  return <LoginForm key={key} />;
+}
+
+export function LoginForm() {
   const location = useLocation();
   const [params] = useSearchParams();
   const next = params.get("next");
   const ended = (location.state as LoginState | null)?.ended === true;
   // The sign-out request did not reach the server: the session may still be active there (M-2).
   const signOutFailed = useSignOutFailed();
-  useEffect(() => clearSignOutFailedWhenLoginLeft, []);
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");

@@ -9,7 +9,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { api, ApiFailure } from "../api/client";
-import { LoginPage } from "../pages/login";
+import { LoginForm } from "../pages/login";
 import { AddMemberForm } from "../pages/members";
 import { MeContext, signIn, type Me } from "../session";
 import { CreateForm } from "./create-dialog";
@@ -71,7 +71,7 @@ const refused = new ApiFailure({ status: 500 });
 const FORMS = {
   login: () => {
     const send = vi.mocked(signIn);
-    return { send, ok: undefined, submit: submitOf(LoginPage) };
+    return { send, ok: undefined, submit: submitOf(LoginForm) };
   },
   "create dialog": () => {
     const send = vi.fn();

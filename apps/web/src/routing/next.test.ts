@@ -40,6 +40,8 @@ describe("safeNext (5A-26)", () => {
     ["the login page with a slash", "/login/"],
     ["the login page in capitals", "/LOGIN"],
     ["the login page, encoded", "/%6Cogin"],
+    ["the login page behind a double slash", "/.//login"],
+    ["the login page behind dot segments", "/x/..//login"],
   ])("falls back to / for %s", (_name, raw) => {
     expect(safeNext(raw)).toBe("/");
   });
