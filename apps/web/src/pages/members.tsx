@@ -284,7 +284,7 @@ function AddMemberDialog({ scope, scopeId }: { scope: MemberScope; scopeId: stri
   );
 }
 
-function AddMemberForm({
+export function AddMemberForm({
   scope,
   scopeId,
   onClose,
@@ -311,10 +311,11 @@ function AddMemberForm({
       setFailure(messages.members.chooseUserFirst);
       return;
     }
-    return run(async () => {
+    return run(async (hold) => {
       setFailure(null);
       try {
         const member = await putMember(scope, scopeId, user.id, role);
+        hold(); // the dialog closes
         announce(messages.done.memberSet(user.displayName, messages.role[member.role]));
         void queryClient.invalidateQueries({ queryKey: ["members", scope, scopeId] });
         onClose();

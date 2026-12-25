@@ -3,13 +3,17 @@
 // not React state: two activations in one tick must run the task once.
 import { useState } from "react";
 
-type Task<T> = () => Promise<T>;
+/** `hold` keeps the guard busy for good: see createSingleFlight. */
+type Task<T> = (hold: () => void) => Promise<T>;
 
 export type SingleFlight = <T>(task: Task<T>, onBusy?: () => void) => Promise<T | undefined>;
 
 /**
  * Pure core. `run(task)` starts the task unless one is in flight; the flag is released when the task
- * settles, by resolve or by reject (a rejection reaches the caller). A call made while busy does not
+ * settles, by resolve or by reject (a rejection reaches the caller), unless the task called `hold`.
+ * A form that goes away after a success calls it: it stays mounted and enabled until the router or
+ * the dialog has rendered, and an activation in that moment must send nothing (5A-23). Never call it
+ * in a form that stays: nothing releases the flag, a new mount gets a new guard. A call made while busy does not
  * start the task, calls `onBusy` and resolves at once with `undefined` (it does not wait for the first
  * call: the callers' behaviour was "return" before this guard existed). `onPending` follows the flag.
  */
@@ -22,11 +26,16 @@ export function createSingleFlight(onPending?: (pending: boolean) => void): Sing
     }
     busy = true;
     onPending?.(true);
+    let held = false;
     try {
-      return await task();
+      return await task(() => {
+        held = true;
+      });
     } finally {
-      busy = false;
-      onPending?.(false);
+      if (!held) {
+        busy = false;
+        onPending?.(false);
+      }
     }
   };
 }

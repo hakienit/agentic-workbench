@@ -50,12 +50,13 @@ export function LoginPage() {
   // The guard, not the pending state, blocks the second activation: two in one tick send one request (5A-23).
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    return runSubmit(async () => {
+    return runSubmit(async (hold) => {
       setFailure(null);
       const secret = password;
       setPassword("");
       try {
         await signIn(email, secret, next);
+        hold(); // the router leaves this page: no second login from it
       } catch (e) {
         setFailure(toFailure(e));
         passwordRef.current?.focus();
