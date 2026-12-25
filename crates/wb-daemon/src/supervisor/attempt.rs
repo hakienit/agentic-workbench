@@ -22,16 +22,18 @@ use wb_proto::Message as _;
 use wb_proto::pb::{self, worker_ipc::Frame};
 
 use super::admit::Request;
+use super::contained;
 use super::deny;
 use super::frames::{Broken, Check, EVENT_MAX, Good, RESULT};
 use super::journal::{self, Ended, Entry, Facts, Failure, Record};
 use super::network::Egress;
 use super::{STOP_LIMIT, Shared, Sink, Space, fatal, full, lock, tree};
 use crate::adapters::Adapter;
+use crate::container::{self, Name, Socket};
 use crate::evidence::Refused;
 use crate::grants::Source;
 use crate::limits::{Leaf, Usage, Watch};
-use crate::sandbox::{self, Launch};
+use crate::sandbox::{self, LAUNCHER_ARG0, Launch};
 use crate::workspace::{Deny, is_second_name};
 
 const TRANSCRIPT: &str = "transcript.ndjson";
@@ -55,6 +57,10 @@ const STOP_GRACE_MAX_MS: u64 = 30_000;
 const STOP_KILL_MAX_MS: u64 = 15_000;
 const COPY_AT_STOP: Duration = Duration::from_secs(10);
 const STDERR_MAX: usize = 1 << 20;
+
+/// The calls of the runtime that the launcher mode of a container makes before its worker can say
+/// `Hello`: version, info, image, create, inspect, attach, start.
+const RUNTIME_CALLS: u32 = 7;
 
 /// The waits of 10.6; a test shortens them.
 #[derive(Clone, Copy)]
@@ -137,6 +143,12 @@ fn start<'a>(
     crate::failpoint::hit(crate::failpoint::Point::CrashInWorkspacePrep);
     let stopped = || shared.stop.get().is_some();
     let filesystem = &request.snapshot.filesystem;
+    let home_files: Vec<PathBuf> = adapter
+        .health
+        .read_only_home_files
+        .iter()
+        .map(PathBuf::from)
+        .collect();
     let prepared = (|| {
         let repo = request.repo_path.as_deref().ok_or_else(spawn_failed)?;
         // One folder for the set, the copy and the walk: the resolved one. With a consent it is the
@@ -179,6 +191,19 @@ fn start<'a>(
             log!("cannot prepare a workspace: {e}");
             spawn_failed()
         })?;
+        // Part D: the image and the runtime of a container. Its files of the home folder stand
+        // before it is created, so that the runtime makes nothing (1.3).
+        let contained = match &adapter.image {
+            Some(image) => {
+                let runtime = shared.parts.runtime().ok_or_else(setup_failed)?;
+                space.home_files(&home_files).map_err(|e| {
+                    log!("cannot make the files of the home folder: {e}");
+                    setup_failed()
+                })?;
+                Some((image, runtime))
+            }
+            None => None,
+        };
         // Step 3 of 1.1: the `readOnly` entries and the places, looked at again.
         let read_only = deny::read_only(&filesystem.read_only).ok_or_else(setup_failed)?;
         deny::walk(&read_only, repo, &places.read_only, &deny.files)
@@ -189,6 +214,10 @@ fn start<'a>(
             })
             .map_err(|e| unsandboxed(&e))?;
         let launcher = shared.parts.launcher();
+        // A container is started by the launcher mode or not at all.
+        if contained.is_some() && launcher.is_none() {
+            return Err(setup_failed());
+        }
         // Step 4 of 1.1: only inside the sandbox is there a network to take away. `run/` is new
         // with each attempt.
         let egress = match &launcher {
@@ -214,9 +243,10 @@ fn start<'a>(
             log!("isolation cannot be skipped for a configured agent");
             return Err(setup_failed());
         }
-        // Step 6 of 1.1: only with a delegated subtree.
+        // Step 6 of 1.1: only with a delegated subtree. The runtime holds the limits of a
+        // container.
         let cgroup = match shared.parts.cgroups() {
-            Some(cgroups) if launcher.is_some() => {
+            Some(cgroups) if launcher.is_some() && contained.is_none() => {
                 let leaf = cgroups.leaf(entry.worker, &request.snapshot.limits);
                 Some(Cgroup(leaf.map_err(|e| {
                     log!("cannot make the cgroup of a worker: {e}");
@@ -237,18 +267,26 @@ fn start<'a>(
         Ok((
             targets,
             held_targets,
-            launcher,
+            (launcher, contained),
             egress,
             binaries,
             cgroup,
             stream,
         ))
     })();
-    let ((blocked_path, blocked_address), targets, launcher, egress, binaries, cgroup, stream) =
-        match prepared {
-            Ok(prepared) => prepared,
-            Err(failure) => return Err((Some(space), failure)),
-        };
+    let (
+        (blocked_path, blocked_address),
+        targets,
+        (launcher, contained),
+        egress,
+        binaries,
+        cgroup,
+        stream,
+    ) = match prepared {
+        Ok(prepared) => prepared,
+        Err(failure) => return Err((Some(space), failure)),
+    };
+    let runtime = contained.as_ref().map(|(_, at)| at.clone());
 
     let mut record = Record {
         boot_id: shared.boot_id,
@@ -256,6 +294,7 @@ fn start<'a>(
         command: entry.command,
         attempt_dir: dir.clone(),
         process: None,
+        runtime: runtime.clone(),
     };
     shared.keep_writing("cannot write a worker record", || {
         shared
@@ -263,24 +302,49 @@ fn start<'a>(
             .write_record(&shared.data, entry.worker, &record)
     });
     shared.keep_writing("cannot write commands.log", || {
-        lock(&shared.journal).spawned(entry.command)
+        lock(&shared.journal).spawned(entry.command, record.runtime.as_ref())
     });
     if let Some(stop) = shutdown() {
         return Err((Some(space), stop));
     }
 
-    let mut command = if let Some(daemon) = &launcher {
-        // Its environment is empty, and it builds the one of the worker itself (1.4).
-        let launch = Launch {
-            id: entry.worker.to_string(),
-            parent: std::process::id(),
-            faults: crate::failpoint::sandbox_faults(&|name| std::env::var_os(name)),
-            cgroup: cgroup.as_ref().map(|c| c.0.dir().to_owned()),
-            ..request.launch.clone()
-        };
-        launch.command(daemon)
-    } else {
-        direct(shared, entry, &dir, binaries)
+    let mut command = match (&launcher, contained) {
+        (Some(daemon), Some((image, at))) => {
+            let launch = container::Launch {
+                worker: entry.worker,
+                execution: entry.execution,
+                node: shared.node_id,
+                boot: shared.boot_id,
+                parent: std::process::id(),
+                runtime: at,
+                image: image.clone(),
+                attempt_dir: dir.clone(),
+                adapter: adapter.health.framework_id.clone(),
+                limits: request.snapshot.limits,
+                home_files,
+            };
+            let mut command = shared.parts.contain(&launch, daemon);
+            // As the launcher of `process` (C 1.2): `tree` knows it by this name, and it has
+            // three pipes.
+            command
+                .arg0(LAUNCHER_ARG0)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            command
+        }
+        (Some(daemon), None) => {
+            // Its environment is empty, and it builds the one of the worker itself (1.4).
+            let launch = Launch {
+                id: entry.worker.to_string(),
+                parent: std::process::id(),
+                faults: crate::failpoint::sandbox_faults(&|name| std::env::var_os(name)),
+                cgroup: cgroup.as_ref().map(|c| c.0.dir().to_owned()),
+                ..request.launch.clone()
+            };
+            launch.command(daemon)
+        }
+        (None, _) => direct(shared, entry, &dir, binaries),
     };
     let spawned = command
         .spawn()
@@ -295,8 +359,10 @@ fn start<'a>(
             Some((child, pipes))
         });
     let Some((child, (mut stdin, stdout, stderr))) = spawned else {
-        if launcher.is_some() {
-            shared.parts.withdraw("sandbox_setup_failed");
+        match &runtime {
+            Some(_) => shared.parts.withdraw_contained("sandbox_setup_failed"),
+            None if launcher.is_some() => shared.parts.withdraw("sandbox_setup_failed"),
+            None => {}
         }
         return Err((Some(space), setup_failed()));
     };
@@ -379,7 +445,7 @@ fn start<'a>(
             .saturating_add(request.kill_grace_ms),
     );
     // Without a cgroup the daemon watches the processes below the launcher.
-    let watch = (launcher.is_some() && cgroup.is_none())
+    let watch = (launcher.is_some() && cgroup.is_none() && runtime.is_none())
         .then(|| shared.parts.proc())
         .flatten()
         .map(|proc| Watch::new(proc, pid, limits));
@@ -414,6 +480,8 @@ fn start<'a>(
         kill_again: None,
         facts: Facts::default(),
         launched: launcher.is_some(),
+        runtime,
+        seen: None,
         _targets: targets,
         cgroup,
         egress,
@@ -574,6 +642,10 @@ struct Run<'a> {
     facts: Facts,
     /// Started through the launcher.
     launched: bool,
+    /// The runtime of its container; `None`: `process`.
+    runtime: Option<Socket>,
+    /// The state of the container after the launcher mode ended.
+    seen: Option<container::State>,
     /// Kept until the worker has ended.
     _targets: Option<Targets>,
     cgroup: Option<Cgroup>,
@@ -841,9 +913,14 @@ impl Run<'_> {
         } else if self.ended.is_some_and(|at| now >= at + timing.exit) {
             self.facts.stopped_for = Some(("worker.crashed", "hung"));
             self.stop_worker();
-        } else if self.start.is_some() && now >= self.began + timing.hello {
+        } else if self.start.is_some() && now >= self.began + self.hello_limit() {
             self.break_off("worker.crashed", "protocol");
         }
+    }
+
+    fn hello_limit(&self) -> Duration {
+        let calls = self.runtime.as_ref().map_or(0, |_| RUNTIME_CALLS);
+        self.shared.timing.hello + container::CALL_LIMIT * calls
     }
 
     /// The writer thread owns the pipe, so this never blocks.
@@ -971,18 +1048,34 @@ impl Run<'_> {
                 told = true;
             }
             // Record, workspace and slot stay; a stop leaves the attempt to the next start.
-            let again = Instant::now() + shared.timing.survivor;
-            while Instant::now() < again {
-                if shared.stop.get().is_some() {
-                    return;
-                }
-                // The proxy still serves what survives.
-                self.tick_proxy();
-                thread::sleep(TICK);
+            if !self.wait_again() {
+                return;
             }
         }
         let status = self.child.wait();
         let status = status.unwrap_or_else(|e| fatal("cannot collect the worker", &e));
+        // Only now, with the launcher mode collected, may "gone" count (part D, 1.6). Until the
+        // runtime confirms it no file of the attempt is read and nothing is deleted.
+        if let Some(at) = self.runtime.clone() {
+            let name = Name::of(self.entry.worker);
+            let mut told = false;
+            while let Err(e) =
+                contained::end(&*shared.parts, &at, shared.node_id, &name, &mut self.seen)
+            {
+                if !told {
+                    log!(
+                        "worker {}: cannot confirm the end of its container: {e}",
+                        self.entry.worker
+                    );
+                    shared.unconfirmed(self.entry.command, Some(at.path.clone()));
+                    told = true;
+                }
+                if !self.wait_again() {
+                    return;
+                }
+            }
+            shared.unconfirmed(self.entry.command, None);
+        }
         self.end_limits();
         // The tree is gone: the proxy stops, so the count is final before the success that is held
         // gets written.
@@ -1010,6 +1103,20 @@ impl Run<'_> {
         if let Some(space) = space {
             shared.drop_workspace(name, space);
         }
+    }
+
+    /// The pause before another try to end an attempt. `false`: a stop came.
+    fn wait_again(&mut self) -> bool {
+        let again = Instant::now() + self.shared.timing.survivor;
+        while Instant::now() < again {
+            if self.shared.stop.get().is_some() {
+                return false;
+            }
+            // The proxy still serves what survives.
+            self.tick_proxy();
+            thread::sleep(TICK);
+        }
+        true
     }
 
     /// Copies the announced files, the two that a success needs first, and writes a held success.
@@ -1094,6 +1201,8 @@ impl Run<'_> {
         let failure = if self.unlimited {
             // No limit held: as a sandbox that was not built.
             Some(Failure::new("sandbox.setup_failed", "setup", false))
+        } else if self.runtime.is_some() {
+            contained::result(&mut facts, self.seen.unwrap_or(container::State::Gone))
         } else if self.launched {
             launched_result(&facts)
         } else {
@@ -1104,10 +1213,14 @@ impl Run<'_> {
             && self.launched
             && f.code == "sandbox.setup_failed"
         {
-            self.shared.parts.withdraw(match f.reason.as_str() {
+            let reason = match f.reason.as_str() {
                 "self_check" => "self_check_failed",
                 _ => "sandbox_setup_failed",
-            });
+            };
+            match self.runtime {
+                Some(_) => self.shared.parts.withdraw_contained(reason),
+                None => self.shared.parts.withdraw(reason),
+            }
         }
         if failure.is_none() && status.code().is_none_or(|c| !matches!(c, 0 | 10 | 11)) {
             log!("worker {}: ended with {status}", self.entry.worker);
@@ -1150,7 +1263,7 @@ fn exited(child: &Child) -> bool {
     !matches!(waitid(id, options), Ok(None))
 }
 
-fn signal_name(signal: i32) -> String {
+pub(super) fn signal_name(signal: i32) -> String {
     match signal {
         2 => "SIGINT".to_owned(),
         6 => "SIGABRT".to_owned(),
@@ -2004,7 +2117,7 @@ mod tests {
         let entry = super::super::testing::entry(1);
         let mut journal = Journal::open(node.tmp.path()).unwrap();
         journal.entry(&entry).unwrap();
-        journal.spawned(entry.command).unwrap();
+        journal.spawned(entry.command, None).unwrap();
         drop(journal);
         let mut stream =
             crate::spool::WorkerStream::create(&node.spool, entry.stream, entry.worker).unwrap();
@@ -2494,10 +2607,11 @@ mod tests {
         let entry = super::super::testing::entry(1);
         let mut journal = Journal::open(node.tmp.path()).unwrap();
         journal.entry(&entry).unwrap();
-        journal.spawned(entry.command).unwrap();
+        journal.spawned(entry.command, None).unwrap();
         drop(journal);
         let elsewhere = std::path::Path::new("/elsewhere/work").join(entry.name());
         let record = Record {
+            runtime: None,
             boot_id: Uuid::nil(),
             machine_boot: String::new(),
             command: entry.command,
@@ -2524,7 +2638,7 @@ mod tests {
         for n in 1..=3 {
             let entry = super::super::testing::entry(n);
             journal.entry(&entry).unwrap();
-            journal.spawned(entry.command).unwrap();
+            journal.spawned(entry.command, None).unwrap();
             leftover(&node, &entry.name());
             lock(&node.stand.refuse).insert(format!("run {}", entry.name()), "hangs");
             names.push(std::ffi::OsString::from(entry.name()));
@@ -2671,7 +2785,7 @@ mod tests {
         let entry = super::super::testing::entry(1);
         let mut journal = Journal::open(node.tmp.path()).unwrap();
         journal.entry(&entry).unwrap();
-        journal.spawned(entry.command).unwrap();
+        journal.spawned(entry.command, None).unwrap();
         drop(journal);
         let dir = leftover(&node, &entry.name());
         let shared = Arc::clone(&node.shared);
@@ -2702,7 +2816,7 @@ mod tests {
         for n in 1..=2 {
             let entry = super::super::testing::entry(n);
             journal.entry(&entry).unwrap();
-            journal.spawned(entry.command).unwrap();
+            journal.spawned(entry.command, None).unwrap();
             leftover(&node, &entry.name());
             // A folder that takes all the time it gets.
             lock(&node.stand.refuse).insert(entry.name(), "stuck");
@@ -2805,7 +2919,7 @@ mod tests {
         let entry = super::super::testing::entry(1);
         let mut journal = lock(&node.shared.journal);
         journal.entry(&entry).unwrap();
-        journal.spawned(entry.command).unwrap();
+        journal.spawned(entry.command, None).unwrap();
         drop(journal);
         let dir = leftover(&node, &entry.name());
         node.stand.sweep_hangs.store(true, Ordering::SeqCst);
@@ -2844,7 +2958,7 @@ mod tests {
         let old = super::super::testing::entry(1);
         let mut journal = lock(&node.shared.journal);
         journal.entry(&old).unwrap();
-        journal.spawned(old.command).unwrap();
+        journal.spawned(old.command, None).unwrap();
         drop(journal);
         lock(&node.shared.slots)
             .names
@@ -3424,7 +3538,7 @@ mod tests {
         let mut journal = Journal::open(node.tmp.path()).unwrap();
         let entry = super::super::testing::entry(1);
         journal.entry(&entry).unwrap();
-        journal.spawned(entry.command).unwrap();
+        journal.spawned(entry.command, None).unwrap();
         drop(journal);
         let shared = Arc::clone(&node.shared);
         *lock(&shared.journal) = Journal::open(node.tmp.path()).unwrap();
@@ -3491,7 +3605,7 @@ mod tests {
         fs::write(&segment, bytes).unwrap();
         let mut journal = lock(&node.shared.journal);
         journal.entry(&entry).unwrap();
-        journal.spawned(entry.command).unwrap();
+        journal.spawned(entry.command, None).unwrap();
         drop(journal);
         assert!(node.shared.recover().unwrap().is_empty());
         assert_eq!(
@@ -3508,7 +3622,7 @@ mod tests {
         let mut entry = super::super::testing::entry(1);
         entry.node = Uuid::from_u128(77);
         journal.entry(&entry).unwrap();
-        journal.spawned(entry.command).unwrap();
+        journal.spawned(entry.command, None).unwrap();
         drop(journal);
         let next = node.restarted();
         assert!(next.recover().unwrap().is_empty());

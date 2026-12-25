@@ -33,12 +33,33 @@ def act(op, path, to=None):
     elif op == "create":
         with open(path, "xb") as f:
             f.write(b"x")
+    elif op == "touch":
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL))
+    elif op == "alloc":
+        # The path is a number of bytes. Every page is written, unlike `bytearray(n)`.
+        len(b"x" * path)
+    elif op == "fill":
+        # A file of `to` bytes. Python ignores SIGXFSZ, so a file limit is an error.
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+        written = 0
+        while written < to:
+            written += os.write(fd, b"x" * min(65536, to - written))
+        os.close(fd)
     elif op == "mkdir":
         os.mkdir(path)
     elif op == "rename":
         os.rename(path, to)
     elif op == "link":
         os.link(path, to)
+    elif op in ("tcp", "unix"):
+        # A connection, opened and closed: nothing is sent. A leading NUL is an abstract name.
+        if op == "tcp":
+            host, port = path.rsplit(":", 1)
+            socket.create_connection((host.strip("[]"), int(port)), 5).close()
+        else:
+            with socket.socket(socket.AF_UNIX) as s:
+                s.settimeout(5)
+                s.connect(path)
     elif op == "orphan":
         # Own session, double fork, no environment: only its argv[0], the mark in `path`, names it.
         if os.fork() == 0:

@@ -762,6 +762,8 @@ binary = "/absolute/path/to/claude"
 
 Comments and empty lines are allowed. Any other line or key, also one planned in 01 §9.2, ends the start with exit 2 and names the line number.
 
+Added 2026-12-25 (part D, being built): the section `[container]` with `socket` and `accept_rootful`, and the key `image` of an adapter in place of `binary`. For such an adapter `--capabilities` runs in the image. Rules: `WB-010-tasks-d.md` 1.5 and 1.7.
+
 The daemon does not search for a CLI by itself: its name is framework knowledge, which CI-02 keeps out of the daemon. The variable name comes from the id: upper case, `-` as `_`.
 
 Binaries (security review of B-02, 2026-12-24): the path of each `binary` and of `wb-worker` is resolved once at the start, and that path goes to the worker, so an update that moves a link needs a restart of the daemon. The file and every parent folder belong to root or the daemon's user and are not writable by everyone, also not with the sticky bit (`/tmp`): else exit 2. Writable by the group: one warning, because Homebrew's folder is. A missing binary is left out with one log line. `binary` must be the real program: a shim of Volta or mise, which chooses by its call name, does not work. Refused although harmless: a `/` that belongs to another user (a container with a user namespace); a Homebrew that another account installed is refused on purpose. Not seen by the check: ACLs on macOS, changes after the start, and the interpreter of a script (`#!/usr/bin/env node` is searched in `PATH`). Accepted by the security-reviewer for part B.

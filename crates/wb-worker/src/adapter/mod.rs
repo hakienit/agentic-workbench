@@ -40,6 +40,17 @@ pub struct AgentExecutionContext {
     pub max_event_bytes: u64,
 }
 
+/// `readOnlyHomeFiles` of each adapter that has its program variable set: what a container mounts
+/// read-only. `None`: no adapter has one.
+#[cfg(any(target_os = "linux", test))]
+pub fn read_only_home_files(
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<Vec<&'static str>> {
+    env("WB_ADAPTER_CLAUDE_CODE_BINARY")
+        .filter(|binary| !binary.is_empty())
+        .map(|_| claude_code::READ_ONLY_HOME_FILES.to_vec())
+}
+
 /// The adapter of a framework.
 pub fn select(id: &AgentFrameworkId) -> Option<ClaudeCode> {
     (id.as_str() == "claude-code").then(|| ClaudeCode::for_run(|n| std::env::var_os(n)))

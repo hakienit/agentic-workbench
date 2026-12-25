@@ -302,6 +302,8 @@ Mã lỗi và lớp retry của từng hàng thuộc mục `09-error-handling-ob
 
 Bổ sung 2026-12-25 (WB-010 phần C): với cgroup, `maxProcesses` là `pids.max`, nên nó đếm cả thread. Chạm mức đó thì `fork` bị từ chối và agent nhận lỗi; execution không kết thúc vì vậy. Watchdog (khi không có cgroup) đếm tiến trình và kill khi vượt. `maxProcesses` là phần của agent: daemon cộng thêm phần của launcher và worker (160 cho `pids.max`, 1 cho watchdog). Watchdog còn có trần cho tổng số thread của attempt: 4096, hoặc `maxProcesses` + 160 nếu lớn hơn; vượt là `limit.processes`. `memoryMb` dưới 64, `maxProcesses` bằng 0 hoặc `cpuCores` bằng 0 bị từ chối với `policy_unsatisfiable`.
 
+Bổ sung 2026-12-25 (WB-010 phần D, đang dựng, chưa nghiệm thu), hồ sơ `container`: runtime ép bộ nhớ (swap bằng 0), số tiến trình (`maxProcesses` + 160) và CPU (số nhỏ hơn giữa `cpuCores` và số bộ xử lý của máy, vì Docker từ chối số lớn hơn). Worker tự đặt cỡ file và core. Khi chỉ agent bị kill vì bộ nhớ, worker báo `limit.memory` từ `memory.events` của cgroup của nó, theo `oom_kill` trên 0. Khác với `process`, `oom` không được xét, vì podman đặt giới hạn ở cgroup phía trên nên `oom` ở đó vẫn là 0 (đã đo). Khi chính worker bị kill, chỉ Docker cho biết lý do là bộ nhớ (mục 16).
+
 ## 6. Hồ sơ cô lập theo OS
 
 Chung cho mọi hồ sơ: daemon áp hồ sơ rồi mới exec worker; worker và tiến trình agent thừa hưởng; worker không có lời gọi nào để nới quyền (ADR-0003 quyết định 1). Không core dump (`RLIMIT_CORE = 0`) vì bộ nhớ chứa secret. Môi trường của worker được dựng từ rỗng: chỉ `PATH`, `HOME` (trỏ thư mục home riêng của execution; với `cli-login`, chỉ có trên Linux, thư mục đó chứa các file bind mount của mục 6.1), `TMPDIR` riêng, biến proxy, base URL của relay credential và giá trị giữ chỗ (chế độ `api-key`, ADR-0016), `DISABLE_AUTOUPDATER=1`, biến tắt traffic không thiết yếu nếu SP-02 xác nhận nó tồn tại (mục 8), biến định danh `WB_*`. Không có giá trị secret nào. Biến môi trường của daemon không lọt xuống.
@@ -364,6 +366,15 @@ Không có hồ sơ `process` cho agent trong P0 (ADR-0003). Node Windows chỉ 
 - Chạy user không phải root; rootfs chỉ đọc; `/tmp` tmpfs; bỏ mọi capability; `no-new-privileges`; profile seccomp mặc định của runtime **cộng** bộ lọc do worker tự đặt; giới hạn `memory`, `cpus`, `pids` của runtime. Lý do (SP-08): profile mặc định của podman 4.9.3 cho qua 12 lời gọi phải chặn, gồm `ptrace`, `unshare`, `keyctl` và socket netlink; việc chồng hai bộ lọc chưa đo. Tắt tmpfs tự động của podman (`--read-only-tmpfs=false` hoặc tương đương), chỉ `/tmp` là tmpfs có giới hạn cỡ; `/run` và `/dev/shm` không ghi được (Docker mặc định gắn `/dev/shm` ghi được, nên phải tắt; cách tắt chưa đo); test ghi cả `/usr`, `/var/tmp`, `/run` và `/dev/shm`. Entrypoint là chính `wb-worker`: không shell, không health check, không `exec` vào container. `OpenStdin` và `StdinOnce` phải là true, nếu không container của Docker chạy tiếp khi daemon chết.
 - Mount: chỉ workspace (đọc ghi) và Unix socket proxy. IPC với daemon đi qua stdin và stdout của container (attach của runtime), không qua socket (mục 04 §4.1, ADR-0009). Không bao giờ mount socket Docker hoặc Podman, không mount home.
 - Mạng: `--network none`; relay trong container chuyển `127.0.0.1:<port>` sang Unix socket proxy (cùng cơ chế với 6.1). **Chưa xác minh:** bind mount Unix socket của host vào container qua VM của Docker Desktop hoặc Podman machine trên macOS và Windows (spike S-09). Node Linux không có rủi ro này.
+- Bổ sung 2026-12-25 (WB-010 phần D, đang dựng, chưa nghiệm thu). Đã đo trên runner Ubuntu 24.04 với podman rootless 4.9.3 và Docker rootful 28.0.4 (run 51697360608, 51700883511, 51704694580):
+  - Bộ lọc của worker chồng được lên profile mặc định của cả hai runtime, và mã lỗi của ta thắng. Không cần profile JSON.
+  - "Ghim theo digest" là id của image; tên và tag bị từ chối.
+  - API tương thích Docker không có công tắc tắt tmpfs tự động của podman. Thay vào đó ta mount một tmpfs rỗng, chỉ đọc lên `/var/tmp` và lên `/dev/mqueue` (cả hai runtime đều để `/dev/mqueue` ghi được). `/run` của podman vẫn là tmpfs nhưng worker không ghi được vào đó; `/dev/shm` không có, nhờ chế độ IPC `none`.
+  - `StdinOnce` luôn được yêu cầu, nhưng podman luôn hiện `false`. Đầu vào của worker vẫn đóng khi daemon chết, trên cả hai.
+  - "Chỉ mount workspace và socket proxy" nghĩa là không có chỗ nào khác của máy: các tmpfs rỗng, và file của workspace mount lên chính nó, không phải ngoại lệ.
+  - Docker rootful cần `accept_rootful = true` trong `daemon.toml`. Phần của control plane (cờ, `AuditRecord`, không dispatch tới node thiếu cờ) chưa dựng, phải xong trước khi M4 giao việc.
+  - Podman rootful và Docker rootless bị từ chối, vì chưa đo; Docker rootless chờ PM (D-1).
+  - Chi tiết: `docs/specs/WB-010-tasks-d.md`.
 
 ## 7. Spike Seatbelt (việc đầu tiên của P0, trước mọi việc khác trên macOS)
 
@@ -744,6 +755,12 @@ Thêm sau SP-01:
 - Trên x86_64, kernel có `uretprobe` (335) và `uprobe` (336) cho hai lời gọi này đi qua mọi bộ lọc seccomp (`seccomp_uprobe_exception`, đọc trong v6.18, v7.0 và master; bổ sung 2026-12-25). Gọi từ ngoài trampoline của kernel thì chúng chỉ báo lỗi hoặc kết thúc tiến trình gọi.
 - Hồ sơ `process` trên Linux: agent đọc được đường dẫn nguồn của `/work` trong `/proc/self/mountinfo`, nên thấy đường dẫn thư mục dữ liệu trên node (thường có tên người dùng); không tuỳ chọn mount nào che được và overlayfs cũng để lộ, nhưng người vận hành có thể đặt thư mục dữ liệu trên một hệ thống file riêng (bổ sung 2026-12-25).
 - Trên kernel tự đặt thiết bị tunnel dự phòng (`sit0`, `tunl0`, `ip6tnl0`) vào network namespace mới, hồ sơ `process` không có cho tới khi người quản trị đặt `net.core.fb_tunnels_only_for_init_net`, vì tự kiểm chỉ chấp nhận `lo` (suy luận, chưa thử; bổ sung 2026-12-25).
+- Hồ sơ `container` trên Linux, giới hạn đã biết (bổ sung 2026-12-25, WB-010 phần D):
+  - Agent đọc được tên người dùng của daemon: podman rootless ghi tên đó vào `/etc/passwd` của container, và `/proc/self/mountinfo` cho thấy đường dẫn kho của podman. Chỉ một user dịch vụ riêng tránh được.
+  - Trên podman không chứng minh được bộ lọc bên dưới là profile mặc định của runtime: `/info` báo `default` cả khi podman được cấu hình không có profile (đã đo). Container không có bộ lọc nào thì bị từ chối; bộ lọc của ta vẫn có trong mọi trường hợp.
+  - Trên podman, worker bị kill vì bộ nhớ được ghi là `worker.crashed`, không phải `limit.memory`, nên có thể được chạy lại. Giới hạn vẫn được ép.
+  - Khi cả máy hết bộ nhớ và kernel kill agent, execution cũng kết thúc với `limit.memory` và không được chạy lại.
+  - Một runtime khác thay vào cùng đường dẫn socket không bị nhận ra: chỉ thay runtime khi daemon không còn attempt mở.
 - Windows: không có hồ sơ `process`.
 - Artifact nhị phân không được quét secret.
 - Chuỗi cung ứng của binary CLI đã cài trên node: P0 kiểm phiên bản tối thiểu, không kiểm chữ ký.

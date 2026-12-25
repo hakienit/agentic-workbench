@@ -28,9 +28,9 @@ use uuid::Uuid;
 use wb_domain::policy::{PolicySnapshot, Timestamp};
 use wb_domain::values::IsolationProfile;
 
-use crate::Failure;
 use crate::identity::{self, OWN_FILE_MAX as FILE_MAX};
 use crate::supervisor::deny;
+use crate::{Failure, config};
 
 const NAME: &str = "grants.toml";
 const LOCK: &str = "grants.lock";
@@ -114,9 +114,15 @@ pub fn check(
     project: Uuid,
     snapshot: &PolicySnapshot,
     repo: Option<&Path>,
+    // The socket that this run uses, whatever `daemon.toml` says by now.
+    socket: Option<&Path>,
 ) -> Result<Option<Source>, &'static str> {
     // Without a home folder the list cannot be made: nothing passes.
-    let blocked = blocked(data, env).ok_or("HOME")?;
+    let mut blocked = blocked(data, env).ok_or("HOME")?;
+    if let Some(socket) = socket {
+        blocked.extend(fs::canonicalize(socket));
+        blocked.push(socket.to_owned());
+    }
     let grants = read(data).unwrap_or_else(|why| {
         warn(&format!("no grant is valid: {why}"));
         Grants::new()
@@ -191,7 +197,9 @@ fn consent(
     if repo.is_some_and(|repo| repo_opens(repo, held, blocked)) {
         return Err("workspace.repoPath");
     }
-    if snapshot.isolation != IsolationProfile::Process {
+    // A local path needs the consent in every profile (WB-010 part D, 1.4). Without one (a clone,
+    // M4) only `process` asks.
+    if repo.is_none() && snapshot.isolation != IsolationProfile::Process {
         return Ok(None);
     }
     let grant = grants.get(&project).ok_or("grant")?;
@@ -200,7 +208,8 @@ fn consent(
         .ok_or("workspace.repoPath")?;
     // Shell and network rules are all within the one scope of P0.
     let inside = |p: &String| resolved(Path::new(p)).starts_with(&grant.path);
-    if !read_only.iter().all(inside) {
+    // Of `process`: a container refuses each `readOnly` entry at admission, with its own reason.
+    if snapshot.isolation == IsolationProfile::Process && !read_only.iter().all(inside) {
         return Err("filesystem.readOnly");
     }
     Ok(Some(source))
@@ -246,6 +255,8 @@ fn blocked(data: &Path, env: Env) -> Option<Vec<PathBuf>> {
     );
     // Also the rootless socket of Podman, which is below it.
     list.extend(folder("XDG_RUNTIME_DIR"));
+    // The socket of the runtime of `daemon.toml`: who writes there runs what it likes.
+    list.extend(config::container(data).map(|c| c.path));
     let also: Vec<PathBuf> = list
         .iter()
         .filter_map(|p| fs::canonicalize(p).ok())
@@ -666,7 +677,7 @@ mod tests {
         }
 
         fn check(&self, snapshot: &PolicySnapshot, repo: Option<&Path>) -> Option<&'static str> {
-            check(&self.data, &self.env(), project(), snapshot, repo).err()
+            check(&self.data, &self.env(), project(), snapshot, repo, None).err()
         }
     }
 
@@ -991,6 +1002,7 @@ mod tests {
             project_id(OTHER).unwrap(),
             &process,
             repo,
+            None,
         );
         assert_eq!(other.err(), Some("grant"));
         let sibling = m.home.join("work/repo-2");
@@ -1016,8 +1028,58 @@ mod tests {
         // A revocation holds at the next admission.
         m.run(PROJECT, None, None).0.unwrap();
         assert_eq!(m.check(&process, repo), Some("grant"));
-        // Another profile needs no grant.
-        assert_eq!(m.check(&snapshot("container", &[], &[]), repo), None);
+    }
+
+    /// WB-010 part D, 1.4: a local path needs the consent in a container too; without one (a clone)
+    /// only `process` asks.
+    #[test]
+    fn a_container_needs_the_grant_for_every_local_path() {
+        let m = Machine::new();
+        let contained = snapshot("container", &[], &[]);
+        let repo = Some(m.repo.as_path());
+        assert_eq!(m.check(&contained, repo), Some("grant"));
+        assert_eq!(m.check(&contained, None), None);
+        let other = m.home.join("work/repo-2");
+        fs::create_dir(&other).unwrap();
+        m.grant(PROJECT, &other, "yes\n").unwrap();
+        assert_eq!(m.check(&contained, repo), Some("workspace.repoPath"));
+        m.grant(PROJECT, &m.repo, "yes\n").unwrap();
+        // The folder that was compared is held, for the copy.
+        let source = check(&m.data, &m.env(), project(), &contained, repo, None);
+        assert_eq!(source.unwrap().unwrap().path, m.repo);
+        // Admission refuses the entry itself, with its own reason.
+        let listed = snapshot("container", &[Path::new("/usr/share")], &[]);
+        assert_eq!(m.check(&listed, repo), None);
+    }
+
+    /// 1.4: who writes to the socket of the runtime runs what it likes.
+    #[test]
+    fn the_socket_of_the_runtime_is_on_the_blocked_list() {
+        let m = Machine::new();
+        let folder = m.home.join("work/run");
+        fs::create_dir_all(&folder).unwrap();
+        let socket = folder.join("runtime.sock");
+        let contained = snapshot("container", &[], &[]);
+        let listed = snapshot("container", &[&socket], &[]);
+        m.grant(PROJECT, &folder, "yes\n").unwrap();
+        // Control: without `[container]` it is a folder like any other.
+        assert_eq!(m.check(&contained, Some(&folder)), None);
+        let toml = format!("[container]\nsocket = \"{}\"\n", socket.display());
+        let path = m.data.join("daemon.toml");
+        fs::write(&path, toml).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+        let got = m.check(&contained, Some(&folder));
+        assert_eq!(got, Some("workspace.repoPath"));
+        assert_eq!(m.check(&listed, None), Some("filesystem.readOnly"));
+        // The socket that the running daemon uses stays on the list, whatever the file says by now.
+        for text in ["", "not toml ["] {
+            fs::write(&path, text).unwrap();
+            let asked = |repo| {
+                let env = m.env();
+                check(&m.data, &env, project(), &contained, repo, Some(&socket)).err()
+            };
+            assert_eq!(asked(Some(&folder)), Some("workspace.repoPath"), "{text}");
+        }
     }
 
     #[test]
@@ -1026,7 +1088,7 @@ mod tests {
         m.grant(PROJECT, &m.repo, "yes\n").unwrap();
         let process = snapshot("process", &[], &[]);
         let checked = |m: &Machine| {
-            check(&m.data, &m.env(), project(), &process, Some(&m.repo))
+            check(&m.data, &m.env(), project(), &process, Some(&m.repo), None)
                 .unwrap()
                 .unwrap()
         };
@@ -1094,6 +1156,7 @@ mod tests {
             assert_eq!(m.check(&policy, Some(&m.repo)), Some(field));
         }
         let policy = snapshot("container", &[entry; 64], &[]);
+        m.grant(PROJECT, &m.repo, "yes\n").unwrap();
         assert_eq!(m.check(&policy, Some(&m.repo)), None);
     }
 
@@ -1159,6 +1222,7 @@ mod tests {
             assert_eq!(got, Some("workspace.repoPath"), "{repo}");
         }
         // A policy that denies such a path opens nothing.
+        m.grant(PROJECT, &m.repo, "yes\n").unwrap();
         let policy = snapshot("container", &[Path::new("/usr/share")], &[&ssh]);
         assert_eq!(m.check(&policy, Some(&m.repo)), None);
     }
@@ -1169,7 +1233,7 @@ mod tests {
         assert_eq!(blocked(&m.data, &|_| None), None);
         assert_eq!(blocked(&m.data, &|_| Some("rel".into())), None);
         let policy = snapshot("container", &[], &[]);
-        let none = check(&m.data, &|_| None, project(), &policy, None);
+        let none = check(&m.data, &|_| None, project(), &policy, None, None);
         assert_eq!(none.err(), Some("HOME"));
         let env = |name: &str| match name {
             "HOME" => Some(m.home.clone().into()),

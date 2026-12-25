@@ -26,6 +26,7 @@ time.workspace = true
 rpassword.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+bollard.workspace = true
 landlock.workspace = true
 libc.workspace = true
 seccompiler.workspace = true

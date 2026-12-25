@@ -386,6 +386,8 @@ Thư mục dữ liệu mặc định: `~/Library/Application Support/wb-daemon` 
 
 Bổ sung 2026-12-25 (WB-010 phần C; file và hướng dẫn cài làm ở C-02 và C-09): node Linux muốn có hồ sơ `process` cần `wb-worker` nằm cạnh `wb-daemon`, và trên Ubuntu 24.04 cần một bước của người quản trị máy: cài một lần, bằng quyền root, file AppArmor `wb-daemon.apparmor` cho đúng đường dẫn `/usr/local/bin/wb-daemon` (ADR-0029 điểm 4). Binary ở đường dẫn khác không được file này cho phép. Khoá `upstream_proxy` ở bảng trên vẫn chưa được đọc: có nó thì daemon từ chối khởi động.
 
+Bổ sung 2026-12-25 (WB-010 phần D, đang dựng, chưa nghiệm thu): hồ sơ `container` dùng các khoá `[container] socket`, `[container] accept_rootful` (mặc định `false`) và `[adapters.<frameworkId>] image`. Khoá `image` thay cho `container.images` ở bảng trên, và chỉ nhận id của image (`sha256:` và 64 chữ số hex), không nhận tên hay tag. Một adapter có `binary` hoặc `image`, không có cả hai. Chi tiết: `docs/specs/WB-010-tasks-d.md` 1.7.
+
 ## 10. Phiên bản và nâng cấp trong P0 (đề xuất của kiến trúc sư)
 
 Một số phiên bản `MAJOR.MINOR.PATCH` chung cho `wb-server`, `wb-daemon`, `wb-worker`, bản build web và image.

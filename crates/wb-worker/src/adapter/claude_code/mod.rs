@@ -2,6 +2,8 @@
 
 mod args;
 mod health;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) use health::READ_ONLY_HOME_FILES;
 mod translate;
 
 use std::ffi::OsString;

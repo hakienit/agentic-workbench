@@ -12,7 +12,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
-use std::process::Child;
+use std::process::{Child, Command};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27,6 +27,7 @@ use wb_proto::pb;
 
 use crate::Failure;
 use crate::adapters::{Adapter, Adapters};
+use crate::container::{self, Leftover, Name, Socket};
 use crate::evidence::{self, Evidence, Refused};
 use crate::failpoint::{self, Feed};
 use crate::grants::{self, Source};
@@ -46,6 +47,7 @@ macro_rules! log {
 
 mod admit;
 mod attempt;
+mod contained;
 pub(crate) mod deny;
 mod frames;
 mod journal;
@@ -135,6 +137,41 @@ trait Parts: Send + Sync {
     /// The worker alone.
     fn kill_worker(&self, child: &mut Child);
     fn write_record(&self, data: &Path, worker: Uuid, record: &Record) -> io::Result<()>;
+
+    // The profile `container` (WB-010 part D). The bodies here are the real ones.
+
+    /// `[container]` of `daemon.toml`: the runtime of new containers and of the cleaning round.
+    fn runtime(&self) -> Option<Socket> {
+        None
+    }
+    /// The last probe of `container` passed.
+    fn contained(&self) -> bool {
+        profile::contained().is_some()
+    }
+    /// The adapter of an image that passed.
+    fn image(&self, framework: &AgentFrameworkId) -> Option<Adapter> {
+        profile::offered(framework)
+    }
+    /// [`Parts::withdraw`] for `container`.
+    fn withdraw_contained(&self, reason: &'static str) {
+        profile::withdraw_contained(reason);
+    }
+    /// The launcher mode of `daemon` for one container.
+    fn contain(&self, launch: &container::Launch, daemon: &Path) -> Command {
+        launch.command(daemon)
+    }
+    fn state(&self, at: &Socket, node: Uuid, name: &Name) -> io::Result<container::State> {
+        container::state(at, node, name)
+    }
+    fn kill_container(&self, at: &Socket, node: Uuid, name: &Name) -> io::Result<()> {
+        container::kill(at, node, name)
+    }
+    fn remove_container(&self, at: &Socket, node: Uuid, name: &Name) -> io::Result<()> {
+        container::remove(at, node, name)
+    }
+    fn containers(&self, at: &Socket, node: Uuid) -> io::Result<Vec<Leftover>> {
+        container::leftovers(at, node)
+    }
 }
 
 /// The stream of one worker: `spool::WorkerStream`.
@@ -176,6 +213,8 @@ trait Space: Send {
         redactor: Arc<Redactor>,
         max_bytes: u64,
     ) -> io::Result<Box<dyn Copier>>;
+    /// The empty files in `home/` that a container gets its own ones bound over (part D, 1.3).
+    fn home_files(&self, files: &[PathBuf]) -> io::Result<()>;
     fn delete_run(&self) -> io::Result<()>;
     fn delete(self: Box<Self>) -> io::Result<()>;
 }
@@ -213,6 +252,10 @@ impl Space for Attempt {
         failpoint::stop(failpoint::Stop::Evidence);
         let evidence = Evidence::open(self, artifacts, execution, redactor, max_bytes)?;
         Ok(Box::new(evidence))
+    }
+
+    fn home_files(&self, files: &[PathBuf]) -> io::Result<()> {
+        Attempt::home_files(self, files)
     }
 
     fn delete_run(&self) -> io::Result<()> {
@@ -333,7 +376,8 @@ impl Parts for Real {
         repo: Option<&Path>,
     ) -> Result<Option<Source>, &'static str> {
         let env = |name: &str| std::env::var_os(name);
-        grants::check(data, &env, project, snapshot, repo)
+        let socket = self.adapters.runtime().map(|at| at.path.as_path());
+        grants::check(data, &env, project, snapshot, repo, socket)
     }
 
     fn table(&self, worker: Uuid) -> tree::Table {
@@ -358,6 +402,10 @@ impl Parts for Real {
 
     fn write_record(&self, data: &Path, worker: Uuid, record: &Record) -> io::Result<()> {
         journal::write_record(data, worker, record)
+    }
+
+    fn runtime(&self) -> Option<Socket> {
+        self.adapters.runtime().cloned()
     }
 }
 
@@ -393,6 +441,8 @@ struct Shared {
     wake: Condvar,
     /// Held for a pass: the last one never deletes beside the sweep.
     passing: Mutex<()>,
+    /// The open attempts, by command, whose runtime does not confirm the end of their container.
+    unconfirmed: Mutex<BTreeMap<Uuid, PathBuf>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -459,6 +509,7 @@ impl Supervisor {
             dead: Mutex::default(),
             wake: Condvar::new(),
             passing: Mutex::default(),
+            unconfirmed: Mutex::default(),
         });
         let leftovers = shared.recover().map_err(failed)?;
         let supervisor = Arc::clone(&shared);
@@ -489,6 +540,11 @@ impl Supervisor {
     pub fn leave(&self, name: &str) {
         lock(&self.shared.dead).push_back(name.into());
     }
+}
+
+/// The runtime of the container of an open attempt; `None`: `process`.
+fn runtime_of(open: &Open, record: Option<&Record>) -> Option<Socket> {
+    record.map_or_else(|| open.runtime.clone(), |r| r.runtime.clone())
 }
 
 impl Shared {
@@ -551,11 +607,17 @@ impl Shared {
             // Locked for each look only: admission opens the repository, and a mount that hangs
             // would stop `frame()` of every running attempt. Only this thread adds entries.
             let seen = |c, x, f| lock(&self.journal).seen(c, x, f);
-            let adapter = |id: &AgentFrameworkId| self.parts.adapter(id);
-            // `container` is refused before this is asked (part C has one profile).
+            // An adapter has a program or an image, never both (part D, 1.7).
+            let adapter = |id: &AgentFrameworkId| {
+                let program = self.parts.adapter(id);
+                program.or_else(|| self.parts.image(id))
+            };
             let isolation = |profile| {
                 self.parts.isolation_off()
-                    || profile == IsolationProfile::Process && self.parts.proven()
+                    || match profile {
+                        IsolationProfile::Process => self.parts.proven(),
+                        IsolationProfile::Container => self.parts.contained(),
+                    }
             };
             let variables = self.parts.variables();
             let takes = |launch: &Launch| self.parts.takes(launch, &self.worker);
@@ -743,17 +805,24 @@ impl Shared {
     /// The start-up work of 10.3. Gives the commands of the attempts that stay open: they are
     /// tried again, and the daemon does not wait for them.
     fn recover(self: &Arc<Self>) -> io::Result<Vec<Uuid>> {
-        let mut left = Vec::new();
+        let (mut left, mut contained) = (Vec::new(), Vec::new());
         let open = lock(&self.journal).open_attempts();
         // One budget for the prompts of all of them, before the first connection.
         let prompts_until = Instant::now() + self.timing.sweep_budget;
-        for Open { entry, .. } in open {
+        for open in open {
+            let entry = &open.entry;
             // Here only: in a later try a newer attempt of the execution may be writing its own.
             let artifacts = self.data.join("artifacts");
             if let Err(e) = self.parts.delete_parts(&artifacts, entry.execution) {
                 log!("cannot delete the partial copies of an execution: {e}");
             }
-            if !self.try_recover(entry.command, true, prompts_until)? {
+            let record = journal::read_record(&self.data, entry.worker);
+            // A runtime can hang, so it is never asked here: the attempt keeps its slot until the
+            // thread of `clean` has its end confirmed, and only that thread tries it.
+            if runtime_of(&open, record.as_ref()).is_some() {
+                lock(&self.slots).names.insert(entry.command, entry.name());
+                contained.push(entry.command);
+            } else if !self.try_recover(entry.command, true, prompts_until)? {
                 lock(&self.slots).names.insert(entry.command, entry.name());
                 left.push(entry.command);
             }
@@ -763,6 +832,15 @@ impl Shared {
         if let Err(e) = thread::Builder::new().spawn(move || shared.sweep()) {
             fatal("cannot start the sweep", &e);
         }
+        // Also with no runtime in `daemon.toml`: a record may name one.
+        if self.parts.runtime().is_some() || !contained.is_empty() {
+            let shared = Arc::clone(self);
+            // Its first round comes at once: it also takes what an earlier boot left without a
+            // record (part D, 1.6).
+            if let Err(e) = thread::Builder::new().spawn(move || shared.clean(contained)) {
+                fatal("cannot start the cleaning of containers", &e);
+            }
+        }
         Ok(left)
     }
 
@@ -771,7 +849,10 @@ impl Shared {
     fn try_recover(&self, command: Uuid, say: bool, prompts_until: Instant) -> io::Result<bool> {
         let why = match self.recover_one(command, prompts_until) {
             Ok(true) => return Ok(true),
-            Ok(false) => "a process of it survives its kill".to_owned(),
+            Ok(false) => {
+                "a process of it survives its kill, or its container is not confirmed gone"
+                    .to_owned()
+            }
             Err(e) if full(&e) => e.to_string(),
             Err(e) => return Err(e),
         };
@@ -866,6 +947,8 @@ impl Shared {
             .map(|r| r.attempt_dir.clone())
             .filter(|dir| dir.ends_with(entry.name()))
             .unwrap_or_else(|| self.dir_of(&entry.name()));
+        // Where its container is: the record says, and if it cannot be read, the `spawned` line.
+        let runtime = runtime_of(&open, record.as_ref());
         let worker = record.and_then(|r| tree::recorded(&r, &self.machine_boot));
         // ponytail: a table for each try, so a read that never returns leaves one thread behind for
         // each of them, 60 s apart.
@@ -876,6 +959,19 @@ impl Shared {
             .kill(&mut table, &out, worker.as_ref(), &mut roots)
         {
             return Ok(false);
+        }
+        // After the launcher mode is dead, and before anything of the attempt is deleted.
+        if let Some(at) = runtime {
+            let name = Name::of(entry.worker);
+            // By the node that started it: after `enroll --force` this one has another id.
+            let ended = contained::end(&*self.parts, &at, entry.node, &name, &mut None);
+            if let Err(e) = &ended {
+                log!("cannot confirm the end of a container: {e}");
+            }
+            self.unconfirmed(command, ended.is_err().then_some(at.path));
+            if ended.is_err() {
+                return Ok(false);
+            }
         }
         let work = self.data.join("work");
         let prompts = self
@@ -899,8 +995,8 @@ impl Shared {
         if let Err(e) = journal::remove_record(&self.data, entry.worker) {
             log!("cannot delete a worker record: {e}");
         }
-        // At the start the slot is not taken yet: `note_leftovers` finds the folder. One whose
-        // prompts are still there goes into the list before the others.
+        // At the start a `process` attempt has no slot yet: `note_leftovers` finds the folder. One
+        // whose prompts are still there goes into the list before the others.
         if lock(&self.slots).names.remove(&entry.command).is_some() || prompts.is_err() {
             self.leave_to_sweep(entry.name().into());
         }

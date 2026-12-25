@@ -36,6 +36,8 @@ Trên dây, lỗi chỉ mang `code` (dạng `nhóm.tên`), `message` đã redact
 | `agent.no_result` | adapter (03) | agent_reasoning | có | 12 |
 | `agent.output_invalid`, `evidence.missing` | control plane; `evidence.missing` cũng do daemon khi run báo thành công mà thiếu `result.json` hoặc transcript (WB-010 phần B, 2026-12-24; 04 §11) | agent_reasoning | có | 12 |
 
+Bổ sung 2026-12-25 (WB-010 phần D, đang dựng, chưa nghiệm thu), hồ sơ `container`: `limit.memory` cũng do worker phát, khi agent bị kill vì bộ nhớ mà worker còn sống. Worker cũng phát `sandbox.setup_failed` khi agent báo thành công nhưng worker không đọc được `memory.events`; trường hợp này agent đã chạy và hồ sơ không bị bỏ. Lớp và cờ retry không đổi.
+
 Cột "Retry mặc định" là cờ `retryable_by_default` của `ErrorCode` (C2; WB-001 §10, D34).
 - Đúng: "có", "có (node khác)", "có, tôn trọng retry-after nếu có", "theo mục 05 §6.3, §8". Với dòng cuối, guard của 05 (idempotent, bằng chứng agent chưa chạy, ngân sách) quyết phần còn lại.
 - Sai: "trong suốt" (không bao giờ tới tầng workflow), "không", "không tự động", "không bao giờ".

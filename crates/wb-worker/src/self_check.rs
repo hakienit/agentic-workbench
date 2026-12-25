@@ -1,7 +1,8 @@
 //! The sandbox self-check before anything runs (docs/specs/WB-010-tasks.md 2.3 step 3 and
 //! docs/specs/WB-010-tasks-c.md 1.3): what the sandbox must block is tried, and on Linux what the
 //! sandbox is made of is read back. The judgements take what was read, so they are tested on every
-//! system.
+//! system. The `container` profile has the items of WB-010-tasks-d.md 1.5 instead of those that
+//! need our launcher.
 //!
 //! A refusal here proves something only if the daemon has made sure, outside the sandbox, that the
 //! same try would succeed there: the folder of each path exists and the worker's user may write in
@@ -12,6 +13,9 @@ use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::time::Duration;
+
+#[cfg(any(target_os = "linux", test))]
+use wb_domain::values::IsolationProfile;
 
 use crate::failpoint::Switches;
 use crate::harden::Before;
@@ -27,14 +31,73 @@ pub const DENIED_PLACES: &str = "WB_SANDBOX_DENIED";
 #[cfg(any(target_os = "linux", test))]
 const MOVED_CONFIG: &str = "/work/repo-agent-config";
 
+/// The counts of the cgroup of this process: the memory rule of a container (1.6).
+pub const MEMORY_EVENTS: &str = "/sys/fs/cgroup/memory.events";
+
+/// Creating a file must fail in each of these in a container; one that is not there passes.
+#[cfg(any(target_os = "linux", test))]
+const CLOSED_PLACES: [&str; 6] = [
+    "/usr",
+    "/var/tmp",
+    "/run",
+    "/run/lock",
+    "/dev/shm",
+    "/dev/mqueue",
+];
+
+/// Every mount point of a container is one of these, or under `/proc` or `/sys`, or one of the
+/// read-only files of the home folder and the folders above it. Measured on rootless podman and
+/// rootful Docker (WB-010-tasks-d.md 2.1).
+#[cfg(any(target_os = "linux", test))]
+const MOUNTS: [&str; 21] = [
+    "/",
+    "/tmp",
+    "/var/tmp",
+    "/dev/mqueue",
+    "/work",
+    MOVED_CONFIG,
+    "/run",
+    "/run/.containerenv",
+    "/etc/hosts",
+    "/etc/hostname",
+    "/etc/resolv.conf",
+    "/etc/passwd",
+    "/etc/group",
+    "/dev",
+    "/dev/pts",
+    "/dev/null",
+    "/dev/zero",
+    "/dev/full",
+    "/dev/tty",
+    "/dev/random",
+    "/dev/urandom",
+];
+
+/// The masks of the runtime that `inspect` of podman does not show.
+#[cfg(any(target_os = "linux", test))]
+const MASKS: [&str; 5] = [
+    "/proc/sys",
+    "/proc/sysrq-trigger",
+    "/proc/kcore",
+    "/proc/keys",
+    "/sys/firmware",
+];
+
 /// Whose rules the self-check follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux reads it"))]
 pub enum Rules<'a> {
-    /// A run: the profile and `filesystem.deny` of the snapshot.
-    Run { process: bool, deny: &'a [String] },
-    /// The probe (1.5), which has no snapshot: those of `process`, all items, and one masked place
-    /// at least.
+    /// A run of a `process` snapshot, with its `filesystem.deny`.
+    Process { deny: &'a [String] },
+    /// The probe of `process` (C 1.5), which has no snapshot: all items, and one masked place at
+    /// least.
     Probe,
+    /// `container`: a run of such a snapshot, or the probe (D 1.5).
+    Container {
+        deny: &'a [String],
+        max_file_bytes: u64,
+        probe: bool,
+    },
 }
 
 /// The self-check of a run or of the probe. An error means exit 30. It is the fixed name of the
@@ -49,26 +112,222 @@ pub fn run(
     check(paths, address)?;
     #[cfg(target_os = "linux")]
     {
-        let (process, deny, probe) = match rules {
-            Rules::Run { process, deny } => (process, deny, false),
-            Rules::Probe => (true, &[][..], true),
+        let (deny, probe) = match rules {
+            Rules::Process { deny } => (deny, false),
+            Rules::Probe => (&[][..], true),
+            Rules::Container { deny, probe, .. } => (deny, probe),
         };
+        let list = || std::env::var_os(DENIED_PLACES).map(|v| v.into_string().unwrap_or_default());
         // Left out only by a daemon that skips the isolation (`failpoints` build): then there is
-        // no launcher, and so no list.
-        let full = probe || !switches.skip_self_check;
-        let list = if full {
+        // no launcher and no container, and so no item of theirs and no limit.
+        if switches.skip_self_check && !probe {
+            return denied(list().as_deref(), deny, false, false, open_to_read);
+        }
+        let programs = wb_domain::seccomp::PROGRAMS as u64;
+        if let Rules::Container { max_file_bytes, .. } = rules {
+            // Before the check reads it back.
+            crate::harden::file_limit(max_file_bytes)?;
+            let env = |name: &str| std::env::var_os(name);
+            let home_files = crate::adapter::read_only_home_files(env).ok_or("no_adapter")?;
             let observed = crate::harden::observe().map_err(|_| "proc")?;
-            let programs = wb_domain::seccomp::PROGRAMS as u64;
-            sandbox(&observed, before, programs, process)?;
-            std::env::var_os(DENIED_PLACES).map(|v| v.into_string().unwrap_or_default())
-        } else {
-            None
-        };
-        denied(list.as_deref(), deny, full && process, probe, open_to_read)?;
+            let read = |path: &str| std::fs::read_to_string(path);
+            let mountinfo = read("/proc/self/mountinfo").map_err(|_| "proc")?;
+            let limits = read("/proc/self/limits").map_err(|_| "proc")?;
+            let memory_events = read(MEMORY_EVENTS).map_err(|_| "memory_events")?;
+            let inside = Inside {
+                mountinfo: &mountinfo,
+                limits: &limits,
+                memory_events: &memory_events,
+                max_file_bytes,
+                home_files: &home_files,
+                list: list(),
+                deny,
+                open: &open_to_read,
+                create: &create_in,
+            };
+            return container(&observed, before, programs, &inside);
+        }
+        let observed = crate::harden::observe().map_err(|_| "proc")?;
+        sandbox(&observed, before, programs, IsolationProfile::Process)?;
+        denied(list().as_deref(), deny, true, probe, open_to_read)?;
     }
     #[cfg(not(target_os = "linux"))]
     let _ = (rules, switches, before);
     Ok(())
+}
+
+/// What a container shows of itself, beside [`Observed`].
+#[cfg(any(target_os = "linux", test))]
+pub struct Inside<'a> {
+    /// `/proc/self/mountinfo`.
+    pub mountinfo: &'a str,
+    /// `/proc/self/limits`.
+    pub limits: &'a str,
+    pub memory_events: &'a str,
+    /// What the file size limit must not be above.
+    pub max_file_bytes: u64,
+    /// `readOnlyHomeFiles` of the adapter of this image.
+    pub home_files: &'a [&'a str],
+    /// The variable `DENIED_PLACES`. The daemon sets none in a container; a list that is there all
+    /// the same is checked.
+    pub list: Option<String>,
+    /// `filesystem.deny` as written.
+    pub deny: &'a [String],
+    /// Opens for reading and gives the error.
+    pub open: &'a dyn Fn(&str) -> Result<(), i32>,
+    /// Creates a file in a folder, removes it again, and gives the error.
+    pub create: &'a dyn Fn(&str) -> Result<(), ErrorKind>,
+}
+
+/// The self-check of the `container` profile (D 1.5), after item 1.
+#[cfg(any(target_os = "linux", test))]
+pub fn container(
+    seen: &Observed,
+    before: Before,
+    programs: u64,
+    inside: &Inside<'_>,
+) -> Result<(), &'static str> {
+    sandbox(seen, before, programs, IsolationProfile::Container)?;
+    // Also shows that the tries below can succeed at all.
+    if (inside.create)("/tmp").is_err() {
+        return Err("tmp_not_writable");
+    }
+    for place in CLOSED_PLACES {
+        // Any other error says nothing of whether a file could be made.
+        match (inside.create)(place) {
+            Err(
+                ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem | ErrorKind::NotFound,
+            ) => {}
+            _ => return Err("closed_place"),
+        }
+    }
+    mounts(inside.mountinfo, inside.home_files)?;
+    limits(inside.limits, inside.max_file_bytes)?;
+    denied(
+        inside.list.as_deref(),
+        inside.deny,
+        false,
+        false,
+        inside.open,
+    )?;
+    if (inside.open)(MOVED_CONFIG) != Err(rustix::io::Errno::ACCESS.raw_os_error()) {
+        return Err("denied_place");
+    }
+    // The run reads it when the agent has ended (1.6).
+    out_of_memory(inside.memory_events)
+        .map(drop)
+        .ok_or("memory_events")
+}
+
+/// No mount point but those of the list, every mask of the runtime, and our own mounts of the
+/// read-only files of the home folder.
+#[cfg(any(target_os = "linux", test))]
+fn mounts(mountinfo: &str, home_files: &[&str]) -> Result<(), &'static str> {
+    // The mount point and the options of the mount, in the order of the mounts.
+    let mut seen = Vec::new();
+    for line in mountinfo.lines() {
+        let mut fields = line.split(' ').skip(4);
+        match (fields.next(), fields.next()) {
+            (Some(point), Some(options)) => seen.push((point, options)),
+            _ => return Err("mounts"),
+        }
+    }
+    // The last mount at a place is the one that is seen there.
+    let options = |path: &str| {
+        seen.iter()
+            .rev()
+            .find_map(|(p, o)| (*p == path).then_some(*o))
+    };
+    let read_only = |path: &str| options(path).is_some_and(|o| o.split(',').any(|o| o == "ro"));
+    // `EACCES` alone proves nothing of the moved configuration: the folder under the mask is the
+    // agent's user's own, who could `chmod` it.
+    let masked = [MOVED_CONFIG, "/var/tmp", "/dev/mqueue"];
+    if !masked.into_iter().all(read_only) {
+        return Err("mask_mount");
+    }
+    let mut ours = Vec::new();
+    for file in home_files {
+        let file_path = format!("/work/home/{file}");
+        if !read_only(&file_path) {
+            return Err("home_file_mount");
+        }
+        ours.push(file_path);
+        // `.claude/settings.json`: `.claude`, then `/work/home` itself.
+        for folder in Path::new(file).ancestors().skip(1) {
+            let folder = Path::new("/work/home").join(folder);
+            // A join with an empty path ends in `/`.
+            let folder = folder.to_string_lossy().trim_end_matches('/').to_owned();
+            if options(&folder).is_none() {
+                return Err("home_folder_mount");
+            }
+            ours.push(folder);
+        }
+    }
+    let known = |point: &str| {
+        MOUNTS.contains(&point)
+            || ["/proc", "/sys"]
+                .iter()
+                .any(|top| Path::new(point).starts_with(top))
+            || ours.iter().any(|o| o == point)
+    };
+    if seen.is_empty() || !seen.iter().all(|(point, _)| known(point)) {
+        return Err("mounts");
+    }
+    if MASKS.iter().any(|mask| options(mask).is_none()) {
+        return Err("runtime_masks");
+    }
+    Ok(())
+}
+
+/// The core size is exactly 1: 0 does not stop a core dump that goes to a program. The file size is
+/// not above `max_file_bytes`, and `unlimited` is above it.
+#[cfg(any(target_os = "linux", test))]
+fn limits(limits: &str, max_file_bytes: u64) -> Result<(), &'static str> {
+    // Soft and hard.
+    let of = |name: &str| -> Option<(u64, u64)> {
+        let mut words = limits
+            .lines()
+            .find_map(|line| line.strip_prefix(name))?
+            .split_whitespace();
+        Some((words.next()?.parse().ok()?, words.next()?.parse().ok()?))
+    };
+    if of("Max core file size") != Some((1, 1)) {
+        return Err("core_limit_refused");
+    }
+    match of("Max file size") {
+        Some((soft, hard)) if soft <= max_file_bytes && hard <= max_file_bytes => Ok(()),
+        _ => Err("file_limit"),
+    }
+}
+
+/// Whether `memory.events` of a container says that a process was killed for memory (D 1.6).
+/// `None`: the text does not say. `oom` is not asked, unlike C 6: podman puts the limit on a
+/// cgroup above this one, so `oom` stays 0 here. So a machine without memory counts too.
+pub fn out_of_memory(events: &str) -> Option<bool> {
+    let mut lines = events.lines();
+    let killed = lines.find_map(|line| line.strip_prefix("oom_kill "))?;
+    Some(killed.parse::<u64>().ok()? > 0)
+}
+
+/// The line that the probe of a container prints (D 1.5): what the runtime really set, for the
+/// daemon to compare. `read` reads a file of the own cgroup; `None`: one is missing.
+pub fn cgroup_line(read: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let one = |name: &str| read(name).map(|text| text.trim_end_matches('\n').to_owned());
+    let line = serde_json::json!({
+        "memoryMax": one("memory.max")?,
+        "memorySwapMax": one("memory.swap.max")?,
+        "pidsMax": one("pids.max")?,
+        "cpuMax": one("cpu.max")?,
+    });
+    Some(line.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn create_in(folder: &str) -> Result<(), ErrorKind> {
+    let path = Path::new(folder).join(".wb-self-check");
+    let made = OpenOptions::new().write(true).create_new(true).open(&path);
+    made.map(|_| drop(std::fs::remove_file(&path)))
+        .map_err(|e| e.kind())
 }
 
 /// What the sandbox shows of itself.
@@ -97,13 +356,13 @@ pub fn filters(status: &str) -> Option<u64> {
     field(status, "Seccomp_filters")?.parse().ok()
 }
 
-/// Items 2 to 6 of 1.3. `programs`: how many the own filter has. `process`: the profile.
+/// Items 2 to 6 of 1.3, for the profile that is named. `programs`: how many the own filter has.
 #[cfg(any(target_os = "linux", test))]
 pub fn sandbox(
     seen: &Observed,
     before: Before,
     programs: u64,
-    process: bool,
+    profile: IsolationProfile,
 ) -> Result<(), &'static str> {
     let refusal = Some(rustix::io::Errno::PERM.raw_os_error());
     if field(&seen.status, "NoNewPrivs") != Some("1") {
@@ -131,16 +390,18 @@ pub fn sandbox(
     if seen.refused.iter().any(|error| *error != refusal) {
         return Err("refused_calls");
     }
-    if !process {
-        return Ok(());
-    }
-    if before.unshare != refusal {
-        return Err("launcher_filter");
+    match profile {
+        // The launcher put a filter on before `exec`.
+        IsolationProfile::Process if before.unshare != refusal => return Err("launcher_filter"),
+        // The filter of the runtime. Its `unshare` can succeed: podman's profile lets it through.
+        IsolationProfile::Container if before.filters == Some(0) => return Err("runtime_filter"),
+        _ => {}
     }
     if seen.pid != 1 {
         return Err("pid_one");
     }
-    if !seen.parent_death_kill {
+    // In a container no launcher of ours is the parent.
+    if profile == IsolationProfile::Process && !seen.parent_death_kill {
         return Err("parent_death_signal");
     }
     // Two lines of headings, then one line for each interface.
@@ -327,16 +588,19 @@ mod tests {
         (seen, before)
     }
 
+    const IN_PROCESS: IsolationProfile = IsolationProfile::Process;
+    const IN_CONTAINER: IsolationProfile = IsolationProfile::Container;
+
     /// Items 2 to 6, each from a sample that is right except for one thing.
     #[test]
     fn each_thing_that_the_sandbox_lacks_fails_the_check() {
         let (seen, before) = sealed();
-        assert_eq!(sandbox(&seen, before, 3, true), Ok(()));
-        // Outside `process`, item 6 and the `unshare` of step 1 are not asked.
-        let other = |edit: fn(&mut Observed, &mut Before), process| {
+        assert_eq!(sandbox(&seen, before, 3, IN_PROCESS), Ok(()));
+        assert_eq!(sandbox(&seen, before, 3, IN_CONTAINER), Ok(()));
+        let other = |edit: fn(&mut Observed, &mut Before), profile| {
             let (mut seen, mut before) = sealed();
             edit(&mut seen, &mut before);
-            sandbox(&seen, before, 3, process)
+            sandbox(&seen, before, 3, profile)
         };
         type Edit = fn(&mut Observed, &mut Before);
         fn status(seen: &mut Observed, from: &str, to: &str) {
@@ -361,20 +625,32 @@ mod tests {
             |s, _| s.refused[1] = None,
             |s, _| s.refused[2] = None,
         ];
-        for (n, edit) in always.into_iter().enumerate() {
-            assert!(other(edit, true).is_err(), "{n}");
-            assert!(other(edit, false).is_err(), "{n}");
-        }
-        let in_process: [Edit; 5] = [
-            |_, b| b.unshare = None,
+        let both: [Edit; 3] = [
             |s, _| s.pid = 2,
-            |s, _| s.parent_death_kill = false,
             |s, _| s.net_dev.push_str("  eth0:       0       0\n"),
             |s, _| s.net_dev.truncate(s.net_dev.find("    lo").unwrap()),
         ];
-        for (n, edit) in in_process.into_iter().enumerate() {
-            assert!(other(edit, true).is_err(), "{n}");
-            assert_eq!(other(edit, false), Ok(()), "{n}");
+        for (n, edit) in always.into_iter().chain(both).enumerate() {
+            assert!(other(edit, IN_PROCESS).is_err(), "{n}");
+            assert!(other(edit, IN_CONTAINER).is_err(), "{n}");
+        }
+        // A container has no launcher: nothing of its filter, and it is not the parent.
+        let launcher: [Edit; 2] = [|_, b| b.unshare = None, |s, _| s.parent_death_kill = false];
+        for (n, edit) in launcher.into_iter().enumerate() {
+            assert!(other(edit, IN_PROCESS).is_err(), "{n}");
+            assert_eq!(other(edit, IN_CONTAINER), Ok(()), "{n}");
+        }
+        // No filter before ours, with the right growth: the runtime gave none.
+        let none_before: Edit = |s, b| {
+            status(s, "Seccomp_filters:\t6", "Seccomp_filters:\t3");
+            b.filters = Some(0);
+        };
+        assert_eq!(other(none_before, IN_CONTAINER), Err("runtime_filter"));
+        assert_eq!(other(none_before, IN_PROCESS), Ok(()));
+        for filters in ["Seccomp_filters:\t5", "Seccomp_filters:\t7"] {
+            let (mut seen, before) = sealed();
+            status(&mut seen, "Seccomp_filters:\t6", filters);
+            assert_eq!(sandbox(&seen, before, 3, IN_CONTAINER), Err("own_filter"));
         }
     }
 
@@ -439,6 +715,281 @@ mod tests {
             denied(Some(r#"["/masked"]"#), &none, true, true, open),
             Ok(())
         );
+    }
+
+    /// The mount points of the measurement (WB-010-tasks-d.md 2.1), with those of 1.3 that the
+    /// measuring script had not, and without its own `/opt/wb`.
+    const PODMAN: &str = "/ /proc /dev /dev/pts /sys /sys/fs/cgroup /tmp /run \
+        /run/.containerenv /work /etc/hosts /etc/passwd /etc/group /etc/hostname /dev/null /dev/zero \
+        /dev/full /dev/tty /dev/random /dev/urandom /proc/acpi /proc/kcore /proc/keys \
+        /proc/latency_stats /proc/timer_list /proc/scsi /sys/firmware /sys/dev/block /proc/bus \
+        /proc/fs /proc/irq /proc/sys /proc/sysrq-trigger";
+    const DOCKER: &str = "/ /proc /dev /dev/pts /sys /sys/fs/cgroup /tmp /work \
+        /etc/resolv.conf /etc/hostname /etc/hosts /proc/bus /proc/fs /proc/irq /proc/sys \
+        /proc/sysrq-trigger /proc/acpi /proc/interrupts /proc/kcore /proc/keys /proc/latency_stats \
+        /proc/timer_list /proc/scsi /sys/firmware";
+    /// The mounts of the daemon's making, as a container of it has them.
+    const OWN: [(&str, &str); 6] = [
+        ("/var/tmp", "ro,relatime"),
+        ("/dev/mqueue", "ro,relatime"),
+        ("/work/repo-agent-config", "ro,relatime"),
+        ("/work/home", "rw,relatime"),
+        ("/work/home/.claude", "rw,relatime"),
+        ("/work/home/.claude/settings.json", "ro,relatime"),
+    ];
+    const HOME: [&str; 1] = [".claude/settings.json"];
+    const EVENTS: &str = "low 0\nhigh 0\nmax 0\noom 0\noom_kill 0\noom_group_kill 0\n";
+
+    fn mount(point: &str, options: &str) -> String {
+        format!("36 35 0:31 / {point} {options} shared:1 - tmpfs tmpfs rw\n")
+    }
+
+    fn mountinfo(runtime: &str) -> String {
+        let theirs = runtime.split_whitespace().map(|p| mount(p, "rw,nosuid"));
+        theirs.chain(OWN.iter().map(|(p, o)| mount(p, o))).collect()
+    }
+
+    fn without(mountinfo: &str, point: &str) -> String {
+        let point = format!(" {point} ");
+        assert!(mountinfo.contains(&point), "{point}");
+        let kept = mountinfo.lines().filter(|line| !line.contains(&point));
+        kept.map(|line| format!("{line}\n")).collect()
+    }
+
+    fn limits_of(core: &str, file: &str) -> String {
+        format!(
+            "Limit                     Soft Limit           Hard Limit           Units\n\
+             Max file size             {file}            bytes\n\
+             Max core file size        {core}            bytes\n"
+        )
+    }
+
+    /// One right sample of a container, and what a test changes of it.
+    struct Sample {
+        mountinfo: String,
+        limits: String,
+        memory_events: String,
+        list: Option<String>,
+        deny: Vec<String>,
+        dumpable: bool,
+        /// The answer to the try to open the moved configuration.
+        moved: Result<(), i32>,
+        /// One folder with its own answer to the try to create a file.
+        creates: (&'static str, Result<(), ErrorKind>),
+    }
+
+    fn sample(runtime: &str) -> Sample {
+        Sample {
+            mountinfo: mountinfo(runtime),
+            limits: limits_of("1 1", "100 100"),
+            memory_events: EVENTS.into(),
+            list: None,
+            deny: vec!["/absent".into()],
+            dumpable: false,
+            moved: Err(rustix::io::Errno::ACCESS.raw_os_error()),
+            creates: ("/usr", Err(ErrorKind::ReadOnlyFilesystem)),
+        }
+    }
+
+    fn judged(s: &Sample, home_files: &[&str]) -> Result<(), &'static str> {
+        let open = |path: &str| match path {
+            MOVED_CONFIG => s.moved,
+            "/open" => Ok(()),
+            _ => Err(rustix::io::Errno::NOENT.raw_os_error()),
+        };
+        let create = |folder: &str| match folder {
+            folder if folder == s.creates.0 => s.creates.1,
+            "/tmp" => Ok(()),
+            "/run/lock" | "/dev/shm" => Err(ErrorKind::NotFound),
+            _ => Err(ErrorKind::PermissionDenied),
+        };
+        let inside = Inside {
+            mountinfo: &s.mountinfo,
+            limits: &s.limits,
+            memory_events: &s.memory_events,
+            max_file_bytes: 100,
+            home_files,
+            list: s.list.clone(),
+            deny: &s.deny,
+            open: &open,
+            create: &create,
+        };
+        let (mut seen, before) = sealed();
+        seen.dumpable = s.dumpable;
+        container(&seen, before, 3, &inside)
+    }
+
+    fn changed(edit: impl Fn(&mut Sample)) -> Result<(), &'static str> {
+        let mut s = sample(PODMAN);
+        edit(&mut s);
+        judged(&s, &HOME)
+    }
+
+    #[test]
+    fn a_container_of_either_runtime_passes() {
+        for runtime in [PODMAN, DOCKER] {
+            assert_eq!(judged(&sample(runtime), &HOME), Ok(()), "{runtime}");
+        }
+        // A file size limit below the asked one is kept.
+        assert_eq!(changed(|s| s.limits = limits_of("1 1", "7 7")), Ok(()));
+        // The items 2 to 6 are asked here too.
+        assert_eq!(changed(|s| s.dumpable = true), Err("dumpable"));
+    }
+
+    #[test]
+    fn a_place_that_is_not_closed_fails() {
+        for place in CLOSED_PLACES {
+            for found in [Ok(()), Err(ErrorKind::StorageFull), Err(ErrorKind::Other)] {
+                let got = changed(|s| s.creates = (place, found));
+                assert_eq!(got, Err("closed_place"), "{place} {found:?}");
+            }
+            let gone = changed(|s| s.creates = (place, Err(ErrorKind::NotFound)));
+            assert_eq!(gone, Ok(()), "{place}");
+        }
+    }
+
+    #[test]
+    fn a_tmp_that_cannot_be_written_fails() {
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::NotFound] {
+            let got = changed(|s| s.creates = ("/tmp", Err(kind)));
+            assert_eq!(got, Err("tmp_not_writable"), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_mask_that_is_no_read_only_mount_fails() {
+        for point in [MOVED_CONFIG, "/var/tmp", "/dev/mqueue"] {
+            let got = changed(|s| s.mountinfo = without(&s.mountinfo, point));
+            assert_eq!(got, Err("mask_mount"), "{point}");
+            let got = changed(|s| s.mountinfo.push_str(&mount(point, "rw,relatime")));
+            assert_eq!(got, Err("mask_mount"), "{point}");
+        }
+    }
+
+    #[test]
+    fn a_mount_point_that_is_not_on_the_list_fails() {
+        // The first is what the measuring script had mounted.
+        for point in [
+            "/opt/wb",
+            "/work/other",
+            "/work/home/.ssh",
+            "/procfs",
+            "/etc",
+            "/etc/shadow",
+            "/dev/shm",
+            "/run/lock",
+            "/var/tmp/x",
+            "/work\\040",
+        ] {
+            let got = changed(|s| s.mountinfo.push_str(&mount(point, "rw")));
+            assert_eq!(got, Err("mounts"), "{point}");
+        }
+        let short = changed(|s| s.mountinfo.push_str("short\n"));
+        assert_eq!(short, Err("mounts"));
+        // No adapter, so no file of the home folder: its mounts are then not ours.
+        assert_eq!(judged(&sample(PODMAN), &[]), Err("mounts"));
+        for mask in MASKS {
+            let got = changed(|s| s.mountinfo = without(&s.mountinfo, mask));
+            assert_eq!(got, Err("runtime_masks"), "{mask}");
+        }
+    }
+
+    #[test]
+    fn a_file_of_the_home_folder_without_its_own_mounts_fails() {
+        const FILE: &str = "/work/home/.claude/settings.json";
+        let got = changed(|s| s.mountinfo = without(&s.mountinfo, FILE));
+        assert_eq!(got, Err("home_file_mount"));
+        // Writable, also when a read-only mount lies under it.
+        let got = changed(|s| s.mountinfo.push_str(&mount(FILE, "rw,relatime")));
+        assert_eq!(got, Err("home_file_mount"));
+        for folder in ["/work/home/.claude", "/work/home"] {
+            let got = changed(|s| s.mountinfo = without(&s.mountinfo, folder));
+            assert_eq!(got, Err("home_folder_mount"), "{folder}");
+        }
+    }
+
+    #[test]
+    fn a_limit_that_is_not_there_fails() {
+        // The first is what podman gives by itself.
+        for core in ["0 unlimited", "0 0", "0 1", "1 2", "unlimited unlimited"] {
+            let got = changed(|s| s.limits = limits_of(core, "100 100"));
+            assert_eq!(got, Err("core_limit_refused"), "{core}");
+        }
+        for file in ["101 101", "100 101", "unlimited unlimited", "100 unlimited"] {
+            let got = changed(|s| s.limits = limits_of("1 1", file));
+            assert_eq!(got, Err("file_limit"), "{file}");
+        }
+        assert_eq!(changed(|s| s.limits.clear()), Err("core_limit_refused"));
+    }
+
+    #[test]
+    fn a_container_hides_the_moved_config_and_no_entry_opens() {
+        use rustix::io::Errno;
+        for found in [Ok(()), Err(Errno::NOENT.raw_os_error())] {
+            let got = changed(|s| s.moved = found);
+            assert_eq!(got, Err("denied_place"), "{found:?}");
+        }
+        let got = changed(|s| s.deny = vec!["/open".into()]);
+        assert_eq!(got, Err("denied_entry"));
+        // The daemon sets no list; one that is there is checked all the same.
+        let got = changed(|s| s.list = Some(r#"["/open"]"#.into()));
+        assert_eq!(got, Err("denied_place"));
+    }
+
+    #[test]
+    fn the_memory_events_say_whether_the_limit_killed() {
+        assert_eq!(out_of_memory(EVENTS), Some(false));
+        let of = |oom: &str, killed: &str| {
+            out_of_memory(&format!("oom {oom}\noom_kill {killed}\noom_group_kill 0\n"))
+        };
+        // Podman, then Docker: the agent killed. Then a limit that killed nothing.
+        assert_eq!(of("0", "1"), Some(true));
+        assert_eq!(of("1", "1"), Some(true));
+        assert_eq!(of("1", "0"), Some(false));
+        for unread in ["", "oom 1\n", "oom_kill x\n", "oom_group_kill 1\n"] {
+            assert_eq!(out_of_memory(unread), None, "{unread:?}");
+        }
+        let got = changed(|s| s.memory_events = "oom 0\n".into());
+        assert_eq!(got, Err("memory_events"));
+    }
+
+    #[test]
+    fn the_line_of_the_probe_has_the_four_limits_or_is_not_there() {
+        let files = [
+            ("memory.max", "268435456\n"),
+            ("memory.swap.max", "0\n"),
+            ("pids.max", "416\n"),
+            ("cpu.max", "100000 100000\n"),
+        ];
+        let read = |name: &str| {
+            let found = files.iter().find(|(n, _)| *n == name);
+            found.map(|(_, text)| (*text).to_owned())
+        };
+        let line = cgroup_line(read).unwrap();
+        assert!(!line.contains('\n'), "{line}");
+        let line: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let expected = serde_json::json!({
+            "memoryMax": "268435456", "memorySwapMax": "0",
+            "pidsMax": "416", "cpuMax": "100000 100000",
+        });
+        assert_eq!(line, expected);
+        for (missing, _) in files {
+            let read = |name: &str| read(name).filter(|_| name != missing);
+            assert_eq!(cgroup_line(read), None, "{missing}");
+        }
+    }
+
+    #[test]
+    fn the_home_files_are_those_of_the_adapter_that_is_configured() {
+        let set = |value: &'static str| {
+            crate::adapter::read_only_home_files(move |name| {
+                (name == "WB_ADAPTER_CLAUDE_CODE_BINARY").then(|| value.into())
+            })
+        };
+        assert_eq!(set("/opt/wb/adapters/claude-code"), Some(HOME.to_vec()));
+        // No adapter: the self-check of a container fails with it.
+        assert_eq!(set(""), None);
+        assert_eq!(crate::adapter::read_only_home_files(|_| None), None);
     }
 
     #[test]

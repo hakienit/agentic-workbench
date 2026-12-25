@@ -24,6 +24,7 @@ use wb_domain::values::IsolationProfile;
 use wb_proto::convert::event_to_proto;
 use wb_proto::pb;
 
+use crate::container::Socket;
 use crate::identity;
 
 const LOG: &str = "commands.log";
@@ -102,6 +103,8 @@ impl Failure {
 pub struct Open {
     pub entry: Entry,
     pub spawned: bool,
+    /// Of the `spawned` line of a container: its runtime, if the record cannot be read.
+    pub runtime: Option<Socket>,
     pub ended: Option<Ended>,
 }
 
@@ -183,7 +186,16 @@ impl Journal {
                 };
                 self.remember(&entry);
             }
-            "spawned" => self.open.get_mut(&command)?.spawned = true,
+            "spawned" => {
+                let runtime = optional(&v, "runtimeSocket", |path| {
+                    Some(Socket {
+                        path: path.as_str()?.into(),
+                        accept_rootful: v["acceptRootful"].as_bool()?,
+                    })
+                })?;
+                let open = self.open.get_mut(&command)?;
+                (open.spawned, open.runtime) = (true, runtime);
+            }
             "ended" => {
                 let failure = match v.get("code") {
                     None => None,
@@ -225,6 +237,7 @@ impl Journal {
             let open = Open {
                 entry: *entry,
                 spawned: false,
+                runtime: None,
                 ended: None,
             };
             self.open.insert(entry.command, open);
@@ -278,8 +291,14 @@ impl Journal {
         }))
     }
 
-    pub fn spawned(&mut self, command: Uuid) -> io::Result<()> {
-        self.line(json!({"state": "spawned", "commandId": command}))
+    pub fn spawned(&mut self, command: Uuid, runtime: Option<&Socket>) -> io::Result<()> {
+        let mut line = json!({"state": "spawned", "commandId": command});
+        if let Some(at) = runtime {
+            let path = at.path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+            line["runtimeSocket"] = path.into();
+            line["acceptRootful"] = at.accept_rootful.into();
+        }
+        self.line(line)
     }
 
     pub fn ended(&mut self, command: Uuid, e: &Ended) -> io::Result<()> {
@@ -376,6 +395,9 @@ pub struct Record {
     pub attempt_dir: PathBuf,
     /// Pid and start time of the worker.
     pub process: Option<(u32, String)>,
+    /// The profile `container`: the runtime that alone may say that the container is gone (WB-010
+    /// part D, 1.6). `None`: `process`.
+    pub runtime: Option<Socket>,
 }
 
 pub fn write_record(data: &Path, worker: Uuid, record: &Record) -> io::Result<()> {
@@ -395,6 +417,13 @@ pub fn write_record(data: &Path, worker: Uuid, record: &Record) -> io::Result<()
         json["pid"] = (*pid).into();
         json["startedAt"] = started_at.as_str().into();
     }
+    if let Some(at) = &record.runtime {
+        // A path that is not text would name another socket after a restart.
+        let path = at.path.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+        json["profile"] = "container".into();
+        json["runtimeSocket"] = path.into();
+        json["acceptRootful"] = at.accept_rootful.into();
+    }
     identity::write_file(&dir, &format!("{worker}.json"), json.to_string().as_bytes())
 }
 
@@ -402,7 +431,16 @@ pub fn write_record(data: &Path, worker: Uuid, record: &Record) -> io::Result<()
 pub fn read_record(data: &Path, worker: Uuid) -> Option<Record> {
     let path = data.join(WORKERS).join(format!("{worker}.json"));
     let v: Value = serde_json::from_str(&identity::read_small(&path, RECORD_MAX).ok()?).ok()?;
+    // A record of a container that does not name its runtime is no record.
+    let runtime = match v["profile"].as_str() {
+        Some("container") => Some(Socket {
+            path: v["runtimeSocket"].as_str()?.into(),
+            accept_rootful: v["acceptRootful"].as_bool()?,
+        }),
+        _ => None,
+    };
     Some(Record {
+        runtime,
         boot_id: id(&v, "bootId")?,
         machine_boot: v["machineBootId"].as_str()?.to_owned(),
         command: id(&v, "commandId")?,
@@ -665,7 +703,7 @@ pub(super) mod tests {
         r.accepted = false;
         log.entry(&a).unwrap();
         log.entry(&r).unwrap();
-        log.spawned(a.command).unwrap();
+        log.spawned(a.command, None).unwrap();
         let mut ended = restarted(true, (7, false));
         ended.exit_code = Some(3);
         ended.last_read_seq = Some(9);
@@ -677,6 +715,7 @@ pub(super) mod tests {
             [Open {
                 entry: a,
                 spawned: true,
+                runtime: None,
                 ended: Some(ended)
             }]
         );
@@ -698,7 +737,7 @@ pub(super) mod tests {
         let a = entry(10);
         let mut log = Journal::open(tmp.path()).unwrap();
         log.entry(&a).unwrap();
-        log.spawned(a.command).unwrap();
+        log.spawned(a.command, None).unwrap();
         let measured = |cpu_ms, max_rss_bytes| {
             let mut ended = restarted(true, (7, true));
             (ended.duration_ms, ended.cpu_ms, ended.max_rss_bytes) = (50, cpu_ms, max_rss_bytes);
@@ -784,12 +823,12 @@ pub(super) mod tests {
         log.entry(&entry(10)).unwrap();
         let whole = fs::read(&path).unwrap();
         log.before_sync = Some(Box::new(|| Err(io::ErrorKind::StorageFull.into())));
-        let failed = log.spawned(entry(10).command).unwrap_err();
+        let failed = log.spawned(entry(10).command, None).unwrap_err();
         assert_eq!(failed.kind(), io::ErrorKind::StorageFull);
         assert_eq!(fs::read(&path).unwrap(), whole);
         assert!(!log.open_attempts()[0].spawned);
         log.before_sync = None;
-        log.spawned(entry(10).command).unwrap();
+        log.spawned(entry(10).command, None).unwrap();
         assert!(Journal::open(tmp.path()).unwrap().open_attempts()[0].spawned);
     }
 
@@ -798,6 +837,7 @@ pub(super) mod tests {
         let tmp = TempDir::new();
         let worker = Uuid::from_u128(9);
         let mut record = Record {
+            runtime: None,
             boot_id: Uuid::from_u128(1),
             machine_boot: "m".into(),
             command: Uuid::from_u128(2),
@@ -961,5 +1001,63 @@ pub(super) mod tests {
         {
             event_from_proto(event, StreamKind::Daemon).unwrap();
         }
+    }
+
+    /// The `spawned` line of a container names its runtime too; a line without one, as `process`
+    /// writes it, stays readable.
+    #[test]
+    fn the_spawned_line_of_a_container_keeps_its_runtime() {
+        let tmp = TempDir::new();
+        let (a, b) = (entry(1), entry(2));
+        let at = Socket {
+            path: "/run/r.sock".into(),
+            accept_rootful: true,
+        };
+        let mut log = Journal::open(tmp.path()).unwrap();
+        for (entry, runtime) in [(a, Some(&at)), (b, None)] {
+            log.entry(&entry).unwrap();
+            log.spawned(entry.command, runtime).unwrap();
+        }
+        drop(log);
+        let log = Journal::open(tmp.path()).unwrap();
+        let read = |command| log.open_attempt(command).unwrap();
+        assert_eq!(read(a.command).runtime, Some(at));
+        assert_eq!(read(b.command).runtime, None);
+        assert!(read(b.command).spawned);
+    }
+
+    /// WB-010 part D, 1.6: after a restart the record says which runtime answers for the attempt.
+    #[test]
+    fn a_record_of_a_container_keeps_its_runtime() {
+        let tmp = TempDir::new();
+        let worker = Uuid::from_u128(7);
+        let mut record = Record {
+            boot_id: Uuid::from_u128(1),
+            machine_boot: "m".to_owned(),
+            command: Uuid::from_u128(2),
+            attempt_dir: "/d/work/x".into(),
+            process: None,
+            runtime: None,
+        };
+        let stored = || {
+            fs::read_to_string(tmp.path().join("workers").join(format!("{worker}.json"))).unwrap()
+        };
+        for runtime in [
+            None,
+            Some(Socket {
+                path: "/run/r.sock".into(),
+                accept_rootful: true,
+            }),
+        ] {
+            record.runtime = runtime;
+            write_record(tmp.path(), worker, &record).unwrap();
+            assert_eq!(read_record(tmp.path(), worker), Some(record.clone()));
+            assert_eq!(stored().contains("container"), record.runtime.is_some());
+        }
+        // A container without its runtime is no record: nothing says that it is `process`.
+        let broken = stored().replace("runtimeSocket", "x");
+        let file = tmp.path().join("workers").join(format!("{worker}.json"));
+        fs::write(file, broken).unwrap();
+        assert_eq!(read_record(tmp.path(), worker), None);
     }
 }

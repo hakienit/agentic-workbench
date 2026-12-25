@@ -167,7 +167,7 @@ case "$subcommand" in
     shopt -s nullglob
     workflows=(.github/workflows/*.yml .github/workflows/*.yaml)
     [ "${#workflows[@]}" -gt 0 ] || fail "no workflow found under .github/workflows/"
-    scripts=(scripts/*.sh deploy/*.sh deploy/postgres-init/*.sh)
+    scripts=(scripts/*.sh deploy/*.sh deploy/postgres-init/*.sh deploy/worker-image/*.sh)
     run actionlint "${workflows[@]}"
     run shellcheck "${scripts[@]}"
     ;;

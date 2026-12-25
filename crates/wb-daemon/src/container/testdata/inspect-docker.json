@@ -1,0 +1,269 @@
+{
+ "AppArmorProfile": "",
+ "Args": [
+  "-c",
+  "/bin/sh /work/inner.sh >/work/out/result 2>&1"
+ ],
+ "Config": {
+  "AttachStderr": true,
+  "AttachStdin": true,
+  "AttachStdout": true,
+  "Cmd": [
+   "/bin/sh",
+   "-c",
+   "/bin/sh /work/inner.sh >/work/out/result 2>&1"
+  ],
+  "Domainname": "",
+  "Entrypoint": [],
+  "Env": [
+   "WB_OUTPUT_DIR=/work/out",
+   "PATH=/usr/local/bin:/usr/bin:/bin"
+  ],
+  "Hostname": "4b77d7dbd921",
+  "Image": "sha256:cf7c9dcedc058a74762f2e1f01f6254e2376f3752452ddb347c1bb2a17618fd7",
+  "Labels": {
+   "wb.boot_id": "measure",
+   "wb.execution_id": "measure",
+   "wb.node_id": "measure",
+   "wb.worker_id": "wb-m-q5-docker"
+  },
+  "OnBuild": null,
+  "OpenStdin": true,
+  "StdinOnce": true,
+  "Tty": false,
+  "User": "1001:1001",
+  "Volumes": null,
+  "WorkingDir": "/work"
+ },
+ "Created": "2026-12-25T01:27:20.504845934Z",
+ "Driver": "overlay2",
+ "ExecIDs": null,
+ "GraphDriver": {
+  "Data": {
+   "ID": "/replaced",
+   "LowerDir": "/replaced",
+   "MergedDir": "/replaced",
+   "UpperDir": "/replaced",
+   "WorkDir": "/replaced"
+  },
+  "Name": "overlay2"
+ },
+ "HostConfig": {
+  "AutoRemove": false,
+  "Binds": null,
+  "BlkioDeviceReadBps": null,
+  "BlkioDeviceReadIOps": null,
+  "BlkioDeviceWriteBps": null,
+  "BlkioDeviceWriteIOps": null,
+  "BlkioWeight": 0,
+  "BlkioWeightDevice": null,
+  "CapAdd": null,
+  "CapDrop": [
+   "ALL"
+  ],
+  "Cgroup": "",
+  "CgroupParent": "",
+  "CgroupnsMode": "private",
+  "ConsoleSize": [
+   0,
+   0
+  ],
+  "ContainerIDFile": "",
+  "CpuCount": 0,
+  "CpuPercent": 0,
+  "CpuPeriod": 0,
+  "CpuQuota": 0,
+  "CpuRealtimePeriod": 0,
+  "CpuRealtimeRuntime": 0,
+  "CpuShares": 0,
+  "CpusetCpus": "",
+  "CpusetMems": "",
+  "DeviceCgroupRules": null,
+  "DeviceRequests": null,
+  "Devices": null,
+  "Dns": null,
+  "DnsOptions": null,
+  "DnsSearch": null,
+  "ExtraHosts": null,
+  "GroupAdd": null,
+  "IOMaximumBandwidth": 0,
+  "IOMaximumIOps": 0,
+  "Init": false,
+  "IpcMode": "none",
+  "Isolation": "",
+  "Links": null,
+  "LogConfig": {
+   "Config": {},
+   "Type": "none"
+  },
+  "MaskedPaths": [
+   "/proc/asound",
+   "/proc/acpi",
+   "/proc/interrupts",
+   "/proc/kcore",
+   "/proc/keys",
+   "/proc/latency_stats",
+   "/proc/timer_list",
+   "/proc/timer_stats",
+   "/proc/sched_debug",
+   "/proc/scsi",
+   "/sys/firmware",
+   "/sys/devices/virtual/powercap"
+  ],
+  "Memory": 268435456,
+  "MemoryReservation": 0,
+  "MemorySwap": 268435456,
+  "MemorySwappiness": null,
+  "Mounts": [
+   {
+    "Source": "/tmp/wb-m.UJ0Azp/work-q5-docker",
+    "Target": "/work",
+    "Type": "bind"
+   },
+   {
+    "ReadOnly": true,
+    "Source": "/tmp/wb-m.UJ0Azp/bin",
+    "Target": "/opt/wb",
+    "Type": "bind"
+   },
+   {
+    "Target": "/tmp",
+    "TmpfsOptions": {
+     "SizeBytes": 67108864
+    },
+    "Type": "tmpfs"
+   }
+  ],
+  "NanoCpus": 1000000000,
+  "NetworkMode": "none",
+  "OomKillDisable": false,
+  "OomScoreAdj": 0,
+  "PidMode": "",
+  "PidsLimit": 416,
+  "PortBindings": null,
+  "Privileged": false,
+  "PublishAllPorts": false,
+  "ReadonlyPaths": [
+   "/proc/bus",
+   "/proc/fs",
+   "/proc/irq",
+   "/proc/sys",
+   "/proc/sysrq-trigger"
+  ],
+  "ReadonlyRootfs": true,
+  "RestartPolicy": {
+   "MaximumRetryCount": 0,
+   "Name": "no"
+  },
+  "Runtime": "runc",
+  "SecurityOpt": [
+   "no-new-privileges"
+  ],
+  "ShmSize": 67108864,
+  "UTSMode": "",
+  "Ulimits": [
+   {
+    "Hard": 1,
+    "Name": "core",
+    "Soft": 1
+   },
+   {
+    "Hard": 1073741824,
+    "Name": "fsize",
+    "Soft": 1073741824
+   }
+  ],
+  "UsernsMode": "",
+  "VolumeDriver": "",
+  "VolumesFrom": null
+ },
+ "HostnamePath": "",
+ "HostsPath": "",
+ "Id": "4b77d7dbd9215d5691839f5d5f159d6b33a442d238a89c0428ab1e86d5c5985c",
+ "Image": "sha256:cf7c9dcedc058a74762f2e1f01f6254e2376f3752452ddb347c1bb2a17618fd7",
+ "LogPath": "",
+ "MountLabel": "",
+ "Mounts": [
+  {
+   "Destination": "/work",
+   "Mode": "",
+   "Propagation": "rprivate",
+   "RW": true,
+   "Source": "/tmp/wb-m.UJ0Azp/work-q5-docker",
+   "Type": "bind"
+  },
+  {
+   "Destination": "/opt/wb",
+   "Mode": "",
+   "Propagation": "rprivate",
+   "RW": false,
+   "Source": "/tmp/wb-m.UJ0Azp/bin",
+   "Type": "bind"
+  },
+  {
+   "Destination": "/tmp",
+   "Mode": "",
+   "Propagation": "",
+   "RW": true,
+   "Source": "",
+   "Type": "tmpfs"
+  }
+ ],
+ "Name": "/wb-m-q5-docker",
+ "NetworkSettings": {
+  "Bridge": "",
+  "EndpointID": "",
+  "Gateway": "",
+  "GlobalIPv6Address": "",
+  "GlobalIPv6PrefixLen": 0,
+  "HairpinMode": false,
+  "IPAddress": "",
+  "IPPrefixLen": 0,
+  "IPv6Gateway": "",
+  "LinkLocalIPv6Address": "",
+  "LinkLocalIPv6PrefixLen": 0,
+  "MacAddress": "",
+  "Networks": {
+   "none": {
+    "Aliases": null,
+    "DNSNames": null,
+    "DriverOpts": null,
+    "EndpointID": "",
+    "Gateway": "",
+    "GlobalIPv6Address": "",
+    "GlobalIPv6PrefixLen": 0,
+    "GwPriority": 0,
+    "IPAMConfig": null,
+    "IPAddress": "",
+    "IPPrefixLen": 0,
+    "IPv6Gateway": "",
+    "Links": null,
+    "MacAddress": "",
+    "NetworkID": ""
+   }
+  },
+  "Ports": {},
+  "SandboxID": "",
+  "SandboxKey": "",
+  "SecondaryIPAddresses": null,
+  "SecondaryIPv6Addresses": null
+ },
+ "Path": "/bin/sh",
+ "Platform": "linux",
+ "ProcessLabel": "",
+ "ResolvConfPath": "",
+ "RestartCount": 0,
+ "State": {
+  "Dead": false,
+  "Error": "",
+  "ExitCode": 0,
+  "FinishedAt": "0001-01-01T00:00:00Z",
+  "OOMKilled": false,
+  "Paused": false,
+  "Pid": 0,
+  "Restarting": false,
+  "Running": false,
+  "StartedAt": "0001-01-01T00:00:00Z",
+  "Status": "created"
+ }
+}
