@@ -8,7 +8,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
-use std::process::Child;
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
@@ -38,6 +38,8 @@ use wb_proto::pb;
 use super::journal::{self, Entry, Journal, Record};
 use super::{Copier, Parts, Shared, Sink, Space, attempt, lock, tree};
 use crate::adapters::Adapter;
+use crate::config::ImageId;
+use crate::container::{Launch as Launched, Leftover, Name, Socket, State};
 use crate::evidence::Refused;
 use crate::grants::Source;
 use crate::identity::testing::TempDir;
@@ -88,6 +90,7 @@ pub struct Order {
     pub grace_ms: u64,
     pub kill_grace_ms: u64,
     pub prompt: String,
+    pub isolation: &'static str,
 }
 
 impl Default for Order {
@@ -101,6 +104,7 @@ impl Default for Order {
             grace_ms: 100,
             kill_grace_ms: 3000,
             prompt: "test".to_owned(),
+            isolation: "process",
         }
     }
 }
@@ -179,7 +183,7 @@ pub fn order(n: u128, o: &Order) -> pb::Command {
     command
 }
 
-fn snapshot(execution: Uuid, o: &Order) -> PolicySnapshot {
+pub fn snapshot(execution: Uuid, o: &Order) -> PolicySnapshot {
     let mut document = json!({
         "schemaVersion": 1,
         "id": id(9),
@@ -188,7 +192,7 @@ fn snapshot(execution: Uuid, o: &Order) -> PolicySnapshot {
         "hash": format!("sha256:{}", "0".repeat(64)),
         "sources": [{"scope": "org", "id": id(2), "version": 1}],
         "submitterUserId": id(7),
-        "isolation": "process",
+        "isolation": o.isolation,
         "credential": {"mode": "cli-login", "provider": "anthropic"},
         "filesystem": {"workspace": "rw", "readOnly": o.read_only, "deny": o.deny,
                        "repoAgentConfig": "ignore"},
@@ -449,6 +453,8 @@ pub struct Stand {
     pub on_collect: Mutex<Option<Box<dyn FnMut() + Send>>>,
     /// Runs before each kill of a tree.
     pub on_kill: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    /// The container runtime that stands in.
+    pub engine: Mutex<Engine>,
     /// Kills of a worker alone that reached it.
     pub worker_kills: AtomicU32,
     /// The limit of each deletion of a `run/` or of a leftover.
@@ -485,8 +491,70 @@ impl Default for Stand {
             proc: OnceLock::new(),
             on_kill: Mutex::default(),
             on_collect: Mutex::default(),
+            engine: Mutex::default(),
             worker_kills: 0.into(),
             runs: Mutex::default(),
+        }
+    }
+}
+
+/// The socket in `daemon.toml` of the node, and the image of its adapter.
+pub fn socket(path: &str) -> Socket {
+    Socket {
+        path: path.into(),
+        accept_rootful: false,
+    }
+}
+
+pub fn image() -> ImageId {
+    ImageId::parse(&format!("sha256:{}", "1".repeat(64))).unwrap()
+}
+
+/// What the container runtime answers, and what was asked of it.
+#[derive(Default)]
+pub struct Engine {
+    /// `[container]`; `None`: no runtime is configured.
+    pub runtime: Option<Socket>,
+    /// The adapter is configured with this image, and its probe has passed.
+    pub image: Option<ImageId>,
+    /// The `readOnlyHomeFiles` of the adapter of the image.
+    pub home_files: Vec<String>,
+    /// The state of the container of every name; after a removal it is gone.
+    pub state: Option<State>,
+    /// What a kill makes of a running container; `None`: the kill changes nothing.
+    pub killed: Option<State>,
+    /// No call gets an answer.
+    pub silent: bool,
+    /// The node label of every container; `None`: that of whoever asks.
+    pub label: Option<Uuid>,
+    /// So many removals fail.
+    pub remove_fails: u32,
+    /// Held by a test: a call for a state hangs meanwhile.
+    pub gate: Arc<Mutex<()>>,
+    /// Every call: what, the socket and the name.
+    pub calls: Vec<String>,
+    pub leftovers: Vec<Leftover>,
+    /// What each launcher mode was started with.
+    pub launched: Vec<Launched>,
+}
+
+impl Engine {
+    /// A container of another node is an error, never "gone".
+    fn of(&self, node: Uuid) -> io::Result<()> {
+        match self.label.is_some_and(|label| label != node) {
+            true => Err(io::Error::other(
+                "a container without the label of this node",
+            )),
+            false => Ok(()),
+        }
+    }
+
+    fn call(&mut self, what: &str, at: &Socket, name: &str) -> io::Result<()> {
+        self.calls
+            .push(format!("{what} {} {name}", at.path.display()));
+        match self.silent {
+            true => Err(io::ErrorKind::TimedOut.into()),
+            false => Ok(()),
         }
     }
 }
@@ -512,7 +580,11 @@ impl Parts for Fake {
         if let Some(hook) = lock(&self.0.on_adapter).as_ref() {
             hook();
         }
-        (framework.as_str() == FRAMEWORK).then(|| Adapter { health: health() })
+        // With an image the adapter has no program (WB-010 part D, 1.7).
+        (framework.as_str() == FRAMEWORK && lock(&self.0.engine).image.is_none()).then(|| Adapter {
+            health: health(),
+            image: None,
+        })
     }
 
     fn variables(&self) -> Vec<(String, PathBuf)> {
@@ -595,7 +667,7 @@ impl Parts for Fake {
     ) -> Result<Option<Source>, &'static str> {
         if let Some(home) = &*lock(&self.0.home) {
             let env = |name: &str| (name == "HOME").then(|| home.into());
-            let answer = crate::grants::check(data, &env, project, snapshot, repo);
+            let answer = crate::grants::check(data, &env, project, snapshot, repo, None);
             if let Some(hook) = lock(&self.0.after_consent).as_ref() {
                 hook();
             }
@@ -660,6 +732,73 @@ impl Parts for Fake {
             let _ = child.kill();
             self.0.worker_kills.fetch_add(1, Ordering::SeqCst);
         }
+    }
+
+    fn runtime(&self) -> Option<Socket> {
+        lock(&self.0.engine).runtime.clone()
+    }
+
+    fn contained(&self) -> bool {
+        lock(&self.0.engine).image.is_some()
+    }
+
+    fn image(&self, framework: &AgentFrameworkId) -> Option<Adapter> {
+        let engine = lock(&self.0.engine);
+        let mut health = health();
+        health.read_only_home_files.clone_from(&engine.home_files);
+        let image = engine.image.clone()?;
+        (framework.as_str() == FRAMEWORK).then_some(Adapter {
+            health,
+            image: Some(image),
+        })
+    }
+
+    fn withdraw_contained(&self, reason: &'static str) {
+        lock(&self.0.withdrawn).push(format!("container {reason}").leak());
+    }
+
+    fn contain(&self, launch: &Launched, daemon: &Path) -> Command {
+        lock(&self.0.engine).launched.push(launch.clone());
+        launch.command(daemon)
+    }
+
+    fn state(&self, at: &Socket, node: Uuid, name: &Name) -> io::Result<State> {
+        let gate = Arc::clone(&lock(&self.0.engine).gate);
+        drop(lock(&gate));
+        lock(&self.0.log).push("engine state".into());
+        let mut engine = lock(&self.0.engine);
+        engine.call("state", at, &format!("{name:?}"))?;
+        engine.of(node)?;
+        Ok(engine.state.unwrap_or(State::Gone))
+    }
+
+    fn kill_container(&self, at: &Socket, node: Uuid, name: &Name) -> io::Result<()> {
+        let mut engine = lock(&self.0.engine);
+        engine.call("kill", at, &format!("{name:?}"))?;
+        engine.of(node)?;
+        if let Some(killed) = engine.killed {
+            engine.state = Some(killed);
+        }
+        Ok(())
+    }
+
+    fn remove_container(&self, at: &Socket, node: Uuid, name: &Name) -> io::Result<()> {
+        lock(&self.0.log).push("engine remove".into());
+        let mut engine = lock(&self.0.engine);
+        engine.call("remove", at, &format!("{name:?}"))?;
+        engine.of(node)?;
+        if engine.remove_fails > 0 {
+            engine.remove_fails -= 1;
+            return Err(io::Error::other("the removal failed"));
+        }
+        engine.state = None;
+        Ok(())
+    }
+
+    fn containers(&self, at: &Socket, _: Uuid) -> io::Result<Vec<Leftover>> {
+        let mut engine = lock(&self.0.engine);
+        engine.call("list", at, "")?;
+        Ok(engine.leftovers.clone())
     }
 
     fn write_record(&self, data: &Path, worker: Uuid, record: &Record) -> io::Result<()> {
@@ -739,6 +878,11 @@ impl Space for Folder {
 
     fn evidence(&self, _: &Path, _: Uuid, _: Arc<Redactor>, _: u64) -> io::Result<Box<dyn Copier>> {
         Ok(Box::new(Folder(self.0.clone(), Arc::clone(&self.1))))
+    }
+
+    fn home_files(&self, files: &[PathBuf]) -> io::Result<()> {
+        lock(&self.1.log).push(format!("home {files:?}"));
+        Ok(())
     }
 
     fn delete_run(&self) -> io::Result<()> {
@@ -912,8 +1056,12 @@ impl Node {
 
     /// What another daemon process finds in this directory.
     pub fn restarted(&self) -> Arc<Shared> {
+        self.restarted_with(&Options::default())
+    }
+
+    pub fn restarted_with(&self, options: &Options) -> Arc<Shared> {
         let spool = open_spool(self.tmp.path(), Uuid::now_v7(), 1 << 26);
-        shared(self.tmp.path(), &spool, &self.stand, &Options::default())
+        shared(self.tmp.path(), &spool, &self.stand, options)
     }
 
     /// The worker of the next starts: `body` after the helpers of `PERL`.
@@ -1022,6 +1170,7 @@ pub fn shared(
         dead: Mutex::default(),
         wake: Condvar::new(),
         passing: Mutex::default(),
+        unconfirmed: Mutex::default(),
     })
 }
 

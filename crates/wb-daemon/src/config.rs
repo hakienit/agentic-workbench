@@ -1,4 +1,5 @@
-//! `daemon.toml` (docs/specs/WB-010-tasks.md 10.8): two keys, and a small strict parser for them.
+//! `daemon.toml` (docs/specs/WB-010-tasks.md 10.8, WB-010-tasks-d.md 1.7): a few keys, and a small
+//! strict parser for them.
 //! Anything that it does not understand ends the start with exit 2 and names the line. So does a
 //! program that others can change: the daemon would run it as its own user.
 
@@ -6,15 +7,36 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write as _};
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Once;
 
 use wb_domain::values::AgentFrameworkId;
 
+use crate::container::Socket;
 use crate::{Failure, identity};
 
 const NAME: &str = "daemon.toml";
 const MAX_WORKERS: u32 = 64;
+
+/// `[container]`: where the runtime of the containers is.
+pub type Container = Socket;
+
+/// The pin of an image: `sha256:` and 64 lower-case hex digits. Never a name or a tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageId(String);
+
+impl ImageId {
+    pub fn parse(text: &str) -> Option<ImageId> {
+        let hex = text.strip_prefix("sha256:")?;
+        (hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            .then(|| ImageId(text.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -22,6 +44,9 @@ pub struct Config {
     pub binaries: BTreeMap<AgentFrameworkId, PathBuf>,
     /// Adapters whose binary leads to a file of another name than the configured one.
     pub renamed: BTreeSet<AgentFrameworkId>,
+    /// The adapters that run in a container. None of them has a binary.
+    pub images: BTreeMap<AgentFrameworkId, ImageId>,
+    pub container: Option<Container>,
 }
 
 impl Default for Config {
@@ -30,8 +55,23 @@ impl Default for Config {
             max_workers: 1,
             binaries: BTreeMap::new(),
             renamed: BTreeSet::new(),
+            images: BTreeMap::new(),
+            container: None,
         }
     }
+}
+
+impl Config {
+    fn has(&self, id: &AgentFrameworkId) -> bool {
+        self.binaries.contains_key(id) || self.images.contains_key(id)
+    }
+}
+
+/// `[container]` of `daemon.toml` alone, without a look at the programs of the adapters. `None` also
+/// for a file that is not valid: `run` refuses that one at its start.
+pub fn container(data: &Path) -> Option<Container> {
+    let text = identity::read_own(&data.join(NAME), true).ok()??;
+    parse(&text).ok()?.container
 }
 
 /// The file of the data directory; without one, the defaults.
@@ -44,6 +84,11 @@ pub fn read(data: &Path) -> Result<Config, Failure> {
     let mut config = parse(&text).map_err(|line| {
         Failure::Config(format!("{NAME} line {line}: not understood or repeated"))
     })?;
+    if !config.images.is_empty() && config.container.is_none() {
+        return Err(refused(
+            "an adapter with an image needs a [container] section",
+        ));
+    }
     let mut binaries = BTreeMap::new();
     for (id, path) in config.binaries {
         match program(&path)? {
@@ -177,12 +222,64 @@ fn push_steps(rest: &mut VecDeque<OsString>, path: &Path) {
     }
 }
 
+/// The socket of the runtime, looked at before each connect (part D, 1.2). Its path is that of
+/// `daemon.toml` or of a record; `DOCKER_HOST` is never read. Gives the resolved path, which is the
+/// one to connect to. `Err`: a word for `status`.
+pub fn socket(at: &Socket) -> Result<PathBuf, &'static str> {
+    static GROUP: Once = Once::new();
+    let euid = rustix::process::geteuid().as_raw();
+    // Docker's own socket is writable by its group: said once, not at each connect.
+    checked_socket(at, euid, &mut |line| GROUP.call_once(|| warn(line)))
+}
+
+fn checked_socket(
+    at: &Socket,
+    euid: u32,
+    warn: &mut dyn FnMut(&str),
+) -> Result<PathBuf, &'static str> {
+    if !at.path.is_absolute() {
+        return Err("socket_path_not_absolute");
+    }
+    let unseen = |e: io::Error| match e.kind() {
+        io::ErrorKind::NotFound => "no_socket",
+        _ => "socket_not_readable",
+    };
+    let (path, group) = match walk(&at.path, euid).map_err(unseen)? {
+        Walked::Refused(_) => return Err("socket_open_to_others"),
+        Walked::Resolved { path, group } => (path, group),
+    };
+    let meta = fs::symlink_metadata(&path).map_err(unseen)?;
+    if !meta.file_type().is_socket() {
+        return Err("not_a_socket");
+    }
+    socket_owner(meta.uid(), euid, at.accept_rootful)?;
+    if let Some(at) = group {
+        warn(&format!("{} is writable by its group", at.display()));
+    }
+    Ok(path)
+}
+
+/// Stricter than for a folder or a program: who owns the socket answers as the runtime. Root does
+/// that only when the administrator accepts a rootful runtime, also for a daemon that is root.
+fn socket_owner(uid: u32, euid: u32, accept_rootful: bool) -> Result<(), &'static str> {
+    match uid {
+        0 if accept_rootful => Ok(()),
+        0 => Err("rootful_not_accepted"),
+        uid if uid == euid => Ok(()),
+        _ => Err("socket_of_another_user"),
+    }
+}
+
 /// `Err`: the number of the first line that is refused.
 fn parse(text: &str) -> Result<Config, usize> {
     let mut config = Config::default();
     let mut workers = false;
-    // The open section, and its line: without `binary` that line is the wrong one.
-    let mut section: Option<(AgentFrameworkId, usize)> = None;
+    // The open section, `None` for `[container]`, and its line: without its key that line is the
+    // wrong one.
+    let mut section: Option<(Option<AgentFrameworkId>, usize)> = None;
+    // Of `[container]`: its line, and its two keys.
+    let mut container = None;
+    let (mut socket, mut rootful) = (None, None);
     for (line, number) in text.lines().zip(1..) {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -190,46 +287,80 @@ fn parse(text: &str) -> Result<Config, usize> {
         }
         if let Some(rest) = line.strip_prefix('[') {
             complete(&config, section.as_ref())?;
-            let id = rest
-                .strip_prefix("adapters.")
-                .and_then(|rest| rest.split_once(']'))
+            let (name, _) = rest
+                .split_once(']')
                 .filter(|(_, after)| nothing(after))
-                .and_then(|(id, _)| AgentFrameworkId::parse(id).ok())
-                .filter(|id| !config.binaries.contains_key(id))
                 .ok_or(number)?;
+            let id = if name == "container" && container.is_none() {
+                container = Some(number);
+                None
+            } else {
+                let id = name
+                    .strip_prefix("adapters.")
+                    .and_then(|id| AgentFrameworkId::parse(id).ok())
+                    .filter(|id| !config.has(id))
+                    .ok_or(number)?;
+                Some(id)
+            };
             section = Some((id, number));
             continue;
         }
         let (key, value) = line.split_once('=').ok_or(number)?;
         let value = value.trim();
+        // A value without quotes, before its comment.
+        let bare = value.split_once('#').map_or(value, |v| v.0).trim_end();
         match (key.trim(), &section) {
             ("max_workers", None) if !workers => {
-                let value = value.split_once('#').map_or(value, |v| v.0).trim_end();
                 workers = true;
-                config.max_workers = Some(value)
+                config.max_workers = Some(bare)
                     .filter(|v| v.bytes().all(|b| b.is_ascii_digit()))
                     .and_then(|v| v.parse().ok())
                     .filter(|n| (1..=MAX_WORKERS).contains(n))
                     .ok_or(number)?;
             }
-            ("binary", Some((id, _))) if !config.binaries.contains_key(id) => {
-                // A basic string without escapes: a path that needs one is refused.
-                let path = value
-                    .strip_prefix('"')
-                    .and_then(|rest| rest.split_once('"'))
-                    .filter(|(path, after)| {
-                        nothing(after) && !path.contains(|c: char| c == '\\' || c.is_control())
-                    })
-                    .map(|(path, _)| PathBuf::from(path))
-                    .filter(|path| path.is_absolute())
-                    .ok_or(number)?;
+            ("binary", Some((Some(id), _))) if !config.has(id) => {
+                let path = absolute_path(value).ok_or(number)?;
                 config.binaries.insert(id.clone(), path);
+            }
+            ("image", Some((Some(id), _))) if !config.has(id) => {
+                let image = string(value).and_then(ImageId::parse).ok_or(number)?;
+                config.images.insert(id.clone(), image);
+            }
+            // A path, so a Unix socket: an address of TCP is none.
+            ("socket", Some((None, _))) if socket.is_none() => {
+                socket = Some(absolute_path(value).ok_or(number)?);
+            }
+            ("accept_rootful", Some((None, _))) if rootful.is_none() => {
+                rootful = Some(bare.parse::<bool>().map_err(|_| number)?);
             }
             _ => return Err(number),
         }
     }
     complete(&config, section.as_ref())?;
+    if let Some(line) = container {
+        config.container = Some(Socket {
+            path: socket.ok_or(line)?,
+            accept_rootful: rootful.unwrap_or(false),
+        });
+    }
     Ok(config)
+}
+
+/// A basic string without escapes: a value that needs one is refused.
+fn string(value: &str) -> Option<&str> {
+    value
+        .strip_prefix('"')
+        .and_then(|rest| rest.split_once('"'))
+        .filter(|(text, after)| {
+            nothing(after) && !text.contains(|c: char| c == '\\' || c.is_control())
+        })
+        .map(|(text, _)| text)
+}
+
+fn absolute_path(value: &str) -> Option<PathBuf> {
+    string(value)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
 }
 
 /// Nothing but a comment follows.
@@ -238,9 +369,13 @@ fn nothing(after: &str) -> bool {
     after.is_empty() || after.starts_with('#')
 }
 
-fn complete(config: &Config, section: Option<&(AgentFrameworkId, usize)>) -> Result<(), usize> {
+/// An adapter has `binary` or `image`; the parser takes no second one.
+fn complete(
+    config: &Config,
+    section: Option<&(Option<AgentFrameworkId>, usize)>,
+) -> Result<(), usize> {
     match section {
-        Some((id, line)) if !config.binaries.contains_key(id) => Err(*line),
+        Some((Some(id), line)) if !config.has(id) => Err(*line),
         _ => Ok(()),
     }
 }
@@ -249,6 +384,7 @@ fn complete(config: &Config, section: Option<&(AgentFrameworkId, usize)>) -> Res
 mod tests {
     use std::fs::Permissions;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
+    use std::os::unix::net::UnixListener;
 
     use super::*;
     use crate::identity::testing::TempDir;
@@ -502,5 +638,236 @@ mod tests {
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
         assert!(why().contains("regular file"));
+    }
+
+    const HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn the_container_table_and_the_image_of_an_adapter() {
+        let text = format!(
+            "[container]  # here\nsocket = \"/run/user/7/podman/podman.sock\" # path\n\
+             [adapters.fake-one]\nimage = \"sha256:{HEX}\" # pin\n\
+             [adapters.fake-two]\nbinary = \"/b\"\n"
+        );
+        let config = parse(&text).unwrap();
+        let socket = PathBuf::from("/run/user/7/podman/podman.sock");
+        let want = Socket {
+            path: socket.clone(),
+            accept_rootful: false,
+        };
+        assert_eq!(config.container, Some(want));
+        let image = ImageId::parse(&format!("sha256:{HEX}")).unwrap();
+        assert_eq!(config.images, BTreeMap::from([(id("fake-one"), image)]));
+        assert_eq!(
+            config.binaries,
+            BTreeMap::from([(id("fake-two"), PathBuf::from("/b"))])
+        );
+        for (value, accept_rootful) in [("true # yes", true), ("false", false)] {
+            let text =
+                format!("max_workers = 2\n[container]\naccept_rootful = {value}\nsocket = \"/s\"");
+            let want = Socket {
+                path: PathBuf::from("/s"),
+                accept_rootful,
+            };
+            assert_eq!(parse(&text).unwrap().container, Some(want), "{value}");
+        }
+        assert_eq!(parse("").unwrap().container, None);
+    }
+
+    #[test]
+    fn each_refused_line_of_the_container_keys_is_named() {
+        let table = "[container]\nsocket = \"/s\"\n";
+        let adapter = "[adapters.fake-one]\n";
+        let pin = format!("image = \"sha256:{HEX}\"");
+        let mut cases = vec![
+            ("[container]".to_owned(), 1),
+            ("[container]\naccept_rootful = true".to_owned(), 1),
+            ("[container] x".to_owned(), 1),
+            ("[containers]".to_owned(), 1),
+            (format!("{table}[container]"), 3),
+            ("socket = \"/s\"".to_owned(), 1),
+            ("accept_rootful = true".to_owned(), 1),
+            (pin.clone(), 1),
+            (format!("{table}{pin}"), 3),
+            (format!("{table}binary = \"/b\""), 3),
+            (format!("{table}tls = true"), 3),
+            (format!("{table}socket = \"/t\""), 3),
+            (
+                format!("{table}accept_rootful = true\naccept_rootful = true"),
+                4,
+            ),
+            (format!("{table}max_workers = 2"), 3),
+            (format!("{adapter}socket = \"/s\""), 2),
+            (format!("{adapter}accept_rootful = true"), 2),
+            // Both keys of an adapter, in both orders, and a key twice.
+            (format!("{adapter}binary = \"/b\"\n{pin}"), 3),
+            (format!("{adapter}{pin}\nbinary = \"/b\""), 3),
+            (format!("{adapter}{pin}\n{pin}"), 3),
+            (format!("{adapter}{pin}\n{adapter}binary = \"/b\""), 3),
+        ];
+        // A relative path, and each way to write an address that is no path.
+        for socket in [
+            "\"run/podman.sock\"",
+            "\"tcp://127.0.0.1:2375\"",
+            "\"127.0.0.1:2375\"",
+            "\"unix:///run/docker.sock\"",
+            "\"\"",
+            "/run/docker.sock",
+            "\"/run/a\\tb\"",
+        ] {
+            cases.push((format!("[container]\nsocket = {socket}"), 2));
+        }
+        for value in ["yes", "\"true\"", "1", "True", ""] {
+            cases.push((format!("{table}accept_rootful = {value}"), 3));
+        }
+        let upper = HEX.to_uppercase();
+        for image in [
+            "\"wb-worker:latest\"".to_owned(),
+            "\"sha256:0123456789ab\"".to_owned(),
+            format!("\"sha256:{upper}\""),
+            format!("\"SHA256:{HEX}\""),
+            format!("\"{HEX}\""),
+            format!("\"sha256:{HEX}0\""),
+            format!("\"sha256:{}g\"", &HEX[1..]),
+            format!("\"sha512:{HEX}\""),
+            format!("\"sha256:{HEX} \""),
+            format!("\"repo@sha256:{HEX}\""),
+            format!("sha256:{HEX}"),
+        ] {
+            cases.push((format!("{adapter}image = {image}"), 2));
+        }
+        for (text, line) in cases {
+            assert_eq!(parse(&text), Err(line), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn an_image_needs_the_container_table() {
+        let tmp = TempDir::new();
+        let path = tmp.path().join(NAME);
+        let text = format!("[adapters.fake-one]\nimage = \"sha256:{HEX}\"\n");
+        fs::write(&path, &text).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+        match read(tmp.path()) {
+            Err(Failure::Config(why)) => assert!(why.ends_with("needs a [container] section")),
+            _ => panic!("accepted"),
+        }
+        fs::write(&path, format!("{text}[container]\nsocket = \"/s\"\n")).unwrap();
+        let config = read(tmp.path()).ok().unwrap();
+        assert_eq!(config.images.len(), 1);
+        assert!(config.binaries.is_empty());
+    }
+
+    #[test]
+    fn a_socket_belongs_to_this_user_or_to_an_accepted_root() {
+        for (uid, euid, accept, want) in [
+            (7, 7, false, Ok(())),
+            (7, 7, true, Ok(())),
+            (0, 7, false, Err("rootful_not_accepted")),
+            (0, 7, true, Ok(())),
+            (0, 0, false, Err("rootful_not_accepted")),
+            (8, 7, false, Err("socket_of_another_user")),
+            (8, 7, true, Err("socket_of_another_user")),
+            (7, 0, true, Err("socket_of_another_user")),
+        ] {
+            assert_eq!(
+                socket_owner(uid, euid, accept),
+                want,
+                "{uid} {euid} {accept}"
+            );
+        }
+    }
+
+    /// A socket `folder/s`. It is bound through a short link: the path of a socket holds about 100
+    /// bytes, and `/tmp` itself is open to everyone.
+    fn listener(folder: &Path) -> UnixListener {
+        let short = TempDir::short();
+        let link = short.path().join("d");
+        symlink(folder, &link).unwrap();
+        UnixListener::bind(link.join("s")).unwrap()
+    }
+
+    #[test]
+    fn a_socket_is_checked_with_every_folder_on_the_way_to_it() {
+        let tmp = TempDir::beside_the_tests();
+        let folder = fs::canonicalize(tmp.path()).unwrap().join("run");
+        fs::create_dir(&folder).unwrap();
+        let _listener = listener(&folder);
+        let path = folder.join("s");
+        let euid = rustix::process::geteuid().as_raw();
+        let mode =
+            |path: &Path, mode| fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+        mode(&folder, 0o700);
+        mode(&path, 0o600);
+        let mut lines = Vec::new();
+        let mut asked = |path: &Path, euid| {
+            let at = Socket {
+                path: path.to_owned(),
+                accept_rootful: false,
+            };
+            checked_socket(&at, euid, &mut |line| lines.push(line.to_owned()))
+        };
+        assert_eq!(asked(&path, euid), Ok(path.clone()));
+        // Through a link: the answer is where it leads, and that is what gets connected.
+        let link = folder.join("link");
+        symlink("s", &link).unwrap();
+        assert_eq!(asked(&link, euid), Ok(path.clone()));
+        for (target, bits) in [(&folder, 0o777), (&folder, 0o1777), (&path, 0o666)] {
+            mode(target, bits);
+            let got = asked(&path, euid);
+            assert_eq!(got, Err("socket_open_to_others"), "{bits:o}");
+            mode(target, 0o700);
+        }
+        // To a daemon of another user the folders are not its own.
+        assert_eq!(asked(&path, euid + 1), Err("socket_open_to_others"));
+        assert_eq!(asked(&folder.join("none"), euid), Err("no_socket"));
+        assert_eq!(asked(&path.join("x"), euid), Err("socket_not_readable"));
+        fs::write(folder.join("file"), "").unwrap();
+        mode(&folder.join("file"), 0o600);
+        assert_eq!(asked(&folder.join("file"), euid), Err("not_a_socket"));
+        assert_eq!(asked(&folder, euid), Err("not_a_socket"));
+        assert_eq!(
+            asked(Path::new("run/s"), euid),
+            Err("socket_path_not_absolute")
+        );
+        assert!(lines.is_empty(), "{lines:?}");
+        mode(&path, 0o660);
+        let at = Socket {
+            path: path.clone(),
+            accept_rootful: false,
+        };
+        let mut said = Vec::new();
+        let got = checked_socket(&at, euid, &mut |line| said.push(line.to_owned()));
+        assert_eq!(got, Ok(path.clone()));
+        assert!(said.len() == 1 && said[0].ends_with("is writable by its group"));
+        // The real user of this process.
+        assert_eq!(socket(&at), Ok(path));
+    }
+
+    /// A run of its own: a test cannot set a variable of this process.
+    #[test]
+    fn docker_host_is_not_read() {
+        const CHILD: &str = "DAEMON_DOCKER_HOST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let tmp = TempDir::new();
+            assert_eq!(read(tmp.path()).ok().unwrap().container, None);
+            let path = tmp.path().join(NAME);
+            fs::write(&path, "[container]\nsocket = \"/of/the/file\"\n").unwrap();
+            fs::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+            let socket = read(tmp.path()).ok().unwrap().container.unwrap();
+            assert_eq!(socket.path, PathBuf::from("/of/the/file"));
+            return;
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "config::tests::docker_host_is_not_read"])
+            .env(CHILD, "1")
+            .env("DOCKER_HOST", "unix:///of/the/environment")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && said.contains("1 passed"),
+            "{said}"
+        );
     }
 }

@@ -331,6 +331,22 @@ Câu trả lời này KHÔNG duyệt:
 - NOT RUN: thử phá mã trên Linux, aarch64, máy Linux thường, CLI thật.
 - PM có thể đảo quyết định này. Chưa có đường giao việc thật nào khởi động worker.
 
+**Duyệt lần 48 (PM, 2026-12-25): ba điểm của WB-010.** PM trả lời "cả 3" cho ba câu EM đã hỏi:
+- "container cũng cần đồng ý" (D-3 (a)): trên máy cá nhân, thư mục nguồn trên máy cần chủ máy xác nhận trong cả `container` lẫn `process`. Điều này thay ADR-0003 điểm 2 và các chỗ nói ngược lại trong 01, 04 và 08.
+- "đồng ý hai cách hiểu phần D" (R-1, R-2): "chỉ gắn thư mục làm việc và cổng proxy" nghĩa là không gắn chỗ nào khác của máy; "ảnh ghim bằng digest" nghĩa là ghim bằng mã định danh nội dung của ảnh (image id).
+- "không chép .env" (P5 của phần C): file mà git bỏ qua không được vào thư mục làm việc của agent. Cách làm là việc kỹ thuật; phải dựng xong trước phần E và trước khi M4 giao việc.
+
+**Quyết định thay PM (advisor) 7 (2026-12-25): đưa bản sửa bấm đúp (5A-23) lên `main`.** Lượt chạy của `main` sau phần C đỏ ở một bài: bấm đúp nút đăng nhập gửi hai yêu cầu. Khoá chống bấm đúp mở ra khi form vẫn còn trên màn hình. Bốn form dùng chung khoá này đã được sửa; ở form tạo mã đăng ký máy, bấm đúp có thể đã tạo mã thứ hai.
+- Bằng chứng: commit `c9b1a04`, run 51713165004 lần 3, mười job xanh. Chỉ job `service-macos` được chạy lại, vì hai lần trước không có máy và chưa chạy bước nào. Các bài kiểm đơn vị đỏ trước khi sửa; một lượt macOS xanh tự nó không chứng minh lỗi đã hết.
+- Hai điểm thấp của hai người duyệt (form bị khoá khi một tab khác đăng xuất đúng lúc vừa đăng nhập xong; `/.//login` và `/x/..//login` vẫn được nhận làm `next`) đã sửa trong commit tiếp theo, đi cùng phần D. Còn lại, chấp nhận: `/http://../login` vẫn được nhận, nhưng chỉ dẫn tới một form đăng nhập dùng được, cùng origin.
+- Trên `main` là commit `48c737e`: cùng cây với `c9b1a04`, chỉ sửa lời ghi commit cho đúng.
+
+**Quyết định thay PM (advisor) 8 (2026-12-25): chấp nhận phần D của WB-010 (hồ sơ `container` trên Linux).** Bằng chứng ở `WB-010.md`, mục "Part D, results": commit `a40264e`, cây `bc84588b`, run 51728671944, mười một job xanh. Job container đạt 18/18 trên podman rootless và Docker rootful. Hai job macOS chỉ được lặp lại khi không có máy và chưa chạy bước nào. Security-reviewer và code-reviewer chấp nhận.
+- D-1 (a): Docker rootless chưa được hỗ trợ ở M3; máy đó không báo `container` và nêu lý do.
+- D-2 (a): trong container, policy có mục `filesystem.readOnly`, hoặc có mục `filesystem.deny` trỏ vào chỗ có trong bản sao, thì bị từ chối cho tới khi dựng xong khoá. Khoá phải xong trước khi M4 giao việc. Nó đổi câu chữ của 10D-03, nên sẽ quay lại xin PM duyệt.
+- Chưa chạy hoặc chưa chứng minh: máy Linux thường, arm64, SELinux, phiên bản runtime khác, CLI thật, thử phá mã trên Linux.
+- PM có thể đảo quyết định này. Chưa có đường giao việc thật nào khởi động worker.
+
 ## Khoảng trống
 
 **G-01. "12 component" nhưng digest liệt kê 16.** Đã giải quyết bằng văn bản gốc (source-details.md §1): 12 là bảng trách nhiệm (API Gateway, Project Service, Workflow Orchestrator, Task Dispatcher, Agent Registry, Policy Engine, Workflow Backend, Event Store, Message Transport, Node Daemon, Worker Runtime, Framework Adapter). Artifact Storage và 3 nhóm adapter còn lại (LLM Provider, Tool, Testing) không được đếm. Cách đọc trước đây của kiến trúc sư (4 nhóm Extensibility là extension point) bị thay. P0 vẫn cần Artifact Storage cho AC-13: là module `artifacts` của `wb-server`, không phải component thứ 13.

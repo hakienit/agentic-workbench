@@ -455,4 +455,27 @@ mod tests {
             assert_eq!(places(&[written], &[]), None, "{written}");
         }
     }
+
+    /// WB-010 part D, 1.4: a home folder behind a link into `/var` has no place and nothing inside,
+    /// so the entry passes.
+    #[test]
+    fn an_entry_below_a_home_that_links_into_var_is_translated() {
+        let host = host(
+            &[
+                "/var",
+                "/var/home",
+                "/var/home/u",
+                "/var/home/u/.ssh",
+                "/srv",
+                "/srv/repo",
+            ],
+            &[],
+            &[("/home", "/var/home")],
+            &[],
+        );
+        let look = |p: &Path| host.get(p).cloned();
+        let entry = "/home/u/.ssh".to_owned();
+        let places = translate(&[entry], Path::new("/srv/repo"), &[], &[], &look).unwrap();
+        assert!(places.copy.is_empty());
+    }
 }

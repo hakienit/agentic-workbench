@@ -4,7 +4,7 @@
 //! `grant` runs on a pseudo terminal of POSIX, called directly: the image of the Linux job has no
 //! `python3`, and `script` takes other arguments there than on macOS. The control plane is the fake
 //! one of `n_common`: no database. 10C-12 and 10C-15 skip the isolation, which keeps the consent
-//! check (section 4) and lets every profile reach it.
+//! check (section 4).
 //!
 //! ```text
 //! cargo build -p wb-server -p wb-daemon --features failpoints --target-dir target/wb-acceptance
@@ -314,29 +314,24 @@ async fn t10c12_a_snapshot_that_opens_a_blocked_path_is_refused_although_a_grant
     let got = answer(&mut node, &d).await;
     assert_eq!(got, "consent_missing", "a repository below ~/.ssh");
 
-    // Every profile (section 4, check 1). The skip of the isolation lets `container` pass step 5,
-    // so admission is reached. This project has no grant: that profile needs none, and only the
-    // blocked list can refuse.
-    let contained = |node: &Node, read_only: &Path| {
-        let mut d = offer(node, read_only);
-        d.snapshot.isolation = IsolationProfile::Container;
-        // The fixture says `allow`, which only `process` may.
-        d.snapshot.filesystem.repo_agent_config = RepoAgentConfig::Ignore;
-        d.project = id();
-        d
-    };
-    let d = contained(&node, &home.join(".ssh"));
-    assert_eq!(answer(&mut node, &d).await, "consent_missing", "container");
+    // `container` fits an adapter with an image only, and an image is offered only after a probe
+    // against a runtime, which this test has none of (WB-010 part D, 1.4). So a program is refused
+    // before the consent is asked. The blocked list for `container` is proven in the job
+    // `sandbox-container` (`t10d04` of `d_container.rs`), and with the real check in
+    // `supervisor/admit.rs` of `wb-daemon`:
+    // `a_container_that_opens_a_blocked_path_has_no_consent_although_a_grant_covers_it`.
+    let mut d = offer(&node, &home.join(".ssh"));
+    d.snapshot.isolation = IsolationProfile::Container;
+    // The fixture says `allow`, which only `process` may.
+    d.snapshot.filesystem.repo_agent_config = RepoAgentConfig::Ignore;
+    assert_eq!(answer(&mut node, &d).await, "adapter_unavailable");
     assert_eq!(lines_of(&node.data(), "spawned"), 0);
 
     // Control: the same node, grant and command with a path beside the list start a worker.
     let d = offer(&node, &home.join(".sshx"));
     assert_eq!(answer(&mut node, &d).await, STARTED);
     node.closed(&d).await;
-    let d = contained(&node, &home.join(".sshx"));
-    assert_eq!(answer(&mut node, &d).await, STARTED, "container");
-    node.closed(&d).await;
-    assert_eq!(lines_of(&node.data(), "spawned"), 2);
+    assert_eq!(lines_of(&node.data(), "spawned"), 1);
 }
 
 #[tokio::test]

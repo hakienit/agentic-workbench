@@ -11,6 +11,13 @@ Update 2026-12-25 (WB-010 part C, task C-01; the decision does not change, the t
 - **Consequences, AppArmor.** Borrowing the permission through `aa-exec -p wb-daemon` is now measured on the hosted Ubuntu 24.04 runner (commit 8ece577, run 51648324827): a program of an ordinary user got its user namespace that way, and without it the kernel refused. "Reasoned, not tested" no longer holds. The PM accepted this risk with this ADR.
 - Details: `docs/specs/WB-010-tasks-c.md` sections 2 and 9.
 
+Update 2026-12-25, second (WB-010 part D, status in `docs/specs/WB-010.md`; the decision does not change). Measured on the hosted Ubuntu 24.04 runner with rootless podman 4.9.3 and rootful Docker 28.0.4 (runs 51697360608, 51700883511, 51704694580):
+- **Point 3 and Consequences, the two filters.** Our filter loads on top of the default profile of both runtimes, and our error wins. "Believed" and "not proven yet" no longer hold for this. The JSON profile of Alternatives is not needed.
+- **Point 5.** In a container the self-check also asks for at least one filter before ours. On podman the profile that its `/info` names proves nothing: it says `default` also when podman is configured without one.
+- **Point 6, "without podman's automatic tmpfs".** The API that Docker and podman share has no switch for it. The aim is met another way: an empty read-only tmpfs of ours lies over `/var/tmp` and over `/dev/mqueue`, which both runtimes leave writable. Podman's tmpfs at `/run` stays, and the worker cannot write there. `/dev/shm` does not exist, through the IPC mode `none`.
+- **Point 6, `StdinOnce`.** It is always asked for, but podman shows `false`. On both runtimes the worker still gets the end of stdin when the process that holds the connection is killed.
+- Details: `docs/specs/WB-010-tasks-d.md` sections 1 and 2.
+
 ## Context
 - ADR-0003 asks for namespaces, Landlock and seccomp on Linux. It leaves the crates and the way to build namespaces open.
 - Ubuntu 24.04 refuses unprivileged user namespaces through AppArmor. On the unchanged machine neither our code nor `bwrap` starts. With a small profile both pass the same 38 checks.

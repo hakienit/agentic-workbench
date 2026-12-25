@@ -24,7 +24,7 @@ use wb_proto::pb::{
     Hello, StreamPosition, Welcome, control_message, daemon_message,
 };
 
-use crate::adapters::Adapters;
+use crate::adapters::{self, Adapters};
 use crate::enroll::{self, CONNECT_LIMIT, MAX_MESSAGE};
 use crate::failpoint::{self, Env};
 use crate::renew::{self, Answer, Renewed};
@@ -431,9 +431,12 @@ impl Node<'_> {
             capability("host/arch", std::env::consts::ARCH),
             capability("daemon/version", &self.version),
         ];
-        capabilities.extend(self.adapters.capabilities());
+        let mut entries = self.adapters.capabilities();
+        entries.extend(profile::image_capabilities());
+        capabilities.extend(adapters::within_report(entries));
         capabilities.extend(consented(&grants::granted(self.data)));
         capabilities.extend(profile::capability());
+        capabilities.extend(profile::contained_capability());
         capabilities
     }
 
@@ -934,7 +937,9 @@ async fn serve_locked(
     {
         worker = resolved;
     }
-    let adapters = Adapters::new(worker.clone(), config.binaries).renamed(config.renamed);
+    let adapters = Adapters::new(worker.clone(), config.binaries)
+        .renamed(config.renamed)
+        .contained(config.container, config.images);
     let adapters = Arc::new(adapters);
     let checked = Arc::clone(&adapters);
     let kept = data.to_path_buf();

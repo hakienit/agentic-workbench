@@ -4,6 +4,32 @@
 
 use crate::failpoint::Switches;
 
+/// What `asked` comes to under the hard limit that is there: a limit cannot be raised.
+#[cfg(any(target_os = "linux", test))]
+fn lower(asked: u64, hard: Option<u64>) -> u64 {
+    hard.map_or(asked, |hard| hard.min(asked))
+}
+
+/// The file size limit of a container, soft and hard, set by the worker itself: no launcher of
+/// ours is there, and podman ignores what the create call asks (WB-010-tasks-d.md 1.5).
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+pub fn file_limit(asked: u64) -> Result<(), &'static str> {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    // First: a write past the limit then fails with `EFBIG` instead of ending the process. The
+    // agent inherits it.
+    // SAFETY: the call takes numbers and installs no code of ours as a handler.
+    if unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) } == libc::SIG_ERR {
+        return Err("file_limit");
+    }
+    let size = Some(lower(asked, getrlimit(Resource::Fsize).maximum));
+    let limit = Rlimit {
+        current: size,
+        maximum: size,
+    };
+    setrlimit(Resource::Fsize, limit).map_err(|_| "file_limit")
+}
+
 /// What `apply` found before it changed anything, for the self-check.
 #[derive(Debug, Default, Clone, Copy)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "Linux reads it"))]
@@ -23,8 +49,17 @@ pub fn apply(_: &Switches) -> Result<Before, &'static str> {
 /// later inherit it.
 #[cfg(target_os = "linux")]
 pub fn apply(switches: &Switches) -> Result<Before, &'static str> {
-    use rustix::process::{DumpableBehavior, set_dumpable_behavior};
+    use rustix::process::{DumpableBehavior, Resource, Rlimit, set_dumpable_behavior, setrlimit};
 
+    // Exactly 1, soft and hard: 0 does not stop a core dump that goes to a program (C 1.2 step
+    // 11). The launcher of `process` has set it already; in a container nobody has.
+    if !switches.skip_self_check {
+        let one = Rlimit {
+            current: Some(1),
+            maximum: Some(1),
+        };
+        setrlimit(Resource::Core, one).map_err(|_| "core_limit_refused")?;
+    }
     let status = std::fs::read_to_string("/proc/self/status").ok();
     let before = Before {
         unshare: unshare_nothing(),
@@ -110,3 +145,17 @@ pub fn kill_all_others() {
 
 #[cfg(not(target_os = "linux"))]
 pub fn kill_all_others() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hard_limit_that_is_already_lower_is_kept() {
+        assert_eq!(lower(100, None), 100);
+        assert_eq!(lower(100, Some(200)), 100);
+        assert_eq!(lower(100, Some(100)), 100);
+        assert_eq!(lower(100, Some(7)), 7);
+        assert_eq!(lower(100, Some(0)), 0);
+    }
+}

@@ -5,6 +5,8 @@
     reason = "two test files include this module and each uses a subset"
 )]
 
+use std::io::Write as _;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,7 +22,7 @@ use crate::n_common::*;
 use crate::support::daemon::{Daemon, Running, bin};
 use crate::support::feed::*;
 use crate::support::node_client::{Leaf, TestCa};
-use crate::support::sandbox::CAPABILITY;
+use crate::support::sandbox::{CAPABILITY, STOPS, Stops};
 use crate::support::server::workspace_root;
 
 /// Longest wait for the daemon; a slow hosted runner is inside it.
@@ -226,6 +228,8 @@ pub struct Node {
     /// The project of every command of this node.
     pub project: String,
     pub repo: PathBuf,
+    /// What a wait that runs out adds to its message: part D puts the containers here.
+    pub more: Option<Box<dyn Fn() -> String>>,
 }
 
 impl Node {
@@ -292,6 +296,7 @@ impl Node {
             held: None,
             project,
             repo,
+            more: None,
         }
     }
 
@@ -376,6 +381,8 @@ impl Node {
     ) -> T {
         let data = self.data();
         let deadline = Instant::now() + limit;
+        let more = self.more.as_ref();
+        let more = || more.map(|f| f()).unwrap_or_default();
         loop {
             if let Some(value) = found(&data) {
                 return value;
@@ -385,15 +392,17 @@ impl Node {
             if let Some(end) = run.exited() {
                 let tail = log_tail(&log);
                 panic!(
-                    "the daemon ended ({end}) while waiting for {what}; its log: {}\n{tail}",
-                    log.display()
+                    "the daemon ended ({end}) while waiting for {what}; its log: {}\n{tail}\n{}",
+                    log.display(),
+                    more()
                 );
             }
             assert!(
                 Instant::now() < deadline,
-                "not within {limit:?}: {what}; the log of the daemon: {}\n{}",
+                "not within {limit:?}: {what}; the log of the daemon: {}\n{}\n{}",
                 log.display(),
-                log_tail(&log)
+                log_tail(&log),
+                more()
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -450,11 +459,39 @@ impl Node {
     /// Waits for an event of this type in the stream of the worker of `d`.
     pub async fn worker_sent(&mut self, d: &Dispatch, of: Kind) -> pb::WorkerStartedPayload {
         let worker = self.started(d).await;
-        self.until("an event of the worker", SOON, |data| {
+        self.while_it_runs(d, "an event of the worker", |data| {
             (count(&worker_events(data, &worker.worker_id), of) > 0).then_some(())
         })
         .await;
         worker
+    }
+
+    /// As `until`, but fails at once when the execution has ended and `ready` still gives nothing.
+    pub async fn while_it_runs<T>(
+        &mut self,
+        d: &Dispatch,
+        what: &str,
+        mut ready: impl FnMut(&Path) -> Option<T>,
+    ) -> T {
+        let found = self
+            .until(what, SOON, |data| {
+                // The end first: what a worker sent is stored before its exit.
+                let ended = Ended::read(data, &d.execution);
+                let over = ended.exited.is_some() || ended.failed.is_some();
+                ready(data).map(Ok).or_else(|| over.then_some(Err(ended)))
+            })
+            .await;
+        found.unwrap_or_else(|ended| {
+            let log = self.run.as_ref().map(|r| log_tail(r.log_path()));
+            panic!(
+                "the worker ended while waiting for {what}: exit {:?}, daemon {:?}, worker {:?}\n{}\n{}",
+                ended.exited.as_ref().map(|(_, e)| e.exit_code),
+                ended.failure(),
+                ended.worker.iter().map(kind).collect::<Vec<_>>(),
+                log.unwrap_or_default(),
+                self.more.as_ref().map(|f| f()).unwrap_or_default()
+            )
+        })
     }
 
     /// A command that is refused: once it is answered, the daemon has read all before it.
@@ -492,3 +529,206 @@ pub async fn all_dead(pids: &[u32]) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+// ---- one execution, shared by the tests of part C and part D ----
+
+impl Node {
+    /// One action of the fake agent, with its report. A report that says "not tried", or none, is
+    /// never a refusal. The caller checks where the worker ran.
+    pub async fn tried(
+        &mut self,
+        action: &[Value],
+        change: impl FnOnce(&mut Dispatch),
+    ) -> (Value, Dispatch, Ended) {
+        let mut mode = vec![json!("try")];
+        mode.extend_from_slice(action);
+        let mut command = self.command(agent(Value::from(mode)));
+        change(&mut command);
+        self.dispatch(&command);
+        let ended = self.closed(&command).await;
+        fact(format_args!(
+            "execution: isolation {:?}, worker exit {:?}, failure {:?}",
+            ended.started.as_ref().map(|w| w.isolation.as_str()),
+            ended.exited.as_ref().and_then(|(_, e)| e.exit_code),
+            ended.failure()
+        ));
+        let found = report(&self.data(), &command.execution, "try");
+        let Some(found) = found.filter(|r| r["tried"] == true) else {
+            panic!(
+                "not tried: {action:?}: {:?}, {:?}",
+                report(&self.data(), &command.execution, "try"),
+                ended.failure()
+            );
+        };
+        if found["calls"].is_array() {
+            // Long: `refused_with` prints name and number.
+            fact(format_args!(
+                "{} calls made",
+                found["calls"].as_array().map_or(0, Vec::len)
+            ));
+        } else {
+            fact(format_args!("{action:?} -> {found}"));
+        }
+        (found, command, ended)
+    }
+}
+
+pub fn refused_with(report: &Value, names: &[String], refusal: i64, run: &str) {
+    let calls = report["calls"].as_array().expect("calls");
+    assert_eq!(calls.len(), names.len(), "{run}");
+    let got: Vec<String> = calls
+        .iter()
+        .map(|c| format!("{}={}", c["name"].as_str().unwrap_or("?"), c["errno"]))
+        .collect();
+    fact(format_args!("{run}: {}", got.join(" ")));
+    for (call, name) in calls.iter().zip(names) {
+        assert_eq!(call["name"], name.as_str(), "{run}");
+        let want = match name.as_str() {
+            "clone3" | "unused" => ENOSYS,
+            name if name.starts_with("above-highest") => ENOSYS,
+            _ => refusal,
+        };
+        assert_eq!(call["errno"], want, "{run}: {name}");
+    }
+}
+
+/// Every entry of the filter, in the words of the fake agent.
+#[cfg(target_os = "linux")]
+pub fn filtered() -> Vec<String> {
+    let above = wb_domain::seccomp::HIGHEST_CALL + 1;
+    let filter = wb_domain::seccomp::filter(1).expect("the filter");
+    filter
+        .entries
+        .iter()
+        .map(|name| match *name {
+            "above-highest" => format!("above-highest:{above}"),
+            name => name.to_owned(),
+        })
+        .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn filtered() -> Vec<String> {
+    unreachable!("Linux only")
+}
+
+/// Lets the daemon go on at every stop until the attempt is closed, after `look`. Gives the stops
+/// that it waited at.
+pub async fn through_stops(
+    node: &mut Node,
+    command: &Dispatch,
+    stops: &Stops,
+    look: impl Fn(&str),
+) -> (Vec<&'static str>, Ended) {
+    let end = Instant::now() + SOON;
+    let mut seen = Vec::new();
+    loop {
+        for name in STOPS {
+            if stops.waits(name) {
+                look(name);
+                seen.push(name);
+                stops.release(name);
+            }
+        }
+        let closed = commands_log(&node.data())
+            .iter()
+            .any(|l| l["state"] == "closed" && l["commandId"] == command.command_id.as_str());
+        // `closed` comes before the workspace is deleted, so the stop `delete`, which every
+        // attempt has, may still be ahead: without its release the daemon waits for ever.
+        if closed && seen.contains(&"delete") {
+            let ended = Ended::read(&node.data(), &command.execution);
+            fact(format_args!(
+                "stops passed {seen:?}, failure {:?}",
+                ended.failure()
+            ));
+            return (seen, ended);
+        }
+        assert!(
+            Instant::now() < end,
+            "closed: {closed}; stops passed: {seen:?}\n{}\n{}",
+            node.run
+                .as_ref()
+                .map(|r| log_tail(r.log_path()))
+                .unwrap_or_default(),
+            node.more.as_ref().map(|f| f()).unwrap_or_default()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn abstract_listener(name: &str) -> UnixListener {
+    use std::os::linux::net::SocketAddrExt as _;
+    let address = std::os::unix::net::SocketAddr::from_abstract_name(name).expect("a name");
+    UnixListener::bind_addr(&address).expect("an abstract socket")
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn abstract_listener(_: &str) -> UnixListener {
+    unreachable!("Linux only")
+}
+
+/// `host`, `port` and `denials` of each `policy.denied` of one execution, oldest first.
+pub fn denied_events(node: &Node, command: &Dispatch) -> Vec<(String, u32, u32)> {
+    let denied: Vec<_> = daemon_events(&node.data(), &command.execution)
+        .into_iter()
+        .filter_map(|e| match e.payload {
+            Some(Payload::ExecutionProgress(p)) if p.kind == "policy.denied" => Some((
+                p.host.unwrap_or_default(),
+                p.port.unwrap_or_default(),
+                p.denials.unwrap_or_default(),
+            )),
+            _ => None,
+        })
+        .collect();
+    fact(format_args!(
+        "policy.denied (host, port, denials): {denied:?}"
+    ));
+    denied
+}
+
+pub fn text(path: &Path) -> &str {
+    path.to_str().expect("UTF-8")
+}
+
+pub fn put(path: &Path, content: &str) -> PathBuf {
+    std::fs::create_dir_all(path.parent().expect("a folder")).expect("mkdir");
+    std::fs::write(path, content).expect("write");
+    path.to_path_buf()
+}
+
+/// What was really seen, in the log of the job also for a test that passes: a direct write to
+/// stderr is not captured by the test harness. No key or token is ever in one.
+pub fn fact(line: std::fmt::Arguments) {
+    let mut line = line.to_string();
+    if let Some((end, _)) = line.char_indices().nth(4000) {
+        line.truncate(end);
+        line.push_str(" ...");
+    }
+    let test = std::thread::current();
+    let name = test.name().unwrap_or_default();
+    let name = name.split('_').next().unwrap_or_default();
+    let _ = writeln!(std::io::stderr(), "fact {name}: {line}");
+}
+
+pub async fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+    let end = Instant::now() + SOON;
+    while !ready() {
+        assert!(Instant::now() < end, "not within {SOON:?}: {what}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+pub const NO_CAPABILITY: &str = "0000000000000000";
+
+pub const EACCES: i64 = 13;
+
+pub const EROFS: i64 = 30;
+
+pub const ENETUNREACH: i64 = 101;
+
+pub const ENOSYS: i64 = 38;
+
+pub const ENOENT: i64 = 2;
+
+pub const EPERM: i64 = 1;

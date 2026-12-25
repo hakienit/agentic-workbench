@@ -24,6 +24,10 @@ const STATES: [&str; 6] = [
 const ADAPTERS: &str = "adapters";
 /// What `run` says of the `process` profile, one line, left for `status`.
 const PROFILE: &str = "profile";
+/// The same of the `container` profile.
+const CONTAINER: &str = "container";
+/// The runtime that does not confirm the end of an open attempt (WB-010 part D, 1.6).
+const UNCONFIRMED: &str = "container-open";
 
 /// Keeps the word of `run` for `status`; `None` removes the one of an earlier check.
 pub fn say_adapters(data: &Path, refused: Option<&str>) -> std::io::Result<()> {
@@ -33,6 +37,14 @@ pub fn say_adapters(data: &Path, refused: Option<&str>) -> std::io::Result<()> {
 /// The same for the line about the `process` profile.
 pub fn say_profile(data: &Path, line: Option<&str>) -> std::io::Result<()> {
     keep(data, PROFILE, line)
+}
+
+pub fn say_contained(data: &Path, line: Option<&str>) -> std::io::Result<()> {
+    keep(data, CONTAINER, line)
+}
+
+pub fn say_unconfirmed(data: &Path, line: Option<&str>) -> std::io::Result<()> {
+    keep(data, UNCONFIRMED, line)
 }
 
 fn keep(data: &Path, name: &str, text: Option<&str>) -> std::io::Result<()> {
@@ -179,14 +191,26 @@ pub fn status(data: &Path) -> Result<String, Failure> {
         .filter(|word| *word == crate::adapters::OTHER_VERSION)
         .map(|word| format!("adapters: not reported, {word}\n"))
         .unwrap_or_default();
-    let profile = identity::read_small(&data.join(PROFILE), 1024)
-        .ok()
-        // One line of plain text, so that it can add no line of its own to the answer.
+    let said = |file, what: &str| {
+        identity::read_small(&data.join(file), 1024)
+            .ok()
+            // One line of plain text, so that it can add no line of its own to the answer.
+            .filter(|line| line.bytes().all(|b| b.is_ascii_graphic() || b == b' '))
+            .map(|line| format!("{what}: {line}\n"))
+            .unwrap_or_default()
+    };
+    let profile = said(PROFILE, "isolation/process");
+    // One line for the profile, and one for each image that is left out; each gets the key, so
+    // none of them can pass for another line of the answer.
+    let contained: String = identity::read_small(&data.join(CONTAINER), 16 * 1024)
+        .unwrap_or_default()
+        .lines()
         .filter(|line| line.bytes().all(|b| b.is_ascii_graphic() || b == b' '))
-        .map(|line| format!("isolation/process: {line}\n"))
-        .unwrap_or_default();
+        .map(|line| format!("isolation/container: {line}\n"))
+        .collect();
+    let contained = contained + &said(UNCONFIRMED, "container");
     Ok(format!(
-        "node_id: {}\ncontrol_plane_url: {}\npubkey_sha256: {}\ncert_not_after: {}\nstate: {state}\nprocess: {}\n{adapters}{profile}",
+        "node_id: {}\ncontrol_plane_url: {}\npubkey_sha256: {}\ncert_not_after: {}\nstate: {state}\nprocess: {}\n{adapters}{profile}{contained}",
         id.node_id,
         id.url.text,
         id.pubkey_sha256,
@@ -329,5 +353,34 @@ mod tests {
         let data = tmp.path().join("absent");
         assert!(matches!(status(&data), Err(Failure::Failed(m)) if m.contains("not enrolled")));
         assert!(!data.exists());
+    }
+
+    /// WB-010 part D: each line of the file of `container` gets the key, a line with anything but
+    /// plain text is left out, and the open attempts have a line of their own.
+    #[test]
+    fn status_prints_what_run_said_of_container() {
+        let tmp = TempDir::new();
+        enrolled(tmp.path(), 2999);
+        let lines = || status(tmp.path()).unwrap();
+        assert!(!lines().contains("container"));
+        say_contained(
+            tmp.path(),
+            Some("reported\nnot offered, x (a)\nbad\u{1b}[2J"),
+        )
+        .unwrap();
+        say_unconfirmed(tmp.path(), Some("an attempt stays open: /run/r.sock")).unwrap();
+        let said = lines();
+        let found: Vec<&str> = said.lines().filter(|l| l.contains("container")).collect();
+        assert_eq!(
+            found,
+            [
+                "isolation/container: reported",
+                "isolation/container: not offered, x (a)",
+                "container: an attempt stays open: /run/r.sock",
+            ]
+        );
+        say_contained(tmp.path(), None).unwrap();
+        say_unconfirmed(tmp.path(), None).unwrap();
+        assert!(!lines().contains("container"));
     }
 }

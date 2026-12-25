@@ -222,6 +222,29 @@ jobs:
       - name: Sandbox tests
         run: scripts/sandbox-check.sh
 
+  # WB-010 part D: the `container` profile on rootless podman and rootful Docker of the hosted Ubuntu runner, as the runner
+  # user with no job container. The script starts the service of each runtime, builds the test images in the job (they are
+  # never an artifact or a cache), lists every place that the worker's user can write in a container with the options of
+  # the design, runs the 9 tests of d_container.rs for each runtime one at a time and counts them itself (a missing or
+  # skipped one is a failure), and last runs the probe of the normal build. It refuses to run unless both guard variables
+  # are set (this job sets WB_SERVICE_TESTS; the runner sets RUNNER_ENVIRONMENT). No secret, no cache, no new action. The
+  # runner is thrown away.
+  sandbox-container:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      WB_SERVICE_TESTS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Report disk space
+        run: df -h / /mnt 2>/dev/null || df -h /
+      - name: Install the pinned toolchain
+        run: rustup toolchain install 1.99.0 --profile minimal --component rustfmt,clippy
+      - name: Container tests
+        run: scripts/container-check.sh
+
   workflow-lint:
     runs-on: ubuntu-24.04
     timeout-minutes: 30

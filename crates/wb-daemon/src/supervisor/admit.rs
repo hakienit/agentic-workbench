@@ -1,6 +1,6 @@
 //! Accepting an execution (docs/specs/WB-010-tasks.md 10.2). Pure: it writes nothing.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use uuid::Uuid;
 use wb_domain::command::CommandError;
@@ -139,6 +139,11 @@ pub fn admit(command: pb::Command, ctx: &Context) -> Verdict {
     let Some(adapter) = adapter else {
         return reject(Reason::AdapterUnavailable, None);
     };
+    // An image runs in `container` only, a program of this machine never there (part D, 1.4).
+    let contained = adapter.image.is_some();
+    if contained != (snapshot.isolation == IsolationProfile::Container) {
+        return reject(Reason::AdapterUnavailable, None);
+    }
     if let Err(field) = deny::bounds(&snapshot.filesystem) {
         return reject(Reason::PolicyUnsatisfiable, Some(field));
     }
@@ -184,12 +189,16 @@ pub fn admit(command: pb::Command, ctx: &Context) -> Verdict {
     let programs: Vec<&Path> = std::iter::once(ctx.worker)
         .chain(agent.map(|(_, program)| program.as_path()))
         .collect();
-    let judged = filesystem(
-        &snapshot.filesystem,
-        resolved.as_deref(),
-        &adapter,
-        &programs,
-    );
+    let judged = match contained {
+        true => contained_filesystem(&snapshot.filesystem, resolved.as_deref(), &adapter)
+            .map(|()| Default::default()),
+        false => filesystem(
+            &snapshot.filesystem,
+            resolved.as_deref(),
+            &adapter,
+            &programs,
+        ),
+    };
     let (read_only, places) = match judged {
         Ok(judged) => judged,
         Err(field) => return reject(Reason::PolicyUnsatisfiable, Some(field)),
@@ -204,7 +213,8 @@ pub fn admit(command: pb::Command, ctx: &Context) -> Verdict {
         max_file_bytes: limits.max_file_bytes,
         ..Launch::default()
     };
-    if let Err(step) = (ctx.takes)(&launch) {
+    // That check is of the launcher of `process`.
+    if !contained && let Err(step) = (ctx.takes)(&launch) {
         return reject(Reason::PolicyUnsatisfiable, Some(step));
     }
     let request = Request {
@@ -287,6 +297,38 @@ fn filesystem(
     Ok((read_only, places.ok_or("filesystem.deny")?))
 }
 
+/// Part D, 1.4: what a container cannot enforce is refused, never run with less. The `deny`
+/// entries are translated as for `process`, with its refusals; nothing of this machine is mounted
+/// but the workspace, so there is no program to keep visible.
+fn contained_filesystem(
+    policy: &Filesystem,
+    repo: Option<&Path>,
+    adapter: &Adapter,
+) -> Result<(), &'static str> {
+    // Only the workspace and the proxy socket are mounted (10D-03).
+    if !policy.read_only.is_empty() {
+        return Err("filesystem.readOnly");
+    }
+    let (_, places) = filesystem(policy, repo, adapter, &[])?;
+    // Choice D-2: the lock on a path of the copy is not built.
+    if !places.copy.is_empty() || policy.deny.iter().any(|entry| in_the_image(entry)) {
+        return Err("filesystem.deny");
+    }
+    Ok(())
+}
+
+/// The image holds more than the mounts of `process`: could the self-check find something there?
+/// It looks at the path as written, never at where it leads on this machine.
+fn in_the_image(entry: &str) -> bool {
+    let parts: Vec<Component> = Path::new(entry)
+        .components()
+        .filter(|part| *part != Component::RootDir)
+        .collect();
+    let system = ["etc", "opt", "var", "run", "sys"];
+    // A policy has no `..`.
+    parts.len() < 2 || system.iter().any(|folder| parts[0].as_os_str() == *folder)
+}
+
 /// A denied place in the copy that is moved away as agent configuration: the file would no longer
 /// be where its mask is (3.3). Every entry is looked at, also one below another.
 fn moved_away(deny: &[String], repo: &Path, moved: &[String]) -> bool {
@@ -337,6 +379,7 @@ pub(super) mod tests {
 
     fn adapter() -> Adapter {
         Adapter {
+            image: None,
             health: testing::health(),
         }
     }
@@ -354,11 +397,21 @@ pub(super) mod tests {
         let seen = |_, _, _| w.seen;
         let isolation = |_| w.isolation;
         let adapter = |id: &AgentFrameworkId| {
-            (w.adapter && id.as_str() == testing::FRAMEWORK).then(self::adapter)
+            let found = (w.adapter && id.as_str() == testing::FRAMEWORK).then(self::adapter);
+            found.map(|mut adapter| {
+                adapter.image = w.image.then(testing::image);
+                adapter
+            })
         };
-        let consent = |_, _: &PolicySnapshot, _: Option<&Path>| match w.consent {
-            None => Ok(None),
-            Some(field) => Err(field),
+        let consent = |project, snapshot: &PolicySnapshot, repo: Option<&Path>| match &w.node {
+            None => match w.consent {
+                None => Ok(None),
+                Some(field) => Err(field),
+            },
+            Some((data, home)) => {
+                let env = |name: &str| (name == "HOME").then(|| home.clone().into_os_string());
+                crate::grants::check(data, &env, project, snapshot, repo, None)
+            }
         };
         let takes = |launch: &Launch| {
             *w.launch.borrow_mut() = Some(launch.clone());
@@ -397,7 +450,11 @@ pub(super) mod tests {
         full: bool,
         isolation: bool,
         adapter: bool,
+        /// The adapter has an image, not a program.
+        image: bool,
         consent: Option<&'static str>,
+        /// The data and home folder of a node: the real check of the consent, instead of `consent`.
+        node: Option<(PathBuf, PathBuf)>,
         takes: Option<&'static str>,
         /// The last launch that was checked.
         launch: std::rc::Rc<std::cell::RefCell<Option<Launch>>>,
@@ -411,7 +468,9 @@ pub(super) mod tests {
                 full: false,
                 isolation: true,
                 adapter: true,
+                image: false,
                 consent: None,
+                node: None,
                 takes: None,
                 launch: Default::default(),
             }
@@ -817,5 +876,149 @@ pub(super) mod tests {
             let checked = crate::sandbox::check(launch.as_ref().expect(&spelling), &program);
             assert_eq!(checked, Ok(()), "{spelling}");
         }
+    }
+
+    /// What `admit` answers for a command of `container` with these lists, and an adapter with an
+    /// image.
+    fn contained(root: &Path, deny: &[&str], read_only: &[&str]) -> String {
+        let order = testing::Order {
+            isolation: "container",
+            deny: deny.iter().map(|&p| p.to_owned()).collect(),
+            read_only: read_only.iter().map(|&p| p.to_owned()).collect(),
+            ..Default::default()
+        };
+        answer(
+            &root.join("work"),
+            |c| {
+                *c = testing::order(1, &order);
+                let repo = root.join("repo").display().to_string();
+                dispatch(c).workspace.as_mut().unwrap().repo_path = Some(repo);
+            },
+            |w| {
+                w.image = true;
+                // The check of the launcher of `process` is not asked for a container.
+                w.takes = Some("launcher");
+            },
+        )
+    }
+
+    /// WB-010 part D, 1.4: an image runs in `container`, a program of the machine never there.
+    #[test]
+    fn the_profile_and_the_kind_of_the_adapter_must_match() {
+        let tmp = TempDir::beside_the_tests();
+        assert_eq!(contained(tmp.path(), &[], &[]), "accept");
+        let order = testing::Order {
+            isolation: "container",
+            ..Default::default()
+        };
+        let program = answer(tmp.path(), |c| *c = testing::order(1, &order), |_| {});
+        assert_eq!(program, "AdapterUnavailable -");
+        let image = answer(tmp.path(), |_| {}, |w| w.image = true);
+        assert_eq!(image, "AdapterUnavailable -");
+    }
+
+    /// 10C-12 for `container`, with the real check of the consent. `d_consent` of `wb-acceptance`
+    /// cannot reach it: an image is offered only after a probe against a runtime.
+    #[test]
+    fn a_container_that_opens_a_blocked_path_has_no_consent_although_a_grant_covers_it() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let tmp = TempDir::beside_the_tests();
+        let root = tmp.path().canonicalize().unwrap();
+        for folder in ["data", "home/.ssh/repo", "home/.sshx"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        let (data, home) = (root.join("data"), root.join("home"));
+        // The grant covers the whole file system, so only the blocked list can refuse.
+        let user = std::fs::metadata(&data).unwrap().uid();
+        let project = dispatch(&mut testing::command(1)).project_id.clone();
+        let grant = format!(
+            "[project.{project}]\npath = \"/\"\ngranted_at = \"2026-12-25T00:00:00.000000Z\"\n\
+             user = {user}\nscope = \"policy\"\n"
+        );
+        std::fs::write(data.join("grants.toml"), grant).unwrap();
+        for (path, mode) in [(data.clone(), 0o700), (data.join("grants.toml"), 0o600)] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let answered = |repo: &Path, read_only: &[&Path]| {
+            let order = testing::Order {
+                isolation: "container",
+                read_only: read_only.iter().map(|p| p.display().to_string()).collect(),
+                ..Default::default()
+            };
+            answer(
+                &root.join("work"),
+                |c| {
+                    *c = testing::order(1, &order);
+                    let repo = repo.display().to_string();
+                    dispatch(c).workspace.as_mut().unwrap().repo_path = Some(repo);
+                },
+                |w| {
+                    w.image = true;
+                    w.node = Some((data.clone(), home.clone()));
+                },
+            )
+        };
+        let (ssh, beside) = (home.join(".ssh"), home.join(".sshx"));
+        let got = answered(&beside, &[&ssh]);
+        assert_eq!(got, "ConsentMissing filesystem.readOnly");
+        let got = answered(&ssh.join("repo"), &[]);
+        assert_eq!(got, "ConsentMissing workspace.repoPath");
+        // Control: with a path beside the list the consent passes. A container then refuses the
+        // entry for its own reason, and takes the command without it.
+        let got = answered(&beside, &[&beside]);
+        assert_eq!(got, "PolicyUnsatisfiable filesystem.readOnly");
+        assert_eq!(answered(&beside, &[]), "accept");
+    }
+
+    /// WB-010 part D, 1.4: what a container cannot enforce is refused.
+    #[test]
+    fn each_entry_that_a_container_cannot_enforce_is_refused() {
+        // Not below `/tmp` or `/var`, which the extra rule itself refuses.
+        let tmp = TempDir::beside_the_tests();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("repo")).unwrap();
+        std::fs::write(root.join("repo/.env"), "x").unwrap();
+        let repo_entry = root.join("repo/.env").display().to_string();
+        let list = "PolicyUnsatisfiable filesystem.readOnly";
+        // Also an entry that stands, which `process` would take.
+        std::fs::create_dir(root.join("ro")).unwrap();
+        let standing = root.join("ro").display().to_string();
+        assert_eq!(contained(&root, &[], &[&standing]), list);
+        let refused = "PolicyUnsatisfiable filesystem.deny";
+        for entry in [
+            // A place in the copy, by both of its names.
+            repo_entry.as_str(),
+            "/work/repo/.env",
+            // Refused as in `process`.
+            "/usr/share",
+            "/work/out",
+            // The extra rule.
+            "/root",
+            "/home",
+            "/secret",
+            "/etc/shadow",
+            "/var/lib/wb-daemon/.ssh",
+            "/opt/x",
+            "/sys/class",
+            "/run/docker.sock",
+            "/var/run/docker.sock",
+        ] {
+            assert_eq!(contained(&root, &[entry], &[]), refused, "{entry}");
+        }
+        for entry in ["/root/.ssh", "/home/u/.ssh", "/srv/a/b", "/varnish/x"] {
+            assert_eq!(contained(&root, &[entry], &[]), "accept", "{entry}");
+        }
+    }
+
+    /// 1.4: the extra rule looks at the path as written. Where `/home` is a link to `/var/home`,
+    /// the resolved path would refuse what the policy may name (`sandbox/deny.rs` tests that the
+    /// translation accepts it there).
+    #[test]
+    fn the_extra_rule_judges_the_path_as_written() {
+        assert!(!in_the_image("/home/u/.ssh"));
+        assert!(in_the_image("/var/home/u/.ssh"));
+        // Rebuilt first: a slash or a `.` more is no other path.
+        assert!(!in_the_image("//root/./.ssh/"));
+        assert!(in_the_image("/root/."));
     }
 }

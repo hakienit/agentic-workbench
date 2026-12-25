@@ -337,11 +337,14 @@ fn of_attempt(args: &[&[u8]], id: &[u8], process_1: bool, any_pid: bool) -> bool
     let [zero, mode, flag, found, rest @ ..] = args else {
         return false;
     };
-    if *flag != b"--id" || *found != id {
+    // The launcher mode of a container names its worker `--worker`.
+    let contained = *mode == crate::container::MODE.as_bytes();
+    let named: &[u8] = if contained { b"--worker" } else { b"--id" };
+    if *flag != named || *found != id {
         return false;
     }
     // Of the launcher the start does not know what follows.
-    let launcher = *zero == LAUNCHER_ARG0.as_bytes() && *mode == MODE.as_bytes();
+    let launcher = *zero == LAUNCHER_ARG0.as_bytes() && (*mode == MODE.as_bytes() || contained);
     let worker = *zero == WORKER_ARG0.as_bytes()
         && *mode == b"run"
         && (process_1 || any_pid)
@@ -1037,6 +1040,7 @@ mod tests {
     #[test]
     fn no_pid_of_another_machine_boot() {
         let record = Record {
+            runtime: None,
             boot_id: Uuid::nil(),
             machine_boot: "one".into(),
             command: Uuid::nil(),
@@ -1165,5 +1169,50 @@ mod tests {
         assert!(!group.iter().any(|r| r.pgid == worker.pid && !r.zombie));
         bystander.kill().unwrap();
         bystander.wait().unwrap();
+    }
+
+    /// WB-010 part D: the launcher mode of a container is found as that of `process`, by the
+    /// command line that it really gets.
+    #[test]
+    fn the_launcher_mode_of_a_container_is_of_the_attempt() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        use super::super::testing;
+
+        let worker = Uuid::from_u128(5);
+        let launch = crate::container::Launch {
+            worker,
+            execution: Uuid::from_u128(6),
+            node: testing::NODE,
+            boot: Uuid::from_u128(7),
+            parent: 1,
+            runtime: testing::socket("/run/r.sock"),
+            image: testing::image(),
+            attempt_dir: "/d/work/x".into(),
+            adapter: wb_domain::values::AgentFrameworkId::parse("claude-code").unwrap(),
+            limits: serde_json::from_value(serde_json::json!({
+                "wallClockSeconds": 1, "toolCallTimeoutSeconds": 1, "memoryMb": 1,
+                "maxProcesses": 1, "cpuCores": 1, "maxFileBytes": 1, "maxEventBytes": 1,
+                "maxEvents": 1, "maxArtifactBytes": 1, "maxPolicyDenials": 1,
+            }))
+            .unwrap(),
+            home_files: Vec::new(),
+        };
+        let command = launch.command(std::path::Path::new("/d/wb-daemon"));
+        let mut args: Vec<&[u8]> = vec![LAUNCHER_ARG0.as_bytes()];
+        args.extend(command.get_args().map(|a| a.as_bytes()));
+        let id = worker.to_string();
+        let found = |args: &[&[u8]], id: &str| of_attempt(args, id.as_bytes(), false, false);
+        assert!(found(&args, &id));
+        assert!(!found(&args, &Uuid::from_u128(6).to_string()));
+        // Each mode by its own flag only.
+        let named = |mode: &str, flag: &str| {
+            let args = [LAUNCHER_ARG0, mode, flag, id.as_str()].map(str::as_bytes);
+            found(&args, &id)
+        };
+        assert!(named(MODE, "--id"));
+        assert!(!named(MODE, "--worker"));
+        assert!(!named(crate::container::MODE, "--id"));
+        assert!(!named("other", "--id"));
     }
 }

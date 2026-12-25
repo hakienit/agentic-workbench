@@ -4,6 +4,7 @@
 
 mod adapters;
 mod config;
+mod container;
 mod egress;
 mod enroll;
 mod evidence;
@@ -215,11 +216,12 @@ fn outcome(args: &[OsString], result: Result<String, Failure>) -> (u8, String, S
     }
 }
 
-/// What the descriptor guard and a panic end with. In the launcher mode every failure is 71, with
+/// What the descriptor guard and a panic end with. In a launcher mode every failure is 71, with
 /// the line of a failed step
 /// (docs/specs/WB-010-tasks-c.md section 1.2).
 fn failure_codes(args: &[OsString]) -> (u8, i32) {
-    if args.first().is_some_and(|a| a == sandbox::MODE) {
+    let launcher = |a: &OsString| a == sandbox::MODE || a == container::MODE;
+    if args.first().is_some_and(launcher) {
         (sandbox::SETUP_FAILED, sandbox::SETUP_FAILED.into())
     } else {
         (1, 70)
@@ -264,6 +266,10 @@ fn main() -> ExitCode {
     // The internal mode of ADR-0029 point 2: its own lines and exit codes.
     if args.first().is_some_and(|a| a == sandbox::MODE) {
         return sandbox::launch(&args[1..]);
+    }
+    // The same for a container (docs/specs/WB-010-tasks-d.md section 1.2).
+    if args.first().is_some_and(|a| a == container::MODE) {
+        return container::launch(&args[1..]);
     }
     let result = execute(&args, &|name| std::env::var_os(name));
     let (code, out, error) = outcome(&args, result);
@@ -373,8 +379,10 @@ mod tests {
 
     #[test]
     fn every_failure_of_the_launcher_mode_is_71() {
-        assert_eq!(failure_codes(&args(&[sandbox::MODE, "--id"])), (71, 71));
-        for other in [&[][..], &["run"], &["status", sandbox::MODE]] {
+        for mode in [sandbox::MODE, container::MODE] {
+            assert_eq!(failure_codes(&args(&[mode, "--id"])), (71, 71), "{mode}");
+        }
+        for other in [&[][..], &["run"], &["status", container::MODE]] {
             assert_eq!(failure_codes(&args(other)), (1, 70), "{other:?}");
         }
     }
@@ -437,7 +445,7 @@ mod tests {
             let _ = std::thread::spawn(|| panic!("content of a worker")).join();
             std::process::exit(0);
         }
-        for (mode, code) in [("run", 70), (sandbox::MODE, 71)] {
+        for (mode, code) in [("run", 70), (sandbox::MODE, 71), (container::MODE, 71)] {
             let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",

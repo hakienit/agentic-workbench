@@ -45,7 +45,7 @@ pub fn judge(output: &str) -> (HealthStatus, Option<String>) {
 }
 
 /// The sandbox gives the agent an empty, read-only file in the place of each.
-const READ_ONLY_HOME_FILES: [&str; 1] = [".claude/settings.json"];
+pub(crate) const READ_ONLY_HOME_FILES: [&str; 1] = [".claude/settings.json"];
 
 /// `None`: no answer. `home`: an empty directory that stands for `HOME` and `TMPDIR`.
 async fn version(

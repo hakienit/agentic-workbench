@@ -242,7 +242,7 @@ flowchart TD
 
 Phép ∩ trên danh sách allow trong luồng này theo luật gộp của mục 3: danh sách allow giao theo đúng từng phần tử, `ports` của `network.allow` đã sắp xếp và bỏ trùng trước (D42). Trần của organization chưa đặt ở bước E: mục 3, đoạn "Trần của organization chưa đặt" (P-1 (b)).
 
-Lỗi policy phát hiện sớm (lúc Validating) chứ không đợi lúc chạy. Daemon kiểm lại vì control plane không tạo được xác nhận quyền local: xác nhận chỉ do người ngồi tại máy node ghi (mục 04 sở hữu luồng), nên control plane bị chiếm cũng không tự mở hồ sơ `process` được.
+Lỗi policy phát hiện sớm (lúc Validating) chứ không đợi lúc chạy. Daemon kiểm lại vì control plane không tạo được xác nhận quyền local: xác nhận chỉ do người ngồi tại máy node ghi (mục 04 sở hữu luồng), nên control plane bị chiếm cũng không tự mở hồ sơ `process` được, và cũng không dùng được một thư mục chưa xác nhận trong `container` (PM, "Duyệt lần 48", 2026-12-25).
 
 **Chọn hồ sơ cô lập lúc đóng băng** (ADR-0003, quyết định 2):
 
@@ -260,6 +260,11 @@ ngược lại isolation = container
 
 **Khớp node lúc dispatch** (mục 05, E3): `process` chỉ khớp node personal của chính submitter, có capability `process` và xác nhận quyền cho project; `container` khớp node có capability `container`; `api-key` chỉ khớp node `shared`, trừ khi operator bật `allow_personal_nodes` (`WB_API_KEY_TO_PERSONAL_NODES`, mặc định tắt). Node `personal` chỉ nhận task do chính chủ node submit, ở mọi hồ sơ và mọi chế độ credential, dù `allow_personal_nodes` bật hay tắt; daemon kiểm lại (mục 04 §8.2 bước 7). Dispatcher đọc snapshot đã đóng băng ở E2 và không nới nó; nó chỉ kiểm lại các điều kiện làm hẹp quyền (mục 2, cuối). Snapshot đòi thứ không node nào đáp ứng thì execution chờ ở Queued, lý do hiện trên UI. Daemon kiểm lại xác nhận quyền, phạm vi xác nhận (đường dẫn `readOnly`, `network.allow`, `shell` không vượt phạm vi đã cấp), danh sách luôn chặn và capability thật; sai thì `TASK_REJECTED` (`consent_missing`, mục 04 §8.2).
 
+Bổ sung 2026-12-25 (PM, "Duyệt lần 48", D-3 của phần D; ADR-0003 lần bốn):
+- Nguồn là thư mục trên máy thì cần xác nhận quyền ở mọi hồ sơ. Node cá nhân chỉ có nguồn loại này, nên khi chưa có xác nhận nó không chạy gì, kể cả `container`.
+- Luật chọn hồ sơ lúc đóng băng không đổi. Không có xác nhận thì kết quả vẫn là `container`, và execution đó chỉ khớp được node dùng chung.
+- **Khớp node lúc dispatch** có thêm điều kiện: execution có nguồn là thư mục trên máy chỉ được giao cho node cá nhân khi project nằm trong capability `consent/projects` của node, ở cả hai hồ sơ. Thiếu điều kiện này thì server gửi mãi những task mà node luôn từ chối. Không node nào khớp thì execution chờ, và UI nói rõ là thiếu xác nhận của chủ máy. Giới hạn: capability chỉ có id của project, không có đường dẫn, nên xác nhận cho một thư mục khác vẫn dẫn tới `consent_missing` từ daemon; UI phải hiện lý do đó. Chưa dựng; hạn là trước khi M4 giao việc.
+
 **Ma trận kết hợp** (fail closed: ô "không nhận" nghĩa là node không đủ điều kiện, task chờ node khác):
 
 | Loại node | OS | Xác nhận quyền | Hồ sơ | Credential | Kết quả mặc định |
@@ -267,9 +272,11 @@ ngược lại isolation = container
 | personal | Linux | có | `process` | `cli-login` | chạy khi SP-02 câu 11 và câu 13 đạt (mục 6.1); trước đó không nhận |
 | personal | macOS | có | `process` | `cli-login` | không nhận: SP-01 kết cục 3, PM chấp nhận 2026-12-15 (mục 7); không có hồ sơ `process` cho `cli-login` trên macOS |
 | personal | macOS | có | `process` | `api-key` | không nhận: chưa kiểm (việc mở ở mục 7, cần API key thử); daemon macOS không báo capability `process` tới khi PM quyết sau phép thử đó |
-| personal | Linux | không | `container` | `api-key` | không nhận (key không gửi tới node cá nhân); bật `allow_personal_nodes` thì chạy |
-| personal | macOS | bất kỳ (không có `process`, nên có xác nhận quyền cũng ra `container`) | `container` | `api-key` | không nhận (cùng lý do); bật `allow_personal_nodes` thì chạy nếu S-09 đạt |
-| personal | Windows | bất kỳ | `container` | `api-key` | không nhận (cùng lý do); bật `allow_personal_nodes` thì chạy |
+| personal | Linux | có, nhưng node không có `process` hoặc trần của organization không cho | `container` | `api-key` | không nhận (key không gửi tới node cá nhân); bật `allow_personal_nodes` thì chạy |
+| personal | Linux | không | `container` | `api-key` | không nhận, kể cả khi bật `allow_personal_nodes`: thiếu xác nhận (sửa 2026-12-25) |
+| personal | macOS | có (không có `process`, nên có xác nhận quyền cũng ra `container`) | `container` | `api-key` | không nhận (key không gửi tới node cá nhân); bật `allow_personal_nodes` thì chạy nếu S-09 đạt |
+| personal | Windows | có | `container` | `api-key` | không nhận (key không gửi tới node cá nhân); bật `allow_personal_nodes` thì chạy |
+| personal | macOS, Windows | không | `container` | `api-key` | không nhận, kể cả khi bật `allow_personal_nodes`: thiếu xác nhận (sửa 2026-12-25) |
 | personal | Linux | có, nhưng admin tắt `cli-login` | `process` | `api-key` | không nhận trừ khi bật `allow_personal_nodes` |
 | shared | Linux | không áp dụng | `container` | `api-key` | chạy |
 | shared | macOS, Windows | không áp dụng | `container` | `api-key` | chạy nếu spike S-09 đạt |
@@ -302,6 +309,8 @@ Mã lỗi và lớp retry của từng hàng thuộc mục `09-error-handling-ob
 
 Bổ sung 2026-12-25 (WB-010 phần C): với cgroup, `maxProcesses` là `pids.max`, nên nó đếm cả thread. Chạm mức đó thì `fork` bị từ chối và agent nhận lỗi; execution không kết thúc vì vậy. Watchdog (khi không có cgroup) đếm tiến trình và kill khi vượt. `maxProcesses` là phần của agent: daemon cộng thêm phần của launcher và worker (160 cho `pids.max`, 1 cho watchdog). Watchdog còn có trần cho tổng số thread của attempt: 4096, hoặc `maxProcesses` + 160 nếu lớn hơn; vượt là `limit.processes`. `memoryMb` dưới 64, `maxProcesses` bằng 0 hoặc `cpuCores` bằng 0 bị từ chối với `policy_unsatisfiable`.
 
+Bổ sung 2026-12-25 (WB-010 phần D, trạng thái ở `docs/specs/WB-010.md`), hồ sơ `container`: runtime ép bộ nhớ (swap bằng 0), số tiến trình (`maxProcesses` + 160) và CPU (số nhỏ hơn giữa `cpuCores` và số bộ xử lý của máy, vì Docker từ chối số lớn hơn). Worker tự đặt cỡ file và core. Khi chỉ agent bị kill vì bộ nhớ, worker báo `limit.memory` từ `memory.events` của cgroup của nó, theo `oom_kill` trên 0. Khác với `process`, `oom` không được xét, vì podman đặt giới hạn ở cgroup phía trên nên `oom` ở đó vẫn là 0 (đã đo). Khi chính worker bị kill, chỉ Docker cho biết lý do là bộ nhớ (mục 16).
+
 ## 6. Hồ sơ cô lập theo OS
 
 Chung cho mọi hồ sơ: daemon áp hồ sơ rồi mới exec worker; worker và tiến trình agent thừa hưởng; worker không có lời gọi nào để nới quyền (ADR-0003 quyết định 1). Không core dump (`RLIMIT_CORE = 0`) vì bộ nhớ chứa secret. Môi trường của worker được dựng từ rỗng: chỉ `PATH`, `HOME` (trỏ thư mục home riêng của execution; với `cli-login`, chỉ có trên Linux, thư mục đó chứa các file bind mount của mục 6.1), `TMPDIR` riêng, biến proxy, base URL của relay credential và giá trị giữ chỗ (chế độ `api-key`, ADR-0016), `DISABLE_AUTOUPDATER=1`, biến tắt traffic không thiết yếu nếu SP-02 xác nhận nó tồn tại (mục 8), biến định danh `WB_*`. Không có giá trị secret nào. Biến môi trường của daemon không lọt xuống.
@@ -323,7 +332,7 @@ Chung cho mọi hồ sơ: daemon áp hồ sơ rồi mới exec worker; worker v�
 - seccomp-bpf và `no_new_privs`: chặn nhóm `ptrace`, `process_vm_readv/writev`, `mount`, `unshare`/`setns`/`clone` có cờ namespace (CLI không tự lồng sandbox), `bpf`, `perf_event_open`, `keyctl`, nạp module, `kexec`, `reboot`; socket chỉ `AF_UNIX`, `AF_INET`, `AF_INET6`. Crate: `seccompiler`, thêm đoạn chặn x32 viết tay; `clone3` trả `ENOSYS`, lời gọi bị chặn khác trả `EPERM`; `io_uring` bị từ chối (SP-08, ADR-0029). Thêm theo rà soát bảo mật 2026-12-24: `kexec_file_load`, `pidfd_getfd`, `fspick`, `userfaultfd`. Đây là danh sách chặn: lời gọi mà kernel mới thêm vào vẫn qua, nên danh sách được đọc lại khi đổi kernel hoặc image. Mount chỉ đọc đặt đệ quy (`mount_setattr`), nên mount con cũng chỉ đọc. Năm tập capability của worker và agent rỗng. Netlink bị từ chối nên `os.networkInterfaces()` của Node báo lỗi; CLI thật chịu được không là **Chưa xác minh**.
 - Tài nguyên: cgroup v2 khi daemon có subtree được ủy quyền (ví dụ unit systemd với `Delegate=yes`): `memory.max`, `pids.max`, `cpu.max`, kill bằng `cgroup.kill`. Không có subtree: watchdog của daemon cho bộ nhớ và số tiến trình. Không dùng `RLIMIT_AS` vì runtime V8 của CLI dựa trên Node đặt trước nhiều bộ nhớ ảo (SP-08: Node hỏng từ 8 GiB trở xuống, chạy từ 16 GiB; chưa đo với CLI thật). `Delegate=yes` được thêm vào hai unit systemd ở phần C của WB-010, không phải WB-009; daemon tự chuyển vào một cgroup lá trước khi bật controller.
 - Điều kiện capability: kernel cho phép user namespace không đặc quyền. Ubuntu 24.04 chặn việc này bằng AppArmor (SP-08, đã xác nhận trên một máy). Người quản trị máy cài một lần, bằng quyền root, một profile AppArmor chỉ cho `/usr/local/bin/wb-daemon` quyền `userns` (ADR-0029 điểm 4, PM duyệt 2026-12-24). Hệ quả phải ghi trong hướng dẫn cài: có thể mọi chương trình trên máy đó dùng được quyền này (qua `aa-exec`; suy luận, chưa thử), nên hạn chế user namespace của Ubuntu không còn chặn chương trình cục bộ; chúng không có root, không đọc được dữ liệu của ta, nhưng chạm được nhiều phần kernel hơn. Daemon không tự cài profile và không đổi sysctl. Lúc khởi động daemon dựng thử sandbox thật và chạy tự kiểm; hỏng thì không báo `process`, `status` nêu lý do và bước cần làm, và không lùi về chỉ Landlock và seccomp. Node đó báo `container` nếu có runtime hợp lệ, không thì không nhận việc của agent.
-- Bổ sung 2026-12-25 (WB-010 phần C; phần launcher đang dựng):
+- Bổ sung 2026-12-25 (WB-010 phần C):
   - Đã đo trên runner Ubuntu 24.04: một chương trình cục bộ mượn được quyền `userns` qua `aa-exec -p wb-daemon`. Câu "suy luận, chưa thử" ở trên không còn đúng. PM đã chấp nhận rủi ro này cùng ADR-0029.
   - Bộ lọc: `prlimit64` với pid khác 0 bị từ chối, vì nếu không agent đổi được giới hạn của worker (cắt transcript hoặc làm worker chết). Luật về họ socket áp cho cả `socketpair`. Mọi số hiệu lời gọi lớn hơn số cao nhất đã đọc (462, bảng của Linux v6.12) trả `ENOSYS`; các số còn trống bên dưới cũng vậy (x86_64: 336 đến 423; aarch64: 244 đến 259 và 295 đến 423; làm và kiểm ở C-04), nên lời gọi mà kernel mới thêm vào không còn đi qua cho tới khi có người đọc nó (trừ 335 và 336 trên x86_64, mục 16).
   - Chương trình của adapter được mount là đúng một file, không phải cả thư mục cài đặt.
@@ -364,6 +373,15 @@ Không có hồ sơ `process` cho agent trong P0 (ADR-0003). Node Windows chỉ 
 - Chạy user không phải root; rootfs chỉ đọc; `/tmp` tmpfs; bỏ mọi capability; `no-new-privileges`; profile seccomp mặc định của runtime **cộng** bộ lọc do worker tự đặt; giới hạn `memory`, `cpus`, `pids` của runtime. Lý do (SP-08): profile mặc định của podman 4.9.3 cho qua 12 lời gọi phải chặn, gồm `ptrace`, `unshare`, `keyctl` và socket netlink; việc chồng hai bộ lọc chưa đo. Tắt tmpfs tự động của podman (`--read-only-tmpfs=false` hoặc tương đương), chỉ `/tmp` là tmpfs có giới hạn cỡ; `/run` và `/dev/shm` không ghi được (Docker mặc định gắn `/dev/shm` ghi được, nên phải tắt; cách tắt chưa đo); test ghi cả `/usr`, `/var/tmp`, `/run` và `/dev/shm`. Entrypoint là chính `wb-worker`: không shell, không health check, không `exec` vào container. `OpenStdin` và `StdinOnce` phải là true, nếu không container của Docker chạy tiếp khi daemon chết.
 - Mount: chỉ workspace (đọc ghi) và Unix socket proxy. IPC với daemon đi qua stdin và stdout của container (attach của runtime), không qua socket (mục 04 §4.1, ADR-0009). Không bao giờ mount socket Docker hoặc Podman, không mount home.
 - Mạng: `--network none`; relay trong container chuyển `127.0.0.1:<port>` sang Unix socket proxy (cùng cơ chế với 6.1). **Chưa xác minh:** bind mount Unix socket của host vào container qua VM của Docker Desktop hoặc Podman machine trên macOS và Windows (spike S-09). Node Linux không có rủi ro này.
+- Bổ sung 2026-12-25 (WB-010 phần D, trạng thái ở `docs/specs/WB-010.md`). Đã đo trên runner Ubuntu 24.04 với podman rootless 4.9.3 và Docker rootful 28.0.4 (run 51697360608, 51700883511, 51704694580):
+  - Bộ lọc của worker chồng được lên profile mặc định của cả hai runtime, và mã lỗi của ta thắng. Không cần profile JSON.
+  - "Ghim theo digest" được đọc là id của image; tên và tag bị từ chối. PM đã xác nhận cách đọc này (R-2, "Duyệt lần 48", 2026-12-25).
+  - API tương thích Docker không có công tắc tắt tmpfs tự động của podman. Thay vào đó ta mount một tmpfs rỗng, chỉ đọc lên `/var/tmp` và lên `/dev/mqueue` (cả hai runtime đều để `/dev/mqueue` ghi được). `/run` của podman vẫn là tmpfs nhưng worker không ghi được vào đó; `/dev/shm` không có, nhờ chế độ IPC `none`.
+  - `StdinOnce` luôn được yêu cầu, nhưng podman luôn hiện `false`. Đầu vào của worker vẫn đóng khi daemon chết, trên cả hai.
+  - "Chỉ mount workspace và socket proxy" được đọc là không có chỗ nào khác của máy: các tmpfs rỗng, và file của workspace mount lên chính nó, không phải ngoại lệ. PM đã xác nhận cách đọc này (R-1, cùng lần duyệt).
+  - Docker rootful cần `accept_rootful = true` trong `daemon.toml`. Phần của control plane (cờ, `AuditRecord`, không dispatch tới node thiếu cờ) chưa dựng, phải xong trước khi M4 giao việc.
+  - Podman rootful và Docker rootless bị từ chối, vì chưa đo; Docker rootless chờ PM (D-1).
+  - Chi tiết: `docs/specs/WB-010-tasks-d.md`.
 
 ## 7. Spike Seatbelt (việc đầu tiên của P0, trước mọi việc khác trên macOS)
 
@@ -739,11 +757,24 @@ Thêm sau SP-01:
   - Cạnh một chỗ bị chặn dưới `readOnly`, agent không thấy file mà máy chủ thêm hoặc thay sau lúc bắt đầu.
   - Thư mục bị chặn mà daemon không liệt kê được: hard link tới file bên trong nó không được phát hiện.
   - Mục `deny` không có chỗ trong sandbox mà user của daemon không có quyền xem (ví dụ `/root/.ssh`) được coi như không tồn tại; log ghi số mục như vậy, một dòng mỗi execution. Còn hai khe hở: (a) file trong thư mục đóng có tên thứ hai ở một thư mục thấy được thì không bị phát hiện; tạo tên đó cần root hoặc chủ của file (với `protected_hardlinks=1` như thường lệ), và agent không làm được từ bên trong; (b) mục đi xuyên qua thư mục đóng, bằng link hoặc mount, rồi trở lại một chỗ thấy được thì không có hiệu lực ở chỗ đó.
-  - File mà git bỏ qua (như `.env`) nằm trong bản sao cho tới khi quyết định của PM được dựng; hạn là trước phần E và trước khi M4 giao việc.
-- Xác nhận quyền local áp cho cả thư mục; shell và mạng thì theo policy, mà policy đến từ control plane (bổ sung 2026-12-25). Control plane bị chiếm vì vậy đọc được một thư mục đã xác nhận và gửi nội dung tới bất kỳ host công khai nào mà policy của nó cho phép. Nó không mở được thư mục chưa xác nhận hay danh sách luôn chặn.
+  - File mà git bỏ qua (như `.env`) vẫn nằm trong bản sao, ở cả hai hồ sơ. PM đã quyết là chúng không được vào ("Duyệt lần 48", 2026-12-25); chưa dựng, thiết kế và các giới hạn còn lại ở `docs/specs/WB-010-tasks-ignored-files.md`; hạn là trước phần E và trước khi M4 giao việc.
+- Xác nhận quyền local áp cho cả thư mục; shell và mạng thì theo policy, mà policy đến từ control plane (bổ sung 2026-12-25). Control plane bị chiếm vì vậy đọc được một thư mục đã xác nhận và gửi nội dung tới bất kỳ host công khai nào mà policy của nó cho phép. Nó không mở được thư mục chưa xác nhận hay danh sách luôn chặn, ở cả `process` lẫn `container` (PM, "Duyệt lần 48").
 - Trên x86_64, kernel có `uretprobe` (335) và `uprobe` (336) cho hai lời gọi này đi qua mọi bộ lọc seccomp (`seccomp_uprobe_exception`, đọc trong v6.18, v7.0 và master; bổ sung 2026-12-25). Gọi từ ngoài trampoline của kernel thì chúng chỉ báo lỗi hoặc kết thúc tiến trình gọi.
 - Hồ sơ `process` trên Linux: agent đọc được đường dẫn nguồn của `/work` trong `/proc/self/mountinfo`, nên thấy đường dẫn thư mục dữ liệu trên node (thường có tên người dùng); không tuỳ chọn mount nào che được và overlayfs cũng để lộ, nhưng người vận hành có thể đặt thư mục dữ liệu trên một hệ thống file riêng (bổ sung 2026-12-25).
 - Trên kernel tự đặt thiết bị tunnel dự phòng (`sit0`, `tunl0`, `ip6tnl0`) vào network namespace mới, hồ sơ `process` không có cho tới khi người quản trị đặt `net.core.fb_tunnels_only_for_init_net`, vì tự kiểm chỉ chấp nhận `lo` (suy luận, chưa thử; bổ sung 2026-12-25).
+- Hồ sơ `container` trên Linux, giới hạn đã biết (bổ sung 2026-12-25, WB-010 phần D):
+  - Agent đọc được tên người dùng của daemon: podman rootless ghi tên đó vào `/etc/passwd` của container, và `/proc/self/mountinfo` cho thấy đường dẫn kho của podman. Chỉ một user dịch vụ riêng tránh được.
+  - Trên podman không chứng minh được bộ lọc bên dưới là profile mặc định của runtime: `/info` báo `default` cả khi podman được cấu hình không có profile (đã đo). Container không có bộ lọc nào thì bị từ chối; bộ lọc của ta vẫn có trong mọi trường hợp.
+  - Trên podman, worker bị kill vì bộ nhớ được ghi là `worker.crashed`, không phải `limit.memory`, nên có thể được chạy lại. Giới hạn vẫn được ép.
+  - Khi cả máy hết bộ nhớ và kernel kill agent, execution cũng kết thúc với `limit.memory` và không được chạy lại.
+  - Một runtime khác thay vào cùng đường dẫn socket không bị nhận ra: chỉ thay runtime khi daemon không còn attempt mở.
+  - Kết nối tới container không bao giờ đóng mà cũng không có event kết thúc: attempt kéo dài tới giới hạn wall-clock.
+  - Trên podman, một runtime OCI khác với `crun` đã đo không bị phát hiện qua `inspect` (04 §9.3); tự kiểm của worker kiểm những gì thật sự có hiệu lực.
+  - Trên podman, `inspect` không cho thấy thiết bị được thêm, cgroup namespace của máy và sysctl (đã đo), nên bước so sánh không thấy chúng. Đo từ bên trong container (run 51727377642): thiết bị và sysctl có thật mà chỉ không được hiển thị; yêu cầu dùng cgroup namespace của máy thì podman bỏ qua. Chỉ root hoặc user mà podman chạy dưới tên đó thêm được, trong `containers.conf`. Thiết bị hiện ra như một mount; mount ngoài danh sách làm tự kiểm thất bại và execution kết thúc, còn thiết bị đặt đúng vào một chỗ có trong danh sách thì không bị phát hiện (chưa chứng minh với thiết bị từ `containers.conf`). Cgroup namespace của máy được cho là làm tự kiểm thất bại vì thiếu `memory.events` (chưa chứng minh). Sysctl không bị phát hiện; được cho là chỉ ảnh hưởng các namespace của container (chưa chứng minh).
+  - Sau `enroll --force` với token thường (node mới, id mới; token đăng ký lại thì giữ id), container của danh tính node cũ mà không thuộc attempt nào còn mở thì không được xoá: vòng dọn chỉ tìm id mới. Người vận hành xoá tay theo nhãn `wb.node_id`.
+  - Máy mà Docker dùng runtime mặc định khác `runc`, hoặc podman chạy ngoài `user.slice`, không báo `container`: chỉ các giá trị đã đo được nhận.
+  - Container mà runtime không xác nhận đã kết thúc giữ slot của nó; với `max_workers = 1` node không nhận việc cho tới khi runtime trả lời.
+  - Ba việc phải xong trước M4, chưa dựng: từ chối `credentialInjection = env` cho hồ sơ này trước khi key đầu tiên tới được một node; khoá cho chỗ bị `filesystem.deny` (D-2), kèm thay đổi của 10D-03 mà PM phải duyệt; dispatcher kiểm xác nhận quyền cho cả hồ sơ này (mục 4).
 - Windows: không có hồ sơ `process`.
 - Artifact nhị phân không được quét secret.
 - Chuỗi cung ứng của binary CLI đã cài trên node: P0 kiểm phiên bản tối thiểu, không kiểm chữ ký.

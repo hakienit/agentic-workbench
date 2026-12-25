@@ -65,6 +65,9 @@ rustix = { version = "1.1.6", default-features = false, features = ["std"] }
 landlock = "0.4.8"
 seccompiler = "0.5.0"
 libc = "0.2.191"
+# WB-010 part D (docs/specs/WB-010-tasks-d.md D-02): the client of the container runtime, Linux only.
+# `pipe` is the Unix socket: no TLS, no TCP helper.
+bollard = { version = "0.22.0", default-features = false, features = ["pipe"] }
 
 # Argon2id is about six times slower without optimization; 20 queued hashes then come close to the
 # 10 s request limit of the acceptance tests on a slow runner. Test builds only: release is unchanged.

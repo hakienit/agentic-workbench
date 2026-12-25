@@ -14,6 +14,7 @@ use wb_domain::adapter::{AdapterHealth, HealthStatus};
 use wb_domain::values::AgentFrameworkId;
 use wb_proto::{Message as _, pb};
 
+use crate::config::{Container, ImageId};
 use crate::state;
 
 const CHECK_LIMIT: Duration = Duration::from_secs(10);
@@ -24,9 +25,10 @@ const WORKER_VERSION: &str = concat!("wb-worker ", env!("CARGO_PKG_VERSION"));
 /// The word of `status` for a worker that does not print it.
 pub const OTHER_VERSION: &str = "worker_version";
 const OUTPUT_MAX: usize = 64 * 1024;
-/// What the control plane takes for one capability, and for one report less the three of the host.
+/// What the control plane takes for one capability, and for one report less the three of the host,
+/// the projects and the two profiles.
 const VALUE_MAX: usize = 4 * 1024;
-const ADAPTERS_MAX: usize = 59;
+const ADAPTERS_MAX: usize = 58;
 /// All adapter entries of one report as they are encoded, with keys and framing: beside the 1,000
 /// streams of a `Hello` the message stays within what the control plane takes (10.8).
 const ENTRIES_MAX: usize = 11 * 1024;
@@ -36,6 +38,9 @@ const ENTRIES_MAX: usize = 11 * 1024;
 pub struct Adapter {
     /// Holds `repo_config_paths`.
     pub health: AdapterHealth,
+    /// `None`: a program of this machine, which `process` runs. Else the image, which `container`
+    /// runs (WB-010 part D, 1.4).
+    pub image: Option<ImageId>,
 }
 
 /// The environment variable that names the program of an adapter for `wb-worker`.
@@ -74,6 +79,10 @@ pub struct Adapters {
     failed: AtomicBool,
     /// Why, so that a fault that lasts is warned about once.
     said: Mutex<Option<&'static str>>,
+    /// `[container]` and the images of `daemon.toml`. Their adapters come from the probe of the
+    /// images (`profile.rs`), never from `binaries`.
+    runtime: Option<Container>,
+    images: BTreeMap<AgentFrameworkId, ImageId>,
 }
 
 impl Adapters {
@@ -86,7 +95,27 @@ impl Adapters {
             other_version: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             said: Mutex::default(),
+            runtime: None,
+            images: BTreeMap::new(),
         }
+    }
+
+    pub fn contained(
+        mut self,
+        runtime: Option<Container>,
+        images: BTreeMap<AgentFrameworkId, ImageId>,
+    ) -> Adapters {
+        self.runtime = runtime;
+        self.images = images;
+        self
+    }
+
+    pub fn runtime(&self) -> Option<&Container> {
+        self.runtime.as_ref()
+    }
+
+    pub fn images(&self) -> &BTreeMap<AgentFrameworkId, ImageId> {
+        &self.images
     }
 
     pub fn renamed(mut self, renamed: BTreeSet<AgentFrameworkId>) -> Adapters {
@@ -229,17 +258,11 @@ impl Adapters {
         for value in list {
             let health: AdapterHealth = serde_json::from_value(value.clone())
                 .map_err(|_| "the worker printed an adapter that is not understood")?;
-            let key = format!("adapter/{}", health.framework_id.as_str());
-            let text = value.to_string();
             // An entry that the control plane would refuse takes the whole report with it.
-            let fits = text.len() <= VALUE_MAX && !text.contains("\\u0000");
+            let (capability, fits) = report_entry(&health.framework_id, value);
             if !self.binaries.contains_key(&health.framework_id) {
                 continue;
             }
-            let capability = pb::Capability {
-                key,
-                value: serde_json::from_value(value.clone()).ok(),
-            };
             let entry = encoded(vec![capability.clone()]);
             if !fits || answer.found.len() == ADAPTERS_MAX || size + entry > ENTRIES_MAX {
                 answer.left_out.push(health.framework_id);
@@ -268,6 +291,7 @@ impl Adapters {
         )
         .then(|| Adapter {
             health: health.clone(),
+            image: None,
         })
     }
 
@@ -287,6 +311,52 @@ impl Adapters {
             .map(|(_, found)| found.capability.clone())
             .collect()
     }
+}
+
+/// The entry of one adapter in a report, and whether the control plane takes it: one that it
+/// refuses takes the whole report with it.
+fn report_entry(id: &AgentFrameworkId, value: &serde_json::Value) -> (pb::Capability, bool) {
+    let text = value.to_string();
+    let fits = text.len() <= VALUE_MAX && !text.contains("\\u0000");
+    let capability = pb::Capability {
+        key: format!("adapter/{}", id.as_str()),
+        value: serde_json::from_value(value.clone()).ok(),
+    };
+    (capability, fits)
+}
+
+/// The entry of the adapter `id` of an image, from what the probe read in it, if it can be offered.
+/// The probe has checked that it is of `id` and that its home files have plain names.
+/// `Err`: the word for `status`.
+pub fn offered(
+    id: &AgentFrameworkId,
+    health: &AdapterHealth,
+) -> Result<pb::Capability, &'static str> {
+    if !matches!(
+        health.status,
+        HealthStatus::Healthy | HealthStatus::Degraded
+    ) {
+        return Err("adapter_unavailable");
+    }
+    let value = serde_json::to_value(health).map_err(|_| "report_too_big")?;
+    match report_entry(id, &value) {
+        (capability, true) => Ok(capability),
+        (_, false) => Err("report_too_big"),
+    }
+}
+
+/// The entries of adapters that one report takes, of programs and images together (10.8).
+pub fn within_report(entries: Vec<pb::Capability>) -> Vec<pb::Capability> {
+    let mut size = 0;
+    let mut kept = Vec::new();
+    for entry in entries {
+        let bytes = encoded(vec![entry.clone()]);
+        if kept.len() < ADAPTERS_MAX && size + bytes <= ENTRIES_MAX {
+            size += bytes;
+            kept.push(entry);
+        }
+    }
+    kept
 }
 
 /// The stdout of one run, at most `OUTPUT_MAX` bytes and at most `limit` long. The process group is
@@ -723,5 +793,59 @@ mod tests {
         adapters.check();
         assert!(adapters.usable(&id("fake-b")).is_some());
         assert!(adapters.usable(&id("fake-c")).is_none());
+    }
+
+    fn health_of(change: serde_json::Value) -> AdapterHealth {
+        let mut value = serde_json::json!({
+            "frameworkId": "claude-code", "implementation": "acp", "status": "healthy",
+            "protocol": "p", "credentialModes": [], "capabilities": [],
+            "checkedAt": "2026-12-24T00:00:00.000000Z", "repoConfigPaths": [],
+        });
+        for (key, new) in change.as_object().unwrap() {
+            value[key] = new.clone();
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    /// WB-010 part D, 1.5: the adapter of an image is offered only as one of a program would be.
+    #[test]
+    fn the_adapter_of_an_image_is_offered_only_if_it_can_be_used() {
+        let id = AgentFrameworkId::parse("claude-code").unwrap();
+        let word = |change| {
+            offered(&id, &health_of(change))
+                .map(|c| c.key)
+                .unwrap_or_else(str::to_owned)
+        };
+        let key = "adapter/claude-code";
+        assert_eq!(word(serde_json::json!({})), key);
+        assert_eq!(word(serde_json::json!({"status": "degraded"})), key);
+        assert_eq!(
+            word(serde_json::json!({"status": "unavailable"})),
+            "adapter_unavailable"
+        );
+        let big = serde_json::json!({"protocol": "x".repeat(VALUE_MAX)});
+        assert_eq!(word(big), "report_too_big");
+    }
+
+    /// The entries of programs and images together keep the budget of one report.
+    #[test]
+    fn a_report_takes_58_adapters_and_no_more_bytes_than_it_may() {
+        let entry = |n: usize, value: &str| pb::Capability {
+            key: format!("adapter/a{n}"),
+            value: serde_json::from_value(value.into()).ok(),
+        };
+        let small: Vec<_> = (0..70).map(|n| entry(n, "")).collect();
+        assert_eq!(within_report(small).len(), 58);
+        let big = "x".repeat(3000);
+        let kept = within_report(
+            (0..10)
+                .map(|n| entry(n, &big))
+                .chain([entry(99, "")])
+                .collect(),
+        );
+        assert!(encoded(kept.clone()) <= ENTRIES_MAX);
+        // One that does not fit leaves room for a smaller one after it.
+        assert_eq!(kept.len(), 4);
+        assert_eq!(kept.last().unwrap().key, "adapter/a99");
     }
 }
