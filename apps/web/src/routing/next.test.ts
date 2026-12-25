@@ -36,6 +36,10 @@ describe("safeNext (5A-26)", () => {
     ["DEL", "/a\u007fb"],
     ["C1 control", "/a\u0085b"],
     ["the login page itself", "/login?next=/"],
+    // Every spelling the router takes for the login route: the form would stay, with its guard held.
+    ["the login page with a slash", "/login/"],
+    ["the login page in capitals", "/LOGIN"],
+    ["the login page, encoded", "/%6Cogin"],
   ])("falls back to / for %s", (_name, raw) => {
     expect(safeNext(raw)).toBe("/");
   });

@@ -118,12 +118,14 @@ export function EnrollForm({
       setFailure(t.chooseOrganization);
       return;
     }
-    return run(async () => {
+    return run(async (hold) => {
       setFailure(null);
       try {
-        onIssued(
-          await unwrap(api.POST("/api/v1/node-enrollments", { body: { kind, organizationId } })),
+        const issued = await unwrap(
+          api.POST("/api/v1/node-enrollments", { body: { kind, organizationId } }),
         );
+        hold(); // the token takes the place of the form: a second request would make a second token
+        onIssued(issued);
       } catch (e) {
         setFailure(createFailureText(toFailure(e)));
       }

@@ -50,6 +50,16 @@ describe("createSingleFlight", () => {
     expect(task).toHaveBeenCalledTimes(2);
   });
 
+  it("stays busy, and pending, after a task that called hold", async () => {
+    const seen: boolean[] = [];
+    const run = createSingleFlight((p) => seen.push(p));
+    await run(async (hold) => hold());
+    const task = vi.fn(() => Promise.resolve());
+    expect(await run(task)).toBeUndefined();
+    expect(task).not.toHaveBeenCalled();
+    expect(seen).toEqual([true]);
+  });
+
   it("reports pending true while running and false after, and not for an ignored call", async () => {
     const seen: boolean[] = [];
     const run = createSingleFlight((p) => seen.push(p));

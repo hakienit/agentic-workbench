@@ -50,7 +50,7 @@ export function CreateDialog(props: CreateDialogProps) {
   );
 }
 
-function CreateForm({
+export function CreateForm({
   fields,
   kind,
   nameField = "name",
@@ -78,7 +78,7 @@ function CreateForm({
   // The guard, not the pending state, blocks the second activation: two in one tick send one request (5A-23).
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    return run(async () => {
+    return run(async (hold) => {
       setFailure(null);
       const body: Record<string, string> = {};
       for (const f of fields) {
@@ -87,6 +87,7 @@ function CreateForm({
       }
       try {
         await create(body);
+        hold(); // the dialog closes
         announce(messages.done.created(kind, body[nameField] ?? ""));
         void queryClient.invalidateQueries({ queryKey: invalidateKey });
         onClose();
