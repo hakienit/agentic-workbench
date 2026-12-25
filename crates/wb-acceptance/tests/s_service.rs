@@ -8,6 +8,11 @@
 //! cargo test -p wb-acceptance --test s_service -- --ignored --test-threads=1
 //! ```
 //!
+//! The `s_wb010_*` tests (WB-010 part C, at the end of the file) are different: the installed units
+//! talk to the fake control plane of `n_common`, not to the real server, which would acknowledge the
+//! events that they read. They need `wb-fake-agent` (`WB_FAKE_AGENT_BIN`, else
+//! `target/wb-acceptance/debug/`).
+//!
 //! Every test is `#[ignore]`d and its first statement refuses unless `WB_SERVICE_TESTS=1` and
 //! `RUNNER_ENVIRONMENT=github-hosted`. One machine has one user unit, one system unit and one
 //! agent, so the tests run one at a time; each stops the service first and enrolls a new node with
@@ -23,14 +28,27 @@
 mod a_common;
 mod b_common;
 mod n_common;
+#[path = "support/node.rs"]
+mod node;
 mod support;
 
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::os::unix::fs::MetadataExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::{Duration, Instant};
+
+use node::{Ended, Node, agent, count, daemon_events, dump, report, started};
+use serde_json::{Value, json};
+use support::feed::{Dispatch, append, commands_log, private_file, regular_files};
+use support::sandbox::{
+    Proc, STOPS, Stops, SweepArg, allowed, connected, fake_agent, guard, host_name, is_launcher,
+    is_worker, listener, marked, network, private_address, procs, sudo,
+};
+use uuid::Uuid;
+use wb_proto::pb::EventType as Kind;
+use wb_proto::pb::platform_event::Payload;
 
 use b_common::*;
 use n_common::{ask_token, field, mint, org, text_of, token_of};
@@ -57,31 +75,25 @@ const NOT_ACCEPTED: &str = "wb-daemon: the certificate of this node is no longer
 
 // ---- the guard ----
 
-fn allowed(lookup: impl Fn(&str) -> Option<String>) -> bool {
-    lookup("WB_SERVICE_TESTS").as_deref() == Some("1")
-        && lookup("RUNNER_ENVIRONMENT").as_deref() == Some("github-hosted")
-}
-
-/// The first statement of every test: nothing is run, read or written before it.
-fn guard() {
-    assert!(
-        allowed(|name| std::env::var(name).ok()),
-        "refused: the service tests start services and use sudo; they run only in the hosted CI \
-         jobs (WB_SERVICE_TESTS=1 and RUNNER_ENVIRONMENT=github-hosted are both required)"
-    );
-}
-
 /// Not ignored: the refusal is proven by every run of the suite.
 #[test]
 fn the_guard_needs_both_variables() {
-    let with = |service: Option<&str>, runner: Option<&str>| {
-        allowed(|name| match name {
-            "WB_SERVICE_TESTS" => service.map(str::to_string),
-            "RUNNER_ENVIRONMENT" => runner.map(str::to_string),
-            other => panic!("the guard reads {other}"),
-        })
+    let by = |user: &str, service: Option<&str>, runner: Option<&str>| {
+        allowed(
+            |name| match name {
+                "WB_SERVICE_TESTS" => service.map(str::to_string),
+                "RUNNER_ENVIRONMENT" => runner.map(str::to_string),
+                other => panic!("the guard reads {other}"),
+            },
+            user,
+        )
     };
+    let with = |service, runner| by("runner", service, runner);
     assert!(with(Some("1"), Some("github-hosted")));
+    // Both variables set, on the machine of a person.
+    for user in ["root", "someone", ""] {
+        assert!(!by(user, Some("1"), Some("github-hosted")), "{user:?}");
+    }
     for (service, runner) in [
         (None, None),
         (Some("1"), None),
@@ -960,4 +972,530 @@ async fn t9a10_the_installed_agent_and_its_permissions() {
     let meta = std::fs::metadata(&log_dir).expect("the log directory");
     assert_eq!(meta.mode() & 0o7777, 0o700, "mode of the log directory");
     assert_binary();
+}
+
+// ---- WB-010 part C: the sandbox under the installed units (WB-010-tasks-c.md section 9, job S) ------
+
+const BOTH: [Unit; 2] = [Unit::User, Unit::System];
+
+/// An installed unit that takes test work from the fake control plane, which acknowledges nothing.
+/// A real server acknowledges, and the daemon then deletes the spool that these tests read. The node
+/// is enrolled beside the unit and then copied into its data folder.
+struct Installed {
+    unit: Unit,
+    /// Plane, ids and repository; its own data folder is only where the files came from.
+    node: Node,
+    data: PathBuf,
+    /// Repository, agent, feed and stops; the unit's user owns it.
+    work: PathBuf,
+    drop_in: PathBuf,
+    stops: Stops,
+}
+
+fn text(path: &Path) -> &str {
+    path.to_str().expect("UTF-8")
+}
+
+impl Installed {
+    /// Started, with `process` reported. `vars` go to the unit's environment; `stops`: the daemon
+    /// waits at its two stops.
+    async fn new(unit: Unit, vars: &[(&str, &str)], stops: bool) -> Installed {
+        guard();
+        stop(unit).await;
+        let (owner, data, drop_ins) = match unit {
+            Unit::User => (
+                "runner",
+                home().join(".local/state/wb-daemon"),
+                home().join(".config/systemd/user/wb-daemon.service.d"),
+            ),
+            _ => (
+                "wb-daemon",
+                PathBuf::from("/var/lib/wb-daemon"),
+                PathBuf::from("/etc/systemd/system/wb-daemon.service.d"),
+            ),
+        };
+        let both = format!("{owner}:{owner}");
+        let work = PathBuf::from(format!("/var/lib/wb-s-{}", Uuid::now_v7().simple()));
+        sudo(&[
+            "install",
+            "-d",
+            "-m",
+            "0755",
+            "-o",
+            "runner",
+            "-g",
+            "runner",
+            text(&work),
+        ]);
+        // Root's: a program of the daemon belongs to root or to the daemon's user.
+        let agent = work.join("wb-fake-agent");
+        sudo(&["install", "-m", "0755", text(&fake_agent()), text(&agent)]);
+        let repo = work.join("repo");
+        let node =
+            Node::enrolled("max_workers = 4\n", &agent, text(&repo), Some(text(&repo))).await;
+        private_file(&work.join("feed"), b"");
+        let installed = Installed {
+            unit,
+            node,
+            data,
+            drop_in: drop_ins.join("wb-test.conf"),
+            stops: Stops::new(&work),
+            work,
+        };
+        let (data, work) = (text(&installed.data), text(&installed.work));
+        sudo(&["chown", "-R", &both, work]);
+        // The test, not the daemon's user, releases a stop.
+        sudo(&["chmod", "0777", text(&installed.stops.0)]);
+
+        if unit == Unit::User {
+            std::fs::create_dir_all(data).expect("mkdir");
+        } else {
+            sudo(&[
+                "install", "-d", "-m", "0700", "-o", owner, "-g", owner, data,
+            ]);
+        }
+        sudo(&["find", data, "-mindepth", "1", "-delete"]);
+        let from = format!("{}/.", installed.node.data().display());
+        sudo(&["cp", "-a", &from, data]);
+        if owner != "runner" {
+            // The consent names the user of the daemon.
+            let uid = sudo(&["id", "-u", owner]).stdout;
+            let line = format!(
+                "s/^user = .*/user = {}/",
+                String::from_utf8_lossy(&uid).trim()
+            );
+            sudo(&["sed", "-i", &line, &format!("{data}/grants.toml")]);
+        }
+        sudo(&["chown", "-R", &both, data]);
+        sudo(&["chmod", "0700", data]);
+
+        let feed = installed.work.join("feed");
+        let mut all = vec![("WB_TEST_FEED", text(&feed))];
+        if stops {
+            all.push(installed.stops.var());
+        }
+        all.extend_from_slice(vars);
+        let mut conf = "[Service]\n".to_owned();
+        for (name, value) in all {
+            conf.push_str(&format!("Environment=\"{name}={value}\"\n"));
+        }
+        let local = installed.node.root().join("drop-in.conf");
+        std::fs::write(&local, conf).expect("the drop-in");
+        sudo(&[
+            "install",
+            "-D",
+            "-m",
+            "0644",
+            text(&local),
+            text(&installed.drop_in),
+        ]);
+        installed.systemctl(&["daemon-reload"]);
+        run(unit, unit.start(), None).await;
+        wait(unit, "`process` to be reported", || async {
+            installed.node.reports().last() == Some(&true)
+        })
+        .await;
+        installed
+    }
+
+    fn systemctl(&self, args: &[&str]) {
+        let mut command = if self.unit == Unit::User {
+            let mut command = std::process::Command::new("systemctl");
+            command.arg("--user");
+            command
+        } else {
+            let mut command = std::process::Command::new("sudo");
+            command.args(["-n", "systemctl"]);
+            command
+        };
+        let done = command.args(args).status().expect("systemctl");
+        // Not in `drop`, where nothing may panic.
+        if !std::thread::panicking() {
+            assert!(done.success(), "systemctl {args:?}: {done}");
+        }
+    }
+
+    /// Appends one command to the feed of the unit.
+    fn offer(&self, command: &Dispatch) {
+        let local = self.node.root().join("offer");
+        let _ = std::fs::remove_file(&local);
+        append(&local, &command.command(&self.node.id));
+        let feed = self.work.join("feed");
+        let script = "cat \"$1\" >> \"$2\"";
+        sudo(&["sh", "-c", script, "sh", text(&local), text(&feed)]);
+    }
+
+    /// A copy of what the daemon wrote, readable by the test. Never the keys.
+    fn look(&self) -> PathBuf {
+        let seen = self.node.root().join("seen");
+        sudo(&["rm", "-rf", text(&seen)]);
+        std::fs::create_dir_all(&seen).expect("mkdir");
+        let script = "for p in spool commands.log artifacts; do cp -a \"$1/$p\" \"$2/\" 2>/dev/null; \
+                      done; chown -R runner \"$2\"";
+        sudo(&["sh", "-c", script, "sh", text(&self.data), text(&seen)]);
+        seen
+    }
+
+    fn is_closed(seen: &Path, command: &Dispatch) -> bool {
+        commands_log(seen)
+            .iter()
+            .any(|l| l["state"] == "closed" && l["commandId"] == command.command_id.as_str())
+    }
+
+    /// The end of an offered command, which was not refused.
+    async fn closed(&self, command: &Dispatch) -> (Ended, PathBuf) {
+        let refused = |seen: &Path| {
+            daemon_events(seen, &command.execution)
+                .into_iter()
+                .find_map(|e| match e.payload {
+                    Some(Payload::TaskRejected(p)) => Some(p.reason),
+                    _ => None,
+                })
+        };
+        wait(self.unit, "the end of the command", || async {
+            let seen = self.look();
+            refused(&seen).is_some() || Installed::is_closed(&seen, command)
+        })
+        .await;
+        let seen = self.look();
+        assert_eq!(refused(&seen), None, "{:?}", self.unit);
+        (Ended::read(&seen, &command.execution), seen)
+    }
+
+    async fn execute(&self, command: &Dispatch) -> (Ended, PathBuf) {
+        self.offer(command);
+        self.closed(command).await
+    }
+
+    /// One action of the fake agent; "not tried" is never a result.
+    async fn attempt(
+        &self,
+        action: &[Value],
+        change: impl FnOnce(&mut Dispatch),
+    ) -> (Value, PathBuf, Dispatch) {
+        let mut mode = vec![json!("try")];
+        mode.extend_from_slice(action);
+        let mut command = self.node.command(agent(Value::from(mode)));
+        change(&mut command);
+        let (ended, seen) = self.execute(&command).await;
+        let found = report(&seen, &command.execution, "try").filter(|r| r["tried"] == true);
+        let Some(found) = found else {
+            panic!(
+                "{:?}: not tried: {action:?}: {:?}",
+                self.unit,
+                ended.failure()
+            );
+        };
+        (found, seen, command)
+    }
+}
+
+impl Drop for Installed {
+    fn drop(&mut self) {
+        let quiet = |args: &[&str]| {
+            let _ = std::process::Command::new("sudo")
+                .arg("-n")
+                .args(args)
+                .status();
+        };
+        // The folder of the stops first: a daemon that waits at one would use up its stop time.
+        quiet(&["rm", "-rf", text(&self.work)]);
+        self.systemctl(&["stop", "wb-daemon"]);
+        quiet(&["rm", "-rf", text(self.drop_in.parent().expect("a folder"))]);
+        self.systemctl(&["daemon-reload"]);
+        quiet(&["find", text(&self.data), "-mindepth", "1", "-delete"]);
+    }
+}
+
+fn new_mark() -> (String, SweepArg) {
+    let mark = format!("wbmark-{}", Uuid::now_v7().simple());
+    (mark.clone(), SweepArg(mark))
+}
+
+/// 10C-07 under a unit: the marker is in the environment of the unit, so of the daemon.
+#[cfg_attr(
+    target_os = "linux",
+    tokio::test(flavor = "multi_thread"),
+    ignore = "installs and starts services; hosted CI only"
+)]
+async fn s_wb010_c07_a_marker_in_the_environment_of_the_unit_is_not_seen() {
+    guard();
+    for unit in BOTH {
+        let (mark, _sweep) = new_mark();
+        let installed = Installed::new(unit, &[("WB_MARK", &mark)], false).await;
+        // Control: the marker is there, read from outside. The environment is never printed.
+        let main = number(unit, "MainPID");
+        let environ = sudo(&["cat", &format!("/proc/{main}/environ")]).stdout;
+        assert!(
+            String::from_utf8_lossy(&environ).contains(&mark),
+            "control: {unit:?}: the daemon has no marker"
+        );
+        let action = [json!("scan"), json!("environ"), json!(mark)];
+        let (seen, _, _) = installed.attempt(&action, |_| {}).await;
+        assert_eq!(seen["found"], json!([]), "{unit:?}");
+        let looked = seen["read"].as_u64().expect("read")
+            + seen["unreadable"].as_array().expect("unreadable").len() as u64;
+        assert!(
+            looked >= 1,
+            "{unit:?}: no other process was looked at: {seen}"
+        );
+    }
+}
+
+/// 10C-08 under a unit.
+#[cfg_attr(
+    target_os = "linux",
+    tokio::test(flavor = "multi_thread"),
+    ignore = "installs and starts services; hosted CI only"
+)]
+async fn s_wb010_c08_the_allowed_work_succeeds_under_the_units() {
+    guard();
+    let address = private_address().to_string();
+    let (name, _back) = host_name(&address);
+    for unit in BOTH {
+        let installed = Installed::new(unit, &[], false).await;
+        let read = [json!("read"), json!("a.txt")];
+        assert_eq!(
+            installed.attempt(&read, |_| {}).await.0["errno"],
+            0,
+            "{unit:?}"
+        );
+
+        let create = [json!("create"), json!("../out/made.txt")];
+        let (made, seen, command) = installed.attempt(&create, |_| {}).await;
+        assert_eq!(made["errno"], 0, "{unit:?}: out/");
+        let copies = regular_files(&seen.join("artifacts").join(&command.execution));
+        assert!(copies.iter().any(|(_, bytes)| bytes == b"x"), "{unit:?}");
+
+        let (listening, port) = listener(&address);
+        let proxy = [json!("proxy"), json!(format!("{name}:{port}"))];
+        let allow = [(name.as_str(), port)];
+        let (through, _, _) = installed
+            .attempt(&proxy, |c| network(c, true, &allow))
+            .await;
+        assert_eq!(through["status"], 200, "{unit:?}: the allowed host");
+        assert!(connected(&listening), "{unit:?}: the allowed host");
+    }
+}
+
+/// 10C-09 under a unit, the daemon killed: an extra of job S. systemd kills the rest of the unit
+/// itself here, so the proof of the daemon's own search is in `d_sandbox.rs`.
+#[cfg_attr(
+    target_os = "linux",
+    tokio::test(flavor = "multi_thread"),
+    ignore = "installs and starts services; hosted CI only"
+)]
+async fn s_wb010_c09_after_a_killed_daemon_nothing_is_left_at_a_stop() {
+    guard();
+    for unit in BOTH {
+        let (mark, _sweep) = new_mark();
+        let installed = Installed::new(unit, &[], true).await;
+        let command = installed
+            .node
+            .command(agent(json!(["try", "detach", mark, "hang"])));
+        installed.offer(&command);
+        wait(unit, "the child of the agent", || async {
+            !marked(&mark).is_empty()
+        })
+        .await;
+        wait(unit, "WORKER_STARTED", || async {
+            started(&installed.look(), &command.execution).is_some()
+        })
+        .await;
+        let worker = started(&installed.look(), &command.execution)
+            .expect("WORKER_STARTED")
+            .worker_id;
+        let ours = |p: &Proc| is_worker(p, &worker) || is_launcher(p, &worker);
+        assert!(procs().iter().any(ours), "{unit:?}: no worker to find");
+
+        let main = number(unit, "MainPID");
+        // The main process only: `systemctl kill` signals every process of the unit, and the
+        // child would die by the hand of the test.
+        sudo(&["kill", "-9", &main.to_string()]);
+        wait(unit, "the death of the child", || async {
+            marked(&mark).is_empty()
+        })
+        .await;
+
+        let mut seen_stops = Vec::new();
+        let end = Instant::now() + LIMIT;
+        while !Installed::is_closed(&installed.look(), &command) {
+            for name in STOPS {
+                if installed.stops.waits(name) {
+                    assert!(marked(&mark).is_empty(), "{unit:?}: child at {name}");
+                    assert!(!procs().iter().any(ours), "{unit:?}: worker at {name}");
+                    seen_stops.push(name);
+                    installed.stops.release(name);
+                }
+            }
+            assert!(
+                Instant::now() < end,
+                "{unit:?}: not closed; stops: {seen_stops:?}\n{}",
+                unit.diagnostics()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(seen_stops.contains(&"delete"), "{unit:?}: {seen_stops:?}");
+        let ended = Ended::read(&installed.look(), &command.execution);
+        assert!(ended.failure().is_some(), "{unit:?}: the execution");
+        assert_ne!(number(unit, "MainPID"), main, "{unit:?}: a new daemon");
+    }
+}
+
+/// What was really seen, in the log of the job also for a test that passes: a direct write to
+/// stderr is not captured by the test harness. No key or token is ever in one.
+fn fact(line: std::fmt::Arguments) {
+    let _ = std::io::Write::write_fmt(
+        &mut std::io::stderr(),
+        format_args!("fact s_wb010: {line}\n"),
+    );
+}
+
+/// The `cgroup` part of the newest report that names `isolation/process`.
+fn claimed_cgroup(node: &Node) -> Value {
+    use wb_proto::pb::daemon_message::Body;
+    let received = node.plane.as_ref().expect("the control plane").received();
+    let newest = received.iter().rev().find_map(|m| {
+        let all = match &m.body {
+            Some(Body::Hello(hello)) => &hello.capabilities,
+            Some(Body::CapabilityReport(report)) => &report.capabilities,
+            _ => return None,
+        };
+        all.iter().find(|c| c.key == "isolation/process")
+    });
+    let value = &newest.expect("`process` in a report").value;
+    serde_json::to_value(value).expect("JSON")["cgroup"].clone()
+}
+
+/// Section 6, job S: the smallest limits that a policy can give.
+#[cfg_attr(
+    target_os = "linux",
+    tokio::test(flavor = "multi_thread"),
+    ignore = "installs and starts services; hosted CI only"
+)]
+async fn s_wb010_one_process_and_64_mib_run_and_never_end_with_71() {
+    guard();
+    for unit in BOTH {
+        let installed = Installed::new(unit, &[], false).await;
+        let process = || (number(unit, "MainPID"), number(unit, "NRestarts"));
+        let before = process();
+
+        let mut small = installed.node.command(dump());
+        small.snapshot.limits.memory_mb = 64;
+        small.snapshot.limits.max_processes = 1;
+        let (ended, _) = installed.execute(&small).await;
+        // The run reaches the agent or ends with the code of a limit. Never a launcher that
+        // broke: that is 71 or `sandbox.setup_failed`, and it withdraws the profile.
+        let isolation = ended.started.as_ref().map(|w| w.isolation.as_str());
+        assert_eq!(isolation, Some("process"), "{:?}", ended.failure());
+        let exit = ended.exited.as_ref().and_then(|(_, e)| e.exit_code);
+        assert_ne!(exit, Some(71), "{unit:?}: the launcher broke");
+        let code = ended.failure().map(|(code, _, _)| code);
+        assert_ne!(code, Some("sandbox.setup_failed"), "{:?}", ended.failure());
+        let reached = count(&ended.worker, Kind::ExecutionStarted) == 1;
+        assert!(
+            code.is_some_and(|c| c.starts_with("limit.")) || (reached && code.is_none()),
+            "{unit:?}: agent reached: {reached}; {:?}",
+            ended.failure()
+        );
+
+        // `process` is still offered, by the same daemon.
+        let command = installed.node.command(dump());
+        let (after, _) = installed.execute(&command).await;
+        assert_eq!(after.failure(), None, "{unit:?}");
+        assert_eq!(installed.node.reports().last(), Some(&true), "{unit:?}");
+        assert_eq!(process(), before, "{unit:?}: not the same process");
+
+        // A cgroup was really used. Without one the watchdog takes over in silence, and a broken
+        // `Delegate=yes` would pass everything above. Looked at while a worker runs, with limits
+        // that neither a default nor the fixture has.
+        let (mark, _sweep) = new_mark();
+        let mut staying = installed
+            .node
+            .command(agent(json!(["try", "detach", mark, "hang"])));
+        staying.snapshot.limits.memory_mb = 512;
+        staying.snapshot.limits.max_processes = 100;
+        staying.snapshot.limits.cpu_cores = 3;
+        installed.offer(&staying);
+        wait(unit, "the child of the agent", || async {
+            !marked(&mark).is_empty()
+        })
+        .await;
+        let worker = started(&installed.look(), &staying.execution).expect("WORKER_STARTED");
+        let leaf = Path::new("/sys/fs/cgroup")
+            .join(prop(unit, "ControlGroup").trim_start_matches('/'))
+            .join(format!("worker-{}", worker.worker_id));
+        // The leaf belongs to the daemon's user and is closed to others: `sudo` reads it.
+        let cat = |args: &[&str]| {
+            let out = sudo(args).stdout;
+            String::from_utf8_lossy(&out).trim().to_owned()
+        };
+        let read = |file: &str| cat(&["cat", text(&leaf.join(file))]);
+        let owned = cat(&["stat", "-c", "%U %a", text(&leaf)]);
+        fact(format_args!("{unit:?}: leaf {} is {owned}", leaf.display()));
+        assert!(
+            procs()
+                .iter()
+                .any(|p| p.pid == worker.pid && is_launcher(p, &worker.worker_id)),
+            "{unit:?}: {} is not the outer process",
+            worker.pid
+        );
+
+        // The processes: the outer one, process 1 of the launcher and the detached child.
+        let members: Vec<u32> = read("cgroup.procs")
+            .lines()
+            .map(|l| l.parse().expect("a pid"))
+            .collect();
+        let first: Vec<u32> = procs()
+            .iter()
+            .filter(|p| p.parent == worker.pid)
+            .map(|p| p.pid)
+            .collect();
+        let child: Vec<u32> = marked(&mark).iter().map(|p| p.pid).collect();
+        fact(format_args!(
+            "{unit:?}: cgroup.procs {members:?}; outer {}; below it {first:?}; detached {child:?}",
+            worker.pid
+        ));
+        assert!(!first.is_empty() && !child.is_empty(), "{unit:?}");
+        for pid in [worker.pid].iter().chain(&first).chain(&child) {
+            assert!(
+                members.contains(pid),
+                "{unit:?}: {pid} is not in the cgroup"
+            );
+        }
+
+        // The limits. 160 is our own part of `pids.max`.
+        let claimed = claimed_cgroup(&installed.node);
+        let files = cat(&["ls", text(&leaf)]);
+        let cpu = files.lines().any(|f| f == "cpu.max");
+        let cpu_max = cpu.then(|| read("cpu.max"));
+        let (memory_max, pids_max) = (read("memory.max"), read("pids.max"));
+        fact(format_args!(
+            "{unit:?}: claimed {claimed}; memory.max {memory_max}; pids.max {pids_max}; \
+             cpu.max {cpu_max:?}"
+        ));
+        assert_eq!(memory_max, "536870912", "{unit:?}");
+        assert_eq!(pids_max, "260", "{unit:?}");
+        assert_eq!(claimed["processes"], true, "{unit:?}");
+        assert_eq!(claimed["cpu"], cpu, "{unit:?}: the report and the leaf");
+        // Whether a user unit gets the `cpu` controller is open (section 9 of the design).
+        assert!(cpu || unit == Unit::User, "{unit:?}: no cpu.max");
+        if let Some(cpu_max) = cpu_max {
+            assert_eq!(cpu_max, "300000 100000", "{unit:?}");
+        }
+
+        // The end of the leaf: the outer process dies, everything with it, and the daemon
+        // removes the folder. `try_exists`: a refused look is no proof that it is gone.
+        sudo(&["kill", "-9", &worker.pid.to_string()]);
+        let (ended, _) = installed.closed(&staying).await;
+        let there = leaf.try_exists().expect("a look at the leaf");
+        fact(format_args!(
+            "{unit:?}: after the kill: {:?}; leaf there: {there}; detached alive: {}",
+            ended.failure(),
+            marked(&mark).len()
+        ));
+        assert!(ended.failure().is_some(), "{unit:?}: a killed worker");
+        assert!(marked(&mark).is_empty(), "{unit:?}: the child lives");
+        assert!(!there, "{unit:?}: the leaf is still there");
+    }
 }

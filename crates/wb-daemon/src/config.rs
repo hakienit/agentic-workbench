@@ -4,18 +4,16 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::fs;
+use std::io::{self, Write as _};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 
-use rustix::fs::OFlags;
 use wb_domain::values::AgentFrameworkId;
 
-use crate::Failure;
+use crate::{Failure, identity};
 
 const NAME: &str = "daemon.toml";
-const FILE_MAX: u64 = 64 * 1024;
 const MAX_WORKERS: u32 = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,34 +37,10 @@ impl Default for Config {
 /// The file of the data directory; without one, the defaults.
 pub fn read(data: &Path) -> Result<Config, Failure> {
     let refused = |why: &str| Failure::Config(format!("{NAME}: {why}"));
-    let flags = (OFlags::NOFOLLOW | OFlags::NONBLOCK).bits();
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(flags.cast_signed())
-        .open(data.join(NAME));
-    let file = match file {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Config::default()),
-        Err(_) => {
-            return Err(refused(
-                "cannot be opened (a symbolic link is not accepted)",
-            ));
-        }
+    let own = identity::read_own(&data.join(NAME), true);
+    let Some(text) = own.map_err(refused)? else {
+        return Ok(Config::default());
     };
-    let meta = file.metadata().map_err(|_| refused("cannot be read"))?;
-    let euid = rustix::process::geteuid().as_raw();
-    if !meta.is_file() || meta.uid() != euid || !matches!(meta.mode() & 0o7777, 0o600 | 0o644) {
-        return Err(refused(
-            "must be a regular file of this user with mode 0600 or 0644",
-        ));
-    }
-    let mut text = String::new();
-    file.take(FILE_MAX + 1)
-        .read_to_string(&mut text)
-        .map_err(|_| refused("cannot be read as UTF-8 text"))?;
-    if text.len() as u64 > FILE_MAX {
-        return Err(refused("is larger than 64 KiB"));
-    }
     let mut config = parse(&text).map_err(|line| {
         Failure::Config(format!("{NAME} line {line}: not understood or repeated"))
     })?;
@@ -318,6 +292,10 @@ mod tests {
             ("\n# x\ndata_dir = \"/d\"".to_owned(), 3),
             ("binary = \"/b\"".to_owned(), 1),
             ("[proxy]".to_owned(), 1),
+            // Not built in part C (tasks of part C, section 5): the proxy of the daemon goes
+            // to the target itself.
+            ("[upstream_proxy]".to_owned(), 1),
+            (with("binary = \"/b\"\n[upstream_proxy]"), 3),
             ("[adapters.Fake]".to_owned(), 1),
             ("[adapters.]".to_owned(), 1),
             ("[adapters.fake-one] x".to_owned(), 1),

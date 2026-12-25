@@ -6,9 +6,12 @@
 mod adapter;
 mod artifacts;
 mod events;
+mod failpoint;
+mod harden;
 mod inherited;
 mod ipc;
 mod process;
+mod relay;
 use wb_domain::redact;
 mod run;
 mod self_check;
@@ -26,20 +29,31 @@ const USAGE: &str = "usage: wb-worker <command>\n\n  --version                  
 /// Internal error: exit 70 (04 section 11).
 const PANIC: i32 = 70;
 
+/// The exit code when the list of the open descriptors cannot be read. In a run and in the probe it
+/// says that the sandbox was built wrong (docs/specs/WB-010-tasks-c.md 1.3).
+fn unreadable_descriptors(mode: Option<&str>) -> i32 {
+    match mode {
+        Some("run" | "--self-check") => run::SANDBOX,
+        _ => PANIC,
+    }
+}
+
 fn log(message: &str) {
     let _ = writeln!(std::io::stderr(), "wb-worker: {message}");
 }
 
 fn main() {
-    // First: no other thread exists yet. So that the agent gets none of them.
-    if let Err(e) = inherited::close_on_exec() {
-        log(&format!(
-            "cannot keep inherited descriptors from the agent: {e}"
-        ));
-        std::process::exit(PANIC);
-    }
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let args: Vec<_> = args.iter().map(|a| a.to_str()).collect();
+    // First: no other thread exists yet. So that the agent gets none of them.
+    if let Err(e) = inherited::close_on_exec() {
+        let code = unreadable_descriptors(args.first().copied().flatten());
+        log(&match code {
+            run::SANDBOX => "sandbox self-check: descriptors".to_owned(),
+            _ => format!("cannot keep inherited descriptors from the agent: {e}"),
+        });
+        std::process::exit(code);
+    }
     match args[..] {
         [Some("--version")] => println!("wb-worker {}", env!("CARGO_PKG_VERSION")),
         [Some("--capabilities")] => {
@@ -49,15 +63,45 @@ fn main() {
                 println!("{}", serde_json::json!({"adapters": adapters}));
             });
         }
-        [Some("run")] if !std::io::stdin().is_terminal() => {
+        // `--self-check`: the probe of the daemon (docs/specs/WB-010-tasks-c.md 1.5). It always
+        // comes with an id.
+        [Some(mode @ ("run" | "--self-check")), ref rest @ ..]
+            if !std::io::stdin().is_terminal() =>
+        {
+            let probe = mode == "--self-check";
+            let Some((id, switches)) = run_arguments(rest).filter(|(id, _)| !probe || id.is_some())
+            else {
+                usage()
+            };
             guard();
-            std::process::exit(serve());
+            // Step 1 of 1.3: still one thread, and stdin not read.
+            let before = harden::apply(&switches).unwrap_or_else(|why| {
+                log(&format!("sandbox self-check: {why}"));
+                std::process::exit(run::SANDBOX);
+            });
+            std::process::exit(serve(run::Launch {
+                worker_id: id.map(str::to_owned),
+                switches,
+                before,
+                probe,
+            }));
         }
-        _ => {
-            eprint!("{USAGE}");
-            std::process::exit(2);
-        }
+        _ => usage(),
     }
+}
+
+fn usage() -> ! {
+    eprint!("{USAGE}");
+    std::process::exit(2);
+}
+
+/// `[--id <worker id>]`, then, in a `failpoints` build, its switches. `None`: anything else.
+fn run_arguments<'a>(rest: &[Option<&'a str>]) -> Option<(Option<&'a str>, failpoint::Switches)> {
+    let (id, rest) = match rest {
+        [Some("--id"), Some(id), rest @ ..] => (Some(*id), rest),
+        _ => (None, rest),
+    };
+    Some((id, failpoint::switches(rest)?))
 }
 
 /// A panic prints the place, never the message: a message can hold input.
@@ -84,11 +128,12 @@ fn runtime() -> tokio::runtime::Runtime {
     })
 }
 
-fn serve() -> i32 {
+fn serve(launch: run::Launch) -> i32 {
     runtime().block_on(async {
         let (out, written) = write_stdout();
         let redactor = Arc::new(Redactor::new(std::env::var("ANTHROPIC_API_KEY").ok()));
-        let code = run::run(read_stdin(), out.clone(), adapter::select, redactor).await;
+        let (frames, out_of_run) = (read_stdin(), out.clone());
+        let code = run::run(frames, out_of_run, adapter::select, redactor, launch).await;
         if out.send(None).await.is_ok() {
             let _ = written.await;
         }
@@ -147,6 +192,31 @@ mod testing {
     use crate::ipc::{self, Frame};
     use crate::redact::Redactor;
 
+    #[test]
+    fn a_list_of_descriptors_that_cannot_be_read_is_a_sandbox_failure_in_a_run() {
+        for mode in ["run", "--self-check"] {
+            assert_eq!(crate::unreadable_descriptors(Some(mode)), 30, "{mode}");
+        }
+        for mode in [None, Some("--version"), Some("--capabilities")] {
+            assert_eq!(crate::unreadable_descriptors(mode), 70, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn run_takes_an_id_and_nothing_that_it_does_not_know() {
+        let none = crate::failpoint::Switches::default();
+        assert_eq!(crate::run_arguments(&[]), Some((None, none)));
+        let id = [Some("--id"), Some("w")];
+        assert_eq!(crate::run_arguments(&id), Some((Some("w"), none)));
+        for rest in [&[Some("--id")][..], &[Some("w")], &[Some("--id"), None]] {
+            assert_eq!(crate::run_arguments(rest), None, "{rest:?}");
+        }
+        assert_eq!(
+            crate::run_arguments(&[Some("--id"), Some("w"), Some("x")]),
+            None
+        );
+    }
+
     pub struct Temp(PathBuf);
 
     impl Temp {
@@ -168,6 +238,22 @@ mod testing {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// A shell script at `path`. Written by a shell: a file that a thread of the tests holds open
+    /// for writing, also through a child of another test, cannot be executed (ETXTBSY).
+    pub fn script(path: &std::path::Path, body: &str) {
+        let made = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '#!/bin/sh\\n%s\\n' \"$1\" > \"$2\" && chmod 700 \"$2\"",
+                "sh",
+            ])
+            .arg(body)
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(made.success());
     }
 
     /// An event writer over the ids of `ipc::tests::start`, and what it sends.

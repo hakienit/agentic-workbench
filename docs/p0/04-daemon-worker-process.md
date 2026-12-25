@@ -48,6 +48,11 @@ Dòng lệnh (mục 02 liệt kê `enroll`, `run`, `--capabilities`; mục này 
 | `wb-worker --capabilities` | chỉ daemon | Gọi `health_check` của mọi adapter, in JSON, thoát |
 | `wb-worker mcp` | tiến trình agent (do cấu hình MCP worker sinh ra) | Server MCP cho tool của platform, nối về worker qua socket trong `run/` (mục 03 §6) |
 
+Bổ sung 2026-12-25 (WB-010 phần C, đang dựng; thiết kế ở `docs/specs/WB-010-tasks-c.md`):
+- `wb-worker run --id <worker id>`: id để lần khởi động sau của daemon tìm ra tiến trình (mục 15). `wb-worker --self-check`: chỉ tự kiểm sandbox rồi thoát, cho phép thử lúc daemon khởi động.
+- `wb-daemon sandbox-launcher`: chế độ nội bộ của ADR-0029 điểm 2, chỉ daemon gọi, không có trong hướng dẫn sử dụng. Người khác gọi tay cũng không được thêm quyền gì.
+- Chỉ trong bản build thử (`failpoints`) `wb-worker run` nhận `--failpoint-skip-self-check`, `--failpoint-keep-dumpable`, `--failpoint-no-filter`; bản thường từ chối chúng như tham số lạ.
+
 Tín hiệu cho daemon: SIGTERM = drain rồi thoát (mục 14.2); SIGHUP = nạp lại cấu hình và file xác nhận quyền, chạy lại `--capabilities`. Không có socket quản trị cục bộ nào khác.
 
 ## 2. Nhiệm vụ của daemon
@@ -159,6 +164,7 @@ work/<execution_id>-<fence>/
   run/    socket của server MCP của worker; socket egress proxy nếu hồ sơ dùng Unix socket
 ```
 
+- Bổ sung 2026-12-25 (WB-010 phần C): trên Linux không có `sandbox/<worker_id>/`, vì hồ sơ đi qua tham số của launcher. Trong thư mục dữ liệu, ngoài `work/`, có thêm một file thử cho việc tự kiểm (mục 9.4). Socket của egress proxy là `run/proxy.sock`; mỗi attempt có `run/` mới.
 - Sandbox cấp đọc ghi cho cả workspace (mục 08 §3). Repo gốc trên node cá nhân không nằm trong sandbox.
 - Sửa 2026-12-24 (WB-010 phần B): tên thư mục dùng `fence` thay cho `attempt`, vì daemon nhận ra một lần chạy qua (execution, fence); cùng `attempt` với fence cao hơn sẽ trùng thư mục của lần chạy cũ còn mở.
 - Daemon tạo `work/<execution_id>-<fence>/` và `out/` trước khi spawn, mở và giữ file descriptor của hai thư mục này suốt đời attempt. Mọi thao tác của daemon trong workspace (dời cấu hình agent, đọc evidence, xoá) đi từ các descriptor đó, không qua đường dẫn: agent có thể thay `out/` hay bất kỳ thành phần nào bằng symlink (mục 13). Sau khi daemon khởi động lại, thư mục attempt được mở lại từ descriptor của `data_dir/work/` bằng cùng luật mở không theo link (mục 13), không bao giờ bằng đường dẫn tuyệt đối.
@@ -225,6 +231,10 @@ Capability (gửi lúc handshake và khi đổi):
 - danh sách xác nhận quyền local: `project_id` và phạm vi (mục 16);
 - nhãn do admin đặt.
 
+Bổ sung 2026-12-25 (WB-010 phần C): capability `isolation/process` chỉ được báo sau khi dựng thử một sandbox thật và worker tự kiểm đạt trong đó. Giá trị của nó ghi ABI Landlock và việc bộ nhớ, số tiến trình, CPU có được cgroup ép không (bộ nhớ không được coi là bị ép khi máy có swap mà kernel không tính swap cho cgroup). Phép thử chạy lúc khởi động, mỗi giờ và khi SIGHUP, cùng lúc với kiểm adapter (riêng lý do `probe_timeout`, `probe_failed` và `grants_not_valid` thì thử lại sau một phút); không có mục `[adapters.*]` thì không chạy và `status` ghi "not probed, no adapter". Thử trượt, launcher lỗi hoặc worker thoát mã 30 thì daemon bỏ hồ sơ ngay, gửi `CapabilityReport` mới, và `status` nêu lý do và bước hỏng.
+
+Danh sách xác nhận quyền local là capability `consent/projects` (bổ sung 2026-12-25): giá trị là mảng JSON các `project_id`, tối đa 100, không có đường dẫn. Phạm vi không được gửi vì P0 chỉ có một phạm vi. Không có xác nhận nào thì không có khoá này.
+
 Capacity (mỗi heartbeat): `max_workers` (mục 01 §9.2), số worker đang chạy, số đang chờ duyệt, phần trăm spool đã dùng, dung lượng trống của thư mục dữ liệu.
 
 Health: `ok`; `degraded` với lý do (`spool_high`, `disk_low`, `probe_failed`, `cert_expiring`, `sandbox_unavailable`); `draining`. Daemon báo capacity bằng 0 khi `draining` hoặc spool trên 80%.
@@ -267,6 +277,8 @@ Mã từ chối dùng danh sách `reason` của `TASK_REJECTED` ở mục 06 §4
 
 Bổ sung 2026-12-24 (WB-010 phần B), mã `policy_unsatisfiable`, kiểm sau bước 6: `graceMs` hoặc `leaseMs` bằng 0, `killGraceMs` dưới 3000, hoặc một mục `filesystem.deny` trùng hay nằm trên workspace của attempt; log ghi tên trường. Thiếu hoặc sai id thì không ghi được event nào: daemon không chạy gì và ghi log lỗi. Khi từ chối, `TASK_REJECTED` vào spool trước rồi mới ghi `commands.log`; ghi ngược lại thì một lần crash ở giữa làm mất câu trả lời.
 
+Bổ sung 2026-12-25 (WB-010 phần C): bước 7 chạy sau bước 6 và trước các kiểm giới hạn. `consent_missing` khi đường dẫn của snapshot trùng, nằm trên hoặc nằm dưới một mục của danh sách luôn chặn (mọi hồ sơ), hoặc khi hồ sơ `process` vượt phạm vi xác nhận. `policy_unsatisfiable` khi `filesystem.deny` hoặc `filesystem.readOnly` không cưỡng chế được: mục không tồn tại, có link trên đường đi, là tên khác của cùng một chỗ, chạm đường dẫn hệ thống của sandbox, hoặc vượt giới hạn số lượng (256 `deny`, 64 `readOnly`, tổng 64 KiB). Luật đầy đủ: `docs/specs/WB-010-tasks-c.md` 3.1 và 3.3. Phần "người submit là chủ node" của bước 7 chưa dựng, vì daemon chưa biết loại và chủ của node; phải xong trước khi M4 giao việc (`docs/specs/WB-010-tasks.md` mục 7).
+
 Danh sách luôn chặn của daemon, áp cho mọi snapshot bất kể control plane gửi gì: thư mục dữ liệu của daemon, `~/.ssh`, `~/.aws`, `~/.config/gcloud`, `~/.kube`, `~/.docker`, `/run/user`, `$XDG_RUNTIME_DIR`, socket của container runtime (`/var/run/docker.sock`, socket của Podman), `~/Library/Keychains`. Đây là trần cứng ở node: control plane bị chiếm cũng không mở được các đường dẫn này (08 §4).
 
 Qua cả bảy: ghi `commands.log`, phát `TASK_ACCEPTED` trên stream của daemon, rồi chuẩn bị và spawn (mục 9). Bước 4 đến 7 lặp lại kiểm tra của dispatcher vì control plane không tạo được xác nhận quyền local (mục 08 §4).
@@ -308,6 +320,7 @@ Mọi lỗi trước khi spawn (mục 9.1, 9.2, 9.3) phát `EXECUTION_FAILED` tr
   - Lý do để ngoài `repo/`: agent chạy với cwd `repo/` và đọc các file cấu hình lồng nhau (ví dụ `CLAUDE.md` ở thư mục con); để đích dưới `repo/` thì vẫn có thể bị nạp, và repo có thể chiếm trước tên đích.
   - Thư mục tổ tiên của `repo/` (SP-02 câu 9, `claude` 2.1.346): CLI dò file hướng dẫn ở **mọi thư mục tổ tiên của cwd tới `/`** (`CLAUDE.md`, `.claude/CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.claude/AGENTS.md`; danh sách của adapter ở 03 §11.6). Vì vậy daemon không bao giờ tạo file hay thư mục mang các tên đó (hoặc `.claude/`) trong thư mục attempt và các thư mục do daemon tạo phía trên nó; repo không ghi được vào đó. File mang các tên đó ở thư mục tổ tiên ngoài vùng daemon quản lý (ví dụ thư mục nhà của chủ node) là cấu hình của chủ node, cùng hạng với settings cấp user ở 03 §11.2, không phải nội dung repo; trên node dùng chung, nơi đặt workspace là cấu hình của admin. `repo-agent-config/` là thư mục anh em của `repo/`, không nằm trên đường tổ tiên. Settings, hook và `.claude/agents` của thư mục cha không nạp khi cwd là gốc repo git; khi `repo/` không phải repo git (bản sao đệ quy) điều này chưa kiểm.
 - Lỗi ở bước này: `EXECUTION_FAILED` với `worker.spawn_failed` (`reason = workspace`) trên stream của daemon; không spawn worker.
+- Bổ sung 2026-12-25 (WB-010 phần C): phần C sao chép thường và không chạy `git`, nên file mà git bỏ qua (ví dụ `.env`) có trong bản sao. Luật ở đầu mục này (chỉ chép file không bị ignore) vẫn giữ và phải làm xong trước phần E và trước khi M4 giao việc; cách làm chờ PM quyết. Tới lúc đó `grant` cảnh báo chủ node. File và thư mục bị `filesystem.deny` không được đọc: bản sao chỉ có chỗ trống rỗng, bị che trong sandbox. Không dùng `openat2`: việc duyệt từng thành phần với `O_NOFOLLOW` là đủ, vì không ai tạo được mount trong tầm nhìn của daemon.
 
 ### 9.2 Secret
 
@@ -326,6 +339,7 @@ Luật của từng hồ sơ ở mục 08 §6; mục này chỉ chốt cơ chế
 - **`process` trên macOS** (chỉ dùng nếu PM mở hồ sơ này cho `api-key`; hiện daemon không báo nó, 08 §7): daemon sinh profile SBPL vào `sandbox/<worker_id>/` rồi exec `/usr/bin/sandbox-exec -f <profile> <đường dẫn tuyệt đối wb-worker> run`. Process group riêng (`setsid`). Tiến trình tự tách khỏi cây sống sót sau kill process group (S-07, đã xác nhận); sau mỗi lần kill, daemon quét thêm theo dấu riêng của attempt trong env (`WB_WORKER_ID` của worker; `WB_OUTPUT_DIR`, đường dẫn riêng của attempt, mà tiến trình agent và con của nó thừa hưởng, mục 03 §11.2) và `lsof +D <workspace>` (heuristic, mục 08 §6.2, §16). `ps` không dùng được bên trong sandbox (binary setuid); daemon quét từ ngoài sandbox.
 - **`container`**: daemon tạo container qua `bollard` từ image của adapter (ghim theo digest, mục 08 §6.4), mount workspace, gắn nhãn `wb.node_id`, `wb.boot_id`, `wb.worker_id`, `wb.execution_id`, attach stdin và stdout làm IPC. Container chỉ bị xoá sau khi daemon đọc được mã thoát.
 - Không dựng được đủ hồ sơ đã yêu cầu: không spawn, `EXECUTION_FAILED` với `sandbox.setup_failed`, và daemon bỏ hồ sơ đó khỏi capability tới lần kiểm sau (fail closed).
+- Bổ sung 2026-12-25 (WB-010 phần C), `process` trên Linux: launcher gồm hai tiến trình. Tiến trình ngoài tạo namespace và chỉ chờ; tiến trình trong là tiến trình số 1 của pid namespace, dựng mount, giới hạn, Landlock, bộ lọc, rồi exec `wb-worker`. Tiến trình ngoài chết thì tiến trình số 1 chết theo, và kernel kill phần còn lại. Launcher lỗi thì thoát mã 71 (mục 11). Daemon nhận ra worker qua tham số `--id`, không qua `WB_WORKER_ID`: môi trường của worker không đọc được vì nó không dumpable (đã đo). Thứ tự từng bước: `docs/specs/WB-010-tasks-c.md` mục 1.
 - Môi trường của worker dựng từ rỗng theo mục 08 §6 (`PATH`, `HOME`, `TMPDIR`, biến proxy, base URL của relay credential và giá trị giữ chỗ khi `api-key`, `WB_*`).
 
 ### 9.4 Worker tự kiểm sandbox
@@ -339,6 +353,13 @@ Trước `validate`, worker thử vài thao tác phải bị chặn: ghi một �
 
 Tự kiểm chạy lúc daemon khởi động cho từng hồ sơ, gồm cả `container`, và trong mỗi worker trước khi agent chạy. Trượt thì bỏ hồ sơ đó khỏi capability.
 
+**Bổ sung 2026-12-25 (WB-010 phần C).** Worker kiểm hash của snapshot trước khi tự kiểm, vì các mục `filesystem.deny` lấy từ snapshot. Trên Linux tự kiểm còn xác nhận:
+- số bộ lọc seccomp tăng đúng ba khi worker cài bộ lọc của mình;
+- riêng `process`: bộ lọc của launcher đã có trước đó, worker là pid 1, tín hiệu chết theo cha là SIGKILL;
+- mỗi chỗ bị `filesystem.deny` che trả đúng `EACCES` khi mở; "không tồn tại" cũng là trượt.
+
+Trước khi chạy worker, daemon chứng minh từ ngoài sandbox rằng đường dẫn thử ghi được và địa chỉ thử nối được; không có bước này thì việc bị chặn không nói lên gì.
+
 **Đích thử (WB-010, 10-T-4).** Đường dẫn ở `IpcStart.sandboxCheckPaths`, địa chỉ ở `IpcStart.sandboxCheckAddress` (IP literal và cổng, không phân giải tên). Thiếu một trong hai: mã 30.
 
 ### 9.5 Egress proxy
@@ -346,6 +367,7 @@ Tự kiểm chạy lúc daemon khởi động cho từng hồ sơ, gồm cả `c
 - Vị trí: module `egress_proxy` trong tiến trình `wb-daemon`, ngoài sandbox. Không phải tiến trình riêng: một tiến trình riêng thêm việc giám sát mà không thêm ranh giới (cùng user với daemon).
 - Daemon mở một listener riêng cho mỗi execution trước khi spawn, đóng khi worker thoát. Transport của listener theo hồ sơ (Unix socket trong `run/` cùng relay trong worker, hoặc cổng loopback): mục 08 §6, §8 chốt.
 - Allowlist lấy từ snapshot của execution. Proxy đếm denial; đạt `limits.maxPolicyDenials` thì daemon huỷ execution với `policy.violation` (mục 08 §5). Mỗi denial ghi log có `executionId`, `correlationId`, và phát `EXECUTION_PROGRESS kind = policy.denied` trên stream của daemon (gộp, tối đa một event mỗi 10 s mỗi execution).
+- Bổ sung 2026-12-25 (WB-010 phần C): module tên là `egress`. Mỗi execution tối đa 64 kết nối, phần đầu request tối đa 16 KiB, tối đa 10 s cho phần đầu, phân giải tên và kết nối. Kết nối được phép ghi một dòng log khi kết thúc, kèm số byte hai chiều (08 §8). `upstream_proxy` ở dòng dưới chưa làm.
 - Upstream: `upstream_proxy` trong cấu hình daemon (proxy công ty, mục 01 §9.2) nếu có.
 - Relay credential (chế độ `api-key` khi `credentialInjection = relay`, ADR-0016): listener thứ hai của cùng module cho execution, nhận HTTP thường từ sandbox, gắn header xác thực thật, mở TLS tới nhà cung cấp, theo đúng tám luật của ADR-0016 điểm 3 (upstream cố định, allowlist header, method và path chính xác, không theo redirect, parse rồi serialise lại, giá trị giữ chỗ ngẫu nhiên mỗi execution, không log header hay body, bỏ host nhà cung cấp khỏi `CONNECT`). Ở chế độ này daemon bỏ host của nhà cung cấp mô hình khỏi allowlist `CONNECT`, kể cả khi `network.allow` của snapshot chứa nó (mục 08 §8).
 
@@ -376,6 +398,7 @@ Tự kiểm chạy lúc daemon khởi động cho từng hồ sơ, gồm cả `c
 | 30 | Tự kiểm sandbox thất bại (mục 9.4) | không |
 | 31 | Lệch `ipc_version` hoặc frame sai | không |
 | 70 | Lỗi nội bộ, panic | không chắc |
+| 71 | Launcher không dựng được sandbox, gồm mọi lỗi của chế độ launcher, kể cả panic (thêm 2026-12-25, WB-010 phần C). Worker không bao giờ dùng mã này; daemon ghi `sandbox.setup_failed` (`setup`), `workerSpawned = false` | không |
 
 Khi worker thoát, daemon đọc stdout của worker tới EOF và spool mọi frame còn lại, rồi mới ghi `WORKER_EXITED` (`workerId`, `exitCode`, `signal`, thời lượng, usage do daemon đo, `finalWorkerSeq` = seq cuối của stream worker đã spool sau khi rút cạn pipe) lên stream của mình (mục 06 §4). Nếu một tiến trình con giữ đầu ghi của pipe nên không có EOF, daemon kill phần còn lại của sandbox trước khi đọc tiếp. Rồi daemon đối chiếu mã thoát với event kết thúc trên stream của worker tính tới `finalWorkerSeq`:
 
@@ -397,7 +420,7 @@ Bổ sung 2026-12-24 (WB-010 phần B), dừng daemon: mọi đường thoát c�
 `EXECUTION_FAILED` của daemon mang `workerSpawned`, `finalWorkerSeq`, `exitCode`, `signal`, và `causationId` bằng `eventId` của `WORKER_EXITED` (mục 06 §4).
 
 `workerSpawned` nghĩa là "tiến trình agent có thể đã chạy", vì đó là thứ có side effect. Giá trị:
-- `false` khi chưa exec worker (mục 8.1, 9), và khi worker thoát mã 30 hoặc 31 (chưa tới `validate`, chưa spawn agent).
+- `false` khi chưa exec worker (mục 8.1, 9), và khi worker thoát mã 30 hoặc 31 (chưa tới `validate`, chưa spawn agent). Mã 71 của launcher cũng vậy (bổ sung 2026-12-25): `WORKER_STARTED` đã được ghi lúc spawn launcher, trước `Hello`, rồi mới tới `WORKER_EXITED` và `EXECUTION_FAILED`.
 - `true` với mọi trường hợp khác, kể cả crash không rõ thời điểm. Mã 12 có event kết thúc của worker nên không cần trường này.
 - Không suy luận từ event: daemon không biết chắc agent đã spawn hay chưa nếu worker crash giữa chừng, nên chọn giá trị an toàn.
 
@@ -409,6 +432,7 @@ Mã lỗi của tầng thực thi dùng đúng tên trong bảng mã của `09-e
 | | `exit_without_result` | worker thoát 0 mà không có event kết thúc | daemon |
 | | `protocol` | worker vi phạm IPC (mục 4.3) | daemon |
 | | `hung` | worker không thoát sau hạn kill (mục 12, 15) | daemon |
+| | `watchdog` | watchdog không đọc được tiến trình của attempt ba lần liền, nên daemon kill (mục 08 §5; chỉ Linux, khi không có cgroup; thêm 2026-12-25, WB-010 phần C). `workerSpawned = true` | daemon |
 | `worker.spawn_failed` | `workspace`, `secret`, `daemon_restart` | lỗi trước khi spawn (mục 8.1, 9); luôn `workerSpawned = false` | daemon |
 | `sandbox.setup_failed` | `setup`, `self_check` | không dựng được hồ sơ, hoặc tripwire mục 9.4 | daemon |
 | `worker.orphaned` | `daemon_restart` | worker của `boot_id` cũ (mục 14.4, 15) | daemon |
@@ -431,7 +455,7 @@ Mã lỗi của tầng thực thi dùng đúng tên trong bảng mã của `09-e
 
 **`STOP_WORKER`** (D-08; `reason` = `fenced`, `orphaned` hoặc `cancel_unconfirmed`, mục 06): kill ngay (SIGTERM, 5 s, rồi SIGKILL; container: stop 5 s), không gửi `Cancel` có ân hạn, ghi `WORKER_EXITED`, rồi dọn workspace.
 
-**Cách kill ở phần B của WB-010** (bổ sung 2026-12-24, khi chưa có sandbox; chi tiết ở `docs/specs/WB-010-tasks.md` 10.6): SIGKILL gửi tới từng pid, không gửi cho process group. Daemon nhìn bảng tiến trình trước (tối đa 1 s) và nhớ các tiến trình của attempt, rồi kill worker trong mọi trường hợp, rồi kill phần còn lại của cây. Dấu nhận biết là `WB_OUTPUT_DIR`; chưa dùng `WB_WORKER_ID` và `lsof +D` của mục 9.3. Phần C xem lại cho Linux; trên macOS việc đó thuộc ticket mở hồ sơ macOS.
+**Cách kill ở phần B của WB-010** (bổ sung 2026-12-24, khi chưa có sandbox; chi tiết ở `docs/specs/WB-010-tasks.md` 10.6): SIGKILL gửi tới từng pid, không gửi cho process group. Daemon nhìn bảng tiến trình trước (tối đa 1 s) và nhớ các tiến trình của attempt, rồi kill worker trong mọi trường hợp, rồi kill phần còn lại của cây. Dấu nhận biết là `WB_OUTPUT_DIR`; chưa dùng `WB_WORKER_ID` và `lsof +D` của mục 9.3. Phần C xem lại cho Linux; trên macOS việc đó thuộc ticket mở hồ sơ macOS. (2026-12-25: cách của Linux ở mục 15, bổ sung phần C.)
 
 **Dọn workspace** (mọi đường): chỉ sau khi mọi tiến trình của sandbox đã chết (Linux: pid namespace rỗng hoặc cgroup rỗng; macOS: quét cây con không còn tiến trình nào của process group; container: container đã dừng). Xoá đệ quy từ file descriptor của thư mục attempt (mục 5), không theo symlink ở bất kỳ cấp nào (`unlinkat` theo từng mục, không gọi xoá theo đường dẫn), và không vượt sang mount khác (mục 5); thư mục khác thiết bị được bỏ qua và ghi log. Trên macOS, tiến trình đã tự tách khỏi cây (spike S-07) có thể còn sống dù đã quét survivor theo mục 9.3: daemon không bao giờ theo link nên việc đua với tiến trình đó không làm daemon xoá hay đọc gì ngoài workspace. Với `fenced`: bỏ phần spool chưa ack của stream đó và ghi `EVENTS_DISCARDED` (mục 10); không phát event kết thúc cho execution, vì execution đã thuộc attempt khác.
 
@@ -543,6 +567,7 @@ Phía node, lúc khởi động và mỗi 60 s:
 - Một tiến trình là worker cũ chỉ khi pid còn sống **và** thời điểm bắt đầu trùng bản ghi. So thời điểm bắt đầu để không kill nhầm tiến trình khác dùng lại pid.
 - Worker cũ còn sống: kill theo mục 12 (Linux: pid namespace hoặc cgroup; macOS: process group cộng quét cây con, rồi quét survivor theo mục 9.3; container: tìm theo nhãn `wb.node_id` có `wb.boot_id` khác `boot_id` hiện tại, xoá cưỡng bức).
 - Sau khi worker cũ chắc chắn đã chết, daemon ghi `WORKER_EXITED` và `EXECUTION_FAILED` theo mục 14.4. `finalWorkerSeq` lấy từ spool, vì spool là nơi duy nhất biết daemon cũ đã nhận tới seq nào.
+- Bổ sung 2026-12-25 (WB-010 phần C), hồ sơ `process` trên Linux: pid trong bản ghi là của launcher bên ngoài, vốn đã chết cùng daemon cũ. Daemon mới tìm tiến trình số 1 qua tham số: so từng tham số (gồm worker id), cùng user, và pid bên trong namespace bằng 1; rồi kill qua pidfd. Tham số và `NSpid` của tiến trình không dumpable đọc được, đã đo trên runner. Một tiến trình số 1 của cùng user mà tham số rỗng hoặc không đọc được là "chưa chắc", không bao giờ là "đã chết". Nếu `/proc` che tiến trình của user khác thì lần tìm đó coi như hỏng và attempt vẫn mở. Chi tiết: `docs/specs/WB-010-tasks-c.md` mục 7.
 - Bản ghi bị xoá sau khi worker đã chết và hai event trên đã fsync.
 - Trong lúc chạy: worker đã đóng IPC mà tiến trình vẫn sống quá 10 s thì bị kill, mã `worker.crashed` (`reason = hung`).
 
@@ -561,6 +586,8 @@ Xác nhận phải do người ngồi tại máy node ghi, không qua web UI. L�
 4. Daemon nạp lại, báo danh sách xác nhận trong capability. Control plane ghi `AuditRecord` khi capability đổi.
 5. Mỗi `DISPATCH_TASK` hồ sơ `process` được kiểm lại (mục 8.2 bước 7). `context.repo.path` phải nằm trong đường dẫn đã xác nhận sau khi chuẩn hoá.
 6. Thu hồi: `wb-daemon grant --revoke --project <id>`. Execution đang chạy không bị dừng; dispatch mới bị từ chối.
+
+Bổ sung 2026-12-25 (WB-010 phần C): trước khi hỏi `yes`, lệnh nói rõ: mọi thứ trong thư mục được sao chép và agent đọc được, kể cả file mà git bỏ qua như `.env`, trừ khi policy chặn. Lệnh từ chối đường dẫn chạm danh sách luôn chặn. Daemon đọc `grants.toml` ở mỗi lần nhận task, nên thu hồi có hiệu lực ngay mà không cần tín hiệu; lệnh không gửi SIGHUP, và danh sách trong capability được cập nhật trong một phút (hoặc ngay khi có SIGHUP). `--revoke` không cần terminal. File có dòng không hiểu được thì mọi xác nhận đều vô hiệu.
 
 P0 không có hạn tự động cho xác nhận. Vỏ Tauri làm lại luồng này bằng giao diện về sau, vẫn ghi cùng file trên máy node.
 

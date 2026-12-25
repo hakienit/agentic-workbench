@@ -13,6 +13,8 @@
 //!   sides of a `Connect` stream.
 //! - `relay` (WB-008 2.15): a TCP relay that cuts, stalls or half closes connections.
 //! - `feed` (WB-010 10.1): the test feed, the files of a worker's run and processes.
+//! - `sandbox` (WB-010 part C): the guard of tests that use `sudo`, the open names of the design,
+//!   changes of the machine that are undone, and the process table.
 //!
 //! Every test calls `server.finish().await` at its end. Test names start with the criterion id.
 #![allow(
@@ -29,6 +31,7 @@ pub mod daemon;
 pub mod feed;
 pub mod node_client;
 pub mod relay;
+pub mod sandbox;
 pub mod scan;
 pub mod server;
 

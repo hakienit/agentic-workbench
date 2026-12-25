@@ -17,23 +17,26 @@ use wb_domain::event::{
     ExecutionError, ExecutionFailedPayload, ExecutionStartedPayload, OutputStatus, SourceType,
 };
 use wb_domain::policy::{PolicySnapshot, ShellMode};
-use wb_domain::values::{AgentFrameworkId, CredentialMode};
+use wb_domain::values::{AgentFrameworkId, CredentialMode, IsolationProfile};
 use wb_proto::pb;
 
 use crate::adapter::{AgentExecutionContext, AgentFrameworkAdapter};
 use crate::artifacts::{Evidence, OutDir, RESULT, Transcript};
 use crate::events::{EventSink, Events, Out, Refused};
+use crate::failpoint::Switches;
+use crate::harden::Before;
 use crate::ipc::{self, Frame, FrameError, IPC_VERSION, Start};
 use crate::process::{self, AgentSpawner, Control, Reason};
 use crate::redact::Redactor;
-use crate::{log, self_check};
+use crate::self_check::Rules;
+use crate::{log, relay, self_check};
 
 const COMPLETED: i32 = 0;
 const FAILED: i32 = 10;
 const CANCELLED: i32 = 11;
 const REFUSED: i32 = 12;
 const DAEMON_GONE: i32 = 20;
-const SANDBOX: i32 = 30;
+pub const SANDBOX: i32 = 30;
 const PROTOCOL: i32 = 31;
 
 pub type Frames = mpsc::Receiver<Result<Frame, FrameError>>;
@@ -50,13 +53,46 @@ fn invalid(message: &str) -> AgentError {
     error(ErrorCode::InputInvalid, message)
 }
 
+/// What `main` knows before the first frame.
+#[derive(Debug, Default, Clone)]
+pub struct Launch {
+    /// `--id`: the worker of `Start` must be this one.
+    pub worker_id: Option<String>,
+    pub switches: Switches,
+    pub before: Before,
+    /// `--self-check`: the probe of the daemon instead of a run.
+    pub probe: bool,
+}
+
+/// The checks of the probe over the targets of its frame. The error is the name of the item.
+fn probed(start: &pb::IpcStart, launch: &Launch) -> Result<(), &'static str> {
+    self_check::run(
+        &start.sandbox_check_paths,
+        &start.sandbox_check_address,
+        Rules::Probe,
+        &launch.switches,
+        launch.before,
+    )
+}
+
+impl Launch {
+    /// Without `--id` every worker is this one.
+    fn is_for(&self, worker: &str) -> bool {
+        self.worker_id.as_ref().is_none_or(|id| id == worker)
+    }
+}
+
 /// Returns the exit code of 04 section 11. `out` still has to be drained by the caller.
 pub async fn run<A: AgentFrameworkAdapter>(
     mut frames: Frames,
     out: Out,
     select: impl FnOnce(&AgentFrameworkId) -> Option<A>,
     redactor: Arc<Redactor>,
+    launch: Launch,
 ) -> i32 {
+    if launch.probe {
+        return probe(frames, &launch).await;
+    }
     let hello = Frame::Hello(pb::IpcHello {
         ipc_version: IPC_VERSION,
         build_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -80,11 +116,39 @@ pub async fn run<A: AgentFrameworkAdapter>(
             return PROTOCOL;
         }
     };
+    if !launch.is_for(&start.ids.worker.to_string()) {
+        log("Start is for another worker");
+        return PROTOCOL;
+    }
     let control = Control::new(start.grace, start.kill_grace);
     let listener = tokio::spawn(listen(frames, control.clone()));
-    let code = execute(start, control, out, select, redactor).await;
+    let code = execute(start, control, out, select, redactor, &launch).await;
     listener.abort();
     code
+}
+
+/// `--self-check` (docs/specs/WB-010-tasks-c.md 1.5): one `Start` that holds the version, the
+/// worker id and the targets, and no snapshot, so it is not parsed as that of a run. No frame goes
+/// back; the answer is the exit code.
+async fn probe(mut frames: Frames, launch: &Launch) -> i32 {
+    let start = match frames.recv().await {
+        Some(Ok(Frame::Start(start)))
+            if start.ipc_version == IPC_VERSION && launch.is_for(&start.worker_id) =>
+        {
+            start
+        }
+        _ => {
+            log("the probe needs a Start of this version for this worker");
+            return PROTOCOL;
+        }
+    };
+    match probed(&start, launch) {
+        Ok(()) => COMPLETED,
+        Err(why) => {
+            log(&format!("sandbox self-check: {why}"));
+            SANDBOX
+        }
+    }
 }
 
 /// From a `Start` whose envelope can be built to the final event.
@@ -94,20 +158,40 @@ async fn execute<A: AgentFrameworkAdapter>(
     out: Out,
     select: impl FnOnce(&AgentFrameworkId) -> Option<A>,
     redactor: Arc<Redactor>,
+    launch: &Launch,
 ) -> i32 {
-    if let Err(why) = self_check::check(&start.sandbox_check_paths, &start.sandbox_check_address) {
+    let events = Arc::new(Events::new(start.ids, redactor.clone(), out));
+    // Before the self-check, which takes the denied paths from the snapshot.
+    let snapshot = match verified(&start) {
+        Ok(snapshot) => snapshot,
+        Err(e) => {
+            failed(&events, &e).await;
+            return REFUSED;
+        }
+    };
+    let rules = Rules::Run {
+        process: snapshot.isolation == IsolationProfile::Process,
+        deny: &snapshot.filesystem.deny,
+    };
+    let checked = self_check::run(
+        &start.sandbox_check_paths,
+        &start.sandbox_check_address,
+        rules,
+        &launch.switches,
+        launch.before,
+    );
+    if let Err(why) = checked {
         log(&format!("sandbox self-check: {why}"));
         return SANDBOX;
     }
 
-    let events = Arc::new(Events::new(start.ids, redactor.clone(), out));
-    let checked = check(&start).and_then(|(input, snapshot)| {
+    let checked = check(&start, &snapshot).and_then(|input| {
         let adapter = select(&input.agent_definition.framework_id)
             .ok_or_else(|| invalid("no adapter for this framework"))?;
         adapter.validate(&input)?;
-        Ok((input, snapshot, adapter))
+        Ok((input, adapter))
     });
-    let (input, snapshot, adapter) = match checked {
+    let (input, adapter) = match checked {
         Ok(checked) => checked,
         Err(e) => {
             failed(&events, &e).await;
@@ -140,6 +224,14 @@ async fn execute<A: AgentFrameworkAdapter>(
         return FAILED;
     };
     let transcript = Arc::new(Mutex::new(transcript));
+    // Empty without a sandbox: there is then nothing to relay.
+    let socket = start.workspace.join("run/proxy.sock");
+    let url = &start.egress_proxy_url;
+    if !url.is_empty() && relay::start(url, socket).is_err() {
+        let why = "the relay to the egress proxy cannot be started";
+        failed(&events, &error(ErrorCode::RuntimeUnavailable, why)).await;
+        return FAILED;
+    }
     let execution = input.execution_id;
     let _ = events
         .runtime(EventPayload::ExecutionStarted(ExecutionStartedPayload {
@@ -180,6 +272,8 @@ async fn execute<A: AgentFrameworkAdapter>(
     // From here on a `Cancel` changes nothing, and no process of the group is left to write.
     control.claim_output();
     control.kill_group();
+    // In the sandbox also what left the group.
+    process::kill_and_collect();
 
     let end = decide(control.reason(), &output);
     let result = result_file(&end, &output, &redactor);
@@ -250,13 +344,18 @@ async fn listen(mut frames: Frames, control: Arc<Control>) {
     std::process::exit(code);
 }
 
-/// The checks before the adapter (2.3 step 4). The messages are fixed: none quotes the input.
-fn check(start: &Start) -> Result<(AgentExecutionInput, PolicySnapshot), AgentError> {
+/// The snapshot of `Start`, if it is the one that its hash names.
+fn verified(start: &Start) -> Result<PolicySnapshot, AgentError> {
     let snapshot = PolicySnapshot::from_json(&start.policy_snapshot)
         .map_err(|_| invalid("the policy snapshot is not valid"))?;
     if snapshot.hash != start.policy_snapshot_hash || !snapshot.hash_matches() {
         return Err(invalid("the hash of the policy snapshot does not match"));
     }
+    Ok(snapshot)
+}
+
+/// The checks before the adapter (2.3 step 4). The messages are fixed: none quotes the input.
+fn check(start: &Start, snapshot: &PolicySnapshot) -> Result<AgentExecutionInput, AgentError> {
     // Never the message of serde: it can quote the input.
     let input: AgentExecutionInput = serde_json::to_value(&start.input)
         .and_then(serde_json::from_value)
@@ -277,7 +376,7 @@ fn check(start: &Start) -> Result<(AgentExecutionInput, PolicySnapshot), AgentEr
             "cli-login is not supported",
         ));
     }
-    if !input.tools.iter().all(|t| tool_allowed(&snapshot, &t.name)) {
+    if !input.tools.iter().all(|t| tool_allowed(snapshot, &t.name)) {
         return Err(invalid("a tool is not allowed by the policy snapshot"));
     }
     let wall_clock = snapshot.limits.wall_clock_seconds;
@@ -289,13 +388,13 @@ fn check(start: &Start) -> Result<(AgentExecutionInput, PolicySnapshot), AgentEr
     let all = &input.permissions;
     if !all
         .iter()
-        .all(|p| covered(&snapshot, &start.workspace, all, p))
+        .all(|p| covered(snapshot, &start.workspace, all, p))
     {
         return Err(invalid(
             "a permission is not allowed by the policy snapshot",
         ));
     }
-    Ok((input, snapshot))
+    Ok(input)
 }
 
 fn tool_allowed(snapshot: &PolicySnapshot, name: &str) -> bool {

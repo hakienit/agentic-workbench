@@ -125,6 +125,34 @@ case "$subcommand" in
       exit 1
     fi
     echo "check-extra: git status unchanged by the release build"
+    # No test-only text in a release binary (CI-11 on the shipped files; WB-010 part C). The texts are the list of
+    # scripts/switch-texts.sh, the same as the search of scripts/check.sh. The control is a real release build with the
+    # feature (the feature refuses a build without debug assertions, so they are switched on for it) in a target folder of
+    # its own: each text of the control list must be found there, or the search proves nothing.
+    # shellcheck source=scripts/switch-texts.sh
+    . scripts/switch-texts.sh
+    release_dir="${CARGO_TARGET_DIR:-target}/release"
+    control_target="${CARGO_TARGET_DIR:-target}/wb-release-control"
+    disk_gate "$gate_release_gb" "$control_target"
+    run cargo build --release --locked -p wb-server -p wb-daemon -p wb-worker --features failpoints \
+      --config profile.release.debug-assertions=true --target-dir "$control_target"
+    step "no test-only text in the release binaries"
+    for name in wb-server wb-daemon wb-worker; do
+      [ -f "$release_dir/$name" ] || fail "$release_dir/$name is missing after the release build"
+      [ -f "$control_target/release/$name" ] || fail "$control_target/release/$name is missing after the control build"
+      while IFS= read -r text; do
+        grep -a -q -F -e "$text" "$control_target/release/$name" \
+          || fail "control failed: the release build of $name with failpoints does not hold '$text'; search for another text in scripts/switch-texts.sh"
+      done < <(switch_controls "$name")
+      n=0
+      while IFS= read -r text; do
+        n=$((n + 1))
+        if grep -a -q -F -e "$text" "$release_dir/$name"; then
+          fail "the release build of $name holds the test-only text '$text'"
+        fi
+      done < <(switch_texts "$name")
+      echo "check-extra: $name holds none of $n test-only texts (control: the build with failpoints holds them)"
+    done
     ;;
 
   workflow-lint)

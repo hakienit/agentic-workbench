@@ -13,8 +13,10 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use rustix::io::Errno;
 use rustix::process::{
-    Pid, Signal, WaitId, WaitIdOptions, getpgid, kill_process, kill_process_group, waitid,
+    Pid, Signal, WaitId, WaitIdOptions, WaitOptions, getpgid, kill_process, kill_process_group,
+    wait, waitid, waitpid,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, BufReader};
@@ -32,6 +34,8 @@ const MAX_STDERR: usize = 1024 * 1024;
 /// How long stdout is still read after the process ended, when a detached child holds it open.
 /// Only time inside `AgentProcess::next` counts.
 const DRAIN: Duration = Duration::from_secs(1);
+/// How often process 1 looks for orphans that have ended.
+const COLLECT_EVERY: Duration = Duration::from_millis(50);
 
 /// The group of the one agent of this process, for the ways out that have no `Control`: a panic and
 /// a daemon that is gone.
@@ -56,6 +60,51 @@ fn signal_group(leader: Pid, signal: Signal) {
     if getpgid(Some(leader)).ok() != Some(leader) {
         let _ = kill_process(leader, signal);
     }
+}
+
+/// Waits until `leader` has ended, and does not reap it. With `others`, meanwhile collects each of
+/// those that is an ended child.
+fn wait_for_exit(leader: Pid, others: Option<impl Fn() -> Vec<Pid>>) {
+    let mut how = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
+    if others.is_some() {
+        how |= WaitIdOptions::NOHANG;
+    }
+    while matches!(
+        waitid(WaitId::Pid(leader), how),
+        Ok(None) | Err(Errno::INTR)
+    ) {
+        if let Some(others) = &others {
+            for pid in others().into_iter().filter(|pid| *pid != leader) {
+                let _ = waitpid(Some(pid), WaitOptions::NOHANG);
+            }
+            std::thread::sleep(COLLECT_EVERY);
+        }
+    }
+}
+
+/// The processes of the pid namespace.
+fn in_proc() -> Vec<Pid> {
+    let entries = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    entries
+        .filter_map(|e| Pid::from_raw(e.file_name().to_str()?.parse().ok()?))
+        .collect()
+}
+
+/// After the agent has ended and before the evidence (docs/specs/WB-010-tasks-c.md 1.3): every
+/// process that is left in the sandbox is killed and collected, so that none writes into `out/`
+/// while it is read. Only as process 1.
+pub fn kill_and_collect() {
+    let collect = || wait(WaitOptions::empty()).map(drop);
+    kill_and_collect_as(std::process::id(), crate::harden::kill_all_others, collect);
+}
+
+fn kill_and_collect_as(pid: u32, kill: impl FnOnce(), mut wait: impl FnMut() -> Result<(), Errno>) {
+    if pid != 1 {
+        return;
+    }
+    kill();
+    // Ends with `CHILD`: a process that lost its parent is a child of process 1.
+    while matches!(wait(), Ok(()) | Err(Errno::INTR)) {}
 }
 
 /// What decided how the run ends. The first one stays.
@@ -264,11 +313,9 @@ impl AgentSpawner {
             (child.stdin.take(), child.stdout.take(), child.stderr.take());
         let (exit_seen, exited) = oneshot::channel();
         std::thread::spawn(move || {
-            let how = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
-            while matches!(
-                waitid(WaitId::Pid(group), how),
-                Ok(None) | Err(rustix::io::Errno::INTR)
-            ) {}
+            // Process 1 of the sandbox is the parent of every orphan, and collects them.
+            let others = (std::process::id() == 1).then_some(in_proc);
+            wait_for_exit(group, others);
             let _ = exit_seen.send(());
         });
         // Threads, not tasks: neither pipe may hold up the runtime, which reads stdout and runs the
@@ -613,6 +660,54 @@ pub(crate) mod tests {
                 AgentLine::Eof(status) => return (lines, status),
             }
         }
+    }
+
+    #[test]
+    fn only_process_1_kills_and_collects() {
+        for (pid, kills, waits) in [(2, 0, 0), (1, 1, 4)] {
+            let (mut killed, mut waited) = (0, 0);
+            let mut answers = [Ok(()), Err(Errno::INTR), Ok(()), Err(Errno::CHILD)].into_iter();
+            kill_and_collect_as(
+                pid,
+                || killed += 1,
+                || {
+                    waited += 1;
+                    answers.next().unwrap()
+                },
+            );
+            assert_eq!((killed, waited), (kills, waits), "pid {pid}");
+        }
+    }
+
+    #[test]
+    fn an_orphan_is_collected_and_the_exit_of_the_agent_is_still_seen() {
+        let sh = |script: &str| {
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args(["-c", script]).stdin(Stdio::piped());
+            command.spawn().unwrap()
+        };
+        let orphan = Pid::from_child(&sh("exit 0"));
+        let mut agent = sh("read line; exit 7");
+        let leader = Pid::from_child(&agent);
+        let input = std::cell::RefCell::new(agent.stdin.take());
+        // A zombie still takes signal 0; a collected process does not.
+        let there = |pid| rustix::process::test_kill_process(pid).is_ok();
+        // So that a collector that takes nothing fails the test and does not hang it.
+        let looks = std::cell::Cell::new(0);
+        wait_for_exit(
+            leader,
+            Some(|| {
+                looks.set(looks.get() + 1);
+                if !there(orphan) || looks.get() > 100 {
+                    // The agent ends now, so that the collecting meets its zombie.
+                    drop(input.take());
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                vec![orphan, leader]
+            }),
+        );
+        assert!(!there(orphan), "the orphan was not collected");
+        assert_eq!(agent.wait().unwrap().code(), Some(7));
     }
 
     #[test]

@@ -998,7 +998,7 @@ mod tests {
     use std::io::BufRead as _;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
     use std::os::unix::process::ExitStatusExt as _;
-    use std::process::{Command, Stdio};
+    use std::process::{Child, Command, Stdio};
     use std::time::Duration;
 
     use wb_proto::pb::{DaemonMessage, EventBatch, daemon_message};
@@ -1832,31 +1832,43 @@ mod tests {
                 .args(["--nocapture", "--test-threads=1"])
                 .env("SPOOL_KILL_DIR", tmp.path())
                 .stdout(Stdio::piped())
+                // A writer that panics says why here.
+                .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
             // Open until the writer is dead: else it dies of a closed pipe, between two writes.
             let mut lines = io::BufReader::new(child.stdout.take().unwrap()).lines();
-            let committed = lines
-                .by_ref()
-                .filter_map(|line| {
-                    let line = line.unwrap();
-                    line.rsplit_once("committed ")?.1.parse::<u64>().ok()
-                })
-                .find(|last| *last >= 60 + 33 * round)
-                .expect("the writer ended");
+            let mut said = Vec::new();
+            let committed = lines.by_ref().map(Result::unwrap).find_map(|line| {
+                let last = line.rsplit_once("committed ");
+                let Some(last) = last.and_then(|(_, n)| n.parse::<u64>().ok()) else {
+                    said.push(line);
+                    return None;
+                };
+                (last >= 60 + 33 * round).then_some(last)
+            });
+            let ended = |writer: Child| {
+                let out = writer.wait_with_output().unwrap();
+                let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+                let why = format!("round {round}: {}, stderr: {stderr:?}", out.status);
+                (out.status, why)
+            };
+            let Some(committed) = committed else {
+                panic!("the writer ended: {}, stdout: {said:?}", ended(child).1);
+            };
             // A different moment of the next writes in each round.
             std::thread::sleep(Duration::from_millis(3 * round));
             child.kill().unwrap();
-            let ended = child.wait().unwrap();
-            assert_eq!(ended.signal(), Some(9), "round {round}");
+            let (status, why) = ended(child);
+            assert_eq!(status.signal(), Some(9), "{why}");
             drop(lines);
 
             let mut spool = open(tmp.path(), NEXT);
-            assert!(!spool.gauge().damaged(), "round {round}");
+            assert!(!spool.gauge().damaged(), "{why}");
             let all = readable(&mut spool, A);
             let last = *all.last().unwrap();
-            assert!(last >= committed, "round {round}: {last} < {committed}");
-            assert_eq!(all, (1..=last).collect::<Vec<_>>(), "round {round}");
+            assert!(last >= committed, "{last} < {committed}, {why}");
+            assert_eq!(all, (1..=last).collect::<Vec<_>>(), "{why}");
         }
     }
 

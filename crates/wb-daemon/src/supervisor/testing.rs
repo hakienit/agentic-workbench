@@ -6,7 +6,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::net::SocketAddr;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -39,8 +39,12 @@ use super::journal::{self, Entry, Journal, Record};
 use super::{Copier, Parts, Shared, Sink, Space, attempt, lock, tree};
 use crate::adapters::Adapter;
 use crate::evidence::Refused;
+use crate::grants::Source;
 use crate::identity::testing::TempDir;
+use crate::limits::Cgroups;
+use crate::sandbox::Launch;
 use crate::spool::{Spool, WorkerStream};
+use crate::workspace::Deny;
 
 pub const NODE: Uuid = Uuid::from_u128(1);
 pub const FRAMEWORK: &str = "test-agent";
@@ -76,6 +80,9 @@ pub fn health() -> AdapterHealth {
 #[derive(Clone)]
 pub struct Order {
     pub deny: Vec<String>,
+    pub read_only: Vec<String>,
+    /// One limit of the policy with another value, by its name there.
+    pub limit: Option<(&'static str, u64)>,
     pub wall_clock_seconds: u64,
     pub max_events: u64,
     pub grace_ms: u64,
@@ -87,6 +94,8 @@ impl Default for Order {
     fn default() -> Order {
         Order {
             deny: Vec::new(),
+            read_only: Vec::new(),
+            limit: None,
             wall_clock_seconds: 120,
             max_events: 100_000,
             grace_ms: 100,
@@ -171,7 +180,7 @@ pub fn order(n: u128, o: &Order) -> pb::Command {
 }
 
 fn snapshot(execution: Uuid, o: &Order) -> PolicySnapshot {
-    let document = json!({
+    let mut document = json!({
         "schemaVersion": 1,
         "id": id(9),
         "agentExecutionId": execution,
@@ -181,7 +190,7 @@ fn snapshot(execution: Uuid, o: &Order) -> PolicySnapshot {
         "submitterUserId": id(7),
         "isolation": "process",
         "credential": {"mode": "cli-login", "provider": "anthropic"},
-        "filesystem": {"workspace": "rw", "readOnly": [], "deny": o.deny,
+        "filesystem": {"workspace": "rw", "readOnly": o.read_only, "deny": o.deny,
                        "repoAgentConfig": "ignore"},
         "network": {"allow": [], "allowIpLiterals": false, "allowPrivateRanges": false,
                     "allowPlainHttp": false},
@@ -196,6 +205,9 @@ fn snapshot(execution: Uuid, o: &Order) -> PolicySnapshot {
             "maxArtifactBytes": 1048576, "maxPolicyDenials": 20
         }
     });
+    if let Some((name, value)) = o.limit {
+        document["limits"][name] = value.into();
+    }
     let mut snapshot = PolicySnapshot::from_json(document.to_string().as_bytes()).unwrap();
     snapshot.hash = snapshot.compute_hash();
     snapshot
@@ -388,7 +400,6 @@ pub fn frames(events: &[pb::PlatformEvent]) -> Vec<u8> {
 /// What the stand-ins do, and what was asked of them. Isolation is skipped unless a test says
 /// otherwise: part B accepts nothing else.
 pub struct Stand {
-    pub isolation_off: AtomicBool,
     pub may_skip: AtomicBool,
     pub no_targets: AtomicBool,
     /// Each write of a worker stream takes 100 ms.
@@ -397,6 +408,12 @@ pub struct Stand {
     pub sweep_hangs: AtomicBool,
     /// `copy_repo` waits until it is stopped.
     pub slow_copy: AtomicBool,
+    /// `copy_repo` meets another name of a denied file.
+    pub second_name: AtomicBool,
+    /// The field with which the consent refuses; `None`: it asks for nothing.
+    pub consent: Mutex<Option<&'static str>>,
+    /// With a home folder here the real consent is asked, over the `grants.toml` of the node.
+    pub home: Mutex<Option<PathBuf>>,
     /// The disk is full from here on: every write of a worker stream fails after its worker died,
     /// and before that from this number on.
     pub full_after: OnceLock<u64>,
@@ -414,8 +431,24 @@ pub struct Stand {
     pub on_record: Mutex<Option<Box<dyn FnMut() + Send>>>,
     /// Runs when a verdict asks for the adapter of a command.
     pub on_adapter: Mutex<Option<Box<dyn Fn() + Send>>>,
+    /// Runs when the grants have been asked, before admission goes on.
+    pub after_consent: Mutex<Option<Box<dyn Fn() + Send>>>,
     /// The process table is not read while this is set.
     pub table_hangs: AtomicBool,
+    /// The program that is started as the launcher; `None`: the worker is started directly.
+    pub launcher: Mutex<Option<PathBuf>>,
+    pub proven: AtomicBool,
+    /// The reason of each withdrawal.
+    pub withdrawn: Mutex<Vec<&'static str>>,
+    /// The step with which the launcher's check refuses.
+    pub takes: Mutex<Option<&'static str>>,
+    /// A subtree and a process list in folders; unset: there is none.
+    pub cgroups: OnceLock<Cgroups>,
+    pub proc: OnceLock<PathBuf>,
+    /// Runs at each file of the evidence that is copied.
+    pub on_collect: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    /// Runs before each kill of a tree.
+    pub on_kill: Mutex<Option<Box<dyn FnMut() + Send>>>,
     /// Kills of a worker alone that reached it.
     pub worker_kills: AtomicU32,
     /// The limit of each deletion of a `run/` or of a leftover.
@@ -425,11 +458,13 @@ pub struct Stand {
 impl Default for Stand {
     fn default() -> Stand {
         Stand {
-            isolation_off: true.into(),
             may_skip: true.into(),
             no_targets: false.into(),
             sweep_hangs: false.into(),
             slow_copy: false.into(),
+            second_name: false.into(),
+            consent: Mutex::default(),
+            home: Mutex::default(),
             slow_write: false.into(),
             full_after: OnceLock::new(),
             refuse: Mutex::default(),
@@ -440,7 +475,16 @@ impl Default for Stand {
             full_records: 0.into(),
             on_record: Mutex::default(),
             on_adapter: Mutex::default(),
+            after_consent: Mutex::default(),
             table_hangs: false.into(),
+            launcher: Mutex::default(),
+            proven: false.into(),
+            withdrawn: Mutex::default(),
+            takes: Mutex::default(),
+            cgroups: OnceLock::new(),
+            proc: OnceLock::new(),
+            on_kill: Mutex::default(),
+            on_collect: Mutex::default(),
             worker_kills: 0.into(),
             runs: Mutex::default(),
         }
@@ -533,10 +577,6 @@ impl Parts for Fake {
         Ok(Box::new(Full(real, Arc::clone(&self.0))))
     }
 
-    fn isolation_off(&self) -> bool {
-        self.0.isolation_off.load(Ordering::SeqCst)
-    }
-
     fn may_skip(&self, _: &Path) -> bool {
         self.0.may_skip.load(Ordering::SeqCst)
     }
@@ -546,13 +586,58 @@ impl Parts for Fake {
             .then(|| (attempt.join("none/target"), "127.0.0.1:9".parse().unwrap()))
     }
 
-    fn table(&self) -> tree::Table {
+    fn consent(
+        &self,
+        data: &Path,
+        project: Uuid,
+        snapshot: &PolicySnapshot,
+        repo: Option<&Path>,
+    ) -> Result<Option<Source>, &'static str> {
+        if let Some(home) = &*lock(&self.0.home) {
+            let env = |name: &str| (name == "HOME").then(|| home.into());
+            let answer = crate::grants::check(data, &env, project, snapshot, repo);
+            if let Some(hook) = lock(&self.0.after_consent).as_ref() {
+                hook();
+            }
+            return answer;
+        }
+        match *lock(&self.0.consent) {
+            None => Ok(None),
+            Some(field) => Err(field),
+        }
+    }
+
+    fn launcher(&self) -> Option<PathBuf> {
+        lock(&self.0.launcher).clone()
+    }
+
+    fn proven(&self) -> bool {
+        self.0.proven.load(Ordering::SeqCst)
+    }
+
+    fn withdraw(&self, reason: &'static str) {
+        lock(&self.0.withdrawn).push(reason);
+    }
+
+    fn takes(&self, _: &Launch, _: &Path) -> Result<(), &'static str> {
+        lock(&self.0.takes).map_or(Ok(()), Err)
+    }
+
+    fn cgroups(&self) -> Option<&Cgroups> {
+        self.0.cgroups.get()
+    }
+
+    fn proc(&self) -> Option<&Path> {
+        self.0.proc.get().map(PathBuf::as_path)
+    }
+
+    fn table(&self, worker: Uuid) -> tree::Table {
         let stand = Arc::clone(&self.0);
         tree::Table::new(Arc::new(move |out| {
             while stand.table_hangs.load(Ordering::SeqCst) {
                 thread::sleep(Duration::from_millis(10));
             }
-            tree::read(out)
+            tree::read(out, worker)
         }))
     }
 
@@ -564,6 +649,9 @@ impl Parts for Fake {
         roots: &mut tree::Roots,
     ) -> bool {
         lock(&self.0.kills).push(out.to_owned());
+        if let Some(hook) = lock(&self.0.on_kill).as_mut() {
+            hook();
+        }
         !fails(&self.0.tree_fails) && tree::kill(table, out, worker, roots)
     }
 
@@ -622,12 +710,24 @@ impl Sink for Full {
 struct Folder(PathBuf, Arc<Stand>);
 
 impl Space for Folder {
-    fn copy_repo(&self, _: &Path, stopped: &dyn Fn() -> bool) -> io::Result<()> {
+    fn copy_repo(
+        &self,
+        source: &Path,
+        held: Option<OwnedFd>,
+        _: &Deny,
+        stopped: &dyn Fn() -> bool,
+    ) -> io::Result<()> {
+        if held.is_some() {
+            lock(&self.1.log).push(format!("copy held {}", source.display()));
+        }
         while self.1.slow_copy.load(Ordering::SeqCst) {
             if stopped() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             thread::sleep(Duration::from_millis(10));
+        }
+        if self.1.second_name.load(Ordering::SeqCst) {
+            return Err(crate::workspace::second_name());
         }
         Ok(())
     }
@@ -663,6 +763,9 @@ impl Copier for Folder {
     ) -> Result<(), Refused> {
         let path = &declared.logical_path;
         lock(&self.1.log).push(format!("collect {path}"));
+        if let Some(hook) = lock(&self.1.on_collect).as_mut() {
+            hook();
+        }
         let answer = lock(&self.1.refuse).get(path.as_str()).copied();
         match answer {
             Some("stopped") => {
@@ -756,6 +859,8 @@ pub struct Options {
     pub old_bytes: u64,
     pub max_workers: u32,
     pub timing: attempt::Timing,
+    /// A data directory with a short path, for a worker that uses the proxy's socket.
+    pub short: bool,
 }
 
 impl Default for Options {
@@ -765,6 +870,7 @@ impl Default for Options {
             old_bytes: 0,
             max_workers: 1,
             timing: attempt::Timing::default(),
+            short: false,
         }
     }
 }
@@ -775,7 +881,11 @@ impl Node {
     }
 
     pub fn with(options: Options) -> Node {
-        let tmp = TempDir::new();
+        let tmp = if options.short {
+            TempDir::short()
+        } else {
+            TempDir::new()
+        };
         let mut old = (Uuid::nil(), 0);
         if options.old_bytes > 0 {
             let earlier = open_spool(tmp.path(), id(1), options.cap);
@@ -815,8 +925,7 @@ impl Node {
             1,
         );
         let path = self.tmp.path().join("worker");
-        fs::write(&path, format!("{script}{body}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::adapters::testing::program(&path, &format!("{script}{body}\n"));
     }
 
     pub fn file(&self, name: &str, bytes: &[u8]) {

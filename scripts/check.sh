@@ -48,30 +48,79 @@ step "cargo clippy -p wb-server -p wb-daemon --features failpoints -- -D warning
 cargo clippy -p wb-server -p wb-daemon --features failpoints --target-dir "$acceptance_target" -- -D warnings
 step "cargo build -p wb-server -p wb-daemon --features failpoints"
 cargo build -q -p wb-server -p wb-daemon --features failpoints --target-dir "$acceptance_target"
-# The daemon starts the wb-worker next to itself, and the skip of the isolation accepts only the wb-fake-agent there.
-cargo build -q -p wb-worker -p wb-fake-agent --target-dir "$acceptance_target"
+# WB-010 part C: the wb-worker that the daemon starts next to itself in the acceptance tests is the failpoints build
+# (it knows the test switches of crates/wb-worker/src/failpoint.rs, which only a daemon that skips the isolation
+# sends). It is built alone: wb-server is never built together with wb-daemon and wb-worker in the shipped image.
+# The skip of the isolation accepts only the wb-fake-agent there.
+step "cargo clippy and cargo test -p wb-worker --features failpoints"
+cargo clippy -p wb-worker --features failpoints --target-dir "$acceptance_target" -- -D warnings
+cargo build -q -p wb-worker --features failpoints --target-dir "$acceptance_target"
+cargo build -q -p wb-fake-agent --target-dir "$acceptance_target"
+# The unit tests of the worker, once more with the feature: without it the half of the test of failpoint.rs that
+# accepts the switches never runs. wb-worker has no library target, so --bins holds all its unit tests.
+CARGO_TERM_COLOR=never cargo test -p wb-worker --features failpoints --bins --target-dir "$acceptance_target"
+# The same for the daemon: its unit tests with the feature (failpoint.rs and the code behind the switches) ran only
+# on a developer's machine before. wb-daemon has no library target either. Same target directory as the builds above.
+step "cargo test -p wb-daemon --features failpoints (unit tests)"
+CARGO_TERM_COLOR=never cargo test -p wb-daemon --features failpoints --bins --target-dir "$acceptance_target"
 export WB_SERVER_BIN="$acceptance_target/debug/wb-server"
 export WB_DAEMON_BIN="$acceptance_target/debug/wb-daemon"
-# CI-11 on the binaries themselves: a build without features holds no test-only switch. Both are built
-# here, since `cargo test` does not surely build both. The failpoints binaries are the control: without
-# a hit there, the search would prove nothing.
-step "no test-only switch in wb-server and wb-daemon"
-cargo build -q -p wb-server -p wb-daemon
-grep -a -q 'isolation is off (test build)' "$acceptance_target/debug/wb-daemon" \
-  || { echo "check.sh: control failed: no isolation warning in the failpoints build of wb-daemon" >&2; exit 1; }
-for name in wb-server wb-daemon; do
-  grep -a -q 'WB_TEST_' "$acceptance_target/debug/$name" \
-    || { echo "check.sh: control failed: no WB_TEST_ in the failpoints build of $name" >&2; exit 1; }
+# CI-11 on the binaries themselves: a build without features holds no test-only text. All three are built here, since
+# `cargo test` does not surely build them. The failpoints binaries are the control: each text of the list must be
+# found there, or the search would prove nothing. The list is scripts/switch-texts.sh (shared with the search of the
+# release binaries in scripts/check-extra.sh).
+# shellcheck source=scripts/switch-texts.sh
+. scripts/switch-texts.sh
+step "no test-only text in wb-server, wb-daemon and wb-worker"
+cargo build -q -p wb-server -p wb-daemon -p wb-worker
+for name in wb-server wb-daemon wb-worker; do
+  while IFS= read -r text; do
+    grep -a -q -F -e "$text" "$acceptance_target/debug/$name" \
+      || { echo "check.sh: control failed: no '$text' in the failpoints build of $name" >&2; exit 1; }
+  done < <(switch_controls "$name")
   plain="${CARGO_TARGET_DIR:-$PWD/target}/debug/$name"
   [ -f "$plain" ] || { echo "check.sh: $plain is missing" >&2; exit 1; }
-  if grep -a -q -e 'WB_TEST_' -e 'WB_FAILPOINTS' -e 'isolation is off (test build)' "$plain"; then
-    echo "check.sh: $name built without features holds a test-only switch" >&2; exit 1
-  fi
+  while IFS= read -r text; do
+    if grep -a -q -F -e "$text" "$plain"; then
+      echo "check.sh: $name built without features holds the test-only text '$text'" >&2; exit 1
+    fi
+  done < <(switch_texts "$name")
 done
 step "cargo test --workspace"
 mkdir -p target
 test_out="$PWD/target/check-cargo-test.out"  # cargo test output only: no secrets (tests never print them)
-CARGO_TERM_COLOR=never cargo test --workspace --no-fail-fast 2>&1 | tee "$test_out"
+# On Linux the real wb-worker outside the sandbox ends with exit 30 (its self-check), unless it is the failpoints build
+# that the tests start with --failpoint-skip-self-check (WB-010-tasks-c.md section 12, choice 2). So the integration tests
+# of wb-worker that start it (all of crates/wb-worker/tests except version.rs) run once, in a run of their own with the
+# feature; the feature is never switched on for the whole workspace. The plain run leaves them out, and still runs the
+# unit tests and tests/version.rs of the worker (the version test needs no sandbox). Both runs go into one output file, so
+# the acceptance summary below sees every test. A count below proves that no test of the worker is lost.
+# ponytail: tests/version.rs runs in both runs (3 tests twice); the summary needs at least 9, so it stays correct.
+plain_out="$PWD/target/check-cargo-test-plain.out"
+worker_out="$PWD/target/check-cargo-test-worker.out"
+plain_rc=0
+worker_rc=0
+CARGO_TERM_COLOR=never cargo test --workspace --exclude wb-worker --no-fail-fast 2>&1 | tee "$plain_out" || plain_rc=$?
+step "cargo test -p wb-worker (unit tests and version.rs, no feature)"
+CARGO_TERM_COLOR=never cargo test -p wb-worker --no-fail-fast --bins --test version 2>&1 | tee -a "$plain_out" || plain_rc=$?
+step "cargo test -p wb-worker --features failpoints --test '*' (the tests that start the worker)"
+CARGO_TERM_COLOR=never cargo test -p wb-worker --features failpoints --no-fail-fast --test '*' 2>&1 | tee "$worker_out" || worker_rc=$?
+cat "$plain_out" "$worker_out" >"$test_out"
+[ "$plain_rc" -eq 0 ] && [ "$worker_rc" -eq 0 ] || { echo "check.sh: cargo test failed (plain run $plain_rc, worker run $worker_rc)" >&2; exit 1; }
+
+# No test of the worker is lost: every file of crates/wb-worker/tests ran in the run with the feature, and what that
+# run reports (passed, failed, ignored) is as many tests as the binaries list.
+step "no test of wb-worker lost"
+for file in crates/wb-worker/tests/*.rs; do
+  name=$(basename "$file")
+  grep -q "^ *Running tests/$name " "$worker_out" \
+    || { echo "check.sh: tests/$name of wb-worker did not run in the run with the feature failpoints" >&2; exit 1; }
+done
+listed=$(cargo test -p wb-worker --features failpoints --test '*' -- --list 2>/dev/null | sed -nE 's/^([0-9]+) tests?, .*/\1/p' | awk '{ n += $1 } END { print n + 0 }')
+reported=$(sed -nE 's/^test result: [A-Za-z]+\. ([0-9]+) passed; ([0-9]+) failed; ([0-9]+) ignored.*/\1 \2 \3/p' "$worker_out" | awk '{ n += $1 + $2 + $3 } END { print n + 0 }')
+[ "$listed" -gt 0 ] && [ "$listed" -eq "$reported" ] \
+  || { echo "check.sh: the run with the feature failpoints reports $reported tests of wb-worker, the binaries list $listed" >&2; exit 1; }
+echo "    wb-worker: $reported tests ran with the feature failpoints (the same number as listed)"
 
 # 3C-09: show that the acceptance criteria ran, per group. Runs only after a green cargo test.
 # EXPECTED PREFIXES (edit here; one entry per line, "GROUP=key" or "GROUP=key:min"). A key is a
@@ -130,6 +179,10 @@ expected+=("9C=t9c01" "9C=t9c02" "9C=t9c03" "9C=t9c04" "9C=t9c05" "9C=t9c06" "9C
 i=1; while [ "$i" -le 20 ]; do expected+=("10A=t10a$(printf %02d "$i")"); i=$((i + 1)); done
 # 10B (WB-010 part B): t10b02 in tests/ci11_features.rs, the rest in tests/d_supervisor.rs. One test per criterion.
 i=1; while [ "$i" -le 18 ]; do expected+=("10B=t10b$(printf %02d "$i")"); i=$((i + 1)); done
+# 10C (WB-010 part C): only the four consent criteria, in crates/wb-acceptance/tests/d_consent.rs, run here on every
+# system (they use a pseudo terminal, no sandbox). The other 17 keys need the installed sandbox: the job sandbox-linux
+# counts them (scripts/sandbox-check.sh, 21 keys).
+i=12; while [ "$i" -le 15 ]; do expected+=("10C=t10c$(printf %02d "$i")"); i=$((i + 1)); done
 expected+=("CI-01=ci01" "CI-02=ci02" "CI-03=ci03" "CI-06=ci06" "CI-07=ci07" "CI-11=ci11" "CI-05=ci05")
 expected+=("CI-08=t3b26" "CI-08=t3b27" "CI-10=t3c06")
 
@@ -143,7 +196,7 @@ awk -v expect="${expected[*]}" '
     else if (n ~ /^t5a[0-9][0-9]/) seen[substr(n, 1, 5)]++
     else if (n ~ /^t8[a-d][0-9][0-9]/) seen[substr(n, 1, 5)]++
     else if (n ~ /^t9[bc][0-9][0-9]/) seen[substr(n, 1, 5)]++
-    else if (n ~ /^t10[ab][0-9][0-9]/) seen[substr(n, 1, 6)]++
+    else if (n ~ /^t10[abc][0-9][0-9]/) seen[substr(n, 1, 6)]++
     else if (match(n, /^ci[0-9][0-9]_t3c[0-9][0-9]_/)) seen[substr(n, 6, 5)]++
     if (n ~ /^ci[0-9][0-9]/)       seen[substr(n, 1, 4)]++
     else if (bin ~ /^ci[0-9][0-9]_/) seen[substr(bin, 1, 4)]++

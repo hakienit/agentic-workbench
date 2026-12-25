@@ -4,7 +4,11 @@
      Installed as ~/Library/LaunchAgents/wb-daemon.plist, mode 0600, after sed replaced @HOME@ with
      the home directory (launchd expands neither ~ nor variables). It holds no secret.
      The flag launchd of run turns the exit codes 3 and 4 into 0, so that KeepAlive with
-     SuccessfulExit false does not restart a disabled or de-enrolled node. -->
+     SuccessfulExit false does not restart a disabled or de-enrolled node.
+     ExitTimeOut 75: after SIGTERM, launchd waits 75 s before SIGKILL (the stop time of the systemd units).
+     NumberOfFiles 16384 is the same value as LimitNOFILE of the systemd units.
+     Do not add keys that confine or hide the daemon (for example a sandbox profile or a changed
+     working directory of the home folder): the worker sandbox is built by the daemon itself. -->
 <plist version="1.0">
 <dict>
   <key>Label</key>
@@ -26,6 +30,13 @@
   <integer>10</integer>
   <key>Umask</key>
   <integer>63</integer>
+  <key>ExitTimeOut</key>
+  <integer>75</integer>
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>16384</integer>
+  </dict>
   <key>StandardErrorPath</key>
   <string>@HOME@/Library/Logs/wb-daemon/wb-daemon.log</string>
   <key>StandardOutPath</key>

@@ -11,6 +11,9 @@ use std::time::Duration;
 use uuid::Uuid;
 use wb_proto::pb;
 
+use crate::sandbox::Faults;
+#[cfg(feature = "failpoints")]
+use crate::sandbox::WORKER_SWITCHES;
 use crate::{Failure, spool};
 
 #[cfg(all(feature = "failpoints", not(debug_assertions)))]
@@ -26,6 +29,19 @@ pub fn daemon_version(env: Env) -> String {
     }
     let _ = env;
     env!("CARGO_PKG_VERSION").to_owned()
+}
+
+/// The fault of the launcher that the file of `WB_TEST_SANDBOX_FAULT_FILE` names, read at every
+/// start of the launcher, the probe too (WB-010 part C, section 9). None in a normal build.
+pub fn sandbox_faults(env: Env) -> Faults {
+    #[cfg(feature = "failpoints")]
+    if let Some(file) = env("WB_TEST_SANDBOX_FAULT_FILE")
+        && let Ok(name) = std::fs::read_to_string(file)
+    {
+        return Faults::from_name(name.trim()).unwrap_or_default();
+    }
+    let _ = env;
+    Faults::default()
 }
 
 /// `daemon.renew_discard` in `WB_FAILPOINTS`: every renewed certificate is dropped before anything
@@ -329,6 +345,77 @@ pub fn disk_delay(env: Env) -> Duration {
 pub enum Point {
     AfterExitHandled,
     CrashInWorkspacePrep,
+}
+
+/// The two places where a test build waits for the test, so that it can look at the process table
+/// before anything is read or deleted (WB-010 part C, section 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    /// Before the first evidence file is copied.
+    Evidence,
+    /// Before the first deletion in a workspace.
+    Delete,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The stops that this thread has passed.
+    pub static PASSED: std::cell::RefCell<Vec<Stop>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// With `WB_TEST_STOP_DIR` the daemon makes the file `<folder>/<name>` and waits for
+/// `<folder>/<name>.go`.
+pub fn stop(at: Stop) {
+    #[cfg(test)]
+    PASSED.with_borrow_mut(|passed| passed.push(at));
+    #[cfg(feature = "failpoints")]
+    if let Some(dir) = std::env::var_os("WB_TEST_STOP_DIR") {
+        wait_in(Path::new(&dir), at);
+    }
+    let _ = at;
+}
+
+#[cfg(feature = "failpoints")]
+fn wait_in(dir: &Path, at: Stop) {
+    let name = match at {
+        Stop::Evidence => "evidence",
+        Stop::Delete => "delete",
+    };
+    if std::fs::write(dir.join(name), "").is_err() {
+        return;
+    }
+    let go = dir.join(format!("{name}.go"));
+    // A test that is gone takes its folder with it, and holds nothing up.
+    while !go.exists() && dir.exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// What the daemon tells the worker after `run --id <id>` when it starts it without the sandbox:
+/// the worker then leaves out the checks of it. A normal build never does that.
+pub fn worker_switches(isolation_off: bool) -> &'static [&'static str] {
+    #[cfg(feature = "failpoints")]
+    if isolation_off {
+        return &std::hint::black_box(&WORKER_SWITCHES)[..1];
+    }
+    let _ = isolation_off;
+    &[]
+}
+
+/// Whether `rest` is only what may follow `run --id <id>` of a worker that the search of a start
+/// takes for one: nothing, and in a test build the known switches.
+#[cfg(any(target_os = "linux", test))]
+pub fn only_worker_switches(rest: &[&[u8]]) -> bool {
+    #[cfg(feature = "failpoints")]
+    {
+        let known = std::hint::black_box(&WORKER_SWITCHES);
+        rest.iter()
+            .all(|arg| known.iter().any(|name| name.as_bytes() == *arg))
+    }
+    #[cfg(not(feature = "failpoints"))]
+    {
+        rest.is_empty()
+    }
 }
 
 /// Sends SIGKILL to the daemon itself when `WB_FAILPOINTS` names `point`; else nothing.
@@ -651,5 +738,22 @@ mod tests {
             assert_eq!(ended("x,daemon.after_exit_handled").signal(), Some(9));
             assert_eq!(ended("daemon.crash_in_workspace_prep").code(), Some(0));
         }
+    }
+
+    /// Only the `failpoints` build reads the file, at every call.
+    #[test]
+    fn a_fault_of_the_launcher_is_named_by_a_file() {
+        let tmp = crate::identity::testing::TempDir::new();
+        let file = tmp.path().join("fault");
+        let env = |name: &str| {
+            (name == "WB_TEST_SANDBOX_FAULT_FILE").then(|| file.clone().into_os_string())
+        };
+        assert_eq!(sandbox_faults(&env), Faults::default());
+        std::fs::write(&file, "drop_deny\n").unwrap();
+        let named = sandbox_faults(&env);
+        #[cfg(feature = "failpoints")]
+        assert_eq!(named, Faults::DROP_DENY);
+        #[cfg(not(feature = "failpoints"))]
+        assert_eq!(named, Faults::default());
     }
 }

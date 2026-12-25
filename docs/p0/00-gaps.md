@@ -322,6 +322,15 @@ Câu trả lời này KHÔNG duyệt:
 - NOT RUN: một ý của 10B-12, tới hạn ở M4.
 - PM có thể đảo quyết định này. Mã chưa chạy worker nào ngoài bài kiểm.
 
+**Duyệt lần 47 (PM, 2026-12-25): giới hạn của phần C của WB-010.** PM trả lời "đồng ý giới hạn phần C". Các điểm nằm ở `WB-010.md`, mục "Part C, results", "For the PM".
+- Chấp nhận: P2, P3, P4, P6, P8, P9, P10, và việc xác nhận của chủ máy chỉ giới hạn thư mục, không giới hạn host hay shell.
+- Vẫn là việc phải làm: P1 (người giao việc là chủ của node) trước khi M4 giao việc; P7 (đọc ClientHello, SEC-08) trước khi đóng M4.
+- Chưa quyết: P5, file mà git bỏ qua như `.env`. Hạn là trước phần E và trước khi M4 giao việc.
+
+**Quyết định thay PM (advisor) 6 (2026-12-25): chấp nhận phần C của WB-010.** Bằng chứng ở `WB-010.md`, mục "Part C, results": mười job xanh trên cây dành cho `main` (run 51695348171), 21/21 tiêu chí trên Linux, security-reviewer và code-reviewer chấp nhận bản cuối.
+- NOT RUN: thử phá mã trên Linux, aarch64, máy Linux thường, CLI thật.
+- PM có thể đảo quyết định này. Chưa có đường giao việc thật nào khởi động worker.
+
 ## Khoảng trống
 
 **G-01. "12 component" nhưng digest liệt kê 16.** Đã giải quyết bằng văn bản gốc (source-details.md §1): 12 là bảng trách nhiệm (API Gateway, Project Service, Workflow Orchestrator, Task Dispatcher, Agent Registry, Policy Engine, Workflow Backend, Event Store, Message Transport, Node Daemon, Worker Runtime, Framework Adapter). Artifact Storage và 3 nhóm adapter còn lại (LLM Provider, Tool, Testing) không được đếm. Cách đọc trước đây của kiến trúc sư (4 nhóm Extensibility là extension point) bị thay. P0 vẫn cần Artifact Storage cho AC-13: là module `artifacts` của `wb-server`, không phải component thứ 13.

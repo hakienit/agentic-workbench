@@ -127,7 +127,9 @@ jobs:
 
   release:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # 60 (was 30): the job now also builds the three binaries with the feature failpoints, as the control of the search
+    # for test-only texts in the release binaries (scripts/check-extra.sh release).
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -162,7 +164,7 @@ jobs:
   # WB-009 part A: the systemd units on a hosted Ubuntu runner and the LaunchAgent on a hosted Mac, installed by the
   # written steps of deploy/service/README.md and tested by crates/wb-acceptance/tests/s_service.rs. The script changes
   # the machine (sudo, a system user, services), so it refuses to run unless both variables below are set; the runner
-  # sets RUNNER_ENVIRONMENT itself, and WB_SERVICE_TESTS is set in these two jobs and nowhere else. No container: the
+  # sets RUNNER_ENVIRONMENT itself, and WB_SERVICE_TESTS is set in these two jobs, in sandbox-linux and nowhere else. No container: the
   # job needs the runner's own systemd and launchd. No secret and no new action. The runner is thrown away.
   service-linux:
     runs-on: ubuntu-24.04
@@ -197,6 +199,28 @@ jobs:
         run: brew install postgresql@17
       - name: Service tests
         run: scripts/service-check.sh macos
+
+  # WB-010 part C: the `process` sandbox on a hosted Ubuntu runner, as the runner user with no container. The script
+  # installs the AppArmor file, wb-daemon and wb-worker by the written steps of deploy/service/README.md (sudo is used by
+  # the script only) and runs the tests of 10C-01 to 10C-21 one at a time. It refuses to run unless both guard variables
+  # are set (this job sets WB_SERVICE_TESTS; the runner sets RUNNER_ENVIRONMENT). Waits for the tests of C-08 and C-13:
+  # until they exist the script fails with NOT RUN, and so does this job; a missing key is a failure, never a pass. No
+  # secret, no cache, no new action. The runner is thrown away.
+  sandbox-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      WB_SERVICE_TESTS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Report disk space
+        run: df -h / /mnt 2>/dev/null || df -h /
+      - name: Install the pinned toolchain
+        run: rustup toolchain install 1.99.0 --profile minimal --component rustfmt,clippy
+      - name: Sandbox tests
+        run: scripts/sandbox-check.sh
 
   workflow-lint:
     runs-on: ubuntu-24.04

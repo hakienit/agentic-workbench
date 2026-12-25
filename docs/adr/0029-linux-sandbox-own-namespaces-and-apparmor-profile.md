@@ -3,6 +3,14 @@
 Status: accepted 2026-12-24. Point 4 (an administrator step on each node) approved by the PM (`docs/p0/00-gaps.md`, approval 39); the technical points accepted after the security review of the same day, whose seven findings are in the text. The code itself (launcher, filter, self-check) is read by the security-reviewer before part C of WB-010 merges. Details ADR-0003 points 3 and 4; the evidence is `docs/p0/spikes/sp-08-linux-sandbox.md`.
 Ticket: WB-002 (SP-08), WB-010 (10-T-10)
 
+Update 2026-12-25 (WB-010 part C, task C-01; the decision does not change, the text below stays as accepted):
+- **Point 1.** Every call number above the highest one that was read answers `ENOSYS`. The highest number read is 462, from the tables of Linux v6.12 for x86_64 and aarch64. The unused numbers below it answer `ENOSYS` too (x86_64 336 to 423; aarch64 244 to 259 and 295 to 423; built and checked with C-04), because a newer kernel could fill them. Point 1 says `EPERM` for every other refused call; this rule refuses calls that point 1 let through, and `ENOSYS` lets a program fall back as on an older kernel. It narrows the consequence "a call that a newer kernel adds passes". Exception on x86_64: a kernel that has `uretprobe` (335) and `uprobe` (336) lets both pass every filter (`docs/p0/08` §16). The family rule also holds for `socketpair`.
+- **Point 1, one more rule.** `prlimit64` with a pid other than 0 is refused, because the agent could otherwise change the limits of the worker (cut its transcript or kill it).
+- **Point 3.** The shared function is `crates/wb-domain/src/seccomp.rs`, behind a feature that only daemon, worker and tests switch on. It gives three programs, because `seccompiler` has one error code per program and knows neither x32 nor "above a number".
+- **Point 5.** The self-check also counts the filters: the number must grow by exactly three when the worker applies its own. Only the growth counts, because a runtime or a unit can have filters of its own.
+- **Consequences, AppArmor.** Borrowing the permission through `aa-exec -p wb-daemon` is now measured on the hosted Ubuntu 24.04 runner (commit 8ece577, run 51648324827): a program of an ordinary user got its user namespace that way, and without it the kernel refused. "Reasoned, not tested" no longer holds. The PM accepted this risk with this ADR.
+- Details: `docs/specs/WB-010-tasks-c.md` sections 2 and 9.
+
 ## Context
 - ADR-0003 asks for namespaces, Landlock and seccomp on Linux. It leaves the crates and the way to build namespaces open.
 - Ubuntu 24.04 refuses unprivileged user namespaces through AppArmor. On the unchanged machine neither our code nor `bwrap` starts. With a small profile both pass the same 38 checks.

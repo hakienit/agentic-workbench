@@ -218,6 +218,10 @@ pub struct AdapterHealth {
     pub checked_at: Timestamp,
     /// Files of a repository that configure this framework (03 section 11.6).
     pub repo_config_paths: Vec<String>,
+    /// Files of the home folder that the sandbox gives to the agent empty and read-only, relative
+    /// to it (WB-010 tasks, part C, section 3.1). The daemon knows no such name itself.
+    #[serde(default)]
+    pub read_only_home_files: Vec<String>,
 }
 
 /// An unsigned integer as the wire writes it: `pbjson` gives a decimal string for 64 bits, and a
@@ -290,7 +294,8 @@ mod tests {
             "credentialModes": ["api-key"],
             "capabilities": ["subagents", "structured_output", "in_band_approval", "token_usage"],
             "detail": "d", "checkedAt": "2026-12-24T08:30:00.000000Z",
-            "repoConfigPaths": [".claude/"]
+            "repoConfigPaths": [".claude/"],
+            "readOnlyHomeFiles": [".agent/settings.json"]
         })
     }
 

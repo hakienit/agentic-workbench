@@ -20,6 +20,31 @@ const STATES: [&str; 6] = [
     "reenroll_required",
 ];
 
+/// Why no adapter is reported, as `run` left it for `status`.
+const ADAPTERS: &str = "adapters";
+/// What `run` says of the `process` profile, one line, left for `status`.
+const PROFILE: &str = "profile";
+
+/// Keeps the word of `run` for `status`; `None` removes the one of an earlier check.
+pub fn say_adapters(data: &Path, refused: Option<&str>) -> std::io::Result<()> {
+    keep(data, ADAPTERS, refused)
+}
+
+/// The same for the line about the `process` profile.
+pub fn say_profile(data: &Path, line: Option<&str>) -> std::io::Result<()> {
+    keep(data, PROFILE, line)
+}
+
+fn keep(data: &Path, name: &str, text: Option<&str>) -> std::io::Result<()> {
+    let Some(text) = text else {
+        return match std::fs::remove_file(data.join(name)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    };
+    identity::write_file(data, name, text.as_bytes())
+}
+
 /// Smallest, largest and default value of a timing, the ranges of 2.1.
 pub const HEARTBEAT_MS: (u64, u64, u64) = (1_000, 60_000, 15_000);
 pub const BACKOFF_MAX_MS: (u64, u64, u64) = (1_000, 300_000, 60_000);
@@ -148,8 +173,20 @@ pub fn status(data: &Path) -> Result<String, Failure> {
     } else {
         read(data, &id.pubkey_sha256).state
     };
+    // Only a known word: the file is never printed.
+    let adapters = identity::read_small(&data.join(ADAPTERS), 64)
+        .ok()
+        .filter(|word| *word == crate::adapters::OTHER_VERSION)
+        .map(|word| format!("adapters: not reported, {word}\n"))
+        .unwrap_or_default();
+    let profile = identity::read_small(&data.join(PROFILE), 1024)
+        .ok()
+        // One line of plain text, so that it can add no line of its own to the answer.
+        .filter(|line| line.bytes().all(|b| b.is_ascii_graphic() || b == b' '))
+        .map(|line| format!("isolation/process: {line}\n"))
+        .unwrap_or_default();
     Ok(format!(
-        "node_id: {}\ncontrol_plane_url: {}\npubkey_sha256: {}\ncert_not_after: {}\nstate: {state}\nprocess: {}\n",
+        "node_id: {}\ncontrol_plane_url: {}\npubkey_sha256: {}\ncert_not_after: {}\nstate: {state}\nprocess: {}\n{adapters}{profile}",
         id.node_id,
         id.url.text,
         id.pubkey_sha256,
@@ -218,6 +255,36 @@ mod tests {
                     .contains("\nstate: connecting\n")
             );
         }
+    }
+
+    #[test]
+    fn status_names_why_no_adapter_is_reported() {
+        let tmp = TempDir::new();
+        enrolled(tmp.path(), 2999);
+        let line = "\nadapters: not reported, worker_version\n";
+        say_adapters(tmp.path(), None).unwrap();
+        assert!(!status(tmp.path()).unwrap().contains("adapters:"));
+        say_adapters(tmp.path(), Some(crate::adapters::OTHER_VERSION)).unwrap();
+        assert!(status(tmp.path()).unwrap().ends_with(line));
+        // What is not a word of the daemon is not printed.
+        say_adapters(tmp.path(), Some("x\nnode_id: y")).unwrap();
+        assert!(!status(tmp.path()).unwrap().contains("node_id: y"));
+        say_adapters(tmp.path(), None).unwrap();
+        assert!(!tmp.path().join(ADAPTERS).exists());
+    }
+
+    #[test]
+    fn status_says_what_run_said_of_the_process_profile() {
+        let tmp = TempDir::new();
+        enrolled(tmp.path(), 2999);
+        let said = "not reported, landlock_too_old (landlock_too_old errno 0)";
+        say_profile(tmp.path(), Some(said)).unwrap();
+        let line = format!("\nisolation/process: {said}\n");
+        assert!(status(tmp.path()).unwrap().ends_with(&line));
+        say_profile(tmp.path(), Some("x\nnode_id: y")).unwrap();
+        assert!(!status(tmp.path()).unwrap().contains("isolation"));
+        say_profile(tmp.path(), None).unwrap();
+        assert!(!tmp.path().join(PROFILE).exists());
     }
 
     #[test]

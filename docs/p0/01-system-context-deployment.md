@@ -384,6 +384,8 @@ Ghi chú 2026-12-24 (WB-009, sửa cùng ngày theo WB-010 phần B): từ phầ
 
 Thư mục dữ liệu mặc định: `~/Library/Application Support/wb-daemon` (macOS), `$XDG_STATE_HOME/wb-daemon`, không có biến đó thì `$HOME/.local/state/wb-daemon` (Linux, user), `/var/lib/wb-daemon` (Linux, system unit, khi cả hai biến không có đường dẫn tuyệt đối). Heartbeat, lease, trần backoff kết nối lại và các mốc thời gian khác do control plane quyết và gửi trong `Welcome`, không nằm trong file này (ADR-0002, ADR-0005, ADR-0018). P0 không có khoá `transport`: chỉ có đường stream (ADR-0019, proposed, ĐX-63).
 
+Bổ sung 2026-12-25 (WB-010 phần C; file và hướng dẫn cài làm ở C-02 và C-09): node Linux muốn có hồ sơ `process` cần `wb-worker` nằm cạnh `wb-daemon`, và trên Ubuntu 24.04 cần một bước của người quản trị máy: cài một lần, bằng quyền root, file AppArmor `wb-daemon.apparmor` cho đúng đường dẫn `/usr/local/bin/wb-daemon` (ADR-0029 điểm 4). Binary ở đường dẫn khác không được file này cho phép. Khoá `upstream_proxy` ở bảng trên vẫn chưa được đọc: có nó thì daemon từ chối khởi động.
+
 ## 10. Phiên bản và nâng cấp trong P0 (đề xuất của kiến trúc sư)
 
 Một số phiên bản `MAJOR.MINOR.PATCH` chung cho `wb-server`, `wb-daemon`, `wb-worker`, bản build web và image.
@@ -391,7 +393,7 @@ Một số phiên bản `MAJOR.MINOR.PATCH` chung cho `wb-server`, `wb-daemon`, 
 Luật lệch phiên bản. Đây là cách chứng minh AP-10: control plane và node nâng cấp độc lập trong một khoảng cho phép.
 - `wb-server` ở phiên bản `N.M` nhận daemon cùng `MAJOR` và có `MINOR` là `M` hoặc `M-1`. Daemon ngoài khoảng này bị từ chối ngay ở handshake, kèm lý do, và UI hiện lý do đó.
 - Handshake mang phiên bản binary và phiên bản schema của giao thức. Quy tắc phiên bản schema: `06-event-protocol.md`.
-- `wb-worker` luôn cùng phiên bản với daemon spawn nó. Hai binary đi chung một archive; image `container` dùng tag bằng phiên bản daemon. Daemon kiểm phiên bản worker lúc khởi động. (Ghi chú 2026-12-24: WB-010 phần B chưa làm bước kiểm này; daemon chỉ kiểm `ipc_version` trong `Hello` của mỗi worker.)
+- `wb-worker` luôn cùng phiên bản với daemon spawn nó. Hai binary đi chung một archive; image `container` dùng tag bằng phiên bản daemon. Daemon kiểm phiên bản worker lúc khởi động. (Ghi chú 2026-12-24: WB-010 phần B chưa làm bước kiểm này; daemon chỉ kiểm `ipc_version` trong `Hello` của mỗi worker. Ghi chú 2026-12-25: bước này làm ở phần C, C-10. Khi có mục `[adapters.*]`, daemon chạy `wb-worker --version` lúc khởi động; lệch phiên bản thì không báo adapter và hồ sơ nào, và `status` nêu lý do.)
 
 Thứ tự nâng cấp:
 1. Sao lưu bộ ba (mục 8).

@@ -10,6 +10,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
+use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, MissedTickBehavior};
@@ -30,7 +31,7 @@ use crate::renew::{self, Answer, Renewed};
 use crate::spool::{Gauge, Spool};
 use crate::state::{self, BACKOFF_MAX_MS, FILE_LIMIT, HEARTBEAT_MS, Loaded, Saved, within};
 use crate::supervisor::{Setup, Supervisor};
-use crate::{Failure, config, identity};
+use crate::{Failure, config, grants, identity, profile};
 
 /// The call and the `Welcome`.
 const WELCOME_LIMIT: Duration = Duration::from_secs(30);
@@ -419,7 +420,7 @@ impl Node<'_> {
         }
     }
 
-    /// The whole set: a report replaces the one before it.
+    /// The whole set: a report replaces the one before it, so a key that is left out is gone.
     fn capabilities(&self) -> Vec<Capability> {
         let capability = |key: &str, value: &str| Capability {
             key: key.to_owned(),
@@ -431,6 +432,8 @@ impl Node<'_> {
             capability("daemon/version", &self.version),
         ];
         capabilities.extend(self.adapters.capabilities());
+        capabilities.extend(consented(&grants::granted(self.data)));
+        capabilities.extend(profile::capability());
         capabilities
     }
 
@@ -525,6 +528,11 @@ impl Node<'_> {
         // follows. Asked before `Hello` is made, so that no end of the check is missed.
         let mut report_due = !self.adapters.checked();
         let hello = self.hello(&declared);
+        // What the control plane was told last.
+        let mut sent = match &hello.body {
+            Some(daemon_message::Body::Hello(hello)) => hello.capabilities.clone(),
+            _ => Vec::new(),
+        };
         let (outbound, mut inbound, welcome, channel) = tokio::select! {
             () = stop.as_mut() => return None,
             opened = self.open(hello) => match opened {
@@ -580,15 +588,19 @@ impl Node<'_> {
             // Damage can show only when a segment is read.
             pace.outbox.say_damage(report.log);
             if report_due && self.adapters.checked() {
-                // Without an adapter entry, `Hello` said all there is.
-                report_due = !self.adapters.capabilities().is_empty()
-                    && outbound
-                        .try_send(DaemonMessage {
-                            body: Some(daemon_message::Body::CapabilityReport(CapabilityReport {
-                                capabilities: self.capabilities(),
-                            })),
-                        })
-                        .is_err();
+                // Unchanged since `Hello` or the last report: nothing to say.
+                let now = self.capabilities();
+                report_due = false;
+                if now != sent {
+                    let report = CapabilityReport {
+                        capabilities: now.clone(),
+                    };
+                    let body = daemon_message::Body::CapabilityReport(report);
+                    match outbound.try_send(DaemonMessage { body: Some(body) }) {
+                        Ok(()) => sent = now,
+                        Err(_) => report_due = true,
+                    }
+                }
             }
             let deadline = flight.as_ref().map_or_else(Instant::now, |f| f.deadline);
             tokio::select! {
@@ -648,6 +660,8 @@ impl Node<'_> {
                 }
                 _ = ticks.tick() => {
                     pace.failures = 0;
+                    // A grant sends no signal: the file is read again, and a change is reported.
+                    report_due = true;
                     let body = daemon_message::Body::Heartbeat(Heartbeat {
                         capacity: Some(self.capacity()),
                         running: Vec::new(),
@@ -675,6 +689,8 @@ impl Node<'_> {
                     }
                     return Some(end);
                 }
+                // A probe ended, a withdrawal or SIGHUP: at once, not at the next heartbeat.
+                () = profile::changed() => report_due = true,
                 () = tokio::time::sleep(RETRY), if busy || report_due => {}
                 () = tokio::time::sleep_until(deadline), if flight.is_some() => {
                     if renewal.is_some() {
@@ -813,6 +829,49 @@ async fn serve(
     serve_locked(data, env, signals, log, supervise).await
 }
 
+/// The capability `consent/projects`: the ids of the granted projects, without a path. Without a
+/// grant there is no key. `grants::granted` hands them over sorted and at most 100, which keeps the
+/// value within the 4 KiB of the server (WB-010 part C, section 4).
+fn consented(projects: &[Uuid]) -> Option<Capability> {
+    if projects.is_empty() {
+        return None;
+    }
+    let ids: Vec<String> = projects.iter().map(Uuid::to_string).collect();
+    Some(Capability {
+        key: "consent/projects".to_owned(),
+        value: serde_json::from_value(ids.into()).ok(),
+    })
+}
+
+/// WB-010 part C: every worker holds a proxy with 64 connections, so the daemon needs `256 + 160 x
+/// max_workers` descriptors. It raises its soft limit that far, as far as the hard limit allows,
+/// and does not start with less.
+fn enough_descriptors(
+    max_workers: u32,
+    get: impl Fn() -> Rlimit,
+    set: impl FnOnce(Rlimit) -> rustix::io::Result<()>,
+) -> Result<(), Failure> {
+    let need = 256 + 160 * u64::from(max_workers);
+    // `None`: no limit.
+    let short = |limit: &Rlimit| limit.current.filter(|current| *current < need);
+    let found = get();
+    if short(&found).is_none() {
+        return Ok(());
+    }
+    // What counts is what is in force afterwards.
+    let _ = set(Rlimit {
+        current: Some(found.maximum.map_or(need, |maximum| maximum.min(need))),
+        maximum: found.maximum,
+    });
+    match short(&get()) {
+        None => Ok(()),
+        Some(has) => Err(Failure::Config(format!(
+            "the limit of open descriptors is {has}, and max_workers = {max_workers} needs {need}: \
+             raise the limit, or lower max_workers in daemon.toml"
+        ))),
+    }
+}
+
 /// From the lock to the end, or until a signal. The start checks are done and the caller holds the
 /// lock of `run`. `supervise` starts the supervisor.
 async fn serve_locked(
@@ -837,6 +896,11 @@ async fn serve_locked(
         (state::load(data, &dir)?, ca)
     };
     let config = config::read(data)?;
+    enough_descriptors(
+        config.max_workers,
+        || getrlimit(Resource::Nofile),
+        |limit| setrlimit(Resource::Nofile, limit),
+    )?;
     let binaries: Vec<PathBuf> = config.binaries.values().cloned().collect();
     let feed = failpoint::feed(env, &binaries)?;
     if let Some(line) = failpoint::skip_warning(feed.as_ref()) {
@@ -873,7 +937,8 @@ async fn serve_locked(
     let adapters = Adapters::new(worker.clone(), config.binaries).renamed(config.renamed);
     let adapters = Arc::new(adapters);
     let checked = Arc::clone(&adapters);
-    std::thread::spawn(move || checked.check());
+    let kept = data.to_path_buf();
+    std::thread::spawn(move || checked.check_for(&kept));
     let setup = Setup {
         data: data.to_path_buf(),
         node_id: identity.node_id,
@@ -958,6 +1023,13 @@ pub async fn run(data: &Path, env: Env<'_>) -> Result<String, Failure> {
     let failed = |e: std::io::Error| Failure::Failed(format!("cannot handle signals: {e}"));
     let mut terminate = signal(SignalKind::terminate()).map_err(failed)?;
     let mut interrupt = signal(SignalKind::interrupt()).map_err(failed)?;
+    // `reload` of the service sends it. Unhandled it would end the daemon.
+    let mut hangup = signal(SignalKind::hangup()).map_err(failed)?;
+    tokio::spawn(async move {
+        while hangup.recv().await.is_some() {
+            profile::probe_now();
+        }
+    });
     // The signals themselves: a second one ends the wait for the workers.
     let (send, mut signals) = mpsc::channel(2);
     tokio::spawn(async move {
@@ -975,10 +1047,20 @@ pub async fn run(data: &Path, env: Env<'_>) -> Result<String, Failure> {
     let log = |line: &str| {
         let _ = writeln!(std::io::stderr(), "wb-daemon: {line}");
     };
-    let supervise = |setup| Supervisor::start(setup).map(|s| Arc::new(s) as Arc<dyn Workers>);
+    let supervise = |setup| {
+        let probe = profile::Probe::new(&setup);
+        let supervisor = Supervisor::start(setup)?;
+        // Only now: the supervisor has listed `work/`.
+        probe.start();
+        Ok(Arc::new(supervisor) as Arc<dyn Workers>)
+    };
     // Never dropped: threads of the supervisor can still write `commands.log` when this returns, so
     // the lock lasts as long as the process. A second daemon could choose a second result.
     std::mem::forget(identity::lock_run(data)?);
+    // Resolved once: the launcher refuses a link in a path of an attempt (1.4).
+    let data = &std::fs::canonicalize(data)
+        .map_err(|e| Failure::Failed(format!("{}: {e}", data.display())))?;
+    profile::prepare(data, &log);
     serve_locked(data, env, &mut signals, &log, supervise).await
 }
 
@@ -1413,6 +1495,11 @@ mod tests {
         until_idle(data, env, &Arc::default(), done).await
     }
 
+    /// How long a test waits for what must happen: a guard against a hang, not a claim about speed.
+    /// The daemon syncs what it writes, on the thread of the test, and on a loaded machine that
+    /// takes many seconds.
+    const HANG: Duration = Duration::from_secs(120);
+
     async fn until_idle(
         data: &Path,
         env: Env<'_>,
@@ -1430,7 +1517,7 @@ mod tests {
             let _ = stop.send(()).await;
             std::future::pending::<()>().await;
         };
-        let result = tokio::time::timeout(Duration::from_secs(20), async {
+        let result = tokio::time::timeout(HANG, async {
             tokio::select! {
                 result = serving => result,
                 () = driver => unreachable!(),
@@ -1614,13 +1701,7 @@ mod tests {
                 ))
                 .is_ok()
         });
-        for _ in 0..500 {
-            if state_file(tmp.path())["state"] == "connected" {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert_eq!(state_file(tmp.path())["state"], "connected");
+        within("Welcome", || state_file(tmp.path())["state"] == "connected").await;
         stop.try_send(()).unwrap();
         assert!(daemon.await.unwrap());
         for _ in 0..100 {
@@ -3295,7 +3376,7 @@ mod tests {
         };
         let (_stop, mut signals) = mpsc::channel(2);
         let serving = serve(tmp.path(), &|_| None, &mut signals, &|_| {}, supervise);
-        let result = tokio::time::timeout(Duration::from_secs(20), serving)
+        let result = tokio::time::timeout(HANG, serving)
             .await
             .expect("serve did not end");
         assert!(
@@ -3344,7 +3425,7 @@ mod tests {
                 std::future::pending::<()>().await;
             };
             let started = std::time::Instant::now();
-            let result = tokio::time::timeout(Duration::from_secs(20), async {
+            let result = tokio::time::timeout(HANG, async {
                 tokio::select! {
                     result = serving => result,
                     () = driver => unreachable!(),
@@ -3384,7 +3465,7 @@ mod tests {
             let _ = stop.send(()).await;
             std::future::pending::<()>().await;
         };
-        let result = tokio::time::timeout(Duration::from_secs(20), async {
+        let result = tokio::time::timeout(HANG, async {
             tokio::select! {
                 result = serving => result,
                 () = driver => unreachable!(),
@@ -3548,6 +3629,87 @@ mod tests {
         assert_eq!(connects(&fake), 0);
     }
 
+    #[test]
+    fn the_soft_limit_is_raised_as_far_as_is_needed_and_no_further() {
+        // `(current, maximum)` before, what `set` does, and the limit that is asked for.
+        let run = |current, maximum, sets: bool| {
+            let now = std::cell::Cell::new(Rlimit { current, maximum });
+            let asked = std::cell::Cell::new(None);
+            let result = enough_descriptors(
+                2,
+                || now.get(),
+                |limit| {
+                    asked.set(limit.current);
+                    if !sets {
+                        return Err(rustix::io::Errno::INVAL);
+                    }
+                    now.set(limit);
+                    Ok(())
+                },
+            );
+            let why = match result {
+                Err(Failure::Config(why)) => why,
+                Err(_) => panic!("another failure"),
+                Ok(()) => String::new(),
+            };
+            (asked.get(), why)
+        };
+        // 256 + 160 x 2 = 576.
+        assert_eq!(run(Some(576), Some(576), true), (None, String::new()));
+        assert_eq!(run(None, None, true), (None, String::new()));
+        assert_eq!(run(Some(575), Some(4096), true), (Some(576), String::new()));
+        assert_eq!(run(Some(10), None, true), (Some(576), String::new()));
+        for (current, maximum, sets, asked, has) in [
+            (10, Some(575), true, 575, 575),
+            (10, Some(4096), false, 576, 10),
+        ] {
+            let (got, why) = run(Some(current), maximum, sets);
+            assert_eq!(got, Some(asked));
+            let want = format!("is {has}, and max_workers = 2 needs 576");
+            assert!(why.contains(&want) && why.contains("daemon.toml"), "{why}");
+        }
+    }
+
+    /// The limit is one of the process, so this test runs itself in a process with a low one.
+    #[tokio::test]
+    async fn a_daemon_raises_its_limit_or_does_not_start() {
+        const CHILD: &str = "WB_UNIT_DESCRIPTORS";
+        let Ok(case) = std::env::var(CHILD) else {
+            // Soft and hard limit below the 416 of one worker; then only the soft one.
+            for (case, limit) in [("hard", "ulimit -n 300"), ("soft", "ulimit -S -n 300")] {
+                let name = "session::tests::a_daemon_raises_its_limit_or_does_not_start";
+                let out = std::process::Command::new("/bin/sh")
+                    .args(["-c", &format!("{limit} && exec \"$0\" \"$@\"")])
+                    .arg(std::env::current_exe().unwrap())
+                    .args(["--exact", name, "--nocapture"])
+                    .env(CHILD, case)
+                    .output()
+                    .unwrap();
+                let printed = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    out.status.success() && printed.contains("1 passed"),
+                    "{case}: {printed}{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            return;
+        };
+        let (_ca, tmp, fake) = spooling();
+        let done = || beats(&fake) >= 1;
+        let ran = until_with(tmp.path(), &|_| None, done).await;
+        if case == "hard" {
+            assert!(
+                matches!(&ran.result, Err(Failure::Config(why)) if why.contains("is 300, ")),
+                "{:?}",
+                ran.result
+            );
+            assert_eq!(connects(&fake), 0);
+        } else {
+            assert!(ran.result.is_ok(), "{:?}", ran.result);
+            assert_eq!(getrlimit(Resource::Nofile).current, Some(416));
+        }
+    }
+
     #[tokio::test]
     async fn daemon_toml_and_the_supervisor_give_the_capacity() {
         let (_ca, tmp, fake) = spooling();
@@ -3580,6 +3742,131 @@ mod tests {
             ran.result
         );
         assert_eq!(connects(&fake), before);
+    }
+
+    #[test]
+    fn the_granted_projects_are_one_capability() {
+        assert!(consented(&[]).is_none());
+        let ids = [Uuid::from_u128(1), Uuid::from_u128(2)];
+        let capability = consented(&ids).unwrap();
+        assert_eq!(capability.key, "consent/projects");
+        let told = serde_json::to_value(capability.value.unwrap()).unwrap();
+        assert_eq!(told, serde_json::json!(ids.map(|id| id.to_string())));
+    }
+
+    /// WB-010 part C, section 4: a grant is written while a session runs, and no signal follows.
+    #[tokio::test]
+    async fn a_grant_is_reported_at_the_next_beat() {
+        let (_ca, tmp, fake) = spooling();
+        let granted = || {
+            reports(&fake)
+                .iter()
+                .any(|r| r.iter().any(|k| k == "consent/projects"))
+        };
+        let done = || {
+            let file = tmp.path().join("grants.toml");
+            if beats(&fake) >= 1 && !file.exists() {
+                grant(tmp.path());
+            }
+            granted() && beats(&fake) >= 4
+        };
+        let ran = until(tmp.path(), done).await;
+        assert!(ran.result.is_ok(), "{:?}", ran.result);
+        assert!(!hello_keys(&fake).iter().any(|k| k == "consent/projects"));
+        // Once: an unchanged set is not sent again.
+        assert_eq!(reports(&fake).len(), 1, "{:?}", reports(&fake));
+    }
+
+    /// Grants one project, as `wb-daemon grant` does: a new file under the name.
+    fn grant(data: &Path) {
+        let grant = "[project.00000000-0000-0000-0000-000000000004]\npath = \"/srv/r\"\n\
+                     granted_at = \"2026-12-25T00:00:00.000000Z\"\nuser = 0\n\
+                     scope = \"policy\"\n";
+        let new = data.join("grants.new");
+        std::fs::write(&new, grant).unwrap();
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::rename(new, data.join("grants.toml")).unwrap();
+    }
+
+    async fn within(what: &str, holds: impl Fn() -> bool) {
+        let started = Instant::now();
+        while started.elapsed() < HANG {
+            if holds() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("not within {HANG:?}: {what}");
+    }
+
+    /// WB-010 part C, section 1.5: the entry of a passed probe, its withdrawal, and SIGHUP, through
+    /// `run` itself. The profile and the signals are of the process, so this has one of its own.
+    #[tokio::test]
+    async fn run_reports_the_profile_and_its_withdrawal_and_probes_again_on_sighup() {
+        const CHILD: &str = "WB_UNIT_PROFILE";
+        if std::env::var_os(CHILD).is_none() {
+            let name = "session::tests::\
+                        run_reports_the_profile_and_its_withdrawal_and_probes_again_on_sighup";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(CHILD, "1")
+                .env_remove("HOME")
+                .output()
+                .unwrap();
+            let printed = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && printed.contains("1 passed"),
+                "{}: {printed}{}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        let ca = Arc::new(Ca::new());
+        // No beat in the time of the test: no report of it waited for one.
+        let step = Step::Stream(vec![welcome(60_000, 1_000)], None);
+        let (port, fake) = listen(&ca, ca.chain(), vec![step]);
+        let tmp = TempDir::new();
+        enrolled(tmp.path(), &ca, port, 2999);
+        let has = |key: &str| {
+            let last = reports(&fake).pop().unwrap_or_default();
+            last.iter().any(|k| k == key)
+        };
+        let own = rustix::process::getpid();
+        let send = |signal| rustix::process::kill_process(own, signal).unwrap();
+        let word = tmp.path().join("adapters");
+        let driver = async {
+            within("Welcome", || state_file(tmp.path())["state"] == "connected").await;
+            // On Linux the first round of the probe ends without the profile.
+            if cfg!(target_os = "linux") {
+                within("the first round", || tmp.path().join("profile").exists()).await;
+            }
+            profile::pass(4);
+            within("the entry", || has("isolation/process")).await;
+            profile::withdraw("self_check_failed");
+            within("the report without it", || reports(&fake).len() == 2).await;
+            assert!(!has("isolation/process"));
+            within("the round of the withdrawal", profile::reason_taken).await;
+            // A grant, and a word of an earlier adapter check: SIGHUP reports the one, and the
+            // round of the probe that it starts removes the other.
+            grant(tmp.path());
+            std::fs::write(&word, "worker_version").unwrap();
+            send(rustix::process::Signal::HUP);
+            within("the report of the grant", || has("consent/projects")).await;
+            within("the round of SIGHUP", || !word.exists()).await;
+            send(rustix::process::Signal::TERM);
+            std::future::pending::<()>().await;
+        };
+        let result = tokio::time::timeout(HANG, async {
+            tokio::select! {
+                result = run(tmp.path(), &|_| None) => result,
+                () = driver => unreachable!(),
+            }
+        })
+        .await
+        .expect("run did not end");
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(reports(&fake).len(), 3, "{:?}", reports(&fake));
     }
 
     /// The names of the capabilities of each report after `Hello`.
@@ -3671,7 +3958,7 @@ mod tests {
                 }
             });
             let ended = node.attempts(&mut report, outbox, done);
-            let ended = tokio::time::timeout(Duration::from_secs(20), ended).await;
+            let ended = tokio::time::timeout(HANG, ended).await;
             assert!(ended.unwrap().is_none());
             check.join().unwrap();
             if early {

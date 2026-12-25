@@ -12,8 +12,9 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 use wb_domain::event::{
     EventEnvelope, EventPayload, EventSource, ExecutionError, ExecutionFailedPayload,
-    PlatformEvent, SourceType, StreamKind, TaskAcceptedPayload, TaskRejectedPayload,
-    TaskRejectedReason, WorkerExitedPayload, WorkerStartedPayload,
+    ExecutionProgressPayload, PlatformEvent, ProgressKind, ResourceUsage, SourceType, StreamKind,
+    TaskAcceptedPayload, TaskRejectedPayload, TaskRejectedReason, UsageAttribution,
+    WorkerExitedPayload, WorkerStartedPayload,
 };
 use wb_domain::ids::{
     AgentExecutionId, CommandId, EventId, NodeId, OrganizationId, ProjectId, StreamId, WorkerId,
@@ -68,6 +69,9 @@ pub struct Ended {
     /// Unix microseconds.
     pub occurred_at: i64,
     pub duration_ms: u64,
+    /// CPU time and highest memory of the worker; `None`: not measured.
+    pub cpu_ms: Option<u64>,
+    pub max_rss_bytes: Option<u64>,
     pub exit_code: Option<i32>,
     pub signal: Option<String>,
     pub final_worker_seq: u64,
@@ -194,6 +198,8 @@ impl Journal {
                     failed_event: optional(&v, "failedEventId", |_| id(&v, "failedEventId"))?,
                     occurred_at: v["occurredAt"].as_i64()?,
                     duration_ms: v["durationMs"].as_u64()?,
+                    cpu_ms: optional(&v, "cpuMs", Value::as_u64)?,
+                    max_rss_bytes: optional(&v, "maxRssBytes", Value::as_u64)?,
                     exit_code: optional(&v, "exitCode", |c| c.as_i64()?.try_into().ok())?,
                     signal: optional(&v, "signal", |s| s.as_str().map(str::to_owned))?,
                     final_worker_seq: v["finalWorkerSeq"]
@@ -289,6 +295,8 @@ impl Journal {
         put("failedEventId", json!(e.failed_event));
         put("occurredAt", e.occurred_at.into());
         put("durationMs", e.duration_ms.into());
+        put("cpuMs", json!(e.cpu_ms));
+        put("maxRssBytes", json!(e.max_rss_bytes));
         put("exitCode", json!(e.exit_code));
         put("signal", json!(e.signal));
         put("finalWorkerSeq", e.final_worker_seq.into());
@@ -456,6 +464,22 @@ fn daemon_event(
     event_to_proto(&event.expect("a daemon event is valid"))
 }
 
+/// `EXECUTION_PROGRESS` `policy.denied`: the target of the latest refusal of the proxy, and the
+/// refusals since the previous such event (06 section 4).
+pub fn policy_denied(e: &Entry, host: &str, port: u16, denials: u32) -> pb::PlatformEvent {
+    let payload = EventPayload::ExecutionProgress(ExecutionProgressPayload {
+        kind: ProgressKind::PolicyDenied,
+        turns: None,
+        input_tokens: None,
+        output_tokens: None,
+        tool_calls: None,
+        host: Some(host.to_owned()),
+        port: Some(port),
+        denials: Some(denials),
+    });
+    daemon_event(e, Uuid::now_v7(), now(), None, payload)
+}
+
 pub fn task_accepted(e: &Entry) -> pb::PlatformEvent {
     let payload = EventPayload::TaskAccepted(TaskAcceptedPayload {
         command_id: CommandId::from_uuid(e.command),
@@ -480,6 +504,22 @@ pub fn worker_started(e: &Entry, pid: u32, isolation: IsolationProfile) -> pb::P
     daemon_event(e, Uuid::now_v7(), now(), None, payload)
 }
 
+/// The daemon measures CPU time and memory only; without either there is nothing to report.
+fn usage(ended: &Ended) -> Option<ResourceUsage> {
+    (ended.cpu_ms.is_some() || ended.max_rss_bytes.is_some()).then(|| ResourceUsage {
+        wall_clock_ms: ended.duration_ms,
+        cpu_ms: ended.cpu_ms,
+        max_rss_bytes: ended.max_rss_bytes,
+        models: Vec::new(),
+        cost_micro_usd: None,
+        turns: None,
+        tool_calls: 0,
+        tool_calls_denied: 0,
+        subagents: 0,
+        attribution: UsageAttribution::Unavailable,
+    })
+}
+
 /// `WORKER_EXITED` and `EXECUTION_FAILED` of an `ended` line, with its ids.
 pub fn end_events(e: &Entry, ended: &Ended) -> Vec<pb::PlatformEvent> {
     let mut events = Vec::new();
@@ -489,7 +529,7 @@ pub fn end_events(e: &Entry, ended: &Ended) -> Vec<pb::PlatformEvent> {
             exit_code: ended.exit_code,
             signal: ended.signal.clone(),
             duration_ms: ended.duration_ms,
-            resource_usage: None,
+            resource_usage: usage(ended),
             final_worker_seq: ended.final_worker_seq,
         });
         events.push(daemon_event(e, id, ended.occurred_at, None, payload));
@@ -530,6 +570,9 @@ pub fn restarted(spawned: bool, (last, has_end): (u64, bool)) -> Ended {
         (false, _) => Some(Failure::new("worker.spawn_failed", "daemon_restart", false)),
     };
     Ended {
+        // Nothing was measured: the daemon that saw the worker is gone.
+        cpu_ms: None,
+        max_rss_bytes: None,
         exited_event: spawned.then(Uuid::now_v7),
         failed_event: failure.as_ref().map(|_| Uuid::now_v7()),
         occurred_at: now(),
@@ -647,6 +690,40 @@ pub(super) mod tests {
         log.closed(a.command).unwrap();
         let again = Journal::open(tmp.path()).unwrap();
         assert!(again.open_attempts().is_empty() && again.knows(a.execution));
+    }
+
+    #[test]
+    fn the_usage_of_a_worker_is_kept_in_the_line_and_in_the_event() {
+        let tmp = TempDir::new();
+        let a = entry(10);
+        let mut log = Journal::open(tmp.path()).unwrap();
+        log.entry(&a).unwrap();
+        log.spawned(a.command).unwrap();
+        let measured = |cpu_ms, max_rss_bytes| {
+            let mut ended = restarted(true, (7, true));
+            (ended.duration_ms, ended.cpu_ms, ended.max_rss_bytes) = (50, cpu_ms, max_rss_bytes);
+            ended
+        };
+        // A kernel without `memory.peak` gives the CPU time alone.
+        for (cpu, memory) in [(Some(12), Some(4096)), (Some(12), None), (None, None)] {
+            let ended = measured(cpu, memory);
+            log.ended(a.command, &ended).unwrap();
+            let again = Journal::open(tmp.path()).unwrap();
+            let read = again.open_attempts()[0].ended.clone().unwrap();
+            // Built again from the line, the event is the same.
+            assert_eq!(end_events(&a, &read), end_events(&a, &ended));
+            let events = end_events(&a, &read);
+            let Some(pb::platform_event::Payload::WorkerExited(exited)) = &events[0].payload else {
+                panic!("no WORKER_EXITED");
+            };
+            let usage = exited.resource_usage.as_ref();
+            let got = usage.map(|u| (u.wall_clock_ms, u.cpu_ms, u.max_rss_bytes));
+            assert_eq!(got, cpu.map(|_| (50, cpu, memory)));
+            if let Some(usage) = usage {
+                assert_eq!(usage.attribution, "unavailable");
+                assert!(usage.models.is_empty() && usage.tool_calls == 0);
+            }
+        }
     }
 
     #[test]

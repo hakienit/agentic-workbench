@@ -7,8 +7,10 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsStr;
 use std::ffi::OsString;
+use std::fs;
 use std::io;
 use std::net::SocketAddr;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -18,16 +20,21 @@ use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 use uuid::Uuid;
 use wb_domain::event::{EvidenceCreatedPayload, TaskRejectedReason};
+use wb_domain::policy::PolicySnapshot;
 use wb_domain::redact::Redactor;
-use wb_domain::values::AgentFrameworkId;
+use wb_domain::values::{AgentFrameworkId, IsolationProfile};
 use wb_proto::pb;
 
 use crate::Failure;
 use crate::adapters::{Adapter, Adapters};
 use crate::evidence::{self, Evidence, Refused};
 use crate::failpoint::{self, Feed};
+use crate::grants::{self, Source};
+use crate::limits::Cgroups;
+use crate::profile;
+use crate::sandbox::{self, Launch};
 use crate::spool::{Gauge, Spool, WorkerStream};
-use crate::workspace::{self, Attempt};
+use crate::workspace::{self, Attempt, Deny};
 
 /// One line on stderr; a reader that is gone is ignored.
 macro_rules! log {
@@ -39,8 +46,10 @@ macro_rules! log {
 
 mod admit;
 mod attempt;
+pub(crate) mod deny;
 mod frames;
 mod journal;
+mod network;
 #[cfg(test)]
 mod testing;
 mod tree;
@@ -85,12 +94,36 @@ trait Parts: Send + Sync {
     fn stream(&self, spool: &Mutex<Spool>, stream: Uuid, worker: Uuid)
     -> io::Result<Box<dyn Sink>>;
     /// The test switch that skips isolation is on. Never in a normal build.
-    fn isolation_off(&self) -> bool;
+    fn isolation_off(&self) -> bool {
+        self.launcher().is_none()
+    }
     fn may_skip(&self, binary: &Path) -> bool;
-    /// The two blocked targets of `Start`. `None` in a normal build.
+    /// The daemon's own program, resolved, which starts the sandbox. `None`: the isolation is
+    /// skipped (test builds), and the worker is started directly.
+    fn launcher(&self) -> Option<PathBuf>;
+    /// The last probe of the profile passed.
+    fn proven(&self) -> bool;
+    /// The sandbox itself failed: the profile is out at once, and the probe runs again. `reason`
+    /// is a word for `status`.
+    fn withdraw(&self, reason: &'static str);
+    /// `sandbox::check` of a launch. `Err`: the step that would fail.
+    fn takes(&self, launch: &Launch, worker: &Path) -> Result<(), &'static str>;
+    /// The delegated subtree; `None`: the limits are watched (section 6).
+    fn cgroups(&self) -> Option<&Cgroups>;
+    /// Where the processes are listed; `None`: not on this system, and nothing is watched.
+    fn proc(&self) -> Option<&Path>;
+    /// The two blocked targets of `Start` without a sandbox. `None` in a normal build.
     fn targets(&self, attempt: &Path) -> Option<(PathBuf, SocketAddr)>;
-    /// The process table of one attempt.
-    fn table(&self) -> tree::Table;
+    /// [`grants::check`] with the home folder of the daemon.
+    fn consent(
+        &self,
+        data: &Path,
+        project: Uuid,
+        snapshot: &PolicySnapshot,
+        repo: Option<&Path>,
+    ) -> Result<Option<Source>, &'static str>;
+    /// The process table, for the search of the worker `worker`.
+    fn table(&self, worker: Uuid) -> tree::Table;
     /// The whole tree of an attempt (10.6). False when something of it is left.
     fn kill(
         &self,
@@ -127,7 +160,14 @@ impl Sink for WorkerStream {
 
 /// The workspace of one attempt.
 trait Space: Send {
-    fn copy_repo(&self, source: &Path, stopped: &dyn Fn() -> bool) -> io::Result<()>;
+    /// `held`: the folder at `source`, open. Then `source` is not resolved again.
+    fn copy_repo(
+        &self,
+        source: &Path,
+        held: Option<OwnedFd>,
+        deny: &Deny,
+        stopped: &dyn Fn() -> bool,
+    ) -> io::Result<()>;
     fn move_config(&self, names: &[String]) -> io::Result<()>;
     fn evidence(
         &self,
@@ -149,8 +189,14 @@ trait Copier {
 }
 
 impl Space for Attempt {
-    fn copy_repo(&self, source: &Path, stopped: &dyn Fn() -> bool) -> io::Result<()> {
-        Attempt::copy_repo(self, source, stopped)
+    fn copy_repo(
+        &self,
+        source: &Path,
+        held: Option<OwnedFd>,
+        deny: &Deny,
+        stopped: &dyn Fn() -> bool,
+    ) -> io::Result<()> {
+        Attempt::copy_repo(self, source, held, deny, stopped)
     }
 
     fn move_config(&self, names: &[String]) -> io::Result<()> {
@@ -164,6 +210,7 @@ impl Space for Attempt {
         redactor: Arc<Redactor>,
         max_bytes: u64,
     ) -> io::Result<Box<dyn Copier>> {
+        failpoint::stop(failpoint::Stop::Evidence);
         let evidence = Evidence::open(self, artifacts, execution, redactor, max_bytes)?;
         Ok(Box::new(evidence))
     }
@@ -193,6 +240,7 @@ struct Real {
     #[cfg(feature = "failpoints")]
     feed: Option<Arc<Mutex<Feed>>>,
     isolation_off: bool,
+    daemon: PathBuf,
 }
 
 impl Parts for Real {
@@ -233,10 +281,6 @@ impl Parts for Real {
         Ok(Box::new(WorkerStream::create(spool, stream, worker)?))
     }
 
-    fn isolation_off(&self) -> bool {
-        self.isolation_off
-    }
-
     fn may_skip(&self, binary: &Path) -> bool {
         #[cfg(feature = "failpoints")]
         return self
@@ -254,8 +298,46 @@ impl Parts for Real {
         failpoint::self_check_targets(attempt)
     }
 
-    fn table(&self) -> tree::Table {
-        tree::Table::real()
+    fn launcher(&self) -> Option<PathBuf> {
+        (!self.isolation_off).then(|| self.daemon.clone())
+    }
+
+    fn proven(&self) -> bool {
+        profile::proven().is_some()
+    }
+
+    fn withdraw(&self, reason: &'static str) {
+        profile::withdraw(reason);
+    }
+
+    fn takes(&self, launch: &Launch, worker: &Path) -> Result<(), &'static str> {
+        if self.isolation_off {
+            return Ok(());
+        }
+        sandbox::check(launch, worker)
+    }
+
+    fn cgroups(&self) -> Option<&Cgroups> {
+        profile::cgroups()
+    }
+
+    fn proc(&self) -> Option<&Path> {
+        cfg!(target_os = "linux").then(|| Path::new("/proc"))
+    }
+
+    fn consent(
+        &self,
+        data: &Path,
+        project: Uuid,
+        snapshot: &PolicySnapshot,
+        repo: Option<&Path>,
+    ) -> Result<Option<Source>, &'static str> {
+        let env = |name: &str| std::env::var_os(name);
+        grants::check(data, &env, project, snapshot, repo)
+    }
+
+    fn table(&self, worker: Uuid) -> tree::Table {
+        tree::Table::real(worker)
     }
 
     fn kill(
@@ -353,6 +435,9 @@ impl Supervisor {
             #[cfg(feature = "failpoints")]
             feed: feed.clone(),
             isolation_off,
+            daemon: std::env::current_exe()
+                .and_then(fs::canonicalize)
+                .map_err(|e| Failure::Failed(format!("cannot find the daemon's program: {e}")))?,
         };
         let failed = |e: io::Error| Failure::Failed(format!("cannot start the supervisor: {e}"));
         let shared = Arc::new(Shared {
@@ -463,11 +548,20 @@ impl Shared {
         let now = (now.unix_timestamp(), now.nanosecond().cast_signed());
         let used = lock(&self.slots).names.len();
         let verdict = {
-            let journal = lock(&self.journal);
-            let seen = |c, x, f| journal.seen(c, x, f);
+            // Locked for each look only: admission opens the repository, and a mount that hangs
+            // would stop `frame()` of every running attempt. Only this thread adds entries.
+            let seen = |c, x, f| lock(&self.journal).seen(c, x, f);
             let adapter = |id: &AgentFrameworkId| self.parts.adapter(id);
-            // No profile is usable in part B.
-            let isolation = |_| self.parts.isolation_off();
+            // `container` is refused before this is asked (part C has one profile).
+            let isolation = |profile| {
+                self.parts.isolation_off()
+                    || profile == IsolationProfile::Process && self.parts.proven()
+            };
+            let variables = self.parts.variables();
+            let takes = |launch: &Launch| self.parts.takes(launch, &self.worker);
+            let consent = |project, snapshot: &PolicySnapshot, repo: Option<&Path>| {
+                self.parts.consent(&self.data, project, snapshot, repo)
+            };
             admit::admit(
                 command,
                 &admit::Context {
@@ -480,6 +574,10 @@ impl Shared {
                     isolation: &isolation,
                     adapter: &adapter,
                     work: &self.data.join("work"),
+                    consent: &consent,
+                    worker: &self.worker,
+                    variables: &variables,
+                    takes: &takes,
                 },
             )
         };
@@ -771,7 +869,7 @@ impl Shared {
         let worker = record.and_then(|r| tree::recorded(&r, &self.machine_boot));
         // ponytail: a table for each try, so a read that never returns leaves one thread behind for
         // each of them, 60 s apart.
-        let (mut table, mut roots) = (self.parts.table(), tree::Roots::new());
+        let (mut table, mut roots) = (self.parts.table(entry.worker), tree::Roots::new());
         let out = dir.join("out");
         if !self
             .parts

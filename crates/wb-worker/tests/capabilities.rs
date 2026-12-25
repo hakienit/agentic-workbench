@@ -2,12 +2,27 @@
 
 mod support;
 
-use std::os::unix::fs::PermissionsExt as _;
 use std::process::Command;
 
 use serde_json::Value;
 use support::{API_KEY, Attempt, WORKER};
 use wb_domain::adapter::{AdapterHealth, HealthStatus};
+
+/// A script, written by a shell: a file that a thread of this program holds open for writing, also
+/// through a child of another test, cannot be executed (ETXTBSY).
+fn write_script(path: &std::path::Path, content: &str) {
+    let out = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+            "sh",
+        ])
+        .arg(content)
+        .arg(path)
+        .status()
+        .expect("sh");
+    assert!(out.success(), "cannot write {}", path.display());
+}
 
 /// The acceptance tests of the daemon take the fake agent as the CLI: it must count as healthy.
 #[test]
@@ -45,8 +60,7 @@ fn t10a10_the_health_follows_the_version_of_the_cli() {
         ("no answer", "exit 1", HealthStatus::Unavailable),
     ] {
         let cli = dir.root.join(format!("claude {case}"));
-        std::fs::write(&cli, format!("#!/bin/sh\n{script}\n")).expect("the script");
-        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        write_script(&cli, &format!("#!/bin/sh\n{script}\n"));
         let out = Command::new(WORKER)
             .arg("--capabilities")
             .env_clear()
@@ -77,8 +91,7 @@ fn an_inherited_descriptor_does_not_reach_the_agent() {
          echo '2.1.346 (Claude Code)'\n",
         said.display()
     );
-    std::fs::write(&cli, script).expect("the script");
-    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    write_script(&cli, &script);
     let out = Command::new("/bin/sh")
         .args(["-c", "exec 9</dev/null; exec \"$0\" --capabilities", WORKER])
         .env_clear()

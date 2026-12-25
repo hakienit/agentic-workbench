@@ -25,3 +25,9 @@ tonic.workspace = true
 x509-parser.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
+
+# The wrapper of 10C-01 and the filter of 10C-16 (C-08).
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+wb-domain = { workspace = true, features = ["seccomp"] }
+libc.workspace = true
+seccompiler.workspace = true

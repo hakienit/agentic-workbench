@@ -4,13 +4,18 @@
 
 mod adapters;
 mod config;
+mod egress;
 mod enroll;
 mod evidence;
 mod failpoint;
+mod grants;
 mod identity;
 mod inherited;
+mod limits;
+mod profile;
 mod renew;
 mod safe_fs;
+mod sandbox;
 mod session;
 mod spool;
 mod state;
@@ -23,10 +28,14 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use uuid::Uuid;
+
 const USAGE: &str = "usage: wb-daemon <command>\n\n  \
     enroll [--token-file <f>] [--force] [--data-dir <d>]  register this node; the token is read from stdin\n  \
     run [--data-dir <d>] [--launchd]                      connect to the control plane\n  \
     status [--data-dir <d>]                               show the stored identity\n  \
+    grant --project <id> --path <dir> [--data-dir <d>]    allow copies of this folder for a project\n  \
+    grant --revoke --project <id> [--data-dir <d>]        take that consent back\n  \
     --version                                             print the version\n";
 
 /// Why a command ends without success. No variant ever holds a token, a key or an argument.
@@ -60,6 +69,12 @@ enum Command {
     Status {
         data_dir: Option<PathBuf>,
     },
+    Grant {
+        project: Uuid,
+        /// `None`: `--revoke`.
+        path: Option<PathBuf>,
+        data_dir: Option<PathBuf>,
+    },
 }
 
 fn parse(args: &[OsString]) -> Option<Command> {
@@ -75,6 +90,7 @@ fn parse(args: &[OsString]) -> Option<Command> {
     if command == "--version" {
         return rest.is_empty().then_some(Command::Version);
     }
+    let (mut project, mut path, mut revoke) = (None, None, false);
     let (mut token_file, mut data_dir, mut force, mut launchd) = (None, None, false, false);
     let mut rest = rest.iter();
     while let Some(flag) = rest.next() {
@@ -85,6 +101,13 @@ fn parse(args: &[OsString]) -> Option<Command> {
             }
             "--force" if command == "enroll" && !force => force = true,
             "--launchd" if command == "run" && !launchd => launchd = true,
+            "--project" if command == "grant" && project.is_none() => {
+                project = Some(grants::project_id(rest.next()?.to_str()?)?);
+            }
+            "--path" if command == "grant" && path.is_none() => {
+                path = Some(PathBuf::from(rest.next()?));
+            }
+            "--revoke" if command == "grant" && !revoke => revoke = true,
             _ => return None,
         }
     }
@@ -96,6 +119,12 @@ fn parse(args: &[OsString]) -> Option<Command> {
         }),
         "run" => Some(Command::Run { data_dir, launchd }),
         "status" => Some(Command::Status { data_dir }),
+        // Either a folder or `--revoke`.
+        "grant" if revoke == path.is_none() => Some(Command::Grant {
+            project: project?,
+            path,
+            data_dir,
+        }),
         _ => None,
     }
 }
@@ -122,6 +151,11 @@ fn execute(args: &[OsString], env: &dyn Fn(&str) -> Option<OsString>) -> Result<
             run_and_leave(session::run(&data, env))
         }
         Command::Status { data_dir } => state::status(&dir(data_dir)?),
+        Command::Grant {
+            project,
+            path,
+            data_dir,
+        } => grants::command(&dir(data_dir)?, env, project, path.as_deref()),
     }
 }
 
@@ -181,28 +215,56 @@ fn outcome(args: &[OsString], result: Result<String, Failure>) -> (u8, String, S
     }
 }
 
-/// Exit 70 for a panic in any thread (WB-010 tasks 10.4). Only the place is printed, never the
+/// What the descriptor guard and a panic end with. In the launcher mode every failure is 71, with
+/// the line of a failed step
+/// (docs/specs/WB-010-tasks-c.md section 1.2).
+fn failure_codes(args: &[OsString]) -> (u8, i32) {
+    if args.first().is_some_and(|a| a == sandbox::MODE) {
+        (sandbox::SETUP_FAILED, sandbox::SETUP_FAILED.into())
+    } else {
+        (1, 70)
+    }
+}
+
+/// What the descriptor guard prints when it ends with `code`.
+fn descriptor_line(code: u8, error: &std::io::Error) -> String {
+    if code == sandbox::SETUP_FAILED {
+        sandbox::failure_line("descriptors", error.raw_os_error().unwrap_or(0))
+    } else {
+        format!("wb-daemon: cannot keep inherited descriptors from child processes: {error}")
+    }
+}
+
+/// Exit `code` for a panic in any thread (WB-010 tasks 10.4). Only the place is printed, never the
 /// message: it can hold content of a worker.
-fn guard() {
-    std::panic::set_hook(Box::new(|info| {
+fn guard(code: i32) {
+    std::panic::set_hook(Box::new(move |info| {
         let at = info
             .location()
             .map(|l| format!("{}:{}", l.file(), l.line()))
             .unwrap_or_default();
         let _ = writeln!(std::io::stderr(), "wb-daemon: internal error at {at}");
-        std::process::exit(70);
+        if code == i32::from(sandbox::SETUP_FAILED) {
+            let _ = writeln!(std::io::stderr(), "{}", sandbox::failure_line("panic", 0));
+        }
+        std::process::exit(code);
     }));
 }
 
 fn main() -> ExitCode {
+    // Only to know how a failure ends: this opens nothing and starts no thread.
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let (guard_code, panic_code) = failure_codes(&args);
     // First: no other thread exists yet.
     if let Err(e) = inherited::close_on_exec() {
-        let line = "wb-daemon: cannot keep inherited descriptors from child processes";
-        let _ = writeln!(std::io::stderr(), "{line}: {e}");
-        return ExitCode::from(1);
+        let _ = writeln!(std::io::stderr(), "{}", descriptor_line(guard_code, &e));
+        return ExitCode::from(guard_code);
     }
-    guard();
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    guard(panic_code);
+    // The internal mode of ADR-0029 point 2: its own lines and exit codes.
+    if args.first().is_some_and(|a| a == sandbox::MODE) {
+        return sandbox::launch(&args[1..]);
+    }
     let result = execute(&args, &|name| std::env::var_os(name));
     let (code, out, error) = outcome(&args, result);
     // A closed stdout or stderr must not change the exit code, as `print!` would with its panic.
@@ -240,10 +302,80 @@ mod tests {
             &["--launchd", "run"],
             &["status", "--token-file", "f"],
             &["grant"],
+            &["grant", "--project", PROJECT],
+            &["grant", "--path", "/r"],
+            &["grant", "--revoke"],
+            &["grant", "--revoke", "--project", PROJECT, "--path", "/r"],
+            &["grant", "--project", "x", "--path", "/r"],
+            &[
+                "grant",
+                "--project",
+                "01900000000070008000000000000001",
+                "--revoke",
+            ],
+            &["grant", "--project", PROJECT, "--path"],
+            &[
+                "grant",
+                "--project",
+                PROJECT,
+                "--project",
+                PROJECT,
+                "--revoke",
+            ],
+            &["grant", "--project", PROJECT, "--path", "/r", "--yes"],
+            &["grant", "--project", PROJECT, "--path", "/r", "--force"],
+            &["grant", "--project", PROJECT, "--repo", "/r"],
+            &["grant", "--project", PROJECT, "--path", TOKEN],
+            &["run", "--project", PROJECT],
+            &["status", "--revoke"],
+            &["status", "--path", "/r"],
+            &[
+                "grant",
+                "--project",
+                PROJECT,
+                "--path",
+                "/r",
+                "--path",
+                "/r",
+            ],
+            &["grant", "--project", PROJECT, "--revoke", "--revoke"],
         ] {
             let failure =
                 execute(&args(list), &|_| panic!("the environment was read")).unwrap_err();
             assert!(matches!(failure, Failure::Usage(None)), "{list:?}");
+        }
+    }
+
+    const PROJECT: &str = "01900000-0000-7000-8000-000000000001";
+
+    #[test]
+    fn grant_takes_a_project_with_a_path_or_revoke() {
+        let id = grants::project_id(PROJECT).unwrap();
+        let line = [
+            "grant",
+            "--path",
+            "/r",
+            "--project",
+            PROJECT,
+            "--data-dir",
+            "/d",
+        ];
+        assert!(matches!(
+            parse(&args(&line)),
+            Some(Command::Grant { project, path: Some(path), data_dir: Some(_) })
+                if project == id && path == std::path::Path::new("/r")
+        ));
+        assert!(matches!(
+            parse(&args(&["grant", "--revoke", "--project", PROJECT])),
+            Some(Command::Grant { path: None, .. })
+        ));
+    }
+
+    #[test]
+    fn every_failure_of_the_launcher_mode_is_71() {
+        assert_eq!(failure_codes(&args(&[sandbox::MODE, "--id"])), (71, 71));
+        for other in [&[][..], &["run"], &["status", sandbox::MODE]] {
+            assert_eq!(failure_codes(&args(other)), (1, 70), "{other:?}");
         }
     }
 
@@ -279,30 +411,51 @@ mod tests {
         assert_eq!(changed, "wb-daemon: identity changed, start again\n");
     }
 
+    #[test]
+    fn a_failed_descriptor_guard_names_the_step_only_in_the_launcher_mode() {
+        let error = std::io::Error::from_raw_os_error(9);
+        let line = descriptor_line(failure_codes(&args(&[sandbox::MODE])).0, &error);
+        assert_eq!(
+            sandbox::failed_step(&line),
+            Some(("descriptors", 9)),
+            "{line}"
+        );
+        let line = descriptor_line(failure_codes(&args(&["run"])).0, &error);
+        assert!(
+            line.starts_with("wb-daemon: cannot keep inherited descriptors"),
+            "{line}"
+        );
+        assert_eq!(sandbox::failed_step(&line), None);
+    }
+
     /// A run of its own: the hook ends the process.
     #[test]
-    fn a_panic_in_any_thread_is_exit_70_with_the_place_only() {
+    fn a_panic_in_any_thread_ends_with_70_or_71_and_the_place_only() {
         const CHILD: &str = "DAEMON_PANIC_CHILD";
-        if std::env::var_os(CHILD).is_some() {
-            guard();
+        if let Some(mode) = std::env::var_os(CHILD) {
+            guard(failure_codes(&[mode]).1);
             let _ = std::thread::spawn(|| panic!("content of a worker")).join();
             std::process::exit(0);
         }
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "tests::a_panic_in_any_thread_is_exit_70_with_the_place_only",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let said = String::from_utf8_lossy(&child.stderr);
-        assert_eq!(child.status.code(), Some(70), "{said}");
-        assert!(said.contains("wb-daemon: internal error at "), "{said}");
-        assert!(
-            said.contains("main.rs:") && !said.contains("content of a worker"),
-            "{said}"
-        );
+        for (mode, code) in [("run", 70), (sandbox::MODE, 71)] {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::a_panic_in_any_thread_ends_with_70_or_71_and_the_place_only",
+                ])
+                .env(CHILD, mode)
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&child.stderr);
+            assert_eq!(child.status.code(), Some(code), "{said}");
+            assert!(said.contains("wb-daemon: internal error at "), "{said}");
+            let step = sandbox::failed_step(&said);
+            assert_eq!(step, (code == 71).then_some(("panic", 0)), "{said}");
+            assert!(
+                said.contains("main.rs:") && !said.contains("content of a worker"),
+                "{said}"
+            );
+        }
     }
 
     #[test]

@@ -379,6 +379,7 @@ Settled on 2026-12-24 by the split of part B. The bullets below stay as the sour
     - Whether a broad `Ask` rule such as `"Bash"` sends every shell command to the approval gate (R3). This test joins the moved items of B-01 and B-03 in `WB-002.md` and, like them, runs before the run of part E.
   - Part E, two fixed limits in the adapter, built before the run: `--max-budget-usd` for each run, and a cap on the number of children of a run (one more child stops the run). The PM decides both numbers before part E starts. No snapshot field and no contract change.
 - Before M4 brings real keys, daemon: a stop deletes `home/`, `tmp/` and `out/` of each attempt within the 60 s of `STOP_LIMIT` (security review of part B, 2026-12-24).
+- **Before M4 dispatches anything, daemon: the submitter is the owner of the personal node** (04 §8.2 row 7, approved; security review of C-06, 2026-12-25). Not built: the daemon knows neither the kind nor the owner of its node. Design: `EnrollResponse` gets the kind of the node and, for a personal node, the user id of its owner (additive, C1, own entry in `change-procedure.md`); `enroll` writes both into `node.toml`. At step 7 a personal node refuses with `consent_missing` when `submitterUserId` of the snapshot is another user. A `node.toml` without the kind refuses every dispatch until the node is enrolled again. Limit: the submitter comes from the control plane, so this stops a wrong dispatch, not a compromised control plane.
 - M4, dispatcher: a definition with subagents goes only to a node whose adapter reports the capability `subagents`; without such a node the user gets a clear refusal. Until then no `api-key` node reports it. M4 also tells the user when an allowed argv is left out of the projection because a word has a space (08 §3).
 - Part C: from then on the harness must start the worker inside the sandbox on Linux (WB-010, "What SP-08 changes").
 
@@ -405,6 +406,19 @@ One cargo build at a time on the Mac.
 
 ## 10. Contracts
 
+Part C changes some of these contracts (2026-12-25). `WB-010-tasks-c.md` then wins over the text here:
+
+| Here | Changed by part C |
+|---|---|
+| 10.1 | With the skip on, the worker is the test build with `--failpoint-skip-self-check` (its section 12, choice 2). The launcher gets faults of its own (its section 9) |
+| 10.2 | Consent and the refusals for `deny` and `readOnly` (its sections 3 and 4); step 5 with the real profile |
+| 10.3 | The line `ended` also holds `cpuMs` and `maxRssBytes`, both optional (its section 6) |
+| 10.6 | Start through the launcher; how a kill and a restart find the worker on Linux (its sections 1 and 7); limits and usage (its section 6) |
+| 10.7 | `openat2` is not needed; denied files are not copied (its sections 3.3 and 8) |
+| 10.8 | The adapter check also runs hourly and at SIGHUP, with the probe of the profile; the version of the worker is checked (its section 1.5) |
+| 10.9 | The product worker gets a test build with three switches (its section 12, choice 2) |
+| Section 14, "Part C" | Answered in its sections 7 and 8 |
+
 ### 10.1 What starts a worker
 
 Only the test feed. In a build without `failpoints` the feed function returns nothing, and a server that sends `DISPATCH_TASK` still ends the session as it does today (`session.rs`): that behaviour gets a unit test. So no server, user, route, argument or config key can start a worker before M4. M4 replaces the source of the commands and nothing behind it.
@@ -428,7 +442,7 @@ With the skip on, the daemon prints `warning: isolation is off (test build)`, re
 
 The field `skip_isolation`, its branch in step 5 of 10.2, the word `none` and the two dummy self-check targets (10.6) are compiled only with `failpoints`. In a normal build `Feed` is an enum without variants, so the compiler knows that no feed can exist. There, a start without self-check targets ends as `sandbox.setup_failed` (`setup`) before any process is started; part C supplies real targets.
 
-Every descriptor of the daemon is close-on-exec, and a test proves that the worker inherits none. The daemon and the worker also mark every descriptor above 2 that they inherited themselves, first in `main` (2026-12-25, after a macOS run in which the daemon passed on four descriptors of the test program). This needs one `unsafe` line in each crate, in a file of its own; both crates deny it everywhere else. Known limit on macOS: a socket that the daemon opens at the very moment of a start can still be inherited; closing it is a condition of the ticket that first reports a macOS profile.
+Every descriptor of the daemon is close-on-exec, and a test proves that the worker inherits none. The daemon and the worker also mark every descriptor above 2 that they inherited themselves, first in `main` (2026-12-25, after a macOS run in which the daemon passed on four descriptors of the test program). This needs one `unsafe` line in each crate, in a file of its own; both crates deny it everywhere else. Known limit on macOS: a socket or a pipe that the daemon opens at the very moment of a start can still be inherited; closing it is a condition of the ticket that first reports a macOS profile.
 
 ### 10.2 Accepting an execution
 
@@ -752,7 +766,7 @@ The daemon does not search for a CLI by itself: its name is framework knowledge,
 
 Binaries (security review of B-02, 2026-12-24): the path of each `binary` and of `wb-worker` is resolved once at the start, and that path goes to the worker, so an update that moves a link needs a restart of the daemon. The file and every parent folder belong to root or the daemon's user and are not writable by everyone, also not with the sticky bit (`/tmp`): else exit 2. Writable by the group: one warning, because Homebrew's folder is. A missing binary is left out with one log line. `binary` must be the real program: a shim of Volta or mise, which chooses by its call name, does not work. Refused although harmless: a `/` that belongs to another user (a container with a user namespace); a Homebrew that another account installed is refused on purpose. Not seen by the check: ACLs on macOS, changes after the start, and the interpreter of a script (`#!/usr/bin/env node` is searched in `PATH`). Accepted by the security-reviewer for part B.
 
-`Adapters`: once at the start (hourly and SIGHUP of 04 §7.2 come with part C), `wb-worker --capabilities` with the environment of 10.6 without the workspace entries, limit 10 s, output at most 64 KiB. Each `AdapterHealth` becomes the capability `adapter/<frameworkId>` with that object as value. Without an `[adapters.*]` entry the daemon does not start the worker and reports no adapter, so today's installations, which have no `wb-worker`, do not change. An adapter that the worker names without such an entry is left out. All adapter entries of one report together are at most 16 KiB, measured as encoded protobuf with keys and framing (not as JSON text), because the server takes at most 65,544 bytes per message and `Hello` also carries up to 1,000 streams. A configured adapter that does not fit, or breaks another limit of the server, is left out, is not usable, and gets one log line with its id. No worker binary, a timeout or bad output: no entry and one log line; the daemon goes on. `Hello` does not wait: it carries what is known, and one `CapabilityReport` follows when the check ends during a session. `max_workers` replaces the constant; `running_workers` is the real number; the list `running` of the heartbeat stays empty until M4.
+`Adapters`: once at the start (hourly and SIGHUP of 04 §7.2 come with part C), `wb-worker --capabilities` with the environment of 10.6 without the workspace entries, limit 10 s, output at most 64 KiB. Each `AdapterHealth` becomes the capability `adapter/<frameworkId>` with that object as value. Without an `[adapters.*]` entry the daemon does not start the worker and reports no adapter, so today's installations, which have no `wb-worker`, do not change. An adapter that the worker names without such an entry is left out. All adapter entries of one report together are at most 16 KiB (from C-10 on 11 KiB and 59 entries, because `isolation/process` and `consent/projects` share the 16 KiB; `WB-010-tasks-c.md` section 4), measured as encoded protobuf with keys and framing (not as JSON text), because the server takes at most 65,544 bytes per message and `Hello` also carries up to 1,000 streams. A configured adapter that does not fit, or breaks another limit of the server, is left out, is not usable, and gets one log line with its id. No worker binary, a timeout or bad output: no entry and one log line; the daemon goes on. `Hello` does not wait: it carries what is known, and one `CapabilityReport` follows when the check ends during a session. `max_workers` replaces the constant; `running_workers` is the real number; the list `running` of the heartbeat stays empty until M4.
 
 ### 10.9 The misbehaving worker
 
