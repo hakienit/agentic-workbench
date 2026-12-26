@@ -189,7 +189,7 @@ Chi tiết của luật gộp (WB-001 W2, D5): `shell.mode` lấy giá trị ch�
 **Mức tối đa của cài đặt và độ sâu subagent** (bổ sung 2026-12-26, quyết định thay PM 13):
 - `memoryMb` và `wallClockSeconds` có mức tối đa cho cả cài đặt, bằng đúng baseline cố định ở trên (4096 MB, 3600 giây). M4 không có route để đổi. Yêu cầu vượt mức bị từ chối, không bị cắt. Chưa dựng (WB-012 12B-23 đến 12B-25); phải xong trước lần giao việc đầu tiên. Tới lúc đó, không tầng nào đặt thì hai số này không có trần.
 - `subagents.maxDepth` tối đa 1. Tạo agent với số lớn hơn trả 422; policy của một tầng có số lớn hơn làm run hỏng với `validation.policy_ceiling`. Đã dựng.
-- `shell.approvalTimeoutSeconds` trong snapshot bị hạ xuống `min(giá trị đã gộp, wallClockSeconds - 1)`, ít nhất 1 giây (05 §6.1). Đã dựng.
+- `shell.approvalTimeoutSeconds` trong snapshot bị hạ xuống `min(giá trị đã gộp, max(wallClockSeconds - 1, 1))`; chỉ hạ, không bao giờ nâng, nên giá trị 0 đã đặt vẫn là 0 (05 §6.1). Đã dựng.
 
 Phần tử của `network.allow` (WB-001 §10, D42): trước khi giao, `merge` sắp xếp và bỏ trùng `ports` của mỗi phần tử, nên `[443, 8443]` và `[8443, 443, 443]` là cùng một phần tử. Sau đó giao vẫn so khớp đúng cả phần tử (`host` và tập `ports`), không giao theo từng cổng: `{host, [443]}` và `{host, [443, 8443]}` không có phần chung. Validate snapshot không đổi.
 
@@ -622,7 +622,7 @@ Bảng `AuditRecord` (G-08, mục 07 sở hữu cột), tách khỏi event log: 
 | `node.rootful_runtime_accepted`, `node.rootful_runtime_revoked` | `PUT /nodes/{nodeId}/rootful-runtime` đổi cờ; đích `execution_node` / id. Mọi lần bị từ chối (`denied`) mang tên thứ nhất, vì quyền được kiểm trước khi đọc thân request | `user` | `{"kind": k}` |
 | `agent_definition.created` | tạo một phiên bản; đích `agent_definition` / id | `user` | `{"name": s, "version": n, "projectId": id}` |
 | `workflow_definition.created` | tạo một phiên bản; đích `workflow_definition` / id | `user` | `{"name": s, "version": n, "projectId": id}` |
-| `run.submitted` | tạo một run (R1); đích `workflow_run` / id. Gửi lại cùng key không ghi thêm | `user` | `{"workflowDefinitionId": id, "projectId": id}` |
+| `run.submitted` | tạo một run (R1); đích `workflow_run` / id. Gửi lại cùng key không ghi thêm | `user` | `{"workflowDefinitionId": id, "projectId": id, "requestId": id hoặc null}` |
 
 **Hành động break-glass** (WB-009, 2026-12-24; đã dựng, chưa nghiệm thu). Lệnh trên máy control plane, không có route.
 

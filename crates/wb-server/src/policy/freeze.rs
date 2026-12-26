@@ -515,22 +515,8 @@ pub fn freeze(input: &FreezeInput) -> Result<PolicySnapshot, ValidationFailure> 
         ("project", &project),
     ];
 
-    // The depth is capped, whoever sets it. An unset depth gets the baseline (1).
-    for (who, layer) in [
-        ("organization", tiers[0].1),
-        ("workspace", tiers[1].1),
-        ("project", tiers[2].1),
-        ("agent", &request),
-    ] {
-        if layer
-            .subagents_max_depth
-            .is_some_and(|d| d > MAX_SUBAGENT_DEPTH)
-        {
-            return Err(ceiling(format!(
-                "subagents.maxDepth of the {who} is above {MAX_SUBAGENT_DEPTH}"
-            )));
-        }
-    }
+    // The depth cap of 1 holds for every source before this point: `load` parses each layer with
+    // `check_values`, which refuses a depth above it. The finished snapshot is checked again below.
 
     // 2. What the request sets, against every ceiling. The agent sets its policy and its tools; the
     // task sets two timeouts. Each is compared as it was set, before `min` joins them.
@@ -608,13 +594,13 @@ pub fn freeze(input: &FreezeInput) -> Result<PolicySnapshot, ValidationFailure> 
     let mut snapshot = assemble(header, &rules, &base);
     // The approval wait counts inside the wall clock (docs/p0/05 section 6.1: approval below
     // timeout), and this is the value that the run enforces. Rounding up the seconds of the task
-    // could leave it equal to the wall clock, so it is cut to one second below, and to 1 at least.
-    // Only ever lowered: the result stays inside every ceiling.
+    // could leave it equal to the wall clock, so it is cut to one second below (1 s at least, as a
+    // bound, not a floor). Only ever lowered: a value of 0 that a tier or the agent set stays 0, and
+    // the result stays inside every ceiling.
     snapshot.shell.approval_timeout_seconds = snapshot
         .shell
         .approval_timeout_seconds
-        .min(snapshot.limits.wall_clock_seconds.saturating_sub(1))
-        .max(1);
+        .min(snapshot.limits.wall_clock_seconds.saturating_sub(1).max(1));
 
     // The projection drops these tools without a word, so the run fails instead.
     for tool in &agent.tools {
@@ -864,6 +850,37 @@ mod tests {
         assert_eq!(run(Some(1000), None), (1, 1));
         // No task timeout: the baseline wall clock of 3600 s and approval of 900 s are untouched.
         assert_eq!(run(None, None), (3600, 900));
+    }
+
+    #[test]
+    fn an_approval_timeout_of_zero_is_never_raised_by_the_cut() {
+        let zero = r#"{"shell":{"approvalTimeoutSeconds":0}}"#;
+        let mut i = input();
+        i.task = TaskInput {
+            timeout_ms: Some(5000),
+            approval_timeout_ms: None,
+        };
+        // No zero anywhere: the 900 s default is cut to 4; a wall clock of 1 s gives 1.
+        assert_eq!(freeze(&i).unwrap().shell.approval_timeout_seconds, 4);
+        i.task.timeout_ms = Some(1000);
+        assert_eq!(freeze(&i).unwrap().shell.approval_timeout_seconds, 1);
+        // Zero from a tier, then zero from the agent: it stays 0, also with a 1 s wall clock.
+        for t in TIERS {
+            for timeout_ms in [Some(5000), Some(1000), None] {
+                let mut i = input();
+                i.task = TaskInput {
+                    timeout_ms,
+                    approval_timeout_ms: None,
+                };
+                t.set(&mut i, Some(zero));
+                let s = freeze(&i).unwrap_or_else(|e| panic!("{}: {e}", t.name()));
+                assert_eq!(s.shell.approval_timeout_seconds, 0, "{}", t.name());
+            }
+        }
+        let mut i = input();
+        i.task.timeout_ms = Some(1000);
+        i.agent.policy = Some(zero.to_owned());
+        assert_eq!(freeze(&i).unwrap().shell.approval_timeout_seconds, 0);
     }
 
     #[test]

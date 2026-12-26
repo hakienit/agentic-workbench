@@ -20,9 +20,8 @@ pub const DEFAULT_CANCEL_GRACE_MS: u64 = 30_000;
 const DEFAULT_BACKOFF: (u64, f64, u64) = (5_000, 2.0, 60_000);
 /// The largest number that a JSON reader in JavaScript keeps exactly (`docs/p0/08` section 3).
 const MAX_SAFE_INT: u64 = (1 << 53) - 1;
-/// No document names a limit on the tasks of a definition or on `maxRetries`; these are chosen here
-/// (reported to the EM). 50 tasks keep the copy of the run `inputs` that each started task holds
-/// small next to the 64 KiB body, and 10 retries are far above the defaults (0 to 2) of 05 section 6.1.
+/// Limits of a definition: at most 50 tasks and `maxRetries` at most 10 per class. Written in
+/// `docs/p0/05` section 6.1 ("Giới hạn của định nghĩa") and in `docs/specs/WB-011-tasks.md` 2.2.
 pub const MAX_TASKS: usize = 50;
 pub const MAX_RETRIES: u64 = 10;
 
