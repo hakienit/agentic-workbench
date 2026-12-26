@@ -168,6 +168,11 @@ Ký hiệu: **PK** khoá chính, **UQ** duy nhất, **FK** khoá ngoại, **IX**
 **`evidence_artifact`** (entity EvidenceArtifact)
 - Cột: `id`, O/W/P, `run_id`, `task_id`, `execution_id`, `worker_instance_id`, `logical_path`, `media_type`, `size_bytes`, `sha256` (hash thực của nội dung đã lưu), `declared_sha256` (hash trong `EVIDENCE_CREATED`; khác `sha256` chỉ khi daemon redact lại), `status` (`pending`, `stored`, `failed`), `created_stream_id` và `created_seq` (event `EVIDENCE_CREATED` gốc, AP-09), `upload_attempts`, `failure` (`jsonb`), `created_at`, `stored_at`.
 - UQ `(worker_instance_id, logical_path)`; IX `execution_id`; IX `run_id`; IX `(organization_id, sha256)`.
+- Bổ sung 2026-12-27 (ADR-0033, proposed, chưa xây; số migration do solution-architect gán lúc merge):
+  - Cột thêm `redaction_started_at`, `redacted_at`, `redaction_reason`.
+  - `CHECK` cho `sha256` và `declared_sha256`: rỗng hoặc đúng 64 ký tự `0-9a-f`. `declared_sha256` chỉ rỗng ở hàng đã xoá nội dung; hàng đó không còn hash nào và `failure` rỗng.
+  - Trigger: role ứng dụng chỉ đổi được hàng `pending`, chỉ ở `status`, `sha256`, `stored_at`, `upload_attempts`, `failure`; ba cột trên phải rỗng, cả ở hàng mới; `DELETE` bị từ chối. Chỉ lệnh break-glass, bằng role chủ sở hữu, đánh dấu và xoá hash.
+  - `failure` không bao giờ chứa hash của nội dung.
 
 **`secret_ref`** (bảng hỗ trợ `SecretRef`, ADR-0007)
 - Cột: `id`, `organization_id` (rỗng = cả cài đặt), `project_id` (bắt buộc khi `purpose = 'git_token'`, rỗng khi `model_api_key`; `CHECK`), `purpose` (`model_api_key`, `git_token`), `provider`, `name`, `ciphertext`, `wrapped_dek`, `key_id`, `created_by`, `created_at`, `rotated_at`, `last_used_at`, `disabled_at`.
@@ -207,7 +212,7 @@ Luật (ĐX-07-8):
 | `event_stream`, `platform_event`, `worker_instance` | Event Store | `wb-store` (ingest) | `node_gateway` (event của node), `wb-workflow` (event của run) |
 | `command` (insert) | Message Transport, hàm outbox | `wb-store` (outbox) | Workflow Orchestrator, Task Dispatcher |
 | `command` (`status`, `sent_at`, `delivered_at`, `expired_at`) | Message Transport | `node_gateway` | |
-| `evidence_artifact`, kho nội dung | Artifact Storage | `artifacts` | Ingest (tạo `pending` từ `EVIDENCE_CREATED`), RPC upload |
+| `evidence_artifact`, kho nội dung | Artifact Storage | `artifacts` | Ingest (tạo `pending` từ `EVIDENCE_CREATED`), RPC upload. Bên ghi thứ hai, ngoại lệ (ADR-0033, proposed, chưa xây): lệnh `wb-server break-glass`, bằng role chủ sở hữu, chỉ để đánh dấu, xoá hash và `failure`, và xoá file |
 | `secret_ref` | Policy Engine (08) | `secrets` (02) | API Gateway; `node_gateway` (`FetchSecret`, chỉ đọc và cập nhật `last_used_at`) |
 | `secret_fetch` | Policy Engine (08) | `secrets` | `node_gateway` (`FetchSecret`) |
 | `audit_record` | Hàm audit | `wb-store` (audit) | Mọi module, trong transaction của hành động |
@@ -310,6 +315,15 @@ Bố cục:
    - Khớp: fsync file; `rename` vào chỗ (đích đã có thì nội dung giống hệt, xoá file tạm); fsync thư mục; rồi trong transaction đặt `status = stored`, `stored_at`; gửi biên nhận.
    - Không khớp: xoá file tạm, tăng `upload_attempts`; quá số lần thì `failed`, và T11 không đạt (05).
 5. File đã lưu có quyền chỉ đọc cho user của `wb-server`.
+
+Bổ sung 2026-12-27 (ADR-0033, proposed, chưa xây), cho đường upload và kho:
+- Lúc mở: hàng đã đánh dấu hoặc đã xoá nội dung thì `FAILED_PRECONDITION`, daemon xoá bản cục bộ; lệnh break-glass đang giữ lock của organization thì `UNAVAILABLE`. Không giữ kết nối hay lock trong lúc nhận chunk.
+- Bước 4, sau khi file tạm đã fsync: một transaction thử lấy lock (không được thì `UNAVAILABLE`), rồi **đọc lại hàng dưới lock, trước khi xem đích và trước `rename`**. Hàng đã bị đánh dấu hoặc xoá nội dung trong lúc đó thì `FAILED_PRECONDITION`, xoá file tạm, không đặt file trở lại. Một trong hai hash thuộc một lần xoá chưa xong thì `UNAVAILABLE`. Xem đích, `rename`, fsync thư mục, `stored` và commit đều nằm dưới lock.
+- `rename` lỗi hay file tạm đã mất: `UNAVAILABLE`, hàng không thành `stored`.
+- Không ghi hash của nội dung (khai hay nhận được) vào `failure`, audit hay log; hash không khớp chỉ ghi mã cố định và id evidence.
+- `serve` xoá mọi file trong `.incoming/` lúc khởi động, trước upload đầu tiên.
+- `<organization_id>/redaction-<id>` là file đánh dấu của một lần break-glass đang mở, chỉ chứa id đó. Nó nằm ngoài `sha256/`, không phải evidence và không được đếm. Không xoá bằng tay: thiếu nó thì lần xoá đó dừng lại, file chứa secret có thể còn trên đĩa, và upload mang hash đó nhận `UNAVAILABLE` mãi. Nếu file bị mất: lệnh in tên file và id; operator kiểm đây đúng là thư mục mà `serve` dùng, tạo lại file bằng tay với nội dung là id đó, rồi chạy lại lệnh (ADR-0033 điểm 5).
+- Chỉ lệnh break-glass xoá file trong `sha256/`.
 
 Đọc ra:
 - Chỉ qua API, sau kiểm quyền (08).

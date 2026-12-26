@@ -221,6 +221,30 @@ jobs:
         run: rustup toolchain install 1.99.0 --profile minimal --component rustfmt,clippy
       - name: Sandbox tests
         run: scripts/sandbox-check.sh
+      - name: Prove the option of the sandbox scripts (12E-20)
+        run: |
+          # RUNNER_ENVIRONMENT is removed in every call, so only the option can admit a script. Without it, and with a wrong
+          # value, both scripts must refuse with exit 1 and install nothing. With it, one named test of sandbox-check.sh passes
+          # and the trap leaves neither program in /usr/local/bin.
+          sum() { cksum /usr/local/bin/wb-daemon /usr/local/bin/wb-worker 2>&1; }
+          refused() {
+            local rc=0 out
+            out=$("$@" 2>&1) || rc=$?
+            printf '%s\n' "$out"
+            [ "$rc" -eq 1 ] && grep -q 'refusing to run' <<<"$out"
+          }
+          before=$(sum)
+          for s in sandbox-check container-check; do
+            refused env -u RUNNER_ENVIRONMENT "scripts/$s.sh" || { echo "$s did not refuse without the option"; exit 1; }
+            refused env -u RUNNER_ENVIRONMENT WB_SANDBOX_CHECK_MACHINE=this-machine-may-be-changed-too "scripts/$s.sh" \
+              || { echo "$s did not refuse a wrong value"; exit 1; }
+          done
+          [ "$(sum)" = "$before" ] || { echo "a refused script changed /usr/local/bin"; exit 1; }
+          env -u RUNNER_ENVIRONMENT WB_SANDBOX_CHECK_MACHINE=this-machine-may-be-changed scripts/sandbox-check.sh proc_visibility
+          if [ -e /usr/local/bin/wb-daemon ] || [ -e /usr/local/bin/wb-worker ]; then
+            echo "a program of the test build is still in /usr/local/bin"
+            exit 1
+          fi
 
   # WB-010 part D: the `container` profile on rootless podman and rootful Docker of the hosted Ubuntu runner, as the runner
   # user with no job container. The script starts the service of each runtime, builds the test images in the job (they are

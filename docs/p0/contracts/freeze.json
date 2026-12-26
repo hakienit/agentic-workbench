@@ -45,7 +45,7 @@
         "proto/workbench/node/v1",
         "crates/wb-proto/tests/baseline/workbench.node.v1.binpb"
       ],
-      "sha256": "14fc88af824a068efce9e40faf784197f3128045c3f4c0a48177d4baaa1b8d33"
+      "sha256": "6c26d408c3afe3d8c4914b07a588bad263f64a9382304a7d10f7a4341c95b507"
     },
     {
       "id": "C2",
@@ -65,7 +65,7 @@
         "crates/wb-domain/src/command.rs",
         "crates/wb-domain/src/state"
       ],
-      "sha256": "d5e00607ce07e0b0ab7108e9cf96fec32ebe8e31a49819492000d5bfe3420b4d"
+      "sha256": "a4779bd451315c714a4b044232ce8b807a531ae28e8c9be7dd46c828e3ef28a0"
     },
     {
       "id": "C3",
@@ -77,7 +77,7 @@
       "paths": [
         "crates/wb-domain/src/event.rs"
       ],
-      "sha256": "f0f0fa1b6114b55946a1a06d4ef34397bb8bdbb74c9d3839292801fe04d99185"
+      "sha256": "aee3c3fe7247965a06a6db8dc9a8b8ac6d6c430cdb261e956e6013e153d8fdd9"
     },
     {
       "id": "C4",

@@ -3342,6 +3342,46 @@ mod tests {
         said
     }
 
+    /// 12E-12: the number counts only what git leaves out. A denied place stands in the copy as an
+    /// empty file, and what `move_config` takes away afterwards was copied: neither is counted.
+    #[test]
+    fn t12e12u_a_denied_or_moved_place_is_not_counted_with_git_itself() {
+        let temp = Temp::new();
+        temp.dir("source");
+        run_git(&temp, "source", &["init", "-q"]);
+        temp.file("source/.gitignore", ".env\n*.log\nbuild/\n");
+        temp.file("source/CLAUDE.md", "config");
+        temp.file("source/keep", "kept");
+        run_git(&temp, "source", &["add", ".gitignore", "CLAUDE.md", "keep"]);
+        run_git(&temp, "source", &["commit", "-qm", "one"]);
+        for name in [".env", "a.log", "b.log", "build/x", "build/deep/y"] {
+            temp.file(&format!("source/{name}"), "FAKE-TOKEN");
+        }
+        // Git's own list: a folder as one. The denied `.env` is among them.
+        let listed = run_git(
+            &temp,
+            "source",
+            &["ls-files", "-o", "-i", "--exclude-standard", "--directory"],
+        );
+        assert_eq!(listed.lines().count(), 4, "{listed}");
+        let attempt = attempt(&temp);
+        let deny = Deny {
+            places: [PathBuf::from(".env")].into(),
+            files: HashSet::new(),
+        };
+        let env = home(&temp, "");
+        let left_out = attempt
+            .copy_repo(&temp.path("source"), None, &deny, &env, &quiet, &go)
+            .unwrap();
+        // a.log, b.log and build: three, and not `.env`.
+        assert_eq!(left_out, 3);
+        attempt.move_config(&config_paths()).unwrap();
+        assert_eq!(fs::read_dir(inside(&temp, CONFIG)).unwrap().count(), 1);
+        assert!(!inside(&temp, "repo").join("CLAUDE.md").exists());
+        // The denied place stands in the copy as an empty file.
+        assert_eq!(fs::read(inside(&temp, "repo").join(".env")).unwrap(), b"");
+    }
+
     /// Section 5, with git itself: the copy works, also with a submodule and SHA-256, and what
     /// cannot be carried is refused without a way out to the repository around it.
     #[test]

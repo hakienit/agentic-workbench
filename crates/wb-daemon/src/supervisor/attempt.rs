@@ -174,20 +174,20 @@ fn start<'a>(
         let execution = entry.execution;
         let say = |line: &str| log!("execution={execution}: {line}");
         // The copy says itself why it ended, and how many entries git ignores.
-        let copied = space
+        let ignored_entries = space
             .copy_repo(repo, held, &deny, &say, &stopped)
-            .and_then(|_| {
+            .and_then(|n| {
                 if filesystem.repo_agent_config == RepoAgentConfig::Ignore {
                     space
                         .move_config(&adapter.health.repo_config_paths)
                         .inspect_err(|e| say(&format!("cannot prepare a workspace: {e}")))?;
                 }
-                Ok(())
+                Ok(n)
             });
         if let Some(stop) = shutdown() {
             return Err(stop);
         }
-        copied.map_err(|e| {
+        let ignored_entries = ignored_entries.map_err(|e| {
             if is_second_name(&e) {
                 return unsandboxed(&e);
             }
@@ -274,6 +274,7 @@ fn start<'a>(
             binaries,
             cgroup,
             stream,
+            ignored_entries,
         ))
     })();
     let (
@@ -284,6 +285,7 @@ fn start<'a>(
         binaries,
         cgroup,
         stream,
+        ignored_entries,
     ) = match prepared {
         Ok(prepared) => prepared,
         Err(failure) => return Err((Some(space), failure)),
@@ -373,7 +375,8 @@ fn start<'a>(
     record.process = tree::start_of(pid).map(|start| (pid, start));
 
     #[allow(unused_mut, reason = "only a test build changes the event")]
-    let mut started = journal::worker_started(entry, pid, request.snapshot.isolation);
+    let mut started =
+        journal::worker_started(entry, pid, request.snapshot.isolation, ignored_entries);
     #[cfg(feature = "failpoints")]
     if shared.parts.isolation_off()
         && let Some(pb::platform_event::Payload::WorkerStarted(p)) = &mut started.payload
@@ -1431,6 +1434,16 @@ mod tests {
 
     fn numbers(events: &[pb::PlatformEvent]) -> Vec<u64> {
         events.iter().map(|e| e.sequence).collect()
+    }
+
+    fn ignored_entries(events: &[pb::PlatformEvent]) -> Option<u64> {
+        events.iter().find_map(|e| {
+            if let Some(pb::platform_event::Payload::WorkerStarted(started)) = &e.payload {
+                started.ignored_entries
+            } else {
+                None
+            }
+        })
     }
 
     fn ran(node: &Node) -> Vec<String> {
@@ -3793,5 +3806,38 @@ mod tests {
             out.split_inclusive(|b| *b == b'\n')
                 .all(|line| line.starts_with(prefix.as_bytes()) && line.ends_with(b"\n"))
         );
+    }
+
+    /// The number of ignored entries that `copy_repo` returns arrives in the WORKER_STARTED event.
+    #[test]
+    fn t12e12u_the_number_of_the_copy_arrives_in_the_event() {
+        let node = Node::new();
+        node.stand.ignored_entries.store(5, Ordering::SeqCst);
+        replay(&node, &success(&mut Events::new()), "exit 0;");
+        let _ = ran(&node);
+        let stored = node.daemon_events();
+        assert_eq!(ignored_entries(&stored), Some(5));
+    }
+
+    /// Zero ignored entries is sent as Some(0), not None.
+    #[test]
+    fn t12e12u_zero_arrives() {
+        let node = Node::new();
+        node.stand.ignored_entries.store(0, Ordering::SeqCst);
+        replay(&node, &success(&mut Events::new()), "exit 0;");
+        let _ = ran(&node);
+        let stored = node.daemon_events();
+        assert_eq!(ignored_entries(&stored), Some(0));
+    }
+
+    /// The number of ignored entries is correctly set even with a large value.
+    #[test]
+    fn t12e12u_a_large_number_of_ignored_entries() {
+        let node = Node::new();
+        node.stand.ignored_entries.store(1234, Ordering::SeqCst);
+        replay(&node, &success(&mut Events::new()), "exit 0;");
+        let _ = ran(&node);
+        let stored = node.daemon_events();
+        assert_eq!(ignored_entries(&stored), Some(1234));
     }
 }

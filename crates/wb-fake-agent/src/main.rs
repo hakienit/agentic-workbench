@@ -29,13 +29,24 @@
 //! - `["try", kind, ...]`: one action of the sandbox tests, reported in `out/try.json`; see
 //!   `probe.rs`. Then a success; exit 2 if the action could not be tried. The kinds:
 //!   - files: `read path`, `write path`, `create path`, `rename from to`, `link from to`;
-//!   - connections: `tcp ip:port`, `unix path`, `abstract name`, `proxy host:port` (`CONNECT`
-//!     through `HTTP_PROXY`; `status` instead of `errno`);
+//!   - connections: `tcp ip:port`, `unix path`, `abstract name`, `udp ip:port bytes` (`answered`),
+//!     `proxy host:port` (`CONNECT` through `HTTP_PROXY`; `status` instead of `errno`);
+//!     `proxy host:port bytes` sends `bytes` after a `200` and reports `received` (at most 1 KiB,
+//!     also what came with the head) and `closed`, within one deadline of 30 s. `bytes` is a
+//!     string, or a list of numbers and `{"repeat": [byte, count]}`, at most 1 MiB; anything
+//!     else is an error;
 //!   - processes: `scan environ|cmdline marker` (`found`, `read`, `unreadable`), `caps`;
 //!   - the worker, which is the parent: `worker-mem`, `worker-fd number bytes`, `fds`;
 //!   - `syscall name...` (`calls`): the entries of the filter, `above-highest` as `above-highest:N`;
 //!   - `detach mark` or `detach mark hang` (`pid`, `group`, `session`);
 //!   - `child kind ...`: the same file action, made by a child of the agent.
+//!   - `fork-bomb seconds in-a-limit` and `eat-memory megabytes_per_step in-a-limit`: for the limit
+//!     tests only. Without the last word, and off Linux, they are not tried. They wait for the file
+//!     `go` in `out/`, which holds the limit the test read (`pids.max`, or `memory.max` in bytes;
+//!     empty, `max` or text: not tried), and end at the file `stop` there. `fork-bomb` ends after 60 s
+//!     or above 4 times the limit, and reports `highest`, `ended`; `eat-memory` ends after 120 s,
+//!     holds at most 2 times the limit and 16 GiB, and appends the total in MiB per step to
+//!     `out/eat-memory.progress`.
 
 // `probe::raw_call` is the one exception.
 #![deny(unsafe_code)]
@@ -58,6 +69,10 @@ const MAX_WAIT: Duration = Duration::from_secs(600);
 const SPLIT_PAUSE: Duration = Duration::from_millis(100);
 
 fn main() -> ExitCode {
+    // A process of the fork bomb of `probe.rs` reads no stdin and has no runtime.
+    if let Some(code) = probe::bomb_node() {
+        return ExitCode::from(code);
+    }
     // Before the runtime, which opens descriptors of its own.
     start(probe::open_above_two(Path::new("/proc/self/fd")))
 }

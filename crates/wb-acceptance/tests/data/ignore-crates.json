@@ -1,0 +1,26 @@
+{
+  "reference": {
+    "git": "2.54.0",
+    "date": "2026-12-25",
+    "where": "by hand: the column \"Git 2.54\" of section 3 of docs/specs/WB-010-tasks-ignored-files.md. The date is the day that document was written; the day of the measurement is not written in the repository",
+    "document": "docs/specs/WB-010-tasks-ignored-files.md"
+  },
+  "runs": [
+    {
+      "gix-ignore": "0.24.1",
+      "gix-glob": "0.29.1",
+      "git": "2.47.3",
+      "date": "2026-12-26",
+      "where": "job linux of the final run 51892258081, docs/specs/WB-010.md \"Files that git ignores, results\". The date is the day the EM accepted the results; the day of the run is not written in the repository",
+      "document": "docs/adr/0030-gix-ignore-behind-guards-for-ignored-files.md"
+    },
+    {
+      "gix-ignore": "0.24.1",
+      "gix-glob": "0.29.1",
+      "git": "2.56.1",
+      "date": "2026-12-26",
+      "where": "job macos of the final run 51892258081, docs/specs/WB-010.md \"Files that git ignores, results\". The date is the day the EM accepted the results; the day of the run is not written in the repository",
+      "document": "docs/specs/WB-010-tasks-ignored-files.md"
+    }
+  ]
+}

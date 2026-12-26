@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -464,6 +464,8 @@ pub struct Stand {
     pub runs: Mutex<Vec<Instant>>,
     /// The limit of each deletion of the folders of a stopped attempt.
     pub ends: Mutex<Vec<Instant>>,
+    /// The number of ignored entries to return from `copy_repo` (default 0).
+    pub ignored_entries: AtomicU64,
 }
 
 impl Default for Stand {
@@ -500,6 +502,7 @@ impl Default for Stand {
             worker_kills: 0.into(),
             runs: Mutex::default(),
             ends: Mutex::default(),
+            ignored_entries: 0.into(),
         }
     }
 }
@@ -875,7 +878,7 @@ impl Space for Folder {
         if self.1.second_name.load(Ordering::SeqCst) {
             return Err(crate::workspace::second_name());
         }
-        Ok(0)
+        Ok(self.1.ignored_entries.load(Ordering::SeqCst))
     }
 
     fn move_config(&self, names: &[String]) -> io::Result<()> {

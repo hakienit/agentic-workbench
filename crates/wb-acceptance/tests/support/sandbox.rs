@@ -14,15 +14,40 @@ use super::server::workspace_root;
 // ---- the guard ----
 
 /// `user`: what `id -un` says. A person can set two variables, but is not the user of a hosted
-/// runner.
+/// runner. This is the hosted condition only.
 pub fn allowed(lookup: impl Fn(&str) -> Option<String>, user: &str) -> bool {
     user == "runner"
         && lookup("WB_SERVICE_TESTS").as_deref() == Some("1")
         && lookup("RUNNER_ENVIRONMENT").as_deref() == Some("github-hosted")
 }
 
+/// The rule of WB-012 3.4: true when the hosted condition holds, or when the option is set, the system is Linux and
+/// the user is not root. The same rule as the guard line of `scripts/sandbox-check.sh`.
+///
+/// - Hosted: `WB_SERVICE_TESTS=1`, `RUNNER_ENVIRONMENT=github-hosted` and the user is `runner`.
+/// - Option: `WB_SANDBOX_CHECK_MACHINE=this-machine-may-be-changed` (the whole value), Linux, and a user id above 0.
+pub fn guard_allows(
+    lookup: impl Fn(&str) -> Option<String>,
+    user: &str,
+    system: &str,
+    uid: u32,
+) -> bool {
+    // Hosted condition
+    if allowed(&lookup, user) {
+        return true;
+    }
+
+    // Option for non-hosted machine
+    let has_option =
+        lookup("WB_SANDBOX_CHECK_MACHINE").as_deref() == Some("this-machine-may-be-changed");
+    let is_linux = system == "Linux";
+    let is_not_root = uid > 0;
+
+    has_option && is_linux && is_not_root
+}
+
 /// The first statement of every test that changes the machine: nothing is run, read or written
-/// before it.
+/// before it. This checks only the hosted condition.
 pub fn guard() {
     let id = Command::new("/usr/bin/id").arg("-un").output().expect("id");
     let user = String::from_utf8_lossy(&id.stdout);

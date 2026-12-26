@@ -93,6 +93,21 @@ fn baseline(host: &str) -> PolicyLayer {
     }
 }
 
+/// Installation maximum (12B-23): memoryMb and wallClockSeconds only. The other fields
+/// have no installation maximum: a tier that sets them wider than a default is not fault.
+/// These two fields are checked in both step 2 (request) and step 5 (finished snapshot);
+/// they are excluded from the generic test loops and get explicit tests instead (12B-23).
+/// ponytail: applies to every request, personal nodes included (S-2 of WB-012-tasks-2.md); an
+/// exemption for personal nodes loosens a control and is a decision of the PM.
+pub(super) fn installation_maximum() -> LimitsLayer {
+    let base = baseline("api.anthropic.com");
+    LimitsLayer {
+        memory_mb: base.limits.memory_mb,
+        wall_clock_seconds: base.limits.wall_clock_seconds,
+        ..LimitsLayer::default()
+    }
+}
+
 /// What an unset organization tier closes: the fields of docs/p0/08 section 3 that the baseline
 /// sets as a limit. `tools.allow`, `shell.allow`, `mcpServers` and the numbers stay unset: the
 /// baseline sets no limit there (P-1 (b)).
@@ -479,6 +494,12 @@ fn check_finished(
             )));
         }
     }
+    // Check installation maximum for memoryMb and wallClockSeconds.
+    if let Some(field) = wider_limit(&layer.limits, &installation_maximum()) {
+        return Err(ceiling(format!(
+            "the snapshot is above the installation ceiling at {field}"
+        )));
+    }
     Ok(())
 }
 
@@ -536,6 +557,16 @@ pub fn freeze(input: &FreezeInput) -> Result<PolicySnapshot, ValidationFailure> 
                     "{field} of the {who} is wider than the {name} ceiling"
                 )));
             }
+        }
+    }
+
+    // Check installation maximum for memoryMb and wallClockSeconds.
+    let inst_max = installation_maximum();
+    for (who, layer) in [("agent", &request), ("task", &task)] {
+        if let Some(field) = wider_limit(&layer.limits, &inst_max) {
+            return Err(ceiling(format!(
+                "{field} of the {who} is wider than the installation ceiling"
+            )));
         }
     }
 
@@ -623,8 +654,9 @@ pub fn freeze(input: &FreezeInput) -> Result<PolicySnapshot, ValidationFailure> 
         ));
     }
 
-    // 5. The finished snapshot, against every tier.
+    // 5. The finished snapshot, against every tier and against installation maximum.
     check_finished(&snapshot, &tiers)?;
+
     if snapshot.subagents.max_depth > MAX_SUBAGENT_DEPTH {
         return Err(ceiling(
             "subagents.maxDepth of the snapshot is above the cap",
@@ -685,9 +717,10 @@ mod tests {
                 adapter_impl: Some(AdapterImpl::ClaudeCode),
                 framework_enabled: true,
             },
-            // 7200 s and 1800 s: above the baseline, so a test can tell the task from the baseline.
+            // 3000 s and 1800 s: above the baseline but below the installation maximum, so a test can
+            // tell the task from the baseline without exceeding the ceiling.
             task: TaskInput {
-                timeout_ms: Some(7_200_000),
+                timeout_ms: Some(3_000_000),
                 approval_timeout_ms: Some(1_800_000),
             },
             provider_keys: vec![(Provider::Anthropic, SecretRefId::from_uuid(uid(9)))],
@@ -728,7 +761,18 @@ mod tests {
 
     fn assert_ceiling(r: &Result<PolicySnapshot, ValidationFailure>, what: &str) {
         match r {
-            Err(f) if f.code == ErrorCode::ValidationPolicyCeiling => {}
+            Err(f) if f.code == ErrorCode::ValidationPolicyCeiling => {
+                // For installation ceiling cases, verify field name and "installation" are both present.
+                if what.contains("installation") {
+                    let field_name = what.split(' ').next().unwrap_or("");
+                    assert!(
+                        f.text.contains(field_name) && f.text.contains("installation"),
+                        "{}: expected field and 'installation' in '{}'",
+                        what,
+                        f.text
+                    );
+                }
+            }
             other => panic!("{what}: expected policy_ceiling, got {other:?}"),
         }
     }
@@ -776,7 +820,7 @@ mod tests {
         assert!(s.subagents.allowed);
         assert_eq!(s.subagents.max_depth, 1);
         // The two timeouts come from the task, in whole seconds.
-        assert_eq!(s.limits.wall_clock_seconds, 7200);
+        assert_eq!(s.limits.wall_clock_seconds, 3000);
         assert_eq!(s.shell.approval_timeout_seconds, 1800);
         assert_eq!(s.limits.memory_mb, 4096);
         assert_eq!(s.limits.max_policy_denials, 20);
@@ -1181,8 +1225,11 @@ mod tests {
 
     #[test]
     fn the_control_where_every_tier_opens_the_field_and_the_agent_asks_is_open() {
-        for f in all_fields() {
-            let s = freeze(&asking(&f, |_| Some(f.open.clone())))
+        for f in all_fields()
+            .iter()
+            .filter(|f| !["limits.wallClockSeconds", "limits.memoryMb"].contains(&f.name.as_str()))
+        {
+            let s = freeze(&asking(f, |_| Some(f.open.clone())))
                 .unwrap_or_else(|e| panic!("{}: {e}", f.name));
             assert_sound(&s);
             assert!((f.is_open)(&s), "{} must be open", f.name);
@@ -1209,7 +1256,10 @@ mod tests {
     #[test]
     fn a_ceiling_grants_nothing_for_every_field_and_every_tier() {
         // Every tier alone opens every field, far above the baseline; the agent and the task set
-        // nothing. The snapshot holds the baseline, never the ceiling.
+        // nothing. The snapshot holds the baseline, never the ceiling. This includes
+        // `limits.wallClockSeconds` and `limits.memoryMb`: an organization ceiling above the
+        // installation maximum with no request is no fault (the ceiling only limits, 12B-23), and
+        // the snapshot holds the baseline, which is the maximum itself.
         for f in all_fields()
             .iter()
             .filter(|f| !["tools.allow", "subagents.allowed"].contains(&f.name.as_str()))
@@ -1347,17 +1397,18 @@ mod tests {
     #[test]
     fn a_tier_that_sets_nothing_sets_no_limit_on_a_list_or_a_number() {
         // Organization unset: the lists and numbers are open to the agent, inside the workspace
-        // and the project.
+        // and the project. Fields without an installation maximum (like maxProcesses) can be set
+        // by the agent even with no tier.
         let mut i = input();
         i.agent.tools = vec!["fs.read".to_owned(), "fs.write".to_owned()];
         i.agent.policy = Some(
-            r#"{"tools":{"mcpServers":["docs"]},"limits":{"memoryMb":16384},"subagents":{"maxDepth":0}}"#
+            r#"{"tools":{"mcpServers":["docs"]},"limits":{"maxProcesses":512},"subagents":{"maxDepth":0}}"#
                 .to_owned(),
         );
         let s = freeze(&i).unwrap();
         assert_eq!(s.tools.allow.len(), 2);
         assert_eq!(s.tools.mcp_servers, vec!["docs".to_owned()]);
-        assert_eq!(s.limits.memory_mb, 16384);
+        assert_eq!(s.limits.max_processes, 512);
         assert_eq!(s.subagents.max_depth, 0);
     }
 
@@ -1731,6 +1782,76 @@ mod tests {
                 f.text
             );
         }
+    }
+
+    #[test]
+    fn t12b23u_above_installation_maximum_is_refused_at_submit() {
+        // 3,600,001 ms and 4,097 MB are refused (the values that pass are in `t12b25au_`).
+        let mut i = input();
+        i.task.timeout_ms = Some(3_600_001);
+        let r = freeze(&i);
+        assert_ceiling(&r, "limits.wallClockSeconds at installation");
+
+        let mut i = input();
+        i.agent.policy = Some(r#"{"limits":{"memoryMb":4097}}"#.to_owned());
+        let r = freeze(&i);
+        assert_ceiling(&r, "limits.memoryMb at installation");
+    }
+
+    #[test]
+    fn t12b25au_exactly_at_the_installation_maximum_passes() {
+        let mut i = input();
+        i.task.timeout_ms = Some(3_600_000);
+        let s = freeze(&i).unwrap();
+        assert_eq!(s.limits.wall_clock_seconds, 3600);
+
+        let mut i = input();
+        i.agent.policy = Some(r#"{"limits":{"memoryMb":4096}}"#.to_owned());
+        let s = freeze(&i).unwrap();
+        assert_eq!(s.limits.memory_mb, 4096);
+    }
+
+    #[test]
+    fn t12b23u_snapshot_above_installation_maximum_is_refused_at_step_5() {
+        // Hand-made snapshot with limits above the maximum.
+        let mut s = tight_snapshot();
+        s.limits.wall_clock_seconds = 3601;
+        let r = check_finished(&s, &[("workspace", &PolicyLayer::default())]);
+        assert!(r.is_err());
+        assert!(r.unwrap_err().text.contains("installation"));
+
+        let mut s = tight_snapshot();
+        s.limits.memory_mb = 4097;
+        let r = check_finished(&s, &[("workspace", &PolicyLayer::default())]);
+        assert!(r.is_err());
+        assert!(r.unwrap_err().text.contains("installation"));
+    }
+
+    #[test]
+    fn t9a_both_above_installation_maximum() {
+        // Both wallClockSeconds and memoryMb above maximum.
+        let mut i = input();
+        i.task.timeout_ms = Some(3_600_001);
+        i.agent.policy = Some(r#"{"limits":{"memoryMb":4097}}"#.to_owned());
+        let r = freeze(&i);
+        // The agent is checked before the task: its memory is the first refusal.
+        assert_ceiling(&r, "limits.memoryMb at installation");
+    }
+
+    #[test]
+    fn t9a_organization_ceiling_above_installation_maximum() {
+        // Organization ceiling above the maximum, agent asks for the ceiling.
+        let mut i = input();
+        i.organization_policy =
+            Some(r#"{"limits":{"wallClockSeconds":5000,"memoryMb":8192}}"#.to_owned());
+        i.agent.policy = Some(r#"{"limits":{"wallClockSeconds":5000}}"#.to_owned());
+        i.task = TaskInput {
+            timeout_ms: None,
+            approval_timeout_ms: None,
+        };
+        let r = freeze(&i);
+        // The agent asks for 5000 s, inside the organization ceiling, above the maximum of 3600 s.
+        assert_ceiling(&r, "limits.wallClockSeconds at installation");
     }
 
     #[test]
