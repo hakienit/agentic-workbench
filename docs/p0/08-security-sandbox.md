@@ -463,6 +463,10 @@ Hành vi:
   - Log của node (thay cho "mỗi quyết định ghi log" ở trên): mỗi lời từ chối một dòng, và mỗi kết nối được phép một dòng khi kết thúc. Mỗi loại tối đa 100 dòng trong 10 s mỗi execution, phần hơn gộp vào một dòng có tổng số. Trong event `policy.denied`, `denials` là số lời từ chối từ event trước (06 §4); tổng là phép cộng qua các event. `maxPolicyDenials` tính mọi lời từ chối.
   - Daemon chết đột ngột thì mất các lời từ chối sau event cuối (thường tối đa khoảng 10 s; lâu hơn nếu spool đang đầy), nên tổng chỉ là cận dưới. Dấu hiệu: `WORKER_EXITED` không có cả `exitCode` lẫn `signal`. Điều này xảy ra được cả với execution Completed, khi event kết thúc đã vào spool trước lúc daemon chết.
   - Hai giới hạn đã biết: `CONNECT` tới một cổng được phép vẫn mang được HTTP thường cho tới khi có bước đọc ClientHello (chưa làm ở phần C, hạn là trước khi đóng M4); riêng cổng 80, `CONNECT` bị từ chối khi không có `allowPlainHttp`; địa chỉ công khai mà cloud gán cho node qua NAT không được nhận ra là của node.
+- Bổ sung 2026-12-27 (thiết kế, chưa dựng; WB-012 12E-01 đến 12E-06, 12E-22; luật đầy đủ ở `docs/specs/WB-012-tasks-2.md` 3.2), bước đọc ClientHello:
+  - Sau `200` của `CONNECT`, proxy đọc tối đa 16 KiB trong 10 s từ phía agent. Chưa có kết luận thì không byte nào đi theo chiều nào.
+  - Qua khi: ClientHello có đúng một SNI, trùng host của chính `CONNECT` đó (không phải một mục wildcard của allowlist); hoặc HTTP/1.x thường khi có `allowPlainHttp`. Mọi trường hợp khác, kể cả không có SNI, thì đóng và tính là một denial, không có 403 vì `200` đã gửi. Agent im lặng hoặc dừng giữa chừng thì chỉ đóng, không tính.
+  - Giới hạn đã biết: sau ClientHello đầu tiên tunnel không được đọc nữa; tên bên trong ClientHello mã hoá (ECH) không thấy được, chỉ so tên bên ngoài; header `Host` của HTTP thường trong tunnel không được so. TLS tới một địa chỉ IP không có SNI nên bị đóng, kể cả khi có `allowIpLiterals`.
 
 | Lớp vượt rào | Ví dụ | Chặn bằng |
 |---|---|---|

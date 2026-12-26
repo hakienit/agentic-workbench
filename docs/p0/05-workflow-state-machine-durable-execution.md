@@ -81,7 +81,7 @@ Mỗi chuyển ghi một event `WORKFLOW_RUN_STATE_CHANGED` trên stream của r
 - Mọi `AgentDefinition` tồn tại. `AgentFramework` của chúng đang bật.
 - Policy của project và agent hợp nhất được thành policy snapshot hợp lệ theo schema của 08. Chế độ credential mà policy yêu cầu đang bật trong cài đặt (`cli-login` tắt được bằng cấu hình, ADR-0007).
 - Trường retry hợp lệ theo luật ở mục 6.3. Ví dụ: task không idempotent mà có retry lớp framework hoặc agent reasoning lớn hơn 0 thì không hợp lệ.
-- Người submit có quyền chạy từng agent trên project (08).
+- Người submit có quyền chạy từng agent trên project (08). Bổ sung 2026-12-27 (WB-012 12B-26, chưa dựng): bước này đọc lại người submit và vai trò của họ dưới khoá, trước mọi kiểm tra khác. Người submit không còn `active`, hoặc không còn `run.submit` trên project, thì R4 với `validation.submitter`; `failure` chỉ ghi `submitter_not_allowed`, không có dữ liệu người dùng. E3 hỏi lại cùng một hàm (12B-27).
 - Không kiểm node lúc này. Không có node phù hợp thì run ở WaitingForExecution, không fail.
 
 P0 chỉ hỗ trợ `depends_on`. Rẽ nhánh có điều kiện là việc của P1 (khác biệt D-14 so với goal §6 và ADR-0004 điểm 1; PM duyệt 2026-12-14: ĐX-60). Khi thêm rẽ nhánh, task không được chọn đi vào Skipped; máy trạng thái không đổi.

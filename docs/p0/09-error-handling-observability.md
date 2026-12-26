@@ -36,6 +36,7 @@ Trên dây, lỗi chỉ mang `code` (dạng `nhóm.tên`), `message` đã redact
 | `agent.no_result` | adapter (03) | agent_reasoning | có | 12 |
 | `agent.output_invalid`, `evidence.missing` | control plane; `evidence.missing` cũng do daemon khi run báo thành công mà thiếu `result.json` hoặc transcript (WB-010 phần B, 2026-12-24; 04 §11) | agent_reasoning | có | 12 |
 | `validation.definition`, `validation.policy_ceiling`, `validation.credential_mode` | control plane (R4 của mục 05) | validation | không | không có: lỗi của run, không của attempt |
+| `validation.submitter` (đề xuất 2026-12-27, WB-012 12B-26; chưa dựng, chờ EM chốt tên) | control plane (R4 của mục 05) | validation | không | không có: lỗi của run, không của attempt |
 
 Bổ sung 2026-12-25 (WB-010 phần D, trạng thái ở `docs/specs/WB-010.md`), hồ sơ `container`: `limit.memory` cũng do worker phát, khi agent bị kill vì bộ nhớ mà worker còn sống. Worker cũng phát `sandbox.setup_failed` khi agent báo thành công nhưng worker không đọc được `memory.events`; trường hợp này agent đã chạy và hồ sơ không bị bỏ. Lớp và cờ retry không đổi.
 

@@ -133,6 +133,15 @@ Each entry names the contract, why it is additive, the hash it changes, and who 
    - Hashes it changes: (a) C1, C2, C3 and C5; (b) C5 only. Two planned red windows of the live freeze test: from T0, and from T2, each until the solution-architect copies the values that the test prints. If C4 or C6 differs, stop.
    - Reviewed by: the solution-architect against 02, 04, 05, 06, 08 and 09 (texts updated on 2026-12-26). Pending: the diffs. The security-reviewer for the two `EnrollResponse` fields, the 422 texts and the rule of the new route; the code-reviewer for the diffs. The EM tells the PM afterwards.
    - Not changed: C4, C6.
+10. **C1, C2 and C3, then C5: second wave of WB-012 and WB-011.** Status: recorded on 2026-12-27, not built. Item (a) waits for the EM to confirm the name of the code. Item (b) is held until the PM answers 11-PM-1. Content:
+   - (a) C2, `error.rs`: new code `validation.submitter`, retry class `validation`, not retryable (09 §1; WB-012 12B-26). 33 codes become 34. No existing code changes. Additive under the C2 rule.
+   - (a) C1, `event.proto`, and C3, `event.rs`: the comments on `ignored_entries` cite WB-012 12E-14 instead of ADR-0032, as entry 9 asks. Comment only. If the descriptor baseline holds no comments, it does not change and there is no re-bless.
+   - (b) C5: `AgentExecutionDto` gains the optional response field `waitingReason` (`code`, optional `field`; WB-011 11B-03). Additive: a response field. No route, status or permission changes.
+   - Not a contract change: the migration of (b), one nullable column `agent_execution.waiting_reason`. It is outside C6 and gets its number at the merge.
+   - Compatibility checks: for (a) `proto_check` against the old baseline first, without re-blessing.
+   - Hashes it changes: (a) C1, C2, C3; (b) C5 only. Two planned red windows of the live freeze test, one per item, each until the solution-architect copies the values that the test prints. If another hash differs, stop.
+   - Reviewed by: the solution-architect against 05, 06, 08 and 09. Pending: the diffs, by the code-reviewer; the failure text of (a) and the codes of (b) by the security-reviewer (no user data).
+   - Not changed: C4, C6.
 
 ## Review by the owning section
 

@@ -10,7 +10,7 @@ Ticket: WB-011 (part A: 11A-09, 11A-10, 11A-11)
 - `execution_policy_snapshot` is append-only, by trigger and by the grants of `wb_app`.
 
 ## Decision
-1. **Port.** `wb-workflow` gets three plain functions when `wb-server` builds the backend:
+1. **Port.** `wb-workflow` gets three plain functions (four with point 6) when `wb-server` builds the backend:
    - `freeze(&FreezeInput) -> Result<PolicySnapshot, ValidationFailure>`, implemented in `wb-server::policy`. It is pure: no IO, no clock, no random value. Ids and the time are fields of `FreezeInput`.
    - `encode(&EventPayload) -> serde_json::Value`, implemented in `node_gateway` as a wrapper of `payload_to_json`.
    - `project(&PolicySnapshot) -> (Vec<ToolDefinition>, Vec<Permission>)` (type `ProjectFn`), implemented in `wb-server::policy::projection`. It gives the `tools` and `permissions` of `AgentExecutionInput` at E2, computed only from the frozen snapshot (`docs/p0/08` §3). Pure, like `freeze`.
@@ -23,6 +23,7 @@ Ticket: WB-011 (part A: 11A-09, 11A-10, 11A-11)
    - `workflow_definition.spec_sha256` is the SHA-256, in lowercase hex, of the JSON of the typed spec: the value that is stored, not the bytes of the request.
    - `workflow_run.failure` of a run that fails in Validating is `{code, class, message}`. `class` is the retry class of the code, here always `validation`. `message` names a field, never a value.
    - The actor of every step of a run is `workflow_run.submitted_by` (point 3).
+6. **Fourth function (added 2026-12-27, not built; WB-012 12B-26, 12B-27).** `may_submit(&SubmitterRoles) -> bool` (type `MaySubmitFn`), implemented in `wb-server::policy` with the role table of `docs/p0/08` §2. `wb-workflow` reads the roles of the submitter under a lock, in the transaction of the step, and asks this function; it never reads the role table itself. Validating uses it, and E3 uses the same one. Contract: `docs/specs/WB-012-tasks-2.md` 3.3.
 
 ## Consequences
 - `docs/p0/07` §4, row `execution_policy_snapshot`: "computed by `policy`, written by `wb-workflow::executions` at E2". The rule "one writer" holds.
