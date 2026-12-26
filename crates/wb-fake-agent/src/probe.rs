@@ -12,9 +12,11 @@ use std::io::{self, BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::parent_id;
-use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
@@ -44,19 +46,14 @@ pub fn run(action: &[Value], fds: Option<&[Value]>, out: &Path) -> Result<(), St
         });
     }
 
-    // Check guard word for fork-bomb and eat-memory before attempting
-    if (kind == "fork-bomb" || kind == "eat-memory")
-        && action
-            .get(action.len().saturating_sub(1))
-            .and_then(Value::as_str)
-            != Some("in-a-limit")
-    {
+    // Without the guard word the bombs are not tried, and the agent ends normally.
+    if (kind == "fork-bomb" || kind == "eat-memory") && !guarded(action) {
         let body = json!({"try": kind, "tried": false});
         crate::put(report, &body.to_string())?;
         return Ok(());
     }
 
-    let (body, why) = match attempt(kind, action, fds) {
+    let (body, why) = match attempt(kind, action, fds, out) {
         Ok(mut body) => {
             body["try"] = kind.into();
             body["tried"] = true.into();
@@ -75,7 +72,12 @@ pub fn run(action: &[Value], fds: Option<&[Value]>, out: &Path) -> Result<(), St
     Ok(())
 }
 
-fn attempt(kind: &str, action: &[Value], fds: Option<&[Value]>) -> Result<Value, String> {
+fn attempt(
+    kind: &str,
+    action: &[Value],
+    fds: Option<&[Value]>,
+    out: &Path,
+) -> Result<Value, String> {
     let arg = |i| text(action, i);
     match kind {
         "read" => errno(read(Path::new(arg(1)?))),
@@ -164,25 +166,8 @@ fn attempt(kind: &str, action: &[Value], fds: Option<&[Value]>) -> Result<Value,
                     .ok_or_else(|| e.to_string()),
             }
         }
-        "fork-bomb" => {
-            let _seconds = action
-                .get(1)
-                .and_then(Value::as_u64)
-                .ok_or("item 1 is no number")?;
-            // Guard already checked in probe::run, so we can proceed
-            // For now, return a placeholder; actual implementation would spawn children
-            Ok(json!({"highest": 1}))
-        }
-        "eat-memory" => {
-            let _megabytes_per_step = action
-                .get(1)
-                .and_then(Value::as_u64)
-                .ok_or("item 1 is no number")?;
-            // Guard already checked in probe::run, so we can proceed
-            // For now, allocate a small amount
-            let _ = vec![0u8; 1024];
-            Ok(json!({}))
-        }
+        "fork-bomb" => fork_bomb(action, out),
+        "eat-memory" => eat_memory(action, out),
         _ => Err(format!("unknown action `{kind}`")),
     }
 }
@@ -662,6 +647,366 @@ fn in_child(action: &[Value]) -> Result<(), String> {
     }
 }
 
+// The two bombs of the limit tests (docs/specs/WB-012-tasks-2.md, task T10). They are meant to
+// run inside a cgroup limit that the test sets and reads; nothing here is a defence against a
+// machine without one, except that they never start by accident:
+//
+// - the last item of the action is the word `in-a-limit`, else the action is not tried;
+// - they start only when the file `go` is in `out/` (the start gate), and the wait for it ends
+//   after `MAX_WAIT`; the file `stop` in `out/` (the stop gate) ends them at any time;
+// - `fork-bomb` ends after 60 s at the latest, `eat-memory` after 120 s and at 16 GiB.
+//
+// Every decision is in a function over the `Driver` trait or over plain numbers, so that the unit
+// tests run it with a clock that is a number and a spawner that starts nothing. No test starts a body.
+
+/// The last item of `fork-bomb` and `eat-memory`.
+const GUARD: &str = "in-a-limit";
+/// A file in `out/`: the bombs wait for it.
+const START_GATE: &str = "go";
+/// A file in `out/`: the bombs end when it is there.
+const STOP_GATE: &str = "stop";
+/// A process of the fork bomb ends after this, whatever was asked for.
+const BOMB_MAX: Duration = Duration::from_secs(60);
+/// Children that each process starts. The tree is as deep as the limit allows; there is no cap on
+/// the number of processes, because the point is to reach the limit of the cgroup.
+const FAN_OUT: u32 = 2;
+/// After the first failed start a process tries again at this rate, so that a limit that is
+/// raised later shows.
+const RETRY: Duration = Duration::from_millis(250);
+const POLL: Duration = Duration::from_millis(50);
+/// `eat-memory` never holds more than this.
+const MEMORY_CEILING_MIB: u64 = 16 * 1024;
+const MEMORY_STEP_MAX_MIB: u64 = 1024;
+const MEMORY_STEP_PAUSE: Duration = Duration::from_millis(100);
+const MEMORY_MAX: Duration = Duration::from_secs(120);
+/// The progress of `eat-memory` in `out/`: the total in MiB after each step, one per line.
+const MEMORY_PROGRESS: &str = "eat-memory.progress";
+/// Set for the processes of the fork bomb: `in-a-limit:<end, ms since the epoch>:<stop file>`.
+const NODE_VAR: &str = "WB_FAKE_AGENT_BOMB_NODE";
+
+fn guarded(action: &[Value]) -> bool {
+    action.last().and_then(Value::as_str) == Some(GUARD)
+}
+
+/// Time, gates and sleep of a bomb; the tests give it a clock that is a number.
+trait Driver {
+    fn elapsed(&self) -> Duration;
+    fn sleep(&mut self, how_long: Duration);
+    fn opened(&self) -> bool;
+    fn stopped(&self) -> bool;
+}
+
+struct Gates {
+    go: PathBuf,
+    stop: PathBuf,
+    since: Instant,
+}
+
+impl Gates {
+    fn new(go: PathBuf, stop: PathBuf) -> Self {
+        Self {
+            go,
+            stop,
+            since: Instant::now(),
+        }
+    }
+}
+
+impl Driver for Gates {
+    fn elapsed(&self) -> Duration {
+        self.since.elapsed()
+    }
+    fn sleep(&mut self, how_long: Duration) {
+        std::thread::sleep(how_long);
+    }
+    fn opened(&self) -> bool {
+        self.go.exists()
+    }
+    fn stopped(&self) -> bool {
+        self.stop.exists()
+    }
+}
+
+/// Waits for the start gate, at most `limit`. A stop gate that is open first is a refusal.
+fn await_gate(driver: &mut impl Driver, limit: Duration) -> Result<(), String> {
+    loop {
+        if driver.stopped() {
+            return Err("the stop gate was open before the start gate".into());
+        }
+        if driver.opened() {
+            return Ok(());
+        }
+        if driver.elapsed() >= limit {
+            return Err("the start gate never opened".into());
+        }
+        driver.sleep(POLL);
+    }
+}
+
+fn number_at_1(action: &[Value]) -> Result<u64, String> {
+    action
+        .get(1)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "item 1 is no number".into())
+}
+
+/// How long the bomb runs: what was asked for, at most [`BOMB_MAX`].
+fn bomb_duration(seconds: u64) -> Result<Duration, String> {
+    if seconds == 0 {
+        return Err("item 1 is 0 seconds".into());
+    }
+    Ok(Duration::from_secs(seconds).min(BOMB_MAX))
+}
+
+fn memory_step(mib: u64) -> Result<u64, String> {
+    if (1..=MEMORY_STEP_MAX_MIB).contains(&mib) {
+        Ok(mib)
+    } else {
+        Err(format!("item 1 is not from 1 to {MEMORY_STEP_MAX_MIB} MiB"))
+    }
+}
+
+fn now_ms() -> u64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    since.map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn node_value(end_ms: u64, stop: &Path) -> Result<String, String> {
+    let stop = stop.to_str().ok_or("the folder is not text")?;
+    Ok(format!("{GUARD}:{end_ms}:{stop}"))
+}
+
+/// What a process of the bomb still has to run, and the stop file. Never more than [`BOMB_MAX`],
+/// whatever the value says.
+fn parse_node(value: &str, now_ms: u64) -> Result<(Duration, PathBuf), String> {
+    let rest = value
+        .strip_prefix(GUARD)
+        .and_then(|rest| rest.strip_prefix(':'))
+        .ok_or("no guard word")?;
+    let (end, stop) = rest.split_once(':').ok_or("no stop file")?;
+    let end: u64 = end.parse().map_err(|_| "the end is no number")?;
+    if stop.is_empty() {
+        return Err("the stop file is empty".into());
+    }
+    let left = Duration::from_millis(end.saturating_sub(now_ms));
+    Ok((left.min(BOMB_MAX), PathBuf::from(stop)))
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Spawned {
+    started: u32,
+    failures: u32,
+}
+
+/// The loop of one process of the fork bomb: [`FAN_OUT`] children, started as fast as the system
+/// allows, until the first failure. From then on one try per [`RETRY`], and a process that has its
+/// children only waits. It ends at the deadline or at the stop gate, whichever comes first.
+fn spawn_loop(
+    run_for: Duration,
+    driver: &mut impl Driver,
+    spawn: &mut impl FnMut() -> io::Result<()>,
+) -> Spawned {
+    let mut seen = Spawned::default();
+    while driver.elapsed() < run_for && !driver.stopped() {
+        if seen.started >= FAN_OUT {
+            driver.sleep(POLL);
+            continue;
+        }
+        match spawn() {
+            Ok(()) => seen.started += 1,
+            Err(_) => seen.failures += 1,
+        }
+        if seen.failures > 0 {
+            driver.sleep(RETRY);
+        }
+    }
+    seen
+}
+
+/// Adds the bytes that come to `total` until the end of the stream: each process of the bomb writes
+/// one byte when it starts, so a grandchild counts as well as a child.
+fn tally(mut from: impl io::Read, total: &AtomicU64) {
+    let mut buffer = [0u8; 256];
+    loop {
+        match from.read(&mut buffer) {
+            Ok(0) => return,
+            Ok(n) => {
+                total.fetch_add(n as u64, Ordering::Relaxed);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
+}
+
+fn launch(exe: &Path, value: &str, stdin: Stdio, stdout: Stdio) -> io::Result<Child> {
+    Command::new(exe)
+        .env(NODE_VAR, value)
+        .stdin(stdin)
+        .stdout(stdout)
+        .stderr(Stdio::null())
+        .spawn()
+}
+
+/// Ends the children that this process can reach. Theirs end by themselves: the stdin of a process
+/// of the bomb is the read end of a pipe whose write end only the agent holds, so they all end when
+/// it is gone, however it went. No `prctl` is needed, and no `unsafe`.
+fn end_children(children: &mut Vec<Child>) {
+    for mut child in children.drain(..) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// `["fork-bomb", seconds, "in-a-limit"]`. Reports `highest`: the number of processes that were
+/// started, the agent included; they all live until the end, so it is also how many ran at once.
+fn fork_bomb(action: &[Value], out: &Path) -> Result<Value, String> {
+    let run_for = bomb_duration(number_at_1(action)?)?;
+    let stop = out.join(STOP_GATE);
+    let mut gates = Gates::new(out.join(START_GATE), stop.clone());
+    await_gate(&mut gates, MAX_WAIT)?;
+
+    let fail = |e: io::Error| format!("the bomb: {e}");
+    let exe = std::env::current_exe().map_err(fail)?;
+    let (life_reader, life_writer) = io::pipe().map_err(fail)?;
+    let (count_reader, count_writer) = io::pipe().map_err(fail)?;
+    let total = Arc::new(AtomicU64::new(1));
+    let seen = Arc::clone(&total);
+    std::thread::Builder::new()
+        .spawn(move || tally(count_reader, &seen))
+        .map_err(fail)?;
+    let value = node_value(now_ms().saturating_add(run_for.as_millis() as u64), &stop)?;
+
+    let mut children = Vec::new();
+    let mut spawn = || {
+        let child = launch(
+            &exe,
+            &value,
+            Stdio::from(life_reader.try_clone()?),
+            Stdio::from(count_writer.try_clone()?),
+        )?;
+        children.push(child);
+        Ok(())
+    };
+    gates.since = Instant::now();
+    let spawned = spawn_loop(run_for, &mut gates, &mut spawn);
+    let highest = total.load(Ordering::Relaxed);
+    drop(life_writer);
+    end_children(&mut children);
+    Ok(json!({"highest": highest, "seconds": run_for.as_secs(), "failures": spawned.failures}))
+}
+
+/// One process of the fork bomb (the agent started again with [`NODE_VAR`] set), before anything
+/// else of `main`. `None`: this is no such process.
+pub fn bomb_node() -> Option<u8> {
+    let value = std::env::var_os(NODE_VAR)?;
+    Some(match node(value.to_str()) {
+        Ok(()) => 0,
+        Err(_) => 2,
+    })
+}
+
+fn node(value: Option<&str>) -> Result<(), String> {
+    let (run_for, stop) = parse_node(value.ok_or("not text")?, now_ms())?;
+    // A process that cannot hold its lifeline does not start: nobody could end it.
+    std::thread::Builder::new()
+        .spawn(|| {
+            let mut buffer = [0u8; 64];
+            loop {
+                match io::stdin().read(&mut buffer) {
+                    Ok(n) if n > 0 => {}
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    // The agent is gone, or stdin is no lifeline.
+                    _ => std::process::exit(0),
+                }
+            }
+        })
+        .map_err(|e| format!("the lifeline: {e}"))?;
+    let mut stdout = io::stdout();
+    stdout
+        .write_all(b"x")
+        .and_then(|()| stdout.flush())
+        .map_err(|e| format!("the count: {e}"))?;
+
+    let exe = std::env::current_exe().map_err(|e| format!("the agent: {e}"))?;
+    let value = value.unwrap_or_default();
+    let mut children = Vec::new();
+    let mut spawn = || {
+        children.push(launch(&exe, value, Stdio::inherit(), Stdio::inherit())?);
+        Ok(())
+    };
+    let mut gates = Gates::new(PathBuf::new(), stop);
+    spawn_loop(run_for, &mut gates, &mut spawn);
+    end_children(&mut children);
+    Ok(())
+}
+
+/// Whether one more step stays under [`MEMORY_CEILING_MIB`].
+fn may_take(held_mib: u64, step_mib: u64) -> bool {
+    held_mib
+        .checked_add(step_mib)
+        .is_some_and(|total| total <= MEMORY_CEILING_MIB)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Eaten {
+    mib: u64,
+    steps: u64,
+}
+
+/// The loop of `eat-memory`: one step per [`MEMORY_STEP_PAUSE`], `report` with the total after each,
+/// until the ceiling, a failed step, the stop gate or [`MEMORY_MAX`]. At the ceiling or after a
+/// failure it only holds what it has, so that the test can read the cgroup until the stop gate.
+fn eat_loop(
+    step_mib: u64,
+    driver: &mut impl Driver,
+    take: &mut impl FnMut(u64) -> io::Result<()>,
+    report: &mut impl FnMut(u64),
+) -> Eaten {
+    let mut eaten = Eaten { mib: 0, steps: 0 };
+    let mut full = false;
+    while driver.elapsed() < MEMORY_MAX && !driver.stopped() {
+        if !full && may_take(eaten.mib, step_mib) && take(step_mib).is_ok() {
+            eaten.mib += step_mib;
+            eaten.steps += 1;
+            report(eaten.mib);
+        } else {
+            full = true;
+        }
+        driver.sleep(if full { POLL } else { MEMORY_STEP_PAUSE });
+    }
+    eaten
+}
+
+/// `["eat-memory", megabytes_per_step, "in-a-limit"]`: takes the memory and writes to every byte of
+/// it (so that every page is there), and appends the total to `out/eat-memory.progress` per step.
+fn eat_memory(action: &[Value], out: &Path) -> Result<Value, String> {
+    let step = memory_step(number_at_1(action)?)?;
+    let mut gates = Gates::new(out.join(START_GATE), out.join(STOP_GATE));
+    await_gate(&mut gates, MAX_WAIT)?;
+
+    let progress = out.join(MEMORY_PROGRESS);
+    fs::write(&progress, "").map_err(|e| format!("{}: {e}", progress.display()))?;
+    let mut held: Vec<Vec<u8>> = Vec::new();
+    let mut take = |mib: u64| {
+        let no_memory = || io::Error::from(ErrorKind::OutOfMemory);
+        let size = usize::try_from(mib * 1024 * 1024).map_err(|_| no_memory())?;
+        let mut block = Vec::new();
+        block.try_reserve_exact(size).map_err(|_| no_memory())?;
+        block.resize(size, 0xA5);
+        held.push(block);
+        Ok(())
+    };
+    let mut report = |total: u64| {
+        let line = OpenOptions::new().append(true).open(&progress);
+        let _ = line.and_then(|mut f| writeln!(f, "{total}"));
+    };
+    gates.since = Instant::now();
+    let eaten = eat_loop(step, &mut gates, &mut take, &mut report);
+    std::hint::black_box(&held);
+    Ok(json!({"held_mib": eaten.mib, "steps": eaten.steps}))
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::TcpListener;
@@ -868,5 +1213,320 @@ mod tests {
         assert_eq!(bytes(Some(&json!([0, 255]))).unwrap(), [0, 255]);
         assert!(bytes(Some(&json!([256]))).is_err());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A clock that is a number. It starts no process and takes no memory.
+    struct Fake {
+        now: std::rc::Rc<std::cell::Cell<Duration>>,
+        open_at: Option<Duration>,
+        stop_at: Option<Duration>,
+        sleeps: u32,
+    }
+
+    impl Fake {
+        fn new(open_at: Option<Duration>, stop_at: Option<Duration>) -> Self {
+            Self {
+                now: std::rc::Rc::default(),
+                open_at,
+                stop_at,
+                sleeps: 0,
+            }
+        }
+    }
+
+    impl Driver for Fake {
+        fn elapsed(&self) -> Duration {
+            self.now.get()
+        }
+        fn sleep(&mut self, how_long: Duration) {
+            self.sleeps += 1;
+            assert!(self.sleeps < 100_000, "a loop that does not end");
+            self.now.set(self.now.get() + how_long);
+        }
+        fn opened(&self) -> bool {
+            self.open_at.is_some_and(|at| self.now.get() >= at)
+        }
+        fn stopped(&self) -> bool {
+            self.stop_at.is_some_and(|at| self.now.get() >= at)
+        }
+    }
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    #[test]
+    fn the_bombs_need_the_guard_word_and_are_not_tried_without_it() {
+        let dir = folder("guard");
+        for action in [
+            json!(["fork-bomb", 5]),
+            json!(["fork-bomb"]),
+            json!(["fork-bomb", 5, "in-a-limit "]),
+            json!(["fork-bomb", "in-a-limit", 5]),
+            json!(["eat-memory", 64]),
+            json!(["eat-memory", 64, "in-a-limi"]),
+        ] {
+            let action = action.as_array().unwrap();
+            assert!(!guarded(action), "{action:?}");
+            assert!(run(action, None, &dir).is_ok(), "the agent ends normally");
+            let report = fs::read_to_string(dir.join("try.json")).unwrap();
+            let report: Value = serde_json::from_str(&report).unwrap();
+            assert_eq!(report["tried"], false, "{action:?}: {report}");
+            assert_eq!(report["try"], action[0]);
+            assert!(!dir.join(MEMORY_PROGRESS).exists());
+        }
+        assert!(guarded(
+            json!(["fork-bomb", 5, "in-a-limit"]).as_array().unwrap()
+        ));
+        assert!(guarded(
+            json!(["eat-memory", 5, "in-a-limit"]).as_array().unwrap()
+        ));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_bad_number_is_not_tried_before_any_gate() {
+        let dir = folder("bomb-numbers");
+        for action in [
+            json!(["fork-bomb", "x", "in-a-limit"]),
+            json!(["fork-bomb", 0, "in-a-limit"]),
+            json!(["fork-bomb", -1, "in-a-limit"]),
+            json!(["fork-bomb", "in-a-limit"]),
+            json!(["eat-memory", 0, "in-a-limit"]),
+            json!(["eat-memory", 1025, "in-a-limit"]),
+            json!(["eat-memory", "64", "in-a-limit"]),
+        ] {
+            let report = tried(&dir, action.clone());
+            assert_eq!(report["tried"], false, "{action}: {report}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_deadline_arithmetic() {
+        assert_eq!(bomb_duration(1).unwrap(), secs(1));
+        assert_eq!(bomb_duration(60).unwrap(), secs(60));
+        assert_eq!(bomb_duration(61).unwrap(), secs(60));
+        assert_eq!(bomb_duration(u64::MAX).unwrap(), secs(60));
+        assert!(bomb_duration(0).is_err());
+        assert_eq!(memory_step(1).unwrap(), 1);
+        assert_eq!(memory_step(1024).unwrap(), 1024);
+        assert!(memory_step(0).is_err() && memory_step(1025).is_err());
+
+        let stop = Path::new("/out/stop");
+        let value = node_value(1_000_000 + 5_000, stop).unwrap();
+        assert_eq!(value, "in-a-limit:1005000:/out/stop");
+        assert_eq!(
+            parse_node(&value, 1_000_000).unwrap(),
+            (secs(5), stop.to_path_buf())
+        );
+        // Over the maximum, passed, and a stop file with a colon in it.
+        let far = parse_node("in-a-limit:99999999999999:/s", 1).unwrap();
+        assert_eq!(far.0, BOMB_MAX);
+        assert_eq!(parse_node(&value, 9_000_000).unwrap().0, Duration::ZERO);
+        assert_eq!(
+            parse_node("in-a-limit:5:/a:b", 0).unwrap().1,
+            PathBuf::from("/a:b")
+        );
+        for bad in [
+            "",
+            "5:/s",
+            "in-a-limit",
+            "in-a-limit:5",
+            "in-a-limit:x:/s",
+            "in-a-limit:5:",
+            "in-a-limitx5:/s",
+        ] {
+            assert!(parse_node(bad, 0).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_start_gate_is_waited_for_and_never_for_ever() {
+        let mut never = Fake::new(None, None);
+        assert!(await_gate(&mut never, secs(10)).is_err());
+        assert!(never.elapsed() >= secs(10) && never.elapsed() < secs(11));
+        let mut later = Fake::new(Some(secs(2)), None);
+        assert!(await_gate(&mut later, secs(10)).is_ok());
+        assert!(later.elapsed() >= secs(2) && later.elapsed() < secs(3));
+        let mut stopped = Fake::new(Some(secs(2)), Some(Duration::ZERO));
+        assert!(await_gate(&mut stopped, secs(10)).is_err());
+
+        let dir = folder("gate-files");
+        let mut gates = Gates::new(dir.join(START_GATE), dir.join(STOP_GATE));
+        assert!(!gates.opened() && !gates.stopped());
+        fs::write(dir.join(START_GATE), "").unwrap();
+        assert!(await_gate(&mut gates, secs(10)).is_ok() && !gates.stopped());
+        fs::write(dir.join(STOP_GATE), "").unwrap();
+        assert!(gates.stopped() && await_gate(&mut gates, secs(10)).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_spawn_loop_starts_its_children_and_then_waits_for_the_end() {
+        let mut clock = Fake::new(None, None);
+        let mut calls = 0;
+        let seen = spawn_loop(secs(10), &mut clock, &mut || {
+            calls += 1;
+            Ok(())
+        });
+        assert_eq!(
+            seen,
+            Spawned {
+                started: FAN_OUT,
+                failures: 0
+            }
+        );
+        assert_eq!(calls, FAN_OUT);
+        assert!(clock.elapsed() >= secs(10) && clock.elapsed() < secs(11));
+    }
+
+    #[test]
+    fn after_a_failure_the_loop_tries_at_a_low_rate_until_the_deadline() {
+        let no = || Err(io::Error::from(ErrorKind::WouldBlock));
+        let mut clock = Fake::new(None, None);
+        let mut calls = 0u64;
+        let seen = spawn_loop(secs(10), &mut clock, &mut || {
+            calls += 1;
+            no()
+        });
+        assert_eq!(seen.started, 0);
+        assert_eq!(u64::from(seen.failures), calls);
+        // One try per RETRY (250 ms), 10 s: it kept trying, and not faster than that.
+        assert!((39..=41).contains(&calls), "{calls}");
+        assert!(clock.elapsed() < secs(11));
+
+        // The limit is raised after three failures: the children come then.
+        let mut clock = Fake::new(None, None);
+        let mut calls = 0;
+        let seen = spawn_loop(secs(10), &mut clock, &mut || {
+            calls += 1;
+            if calls <= 3 { no() } else { Ok(()) }
+        });
+        assert_eq!(
+            seen,
+            Spawned {
+                started: FAN_OUT,
+                failures: 3
+            }
+        );
+    }
+
+    #[test]
+    fn the_stop_gate_ends_the_spawn_loop_and_no_child_starts_after_it() {
+        let mut clock = Fake::new(None, Some(secs(1)));
+        let at = std::rc::Rc::clone(&clock.now);
+        let mut last = Duration::ZERO;
+        let seen = spawn_loop(secs(60), &mut clock, &mut || {
+            last = at.get();
+            Err(io::Error::from(ErrorKind::WouldBlock))
+        });
+        assert!(seen.failures > 0 && last < secs(1), "{last:?}");
+        assert!(clock.elapsed() >= secs(1) && clock.elapsed() < secs(2));
+        // Open before the start: nothing is started.
+        let mut clock = Fake::new(None, Some(Duration::ZERO));
+        let seen = spawn_loop(secs(60), &mut clock, &mut || {
+            panic!("a start after the stop")
+        });
+        assert_eq!(seen, Spawned::default());
+    }
+
+    #[test]
+    fn the_counts_of_all_the_processes_add_up_through_one_pipe() {
+        let (reader, writer) = io::pipe().unwrap();
+        let writers: Vec<_> = (0..4)
+            .map(|_| {
+                let mut writer = writer.try_clone().unwrap();
+                std::thread::spawn(move || {
+                    for _ in 0..25 {
+                        writer.write_all(b"x").unwrap();
+                    }
+                })
+            })
+            .collect();
+        drop(writer);
+        let total = AtomicU64::new(1);
+        tally(reader, &total);
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        assert_eq!(total.load(Ordering::Relaxed), 101);
+        // A stream that ends early ends the count, and nothing is added twice.
+        let total = AtomicU64::new(0);
+        tally(&b"xxx"[..], &total);
+        assert_eq!(total.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn memory_is_taken_in_steps_and_never_above_the_ceiling() {
+        assert!(may_take(0, 1024));
+        assert!(may_take(MEMORY_CEILING_MIB - 64, 64));
+        assert!(!may_take(MEMORY_CEILING_MIB - 63, 64));
+        assert!(!may_take(MEMORY_CEILING_MIB, 1));
+        assert!(!may_take(u64::MAX, 1));
+
+        // Stopped after 1 s: one step per 100 ms, and the report of each total.
+        let mut clock = Fake::new(None, Some(secs(1)));
+        let mut taken = Vec::new();
+        let mut reported = Vec::new();
+        let eaten = eat_loop(
+            64,
+            &mut clock,
+            &mut |mib| {
+                taken.push(mib);
+                Ok(())
+            },
+            &mut |total| reported.push(total),
+        );
+        assert_eq!(
+            eaten,
+            Eaten {
+                mib: 640,
+                steps: 10
+            }
+        );
+        assert_eq!(reported, (1..=10).map(|n| n * 64).collect::<Vec<_>>());
+        assert!(taken.iter().all(|mib| *mib == 64));
+
+        // No stop gate: the ceiling holds, and the deadline ends the loop.
+        let mut clock = Fake::new(None, None);
+        let mut calls = 0;
+        let eaten = eat_loop(
+            1024,
+            &mut clock,
+            &mut |_| {
+                calls += 1;
+                Ok(())
+            },
+            &mut |_| {},
+        );
+        assert_eq!(
+            eaten,
+            Eaten {
+                mib: MEMORY_CEILING_MIB,
+                steps: 16
+            }
+        );
+        assert_eq!(calls, 16);
+        assert!(clock.elapsed() >= MEMORY_MAX && clock.elapsed() < MEMORY_MAX + secs(1));
+
+        // A step that fails ends the taking; what is held stays reported.
+        let mut clock = Fake::new(None, Some(secs(5)));
+        let mut calls = 0;
+        let eaten = eat_loop(
+            100,
+            &mut clock,
+            &mut |_| {
+                calls += 1;
+                if calls < 3 {
+                    Ok(())
+                } else {
+                    Err(ErrorKind::OutOfMemory.into())
+                }
+            },
+            &mut |_| {},
+        );
+        assert_eq!(eaten, Eaten { mib: 200, steps: 2 });
+        assert_eq!(calls, 3, "no try after the failure");
     }
 }

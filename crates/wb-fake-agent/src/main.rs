@@ -36,6 +36,11 @@
 //!   - `syscall name...` (`calls`): the entries of the filter, `above-highest` as `above-highest:N`;
 //!   - `detach mark` or `detach mark hang` (`pid`, `group`, `session`);
 //!   - `child kind ...`: the same file action, made by a child of the agent.
+//!   - `fork-bomb seconds in-a-limit` and `eat-memory megabytes_per_step in-a-limit`: for the limit
+//!     tests only. Without the last word they are not tried. They wait for the file `go` in `out/`,
+//!     and end at the file `stop` there (or after 60 s and 120 s). `fork-bomb` reports `highest`, the
+//!     number of processes started; `eat-memory` appends the total in MiB per step to
+//!     `out/eat-memory.progress` and holds at most 16 GiB.
 
 // `probe::raw_call` is the one exception.
 #![deny(unsafe_code)]
@@ -58,6 +63,10 @@ const MAX_WAIT: Duration = Duration::from_secs(600);
 const SPLIT_PAUSE: Duration = Duration::from_millis(100);
 
 fn main() -> ExitCode {
+    // A process of the fork bomb of `probe.rs` reads no stdin and has no runtime.
+    if let Some(code) = probe::bomb_node() {
+        return ExitCode::from(code);
+    }
     // Before the runtime, which opens descriptors of its own.
     start(probe::open_above_two(Path::new("/proc/self/fd")))
 }

@@ -220,7 +220,11 @@ mod tests {
     use super::*;
 
     const NODE: Uuid = Uuid::from_u128(1);
+    /// For a refusal by timeout: the case waits all of it.
     const SOON: Duration = Duration::from_millis(250);
+    /// For a success: the case returns as soon as the state is reached, so this never runs out
+    /// on a loaded machine, where a late wake-up would end a short budget before the last answer.
+    const LONG: Duration = Duration::from_secs(30);
 
     /// Answers `inspect` from a list, the last one for ever. `None` is a call that fails.
     struct Fake {
@@ -318,8 +322,8 @@ mod tests {
     fn nothing_is_done_to_a_container_that_is_gone() {
         let fake = Fake::new([GONE]);
         assert_eq!(found(&fake, NODE, "n").unwrap().1, State::Gone);
-        kill_with(&fake, NODE, "n", SOON).unwrap();
-        remove_with(&fake, NODE, "n", SOON).unwrap();
+        kill_with(&fake, NODE, "n", LONG).unwrap();
+        remove_with(&fake, NODE, "n", LONG).unwrap();
         assert!(calls(&fake).is_empty());
     }
 
@@ -334,14 +338,14 @@ mod tests {
     #[test]
     fn kill_asks_until_the_container_does_not_run() {
         let fake = Fake::new([is("running"), is("stopping"), SILENT, is("exited")]);
-        kill_with(&fake, NODE, "n", SOON).unwrap();
+        kill_with(&fake, NODE, "n", LONG).unwrap();
         assert_eq!(calls(&fake), ["kill c"]);
         let fake = Fake::new([is("running")]);
         assert!(kill_with(&fake, NODE, "n", SOON).is_err());
         // It ended in between: the refusal of the kill does not count.
         let mut fake = Fake::new([is("running"), is("exited")]);
         fake.fails = true;
-        kill_with(&fake, NODE, "n", SOON).unwrap();
+        kill_with(&fake, NODE, "n", LONG).unwrap();
     }
 
     #[test]
@@ -353,11 +357,11 @@ mod tests {
             is("removing"),
             GONE,
         ]);
-        remove_with(&fake, NODE, "n", SOON).unwrap();
+        remove_with(&fake, NODE, "n", LONG).unwrap();
         assert_eq!(calls(&fake), ["kill c", "remove c"]);
         // Never started: removed without a kill.
         let fake = Fake::new([is("created"), is("created"), GONE]);
-        remove_with(&fake, NODE, "n", SOON).unwrap();
+        remove_with(&fake, NODE, "n", LONG).unwrap();
         assert_eq!(calls(&fake), ["remove c"]);
         let fake = Fake::new([is("exited")]);
         assert!(remove_with(&fake, NODE, "n", SOON).is_err());
