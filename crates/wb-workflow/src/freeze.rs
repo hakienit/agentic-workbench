@@ -7,8 +7,10 @@
 
 use std::fmt;
 
+use wb_domain::adapter::{Permission, ToolDefinition};
 use wb_domain::entity::AdapterImpl;
 use wb_domain::error::ErrorCode;
+use wb_domain::event::EventPayload;
 use wb_domain::ids::{
     AgentDefinitionId, AgentExecutionId, ExecutionPolicySnapshotId, OrganizationId, ProjectId,
     SecretRefId, UserId, WorkflowTaskId, WorkspaceId,
@@ -89,3 +91,13 @@ impl std::error::Error for ValidationFailure {}
 
 /// The function that `wb-server` gives to the backend at construction.
 pub type FreezeFn = fn(&FreezeInput) -> Result<PolicySnapshot, ValidationFailure>;
+
+/// The stored JSON form of the payload of a run event (ADR-0035 point 1): `wb-server` gives the
+/// wrapper of `payload_to_json`, which `wb-workflow` may not name.
+pub type EncodeFn = fn(&EventPayload) -> serde_json::Value;
+
+/// The `tools` and `permissions` of `AgentExecutionInput` as a pure function of the frozen
+/// snapshot (`docs/p0/08` section 3): `wb-server::policy::projection`, given at construction like
+/// `freeze`. ADR-0035 names two functions; `AgentExecutionInput` needs this third one at step E2
+/// (reported to the EM: the ADR needs one line).
+pub type ProjectFn = fn(&PolicySnapshot) -> (Vec<ToolDefinition>, Vec<Permission>);

@@ -44,7 +44,7 @@ struct Checked {
 }
 
 /// No string or key of the value holds a NUL: `jsonb` refuses `\u0000`, which would answer 500.
-fn has_nul(v: &Value) -> bool {
+pub(crate) fn has_nul(v: &Value) -> bool {
     match v {
         Value::String(s) => s.contains('\0'),
         Value::Array(a) => a.iter().any(has_nul),

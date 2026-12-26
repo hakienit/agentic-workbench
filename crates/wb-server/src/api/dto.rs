@@ -555,10 +555,6 @@ pub struct AgentExecutionDto {
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[expect(
-    dead_code,
-    reason = "route submitWorkflowRun, M4 (no handler reads it yet)"
-)]
 pub struct SubmitRunRequest {
     #[schema(schema_with = uuid_schema)]
     pub workflow_definition_id: WorkflowDefinitionId,
@@ -1035,10 +1031,6 @@ optional_struct!(
 /// Body of `createWorkflowDefinition`.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[expect(
-    dead_code,
-    reason = "route createWorkflowDefinition, WB-011 11A-T3 (no handler reads it yet)"
-)]
 pub struct CreateWorkflowDefinitionRequest {
     pub name: String,
     pub spec: WorkflowSpec,

@@ -6,10 +6,12 @@ pub mod auth;
 pub mod break_glass;
 pub mod db;
 pub mod events;
+pub mod executions;
 pub mod failpoint;
 pub mod migrate;
 pub mod nodes;
 pub mod projects;
+pub mod workflow;
 
 pub use db::{Db, StoreError};
 pub use migrate::{MigrateError, MigrateReport, Migration, embedded, migrate, migrate_with};

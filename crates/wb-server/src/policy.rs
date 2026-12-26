@@ -6,25 +6,23 @@ use uuid::Uuid;
 use wb_domain::entity::MemberRole;
 use wb_domain::values::NodeKind;
 
-// Policy freeze and projection (ADR-0035, docs/specs/WB-011-tasks.md 2.3 to 2.5). Nothing calls
-// them until the submit step of 11A-T3. `layer` is already called by the agent route (11A-T1).
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called by 11A-T3 (submit step E2); 11A-T3 removes this"
-    )
-)]
-mod freeze;
+// Policy freeze and projection (ADR-0035, docs/specs/WB-011-tasks.md 2.3 to 2.5). The submit step E2
+// calls them through the functions that `AppState::new` gives to the workflow backend.
+pub(crate) mod freeze;
 pub(crate) mod layer;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called by 11A-T3 (submit step E2); 11A-T3 removes this"
-    )
-)]
-mod projection;
+pub(crate) mod projection;
+
+/// `tools` and `permissions` of the execution input: the third function that `wb-workflow` takes
+/// at construction, next to `freeze` and the event encoder.
+pub(crate) fn project_for_execution(
+    snapshot: &wb_domain::policy::PolicySnapshot,
+) -> (
+    Vec<wb_domain::adapter::ToolDefinition>,
+    Vec<wb_domain::adapter::Permission>,
+) {
+    let p = projection::project(snapshot);
+    (p.tools, p.permissions)
+}
 
 /// Role of the caller at each level of the scope chain of an object. A level is `None` when the
 /// caller has no membership row there, or when the object has no such level.

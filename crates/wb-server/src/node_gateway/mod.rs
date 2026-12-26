@@ -583,6 +583,12 @@ impl Drop for Slot<'_> {
     }
 }
 
+/// The stored JSON of an event payload. The workflow backend takes this function at construction
+/// (ADR-0035): only this directory names `wb_proto`.
+pub(crate) fn encode_payload(event: &EventPayload) -> serde_json::Value {
+    wb_proto::convert::payload_to_json(event)
+}
+
 /// Appends one event of a node to its stream, in the transaction of the change it records.
 /// `occurred_at` is database time.
 async fn append_node_event(
@@ -595,7 +601,7 @@ async fn append_node_event(
     let seq = wb_store::events::update_stream_last_seq(tx, node_id)
         .await?
         .ok_or_else(|| StoreError::Other("the node has no stream".into()))?;
-    let payload = wb_proto::convert::payload_to_json(event);
+    let payload = encode_payload(event);
     wb_store::events::insert_platform_event(
         tx,
         &wb_store::events::NewPlatformEvent {
