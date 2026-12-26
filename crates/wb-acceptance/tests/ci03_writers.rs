@@ -55,13 +55,15 @@ const READER_NAMES: [&str; 3] = ["scope_chain", "schema_status", "append"];
 /// Modules of `wb-store` that write no table: any name is fine.
 const INFRA_MODULES: [&str; 3] = ["db", "migrate", "failpoint"];
 /// Modules that must exist and have a writer, with their file.
-const WRITER_MODULES: [(&str, &str); 6] = [
+const WRITER_MODULES: [(&str, &str); 8] = [
     ("auth", "crates/wb-store/src/auth.rs"),
     ("projects", "crates/wb-store/src/projects.rs"),
     ("nodes", "crates/wb-store/src/nodes.rs"),
     ("events", "crates/wb-store/src/events.rs"),
     ("break_glass", "crates/wb-store/src/break_glass.rs"),
     ("agents", "crates/wb-store/src/agents.rs"),
+    ("workflow", "crates/wb-store/src/workflow.rs"),
+    ("executions", "crates/wb-store/src/executions.rs"),
 ];
 /// Pure functions (no database access) whose name has no prefix of the rule: (module, name).
 /// `canonical_json` builds the bytes of an audit row; `for_test` builds a value in tests.
@@ -74,6 +76,16 @@ const AUTH_CALLERS: &str = "crates/wb-server/src/api/auth/";
 const PROJECTS_CALLER: &str = "crates/wb-server/src/projects.rs";
 /// WB-011-tasks 2.8: the agent registry is the only caller of the writers of `agents`.
 const AGENTS_CALLER: &str = "crates/wb-server/src/agent_registry.rs";
+/// WB-011-tasks 2.8: the native backend writes definitions, runs and tasks; `executions` writes
+/// executions and their snapshots.
+const NATIVE_CALLERS: &str = "crates/wb-workflow/src/native/";
+const EXECUTION_CALLERS: &str = "crates/wb-workflow/src/executions/";
+/// The writers of `events` for the stream of a run, which the native backend also calls.
+const RUN_EVENT_WRITERS: [&str; 3] = [
+    "insert_run_stream",
+    "update_stream_last_seq_by",
+    "insert_run_events",
+];
 /// WB-009 2.8: the one command that changes a stored event or audit record.
 const BREAK_GLASS_CALLER: &str = "crates/wb-server/src/break_glass.rs";
 /// WB-008 2.9: the node gateway is the only caller of the writers of `nodes` and `events`.
@@ -107,13 +119,19 @@ fn is_pure(module: &str, name: &str) -> bool {
 }
 
 /// `wb_store::<module>` writers may be named from `path` only if this says so.
-fn may_write(module: &str, path: &str) -> bool {
+fn may_write(module: &str, name: &str, path: &str) -> bool {
     match module {
         "auth" => path.starts_with(AUTH_CALLERS),
         "projects" => path == PROJECTS_CALLER,
         "agents" => path == AGENTS_CALLER,
         "break_glass" => path == BREAK_GLASS_CALLER,
-        "nodes" | "events" => path.starts_with(NODE_CALLERS),
+        "workflow" => path.starts_with(NATIVE_CALLERS),
+        "executions" => path.starts_with(EXECUTION_CALLERS),
+        "nodes" => path.starts_with(NODE_CALLERS),
+        "events" => {
+            path.starts_with(NODE_CALLERS)
+                || (RUN_EVENT_WRITERS.contains(&name) && path.starts_with(NATIVE_CALLERS))
+        }
         _ => false,
     }
 }
@@ -350,12 +368,15 @@ fn check(files: &[(String, String)]) -> Vec<String> {
                                 continue; // infrastructure, or a type, a constant, a variant
                             }
                             match classify(name) {
-                                Kind::Writer if !may_write(module, path) => out.push(format!(
+                                Kind::Writer if !may_write(module, name, path) => out.push(format!(
                                     "{path}:{line}: writer wb_store::{module}::{shown} named outside its module ({})",
                                     match module {
                                         "auth" => AUTH_CALLERS,
                                         "projects" => PROJECTS_CALLER,
                                 "break_glass" => BREAK_GLASS_CALLER,
+                                        "agents" => AGENTS_CALLER,
+                                        "workflow" => NATIVE_CALLERS,
+                                        "executions" => EXECUTION_CALLERS,
                                         "nodes" | "events" => NODE_CALLERS,
                                         _ => "no module may call it",
                                     }
@@ -599,6 +620,22 @@ fn ci03_t3c02_the_scan_sees_the_writers_it_guards() {
         agents.iter().any(|n| n == "insert_agent_definition"),
         "agents writer not found in {agents:?}"
     );
+    for (file, names) in [
+        (
+            "crates/wb-store/src/workflow.rs",
+            &["insert_workflow_run", "lock_workflow_run"][..],
+        ),
+        (
+            "crates/wb-store/src/executions.rs",
+            &["insert_agent_executions"][..],
+        ),
+        ("crates/wb-store/src/events.rs", &RUN_EVENT_WRITERS[..]),
+    ] {
+        let found = writers_of(&files, file);
+        for w in names {
+            assert!(found.iter().any(|n| n == w), "{w} not found in {found:?}");
+        }
+    }
     // The real callers are inside the allowed files, so the guard passes for a reason.
     let hits = |dir: &str, module: &str| {
         files
@@ -608,6 +645,8 @@ fn ci03_t3c02_the_scan_sees_the_writers_it_guards() {
     };
     assert!(hits(AUTH_CALLERS, "auth") && hits(PROJECTS_CALLER, "projects"));
     assert!(hits(AGENTS_CALLER, "agents"));
+    assert!(hits(NATIVE_CALLERS, "workflow") && hits(NATIVE_CALLERS, "events"));
+    assert!(hits(EXECUTION_CALLERS, "executions"));
 }
 
 #[test]
@@ -762,7 +801,7 @@ fn ci03_t3c02_other_modules_have_no_allowed_writer_caller() {
     assert_named(
         &files,
         "crates/wb-server/src/projects.rs",
-        "fn f() { wb_store::workflow::update_run(); }",
+        "fn f() { wb_store::reports::update_run(); }",
         1,
         "no module may call it",
     );
@@ -899,23 +938,23 @@ fn ci03_t3c02_store_modules_do_not_call_each_others_writers() {
 
 #[test]
 fn ci03_t3c02_a_scan_that_finds_no_writer_fails_closed() {
-    // lib.rs and the six writer modules are all missing.
+    // lib.rs and the eight writer modules are all missing.
     let v = check(&[]);
-    assert_eq!(v.len(), 7, "{v:?}");
+    assert_eq!(v.len(), 9, "{v:?}");
     assert!(v.iter().all(|m| m.contains("file not found")), "{v:?}");
     for (_, file) in WRITER_MODULES {
         assert!(v.iter().any(|m| m.starts_with(file)), "{file}: {v:?}");
     }
     let mut empty = vec![(
         STORE_LIB.to_string(),
-        "pub mod auth;\npub mod projects;\npub mod nodes;\npub mod events;\npub mod break_glass;\npub mod agents;"
+        "pub mod auth;\npub mod projects;\npub mod nodes;\npub mod events;\npub mod break_glass;\npub mod agents;\npub mod workflow;\npub mod executions;"
             .to_string(),
     )];
     for (_, file) in WRITER_MODULES {
         empty.push((file.to_string(), "pub fn get_x() {}".to_string()));
     }
     let v = check(&empty);
-    assert_eq!(v.len(), 6, "{v:?}");
+    assert_eq!(v.len(), 8, "{v:?}");
     assert!(v.iter().all(|m| m.contains("no writer found")), "{v:?}");
     for (_, file) in WRITER_MODULES {
         assert!(v.iter().any(|m| m.starts_with(file)), "{file}: {v:?}");
@@ -937,6 +976,29 @@ fn ci03_t3c02_agents_writer_called_from_another_file_is_named() {
             1,
             "wb_store::agents::insert_agent_definition",
         );
+    }
+}
+
+#[test]
+fn ci03_t3c02_run_and_execution_writers_called_from_another_file_are_named() {
+    let files = live();
+    let native = "crates/wb-workflow/src/native/mod.rs";
+    let executions = "crates/wb-workflow/src/executions/mod.rs";
+    let elsewhere = "crates/wb-server/src/api/runs.rs";
+    for (path, call) in [
+        (elsewhere, "workflow::update_workflow_run_state"),
+        (elsewhere, "workflow::lock_workflow_run"),
+        (executions, "workflow::insert_workflow_run"),
+        (native, "executions::insert_agent_executions"),
+        (elsewhere, "executions::insert_execution_policy_snapshots"),
+        (elsewhere, "events::insert_run_events"),
+        (executions, "events::insert_run_stream"),
+        // The native backend writes the stream of a run only.
+        (native, "events::insert_node_stream"),
+        (native, "events::insert_platform_event"),
+    ] {
+        let name = format!("wb_store::{call}");
+        assert_named(&files, path, &format!("fn f() {{ {name}(); }}"), 1, &name);
     }
 }
 
@@ -1222,16 +1284,16 @@ fn ci03_every_pub_fn_of_every_store_module_is_classified() {
 fn ci03_a_new_store_module_is_classified_from_lib_rs() {
     let files = live();
     let lib = "crates/wb-store/src/lib.rs";
-    // `pub mod workflow;` in lib.rs: its file is read, in the flat form and in the folder form.
+    // `pub mod reports;` in lib.rs: its file is read, in the flat form and in the folder form.
     for (file, other) in [
-        ("crates/wb-store/src/workflow.rs", None),
-        ("crates/wb-store/src/workflow/mod.rs", None),
+        ("crates/wb-store/src/reports.rs", None),
+        ("crates/wb-store/src/reports/mod.rs", None),
         (
-            "crates/wb-store/src/workflow/runs.rs",
-            Some(("crates/wb-store/src/workflow/mod.rs", "pub mod runs;")),
+            "crates/wb-store/src/reports/runs.rs",
+            Some(("crates/wb-store/src/reports/mod.rs", "pub mod runs;")),
         ),
     ] {
-        let mut mutated = with_text(&files, lib, "pub mod workflow;");
+        let mut mutated = with_text(&files, lib, "pub mod reports;");
         if let Some((f, t)) = other {
             mutated = with_text(&mutated, f, t);
         }
@@ -1250,10 +1312,10 @@ fn ci03_a_new_store_module_is_classified_from_lib_rs() {
         "{new:?}"
     );
     // A writer of the new module has no allowed caller; the same module, not listed, is no business.
-    let with_mod = with_text(&files, lib, "pub mod workflow;");
+    let with_mod = with_text(&files, lib, "pub mod reports;");
     let with_mod = with_text(
         &with_mod,
-        "crates/wb-store/src/workflow.rs",
+        "crates/wb-store/src/reports.rs",
         "pub async fn update_run() {}",
     );
     let new = added(
@@ -1261,7 +1323,7 @@ fn ci03_a_new_store_module_is_classified_from_lib_rs() {
         &with_text(
             &with_mod,
             "crates/wb-server/src/projects.rs",
-            "fn f() { wb_store::workflow::update_run(); wb_store::workflow::purge_run(); }",
+            "fn f() { wb_store::reports::update_run(); wb_store::reports::purge_run(); }",
         ),
     );
     assert!(
