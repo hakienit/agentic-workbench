@@ -12,7 +12,7 @@ Trên dây, lỗi chỉ mang `code` (dạng `nhóm.tên`), `message` đã redact
 
 - Bốn lớp retry của source §17.3: `infrastructure`, `framework`, `agent_reasoning`, `testing`. `testing` không phát sinh trong P0 (không có Test Execution).
 - Lớp không retry: `policy` (Q-23) và lỗi validation. Huỷ không phải lỗi (`status = Cancelled`, mục 03).
-- Mã `validation.*` (R4 của mục 05) chưa có trong bảng dưới: đó là lỗi của run (`workflow_run.failure`), không gắn vào execution nên không đi qua tra lớp retry. Ticket dựng bước Validating đặt tên các mã đó vào bảng này, cùng lúc thêm vào `ErrorCode` với lớp `validation` (thay đổi cộng thêm; A-18 của WB-001 buộc hai nơi đi cùng nhau). Một lỗi Validating đã có mã: `policy.unsupported` (08 §4). WB-001 W2, D11.
+- Mã `validation.*` (R4 của mục 05) là lỗi của run (`workflow_run.failure`), không gắn vào execution nên không đi qua tra lớp retry. Ba mã đầu có tên trong bảng dưới từ 2026-12-26 (WB-011 phần A) và vào `ErrorCode` với lớp `validation` ở task T0 của `docs/specs/WB-012-tasks.md` (thay đổi cộng thêm; A-18 của WB-001 buộc hai nơi đi cùng nhau): `validation.definition` (định nghĩa không dùng được nữa lúc chạy, ví dụ framework đã tắt), `validation.policy_ceiling` (yêu cầu rộng hơn trần, hoặc policy đã lưu không đọc được), `validation.credential_mode` (chế độ credential bị tắt, hoặc không có key). Một lỗi Validating đã có mã: `policy.unsupported` (08 §4). WB-001 W2, D11.
 
 | Mã | Nguồn | Lớp | Retry mặc định | Hàng ở mục 3 |
 |---|---|---|---|---|
@@ -35,6 +35,7 @@ Trên dây, lỗi chỉ mang `code` (dạng `nhóm.tên`), `message` đã redact
 | `limit.memory`, `limit.processes`, `limit.output` | daemon; `limit.output` cũng do worker (WB-010, 2026-12-24) | policy | không bao giờ | 11 |
 | `agent.no_result` | adapter (03) | agent_reasoning | có | 12 |
 | `agent.output_invalid`, `evidence.missing` | control plane; `evidence.missing` cũng do daemon khi run báo thành công mà thiếu `result.json` hoặc transcript (WB-010 phần B, 2026-12-24; 04 §11) | agent_reasoning | có | 12 |
+| `validation.definition`, `validation.policy_ceiling`, `validation.credential_mode` | control plane (R4 của mục 05) | validation | không | không có: lỗi của run, không của attempt |
 
 Bổ sung 2026-12-25 (WB-010 phần D, trạng thái ở `docs/specs/WB-010.md`), hồ sơ `container`: `limit.memory` cũng do worker phát, khi agent bị kill vì bộ nhớ mà worker còn sống. Worker cũng phát `sandbox.setup_failed` khi agent báo thành công nhưng worker không đọc được `memory.events`; trường hợp này agent đã chạy và hồ sơ không bị bỏ. Lớp và cờ retry không đổi.
 

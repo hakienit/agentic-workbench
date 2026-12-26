@@ -131,10 +131,10 @@ Luật:
 | ★ `WORKFLOW_RUN_STATE_CHANGED` | run | không | `from`, `to`, `subState`, `reason`, tác nhân, `cancelRequested` | R1 đến R10 |
 | ★ `WORKFLOW_TASK_STATE_CHANGED` | run | khi có execution | `taskId`, `from`, `to`, `executionId`, `attempt`, `reason`, tác nhân | T1 đến T13 |
 | ★ `EXECUTION_LEASE_EXPIRED` | run | có | `nodeId`, `decision` (`requeue`, `suspend`, `never_sent`, `fail`: task idempotent hết ngân sách infrastructure, WB-001 W2 D13, hoặc task ghi `lease.expired` trong `non_retryable_errors`, WB-001 §10 D37, PM duyệt P-2 (a)) | E5(b), E10(b), T8; E9 và T12 với `fail` |
-| ★ `WORKER_STARTED` | daemon | có | `workerId`, hồ sơ cô lập thực tế, `pid` | Tạo `worker_instance` |
+| ★ `WORKER_STARTED` | daemon | có | `workerId`, hồ sơ cô lập thực tế, `pid`, `ignoredEntries` (tuỳ chọn, dưới bảng) | Tạo `worker_instance` |
 | ★ `WORKER_EXITED` | daemon | có | `workerId`, `exitCode`, `signal`, thời lượng, resource usage đo bởi daemon, `finalWorkerSeq` | Đóng `worker_instance`; neo thứ tự (05 mục 4.1) |
 | ★ `NODE_AVAILABLE` | node | không | Node quay lại sau `NODE_UNAVAILABLE` | |
-| ★ `EVENTS_DISCARDED` | daemon | có | `streamId`, `fromSeq`, `toSeq`, `reason` (`fenced`, `rejected`) | Ghi lại (ADR-0008 điểm 2, ADR-0015) |
+| ★ `EVENTS_DISCARDED` | daemon | có | `streamId`, `fromSeq`, `toSeq`, `reason` (`fenced`, `rejected`, `damaged`) | Ghi lại (ADR-0008 điểm 2, ADR-0015); `damaged`: dưới bảng |
 
 Hai trường tuỳ chọn của `AGENT_DELEGATED` (R2; PM duyệt 2026-12-15, câu trả lời "Duyệt R2: thêm subagentName và delegationRef"; thay đổi cộng thêm của C1 và C3 sau G1, `docs/p0/contracts/change-procedure.md`):
 - `subagentName`: tên subagent mà framework báo (Claude Code: `system/task_started.subagent_type`, 03 §7).
@@ -142,6 +142,10 @@ Hai trường tuỳ chọn của `AGENT_DELEGATED` (R2; PM duyệt 2026-12-15, c
 - Proto: `optional string` (proto3, có presence như các trường tuỳ chọn khác của payload), số trường mới nối tiếp sau số lớn nhất đang dùng trong `AgentDelegatedPayload` (hiện là 3, nên `subagent_name = 4`, `delegation_ref = 5`), không dùng lại số nào. Tên JSON lowerCamelCase theo `pbjson`: `subagentName`, `delegationRef`.
 - Domain (C3, `PlatformEvent::new`): mỗi trường tuỳ chọn, vắng khi không biết; khi có, phải là chuỗi khác rỗng, tối đa 256 byte UTF-8, không chứa ký tự điều khiển (Unicode `Cc`). Sai thì hàm dựng từ chối; control plane coi là sai schema ở bước ingest 3 (mục 5).
 - Không tăng `schemaVersion` (mục 9). Event đã lưu không có hai trường này vẫn hợp lệ và không bị viết lại.
+
+Bổ sung 2026-12-26 (WB-012 và ADR-0032; thay đổi cộng thêm của C1 và C3, mục 9 của `docs/p0/contracts/change-procedure.md`; chưa dựng):
+- `ignoredEntries` của `WORKER_STARTED`: số mục mà bản sao bỏ ra vì git bỏ qua (một thư mục tính là một). Chỉ là số, không bao giờ có tên hay đường dẫn. Vắng nghĩa là "không báo", không phải 0. Hợp đồng có trường trước; daemon điền ở WB-012 phần E.
+- `damaged` của `EVENTS_DISCARDED`: phần cuối của stream worker hỏng trong spool và không gửi được. Luật đóng stream ở ADR-0032. Hợp đồng có giá trị trước; daemon gửi và control plane xử lý ở WB-011 phần C.
 
 Lý do của 7 loại thêm. 21 loại gốc không diễn đạt được những sự việc sau:
 - Chuyển trạng thái do control plane quyết. Thiếu chúng thì "toàn bộ lịch sử event" và "workflow state cuối" của source §5 không dựng lại được từ log.
@@ -385,7 +389,7 @@ SSE chỉ để cập nhật UI; nguồn sự thật là `platform_event` (goal 
 Package `workbench.node.v1`, file trong `proto/` (ADR-0006). Một service trên listener node (01 mục 5.3).
 
 Service `NodeGateway`:
-- `Enroll(EnrollRequest) returns (EnrollResponse)`: RPC duy nhất không cần chứng chỉ client; enrollment token và CSR (04, 08).
+- `Enroll(EnrollRequest) returns (EnrollResponse)`: RPC duy nhất không cần chứng chỉ client; enrollment token và CSR (04, 08). Từ WB-012 (2026-12-26, chưa dựng) response có thêm `nodeKind` và `ownerUserId` (tuỳ chọn, chỉ với node `personal`), lấy từ hàng của token (04 §6).
 - `RenewCertificate(RenewCertificateRequest) returns (RenewCertificateResponse)`: mTLS (08).
 - `Connect(stream DaemonMessage) returns (stream ControlMessage)`: đường chính (ADR-0002 điểm 3). Tên RPC này va chạm với hàm `connect(dst)` mà `tonic-build` sinh cho client khi bật transport (`error[E0592]: duplicate definitions with name connect`, SP-03). `build.rs` của `wb-proto` đặt `build_transport(false)`; daemon dựng channel bằng `Endpoint` rồi gọi `NodeGatewayClient::new(channel)`. Không đổi tên RPC (giữ hợp đồng).
 - Không có RPC `Poll`/`Report` trong P0 (ADR-0019, proposed, ĐX-63; thay ADR-0002 điểm 6). Hai tên này được ghi là dành riêng trong chú thích của service; thêm lại về sau là thay đổi cộng thêm (mục 9).

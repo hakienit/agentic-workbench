@@ -69,6 +69,7 @@ Ký hiệu: **PK** khoá chính, **UQ** duy nhất, **FK** khoá ngoại, **IX**
 
 **`execution_node`** (entity ExecutionNode)
 - Cột: `id`, `organization_id`, `workspace_id` (rỗng = mọi workspace), `name`, `kind` (`personal`, `shared`), `owner_user_id` (bắt buộc khi `personal`, `CHECK`), `status` (`pending`, `online`, `unreachable`, `disabled`; tên trạng thái dùng thống nhất ở mọi mục, glossary của `00-overview.md`; `pending` = chưa được nhận dispatch: chưa enroll, hoặc node dùng chung đã enroll nhưng chờ admin kích hoạt, ADR-0017), `cert_serial`, `prev_cert_serial` (serial trước, chấp nhận tới khi chứng chỉ cũ hết hạn, 08 §10; enroll lại xoá cột này), `cert_first_used_at` (lần đầu `cert_serial` hiện tại được dùng để kết nối; phát hiện dùng lại chứng chỉ cũ, ADR-0017 điểm 4), `activated_at`, `activated_by` (node dùng chung; admin kích hoạt; enroll lại xoá hai cột này, ADR-0017 điểm 7), `pubkey_sha256` (SHA-256 của public key trong CSR của lần enroll gần nhất; admin đối chiếu khi kích hoạt), `disabled_by` (người vô hiệu; quyết ai được bật lại, 08 §2), `cert_expires_at`, `last_boot_id`, `last_heartbeat_at` (D-03: heartbeat mới nhất nằm ở đây, không trong event log), `daemon_version`, `protocol_version`, `os`, `arch`, `capacity_total`, `capacity_used`, `enrolled_at`, `disabled_at`, `created_at`.
+- Bổ sung 2026-12-26 (WB-012 phần B-1, chưa dựng; migration `0003_node_rootful_acceptance.sql`): `rootful_accepted_at`, `rootful_accepted_by` (admin cài đặt chấp nhận runtime rootful của node, 08 §6.4). `CHECK`: cả hai rỗng hoặc cả hai có. Enroll lại xoá hai cột này trong cùng câu lệnh xoá `activated_at`, `activated_by`. Không đổi quyền của `wb_app`.
 - IX `(organization_id, status)`; IX một phần `last_heartbeat_at WHERE status = 'online'` cho sweeper node.
 
 **`node_capability`** (entity NodeCapability)
@@ -202,7 +203,7 @@ Luật (ĐX-07-8):
 | `workflow_run`, `workflow_task`, `workflow_timer` | Workflow Backend (ADR-0004 điểm 3) | `wb-workflow` (triển khai native) | Workflow Orchestrator qua trait |
 | `agent_execution` (nhóm trạng thái) | Workflow Orchestrator (máy trạng thái `AgentExecution`, ngoài trait; 05 mục 9) | `wb-workflow::executions` (module ngoài `native/`, được phép dùng `wb-store`; 02 §4, CI-02) | Ingest, Task Dispatcher, sweeper lease |
 | `agent_execution` (nhóm lease) | Task Dispatcher (ADR-0005 điểm 5) | `dispatcher` | Heartbeat (gia hạn), đối soát khi nối lại (`reconcile_started_at`), bên gửi outbox (làm mới lease khi gửi `DISPATCH_TASK` `pending`, ADR-0018 điểm 3); cả ba gọi hàm của `dispatcher`, không ghi thẳng. Workflow Orchestrator gọi Task Dispatcher để tăng fence ở E10, E11 |
-| `execution_policy_snapshot` | Policy Engine | `policy` | Workflow Orchestrator ở E2 |
+| `execution_policy_snapshot` | Policy Engine | `policy` | Workflow Orchestrator ở E2. ADR-0035 (proposed, 2026-12-26) đổi hàng này: `policy` tính nội dung, `wb-workflow::executions` ghi hàng ở E2. Hàng này được sửa khi ADR được chấp nhận |
 | `event_stream`, `platform_event`, `worker_instance` | Event Store | `wb-store` (ingest) | `node_gateway` (event của node), `wb-workflow` (event của run) |
 | `command` (insert) | Message Transport, hàm outbox | `wb-store` (outbox) | Workflow Orchestrator, Task Dispatcher |
 | `command` (`status`, `sent_at`, `delivered_at`, `expired_at`) | Message Transport | `node_gateway` | |

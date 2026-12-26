@@ -142,7 +142,7 @@ Gốc thư mục dữ liệu theo mục 01 §9.2. Bên trong (đề xuất của
 
 ```
 <data_dir>/
-  identity/            key.pem (0600), cert.pem, ca.pem; node.toml (node_id, URL control plane)
+  identity/            key.pem (0600), cert.pem, ca.pem; node.toml (node_id, URL control plane; từ WB-012 thêm loại node và chủ node, mục 6)
   grants.toml          xác nhận quyền local (0600, mục 16)
   commands.log         dedupe command bền (mục 8.1)
   spool/<stream_id>/   segment event chưa ack (mục 10)
@@ -201,6 +201,7 @@ Luật:
 - Khoá riêng sinh tại node, không rời node. Mỗi lần gia hạn sinh khoá mới. Gia hạn xong, daemon nối lại ngay bằng chứng chỉ mới; từ lúc đó control plane từ chối kết nối mới bằng serial trước (ADR-0017 điểm 4).
 - Daemon kiểm chứng chỉ server bằng verifier chuẩn của `rustls` với CA ghim làm gốc duy nhất: chuỗi, hạn, hostname bằng host của URL trong token, EKU `serverAuth`. Không chỉ so dấu vân tay (ADR-0017 điểm 3).
 - `wb-daemon enroll` (kể cả `--force`) mở kênh `Enroll` KHÔNG kèm chứng chỉ client cũ: listener từ chối ở TLS mọi chứng chỉ có mà sai (hết hạn, CA cũ sau khi cài lại control plane), kể cả cho `Enroll` (SP-03 câu 1), nên kèm identity cũ thì không bao giờ enroll lại được.
+- Bổ sung 2026-12-26 (WB-012 phần A, chưa dựng): câu trả lời của `Enroll` mang loại node và, với node `personal`, id của chủ (06 §13). Control plane lấy cả hai từ hàng của token, không bao giờ từ request. Daemon ghi vào `node.toml` (0600) hai dòng `node_kind` (`personal` hoặc `shared`) và `owner_user_id` (chỉ khi `personal`). File cũ không có `node_kind` vẫn đọc được, nhưng loại node là "chưa biết", và node từ chối mọi execution cho tới khi enroll lại (mục 8.2). Câu trả lời có loại lạ, `personal` thiếu chủ hoặc `shared` có chủ thì enroll thất bại và không ghi gì. Daemon bản cũ không đọc được file mới: hạ phiên bản thì phải enroll lại.
 - Node dùng chung mới enroll ở `pending`: kết nối và báo capability được nhưng không nhận dispatch tới khi admin kích hoạt; `wb-daemon status` hiện "chờ kích hoạt" (ADR-0017 điểm 5).
 - Gia hạn thất bại: thử lại mỗi giờ; heartbeat báo `degraded` với lý do `cert_expiring` khi còn dưới 24 giờ. (WB-008 phần C, 2026-12-23: báo `degraded` này chưa làm, vì M2 chưa lưu `health`; `session_unsettled` và `unavailable` thử lại sau một chu kỳ heartbeat, không đợi một giờ.)
 - **Chứng chỉ đã hết hạn** (node tắt quá 7 ngày): daemon không thử kết nối nữa, ghi log và `wb-daemon status` hiện "phải đăng ký lại". Chủ node (node cá nhân) hoặc admin cài đặt (node dùng chung) tạo token đăng ký lại cho **cùng** node trong UI (token mang `node_id`, ADR-0017 điểm 1); `wb-daemon enroll --force` (token qua stdin hoặc `--token-file`) giữ nguyên `node_id`, spool và `grants.toml`. (Bổ sung 2026-12-25: chỉ token đăng ký lại giữ `node_id`. `enroll --force` với token thường tạo một node mới có `node_id` mới; node cũ còn nguyên trong danh sách, và spool của danh tính cũ bị dời sang một bên. Server quyết điều này theo token, `node_gateway/enroll.rs`.) Enroll lại đặt serial mới, xoá serial trước, ghi `pubkey_sha256` mới và đặt mọi `DISPATCH_TASK` ở `sent` chưa có biên nhận của node thành `expired` (ADR-0017 điểm 7). Node dùng chung trở về `pending` và chờ admin kích hoạt lại; node đang `disabled` vẫn `disabled`. `wb-daemon status` in `pubkey_sha256` để admin đối chiếu khi kích hoạt. Spool cũ được phát lại sau khi nối lại; event vẫn hợp lệ nếu fence còn đúng (ADR-0005).
@@ -288,6 +289,10 @@ Bổ sung 2026-12-25 (WB-010 phần D, trạng thái ở `docs/specs/WB-010.md`)
 Bổ sung 2026-12-25 (WB-010, file mà git bỏ qua; trạng thái ở `docs/specs/WB-010.md`), hồ sơ `process`: một mục `filesystem.readOnly` trùng, nằm trên hoặc nằm dưới repository nguồn thì `policy_unsatisfiable`, vì thư mục `readOnly` hiện nguyên vẹn, gồm cả file bị bỏ qua. So theo tên và theo device cùng inode. Xác nhận quyền được kiểm trước: mục nằm ngoài thư mục đã xác nhận, kể cả mục nằm trên nguồn, thì trả `consent_missing`. Luật đầy đủ: `docs/specs/WB-010-tasks-ignored-files.md` mục 2, luật 5.
 
 Bổ sung 2026-12-25 (PM, "Duyệt lần 48", D-3), sửa bước 7: khi nguồn là đường dẫn cục bộ, **mọi hồ sơ** đòi xác nhận quyền local cho project và đường dẫn repo nằm trong phạm vi xác nhận; thiếu thì `consent_missing`. Điều kiện là "có đường dẫn cục bộ", không phải loại node. Nguồn là bản clone thì `container` không cần xác nhận. Phần `readOnly` nằm trong đường dẫn đã xác nhận vẫn chỉ của `process`, vì `container` từ chối mọi mục `readOnly`. Dispatcher phải kiểm cùng điều kiện (08 §4), hạn là trước khi M4 giao việc.
+
+Bổ sung 2026-12-26 (WB-012 phần A, chưa dựng), sửa bước 6 và 7. Hai kiểm sau chạy ngay sau bước 4 và trước bước 5, nên kết quả giống nhau trên mọi hệ điều hành:
+- **Chủ node** (phần "người submit là chủ node" của bước 7): trên node `personal`, `submitterUserId` của snapshot khác chủ node, thiếu, rỗng hoặc là UUID toàn số 0 thì `consent_missing`. Loại node "chưa biết" (`node.toml` cũ, mục 6) thì `consent_missing` cho mọi execution, và log nói phải enroll lại node. Node `shared`: không kiểm chủ.
+- **`credentialInjection`** (phần chế độ credential của bước 6): chỉ `relay` được qua, ở mọi hồ sơ; `env`, rỗng hoặc từ lạ thì `adapter_unavailable`. Log ghi tên trường, không ghi giá trị. Với hồ sơ `process`, câu trả lời của PM cho 11-PM-2 còn có thể đổi luật này.
 
 Danh sách luôn chặn của daemon, áp cho mọi snapshot bất kể control plane gửi gì: thư mục dữ liệu của daemon, `~/.ssh`, `~/.aws`, `~/.config/gcloud`, `~/.kube`, `~/.docker`, `/run/user`, `$XDG_RUNTIME_DIR`, socket của container runtime (`/var/run/docker.sock`, socket của Podman), `~/Library/Keychains`. Đây là trần cứng ở node: control plane bị chiếm cũng không mở được các đường dẫn này (08 §4).
 
@@ -557,6 +562,7 @@ Mục 01 §10 dùng drain khi nâng cấp; ngữ nghĩa ở đây:
 2. Chờ worker đang chạy kết thúc tới `drain_timeout` (cấu hình daemon, mặc định đề xuất 30 phút; `0` = chờ mãi).
 3. Hết hạn: gửi `Cancel(node_shutdown)`. Worker phát `EXECUTION_FAILED` với `node.shutdown` (không phải Cancelled: người dùng không huỷ, nên orchestrator được retry theo policy). Rồi kill theo mục 12.
 4. Fsync spool, cố gửi phần còn lại tối đa 10 s, đóng stream, thoát 0. Spool và `artifacts/` giữ cho lần chạy sau.
+5. Bổ sung 2026-12-26 (WB-012 phần A, chưa dựng): trong 60 s dành cho việc dừng, sau khi đã chép evidence sang `artifacts/`, daemon xoá `run/`, `home/`, `tmp/` và `out/` của các attempt vừa dừng, vì chúng có thể chứa output chưa redact. Bản sao `repo/` để lại cho lần khởi động sau. Thư mục không xoá kịp cũng để lại, có dòng log.
 
 ### 14.3 Worker crash (AC-11)
 

@@ -120,6 +120,18 @@ Each entry names the contract, why it is additive, the hash it changes, and who 
    - After that review `seccomp.rs` gets one more entry, for the gaps in the call tables (built with C-04). The file is outside C2, so the hash stays; the security-reviewer reads the change with C-04.
    - In the same task, outside C1 to C6: C7 (`crates/wb-domain/src/adapter.rs`, open until G2, no hash) gets the field `readOnlyHomeFiles` in `AdapterHealth` (03 §3.3). A missing field reads as an empty list.
    - Not changed: C1, C3, C4, C5, C6.
+9. **C1, C2, C3 and C5, first wave of WB-011 and WB-012 (specs approved by advisor decision 11, 2026-12-26; new names by decision 12).** Status: recorded on 2026-12-26, not built. Task T0 of `docs/specs/WB-012-tasks.md` builds item (a), task T2 builds item (b). Content:
+   - (a) C1, `gateway.proto`, `EnrollResponse` (last used number 5): `string node_kind = 6; optional string owner_user_id = 7;`. An old server sends no kind; the daemon reads that as "unknown" and refuses work (04 §8.2), never as `shared`.
+   - (a) C1, `event.proto`: `optional uint64 ignored_entries = 4;` in `WorkerStartedPayload` (last used number 3). The comment of `EventsDiscardedPayload.reason` names `damaged`; the field stays a string. The descriptor baseline is re-blessed once.
+   - (a) C2, `error.rs`: retry class `validation`; codes `validation.definition`, `validation.policy_ceiling`, `validation.credential_mode`, not retryable (09 §1). No existing code changes its class or flag. 30 codes become 33.
+   - (a) C3, `event.rs`: `ignored_entries`, optional; the value `damaged` of `DiscardReason` (ADR-0032). No `schemaVersion` bump (06 §9). A reader older than this change refuses `damaged`; no sender exists before WB-011 part C.
+   - (a) C5: named schemas replace the generic bodies of the agent definition, workflow definition and agent framework routes, which no server has served ("Generic bodies"). `AgentExecutionDto` gains the optional `leftOutShellCommands`. Status 422 with code `input.unprocessable` on `createAgentDefinition` and `createWorkflowDefinition` ("Statuses", "Error codes"). Fields: `docs/specs/WB-011-tasks.md` 2.1.
+   - (b) C5: new route `PUT /api/v1/nodes/{nodeId}/rootful-runtime`, operation `setNodeRootfulRuntime`, label `node.enroll_shared`, no condition, success 204. Its rule is in 08 §2 and its row in 02 §6.2 (written first). 67 operations become 68. It is separate, because a route may be declared only when it is served or already in `planned-routes.txt`, and that list may only shrink.
+   - Not a contract change: migration `0003_node_rootful_acceptance.sql` of T2 (two nullable columns and a check). A new file is outside C6. 0003 was the next free number on 2026-12-26 (0001 and 0002 exist); T2 checks it again before the merge.
+   - Compatibility checks: `proto_check` against the old baseline first, without re-blessing (it must report no breaking change); then the re-bless; round trip with and without `ignoredEntries`.
+   - Hashes it changes: (a) C1, C2, C3 and C5; (b) C5 only. Two planned red windows of the live freeze test: from T0, and from T2, each until the solution-architect copies the values that the test prints. If C4 or C6 differs, stop.
+   - Reviewed by: the solution-architect against 02, 04, 05, 06, 08 and 09 (texts updated on 2026-12-26). Pending: the diffs. The security-reviewer for the two `EnrollResponse` fields, the 422 texts and the rule of the new route; the code-reviewer for the diffs. The EM tells the PM afterwards.
+   - Not changed: C4, C6.
 
 ## Review by the owning section
 

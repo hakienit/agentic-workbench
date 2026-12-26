@@ -60,7 +60,7 @@ stateDiagram-v2
 
 | # | Từ | Tới | Trigger | Guard | Bên áp dụng |
 |---|---|---|---|---|---|
-| R1 | (không) | Created | API submit run (không do event nào gây ra; bước này ghi `WORKFLOW_RUN_STATE_CHANGED`) | Người gọi có quyền submit trên project (08); `idempotency_key` chưa dùng trong project, nếu đã dùng thì trả run cũ | API Gateway gọi `WorkflowBackend` submit |
+| R1 | (không) | Created | API submit run (không do event nào gây ra; bước này ghi `WORKFLOW_RUN_STATE_CHANGED`) | Người gọi có quyền submit trên project (08); `idempotency_key` chưa dùng trong project, nếu đã dùng với cùng thân request thì trả run cũ, với thân khác thì 409 (02 §6.1) | API Gateway gọi `WorkflowBackend` submit |
 | R2 | Created | Validating | Bước kế tiếp của backend (cùng tiến trình, transaction riêng) | Run chưa có cờ huỷ | Workflow Orchestrator |
 | R3 | Validating | Ready | Kiểm tra đạt | Mọi kiểm tra ở mục 2.1 đạt | Workflow Orchestrator |
 | R4 | Validating | Failed | Một kiểm tra hỏng | Ghi `failure` với mã `validation.*` (09) | Workflow Orchestrator |
@@ -457,7 +457,21 @@ sequenceDiagram
 
 Từng bước:
 1. UI gửi submit. API Gateway gọi `submit_run` (R1). Run Created; `correlationId` = id của run (09 chốt).
-2. Các bước nối tiếp, mỗi bước một transaction: R2, R3, R5. Task `analyze` Pending rồi Running (T1, T2). `AgentExecution` Created rồi Queued, kèm `ExecutionPolicySnapshot`. Sub-state: WaitingForExecution.
+2. Các bước nối tiếp: R2 trong một transaction, rồi R3 và R5 trong cùng một transaction (sửa 2026-12-26, WB-011; trước đó mỗi bước một transaction). Lý do: phép kiểm của R3 và snapshot của E2 phải đọc cùng các hàng; nếu tách, trần policy hoặc key có thể đổi ở giữa, mà không có đường từ Ready sang Failed. Task `analyze` Pending rồi Running (T1, T2). `AgentExecution` Created rồi Queued, kèm `ExecutionPolicySnapshot`. Sub-state: WaitingForExecution.
+   Thứ tự event trên stream của run cho tới đây (chốt 2026-12-26, WB-011 11A-09). "Mỗi task" theo thứ tự task trong định nghĩa. `correlationId` của mọi event là id của run; `seq` bắt đầu từ 1, không có khoảng trống.
+
+   | Transaction | Bước | Event |
+   |---|---|---|
+   | 1 | R1 | `WORKFLOW_RUN_STATE_CHANGED` tới `created` |
+   | 2 | R2 | `WORKFLOW_RUN_STATE_CHANGED` tới `validating` |
+   | 3 | R3 | `WORKFLOW_RUN_STATE_CHANGED` tới `ready` |
+   | 3 | R5 | `WORKFLOW_RUN_STATE_CHANGED` tới `running`, chưa có sub-state |
+   | 3 | R5 | `TASK_CREATED`, mỗi task một event |
+   | 3 | T1 | `WORKFLOW_TASK_STATE_CHANGED` tới `pending`, mỗi task một event |
+   | 3 | T2, E1, E2 | `WORKFLOW_TASK_STATE_CHANGED` tới `running`, có `executionId`, mỗi task không có phụ thuộc một event. E1 và E2 không có event riêng |
+   | 3 | R6 | `WORKFLOW_RUN_STATE_CHANGED` từ `running` tới `running`, sub-state `waiting_for_execution` |
+
+   Kiểm tra hỏng (R4): transaction 3 chỉ có một event, `WORKFLOW_RUN_STATE_CHANGED` tới `failed`.
 3. Dispatcher chọn node phù hợp: E3, fence 1, attempt 1, lease 45 s, `DISPATCH_TASK` vào outbox, `TASK_DISPATCHED`.
 4. Outbox ghi `sent_at`, đẩy command. Daemon khử trùng, kiểm deadline, ghi `TASK_ACCEPTED` vào stream của nó. Daemon lấy secret nếu chế độ là `api-key` (06), chuẩn bị workspace, spawn worker, rồi ghi `WORKER_STARTED` (`workerId`, `pid`) (04).
 5. Worker ghi `EXECUTION_STARTED` (seq 1 của stream worker): E4. Sub-state rỗng.

@@ -581,6 +581,12 @@ Các điểm **Chưa xác minh** còn lại trong mục 01 đến 08 không ch�
 - Rủi ro đã nêu rõ cho PM (12-PM-6, 12-PM-7): sau M4, kẻ cướp phiên của node có thể đọc `DISPATCH_TASK`, lấy khoá nhà cung cấp của cả bản cài đặt và làm giả kết quả; cách xử lý là vô hiệu node và đổi khoá.
 - PM có thể đảo quyết định này. Chưa có mã nào được xây từ hai spec này.
 
+**Quyết định thay PM (advisor) 12 (2026-12-26): tách việc và bắt đầu đợt xây đầu của WB-012 và WB-011.** Căn cứ: lần 46, 49 và 50. Tệp nhiệm vụ: `docs/specs/WB-012-tasks.md`, `docs/specs/WB-011-tasks.md`, ADR-0035 (policy freeze, còn "proposed"). Security-reviewer chấp nhận T0 đến T3 và chặn 11A-T2 cho tới khi một điểm mức cao được ghi vào chữ (đã ghi: điền baseline vào tầng organization trước khi so sánh và gộp, rồi kiểm snapshot cuối với mọi trần).
+- Đợt này gồm: một lần đổi hợp đồng cộng thêm (loại và chủ node trong `EnrollResponse`, `ignoredEntries`, giá trị `damaged`, ba mã `validation.*`), WB-012 phần A và B-1, WB-011 phần A. Nghiệm thu theo danh sách tiêu chí, không theo "phần A": 12A-13 đến 12A-15 chuyển sang phần B của WB-011, 12A-11 chờ 11-PM-2, 12B-21 chia đôi (12B-21b chưa chạy tới phần B).
+- Đã quyết: mã `validation.*` là tên cộng thêm; chỉ thêm mã HTTP `input.unprocessable` (422) vì 11A-05, 11D-03 và 11D-25 đòi 422 mà `docs/p0/02` buộc `input.invalid` vào 400 (PM sẽ được báo). Khoá `Idempotency-Key` lặp với thân request khác trả 409 `conflict.duplicate` (đúng với `docs/p0/02`, bản nháp đầu của 11A-07 sai và đã sửa); "cùng thân" là cùng id định nghĩa và `inputs` bằng nhau theo `jsonb`.
+- Hệ quả cần báo PM khi xong: sau khi cập nhật, mọi node đã ghi danh từ chối việc cho tới khi ghi danh lại (12A-04, theo thiết kế); ghi chú nâng cấp nằm ở T5 (`deploy/README.md`).
+- PM có thể đảo quyết định này. Chưa có mã nào được xây.
+
 Phát hiện khi ghi lần duyệt 2026-12-14: các điểm dưới đây vẫn "proposed (chờ PM duyệt)" trên dòng Status của ADR, nhưng không nằm trong mục ĐX nào và không nằm trong Q-05 đến Q-25. Lần duyệt nhóm (i) không phủ chúng. Câu "mỗi quyết định của PM có đúng một câu trả lời duyệt, nằm ở nhóm (i)" ở đầu file vì vậy không đúng với các điểm này; câu trả lời duyệt của chúng là ĐX-67.
 
 - ADR-0001 phần 4 và 5 (hợp đồng adapter, adapter `claude-code` và spike `acp`).

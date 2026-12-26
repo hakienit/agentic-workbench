@@ -87,6 +87,7 @@ Ngoại lệ duy nhất của luật 404 (PM duyệt 2026-12-22, WB-008): chủ 
 | `GET /nodes/{nodeId}` | `node.read` ở scope của node, hoặc là chủ của node `personal` đó; còn lại 404 (PM duyệt 2026-12-22) |
 | `POST /nodes/{nodeId}/disable` | chủ node hoặc `node.revoke`; ghi `disabled_by` |
 | `POST /nodes/{nodeId}/enable` | `node.revoke`; hoặc chủ node khi `disabled_by` là chủ node (chủ node không gỡ được việc vô hiệu của admin). Đưa node về `pending` (shared) hoặc `online` (personal); enroll lại không bao giờ gỡ `disabled` (ADR-0017 điểm 7). Node bị vô hiệu tự động phải đăng ký lại trước, nếu không thì 409 (§10); audit `node.enabled` |
+| `PUT /nodes/{nodeId}/rootful-runtime` | `node.enroll_shared` (quyền mức cài đặt có sẵn; 12-PM-3 (a), 2026-12-26). Đặt hoặc gỡ chấp nhận runtime rootful của node `shared` hoặc `personal` (§6.4). Không thấy node thì 404; thấy mà thiếu quyền thì 403 và một bản ghi `denied`. Node không báo `rootless = false` thì đặt trả 409; gỡ luôn được. Chưa dựng (WB-012 phần B-1) |
 | `GET /nodes/{nodeId}/trust-grants` | chỉ chủ node. Không có route ghi: xác nhận chỉ được tạo và thu hồi tại máy node (mục 04 §16) |
 | `POST .../agent-definitions`, `POST .../workflow-definitions` | `agent.edit` |
 | `PUT .../execution-policy` | `policy.edit`; ở scope organization thêm điều kiện người gọi là admin cài đặt (`is_installation_admin`), vai trò `admin` của organization không đủ (02 §6.2; WB-001 §10, D40; PM duyệt P-3 (b), 2026-12-15; đoạn "Ai sửa trần policy của organization" ở trên) |
@@ -380,6 +381,7 @@ Không có hồ sơ `process` cho agent trong P0 (ADR-0003). Node Windows chỉ 
   - `StdinOnce` luôn được yêu cầu, nhưng podman luôn hiện `false`. Đầu vào của worker vẫn đóng khi daemon chết, trên cả hai.
   - "Chỉ mount workspace và socket proxy" được đọc là không có chỗ nào khác của máy: các tmpfs rỗng, và file của workspace mount lên chính nó, không phải ngoại lệ. PM đã xác nhận cách đọc này (R-1, cùng lần duyệt).
   - Docker rootful cần `accept_rootful = true` trong `daemon.toml`. Phần của control plane (cờ, `AuditRecord`, không dispatch tới node thiếu cờ) chưa dựng, phải xong trước khi M4 giao việc.
+  - Bổ sung 2026-12-26 (WB-012 phần B-1, chưa dựng): cờ là hai cột của `execution_node` (07 §3.2), đặt và gỡ bằng `PUT /nodes/{nodeId}/rootful-runtime` (§2). Đặt ghi `node.rootful_runtime_accepted`, gỡ ghi `node.rootful_runtime_revoked`; gửi lại cùng giá trị không ghi thêm. Enroll lại xoá cờ, vì danh tính mới phải được chấp nhận lại. Dispatcher đọc cờ từ WB-011 phần B.
   - Podman rootful và Docker rootless bị từ chối, vì chưa đo; với Docker rootless đây là lựa chọn D-1 (a) ("Quyết định thay PM (advisor) 8").
   - Chi tiết: `docs/specs/WB-010-tasks-d.md`.
 
@@ -607,6 +609,15 @@ Bảng `AuditRecord` (G-08, mục 07 sở hữu cột), tách khỏi event log: 
 | `event.stream_owner` | stream hay `bootId` không thuộc node (06 §5), `denied` | `node` | `{"count": n, "reason": r}` |
 | `node.quarantine_flood` | node chạm trần placeholder (06 §5.1), `denied`; có `client_ip` | `node` | `{"count": n, "certSerial": s}` |
 | `node.cert_refused` | serial không khớp serial hiện tại hay serial trước, hoặc là serial trước sau khi serial mới đã dùng mà không làm node bị vô hiệu (§10), `denied` | `node` | `{"certSerial": s}` |
+
+**Hành động của M4, đợt đầu** (WB-012 phần B-1 và WB-011 phần A, 2026-12-26, chưa dựng). `organization_id` là của đích. Không ghi prompt, input của run hay giá trị của policy.
+
+| `action` | Khi nào | Người làm | `details` |
+|---|---|---|---|
+| `node.rootful_runtime_accepted`, `node.rootful_runtime_revoked` | `PUT /nodes/{nodeId}/rootful-runtime` đổi cờ; đích `execution_node` / id. Mọi lần bị từ chối (`denied`) mang tên thứ nhất, vì quyền được kiểm trước khi đọc thân request | `user` | `{"kind": k}` |
+| `agent_definition.created` | tạo một phiên bản; đích `agent_definition` / id | `user` | `{"name": s, "version": n, "projectId": id}` |
+| `workflow_definition.created` | tạo một phiên bản; đích `workflow_definition` / id | `user` | `{"name": s, "version": n, "projectId": id}` |
+| `run.submitted` | tạo một run (R1); đích `workflow_run` / id. Gửi lại cùng key không ghi thêm | `user` | `{"workflowDefinitionId": id, "projectId": id}` |
 
 **Hành động break-glass** (WB-009, 2026-12-24; đã dựng, chưa nghiệm thu). Lệnh trên máy control plane, không có route.
 
