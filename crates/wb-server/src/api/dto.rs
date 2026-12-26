@@ -899,10 +899,6 @@ optional_struct!(
 /// unknown or disabled framework answers 422 and not 400; the schema names the pattern.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[expect(
-    dead_code,
-    reason = "route createAgentDefinition, WB-011 11A-T1 (no handler reads it yet)"
-)]
 pub struct CreateAgentDefinitionRequest {
     pub name: String,
     #[schema(schema_with = framework_id_schema)]

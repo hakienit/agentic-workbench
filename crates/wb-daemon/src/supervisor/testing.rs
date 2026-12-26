@@ -462,6 +462,8 @@ pub struct Stand {
     pub worker_kills: AtomicU32,
     /// The limit of each deletion of a `run/` or of a leftover.
     pub runs: Mutex<Vec<Instant>>,
+    /// The limit of each deletion of the folders of a stopped attempt.
+    pub ends: Mutex<Vec<Instant>>,
 }
 
 impl Default for Stand {
@@ -497,6 +499,7 @@ impl Default for Stand {
             engine: Mutex::default(),
             worker_kills: 0.into(),
             runs: Mutex::default(),
+            ends: Mutex::default(),
         }
     }
 }
@@ -889,9 +892,17 @@ impl Space for Folder {
         Ok(())
     }
 
-    fn delete_run(&self) -> io::Result<()> {
+    fn delete_run(&self, until: Instant) -> io::Result<()> {
         lock(&self.1.log).push("delete run".into());
-        fs::remove_dir_all(self.0.join("run"))
+        lock(&self.1.ends).push(until);
+        // As the real one: all four are tried, and the first error comes last.
+        let mut first = None;
+        for folder in ["run", "home", "tmp", "out"] {
+            if let Err(e) = fs::remove_dir_all(self.0.join(folder)) {
+                first.get_or_insert(e);
+            }
+        }
+        first.map_or(Ok(()), Err)
     }
 
     fn delete(self: Box<Self>) -> io::Result<()> {

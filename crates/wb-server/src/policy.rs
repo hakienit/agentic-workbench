@@ -7,7 +7,7 @@ use wb_domain::entity::MemberRole;
 use wb_domain::values::NodeKind;
 
 // Policy freeze and projection (ADR-0035, docs/specs/WB-011-tasks.md 2.3 to 2.5). Nothing calls
-// them until the submit step of 11A-T3 (and the agent route of 11A-T1 for `layer`).
+// them until the submit step of 11A-T3. `layer` is already called by the agent route (11A-T1).
 #[cfg_attr(
     not(test),
     expect(
@@ -16,11 +16,7 @@ use wb_domain::values::NodeKind;
     )
 )]
 mod freeze;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by 11A-T1 and 11A-T3; they remove this")
-)]
-mod layer;
+pub(crate) mod layer;
 #[cfg_attr(
     not(test),
     expect(

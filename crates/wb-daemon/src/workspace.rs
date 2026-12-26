@@ -24,6 +24,8 @@ const REPO: &str = "repo";
 const CONFIG: &str = "repo-agent-config";
 const OUT: &str = "out";
 const RUN: &str = "run";
+/// What a stop deletes, `run/` first. `repo/` stays: it can be large.
+const STOP_FOLDERS: [&str; 4] = [RUN, "home", "tmp", OUT];
 
 /// Most entries of a repository, and most levels below its root.
 const MAX_ENTRIES: u64 = 1_000_000;
@@ -53,7 +55,7 @@ const NOT_FOLLOWED: [&str; 5] = [
     "worktreeconfig",
 ];
 /// The longest `delete` and `delete_run` take; what is left goes with a later `delete_leftover`.
-const DELETE_LIMIT: Duration = Duration::from_secs(30);
+pub(crate) const DELETE_LIMIT: Duration = Duration::from_secs(30);
 
 /// Device and inode.
 pub type Inode = (u64, u64);
@@ -312,13 +314,22 @@ impl Attempt {
         move_out(&repo, &to, &names, self.dev)
     }
 
-    /// `run/` only, for a stop.
-    pub fn delete_run(&self) -> io::Result<()> {
+    /// For a stop: `run/`, `home/`, `tmp/` and `out/`, in this order, until `until` at the latest.
+    /// They can hold what the agent wrote, so every one is tried also after an error; the first
+    /// error is returned after the last try. What is left stays for the sweep. Copy the evidence
+    /// before: `out/` goes.
+    pub fn delete_run(&self, until: Instant) -> io::Result<()> {
         // The agent may have taken the write permission away.
-        rustix::fs::fchmod(&self.dir, Mode::RWXU)?;
+        let mut first = rustix::fs::fchmod(&self.dir, Mode::RWXU)
+            .err()
+            .map(io::Error::from);
         failpoint::stop(Stop::Delete);
-        let until = Instant::now() + DELETE_LIMIT;
-        safe_fs::remove(&self.dir, OsStr::new(RUN), self.dev, until)
+        for folder in STOP_FOLDERS {
+            if let Err(e) = safe_fs::remove(&self.dir, OsStr::new(folder), self.dev, until) {
+                first.get_or_insert(e);
+            }
+        }
+        first.map_or(Ok(()), Err)
     }
 
     /// `run/` first. After an error `delete_leftover` tries again.
@@ -1673,18 +1684,30 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_deletes_run_only_and_the_end_deletes_run_first() {
+    fn a_stop_deletes_everything_but_the_repository_and_the_end_deletes_run_first() {
         let temp = Temp::new();
         let attempt = attempt(&temp);
-        temp.file("data/work/e-1/run/socket", "");
-        temp.file("data/work/e-1/out/f", "");
+        for file in [
+            "run/socket",
+            "home/.claude/marker",
+            "tmp/marker",
+            "out/f",
+            "repo/a",
+        ] {
+            temp.file(&format!("data/work/e-1/{file}"), "");
+        }
         // The agent takes the rights of the folders above away.
         chmod(&inside(&temp, ""), 0o500);
-        attempt.delete_run().unwrap();
-        assert!(!inside(&temp, "run").exists() && inside(&temp, "out/f").exists());
+        attempt.delete_run(far()).unwrap();
+        for gone in ["run", "home", "tmp", "out"] {
+            assert!(!inside(&temp, gone).exists(), "{gone}");
+        }
+        assert!(inside(&temp, "repo/a").exists());
 
         chmod(&inside(&temp, ""), 0o700);
-        fs::create_dir(inside(&temp, "run")).unwrap();
+        for folder in ["run", "home", "out", "tmp"] {
+            fs::create_dir(inside(&temp, folder)).unwrap();
+        }
         chmod(&inside(&temp, ""), 0);
         chmod(&temp.path("data/work"), 0o500);
         let order = Rc::new(RefCell::new(Vec::new()));
@@ -1826,6 +1849,66 @@ mod tests {
         }
     }
 
+    /// A folder that cannot be deleted does not keep the others: all four are tried, and the first
+    /// error comes after the last try.
+    #[test]
+    fn a_stop_that_cannot_delete_run_deletes_the_other_three_and_reports_it() {
+        let temp = Temp::new();
+        let attempt = attempt(&temp);
+        for file in ["run/socket", "home/f", "tmp/f", "out/f", "repo/a"] {
+            temp.file(&format!("data/work/e-1/{file}"), "");
+        }
+        // `run/` is replaced while it is opened: the deletion refuses to enter the other one.
+        let (run, away) = (inside(&temp, "run"), inside(&temp, "run-away"));
+        let mut done = false;
+        let _hook = hook::set(move |name| {
+            if name == "run" && !done {
+                done = true;
+                fs::rename(&run, &away).unwrap();
+                fs::create_dir(&run).unwrap();
+            }
+        });
+        let error = attempt.delete_run(far()).unwrap_err();
+        assert_eq!(error.to_string(), "a folder was swapped");
+        for gone in ["home", "tmp", "out"] {
+            assert!(!inside(&temp, gone).exists(), "{gone}");
+        }
+        assert!(inside(&temp, "run").exists() && inside(&temp, "repo/a").exists());
+    }
+
+    /// The deletion follows no link: a folder that the agent replaced by one goes, its target stays.
+    #[test]
+    fn a_stop_deletes_a_link_in_place_of_a_folder_and_not_its_target() {
+        let temp = Temp::new();
+        let attempt = attempt(&temp);
+        temp.file("outside/keep", "kept");
+        for folder in ["home", "tmp", "out"] {
+            fs::remove_dir(inside(&temp, folder)).unwrap();
+            symlink(temp.path("outside"), inside(&temp, folder)).unwrap();
+        }
+        attempt.delete_run(far()).unwrap();
+        for gone in ["run", "home", "tmp", "out"] {
+            assert!(fs::symlink_metadata(inside(&temp, gone)).is_err(), "{gone}");
+        }
+        assert!(temp.path("outside/keep").exists());
+    }
+
+    /// With no time left what is there stays, and every folder is tried all the same.
+    #[test]
+    fn a_stop_with_no_time_left_deletes_nothing_that_has_files_and_reports_it() {
+        let temp = Temp::new();
+        let attempt = attempt(&temp);
+        temp.file("data/work/e-1/out/f", "");
+        let past = Instant::now() - Duration::from_secs(1);
+        let error = attempt.delete_run(past).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(inside(&temp, "out/f").exists());
+        // The empty ones had their turn.
+        assert!(!inside(&temp, "run").exists() && !inside(&temp, "home").exists());
+        attempt.delete_run(far()).unwrap();
+        assert!(!inside(&temp, "out").exists());
+    }
+
     /// Section 7: each deletion passes the stop of the test build first.
     #[test]
     fn every_deletion_in_a_workspace_passes_the_stop() {
@@ -1835,7 +1918,7 @@ mod tests {
         let passed = || PASSED.take();
         let attempt = attempt(&temp);
         passed();
-        attempt.delete_run().unwrap();
+        attempt.delete_run(until()).unwrap();
         assert_eq!(passed(), [Stop::Delete]);
         attempt.delete().unwrap();
         assert_eq!(passed(), [Stop::Delete]);

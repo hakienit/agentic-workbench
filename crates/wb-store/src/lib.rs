@@ -1,5 +1,6 @@
 //! Postgres access of the control plane (`docs/p0/02` section 5). No `tokio_postgres` type is public.
 
+pub mod agents;
 pub mod audit;
 pub mod auth;
 pub mod break_glass;

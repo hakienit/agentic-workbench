@@ -1,6 +1,7 @@
 //! `wb-server`: `serve`, `migrate`, `admin create`, `break-glass`, `openapi`, `--version`
 //! (docs/specs/WB-003-tasks.md 2.4, WB-009-tasks.md 2.5).
 
+mod agent_registry;
 mod api;
 mod break_glass;
 mod config;

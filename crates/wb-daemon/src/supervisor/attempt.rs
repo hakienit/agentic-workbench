@@ -2560,6 +2560,92 @@ mod tests {
         assert_eq!(copy_deadline(at + s(3600), at), at + STOP_LIMIT);
     }
 
+    /// The one end that the stand-in got is the earlier of the two limits.
+    fn delete_end_of(node: &Node, stop: Instant) -> Instant {
+        let ends = lock(&node.stand.ends);
+        assert_eq!(ends.len(), 1, "{ends:?}");
+        assert!(
+            ends[0] <= stop + STOP_LIMIT
+                && ends[0] <= Instant::now() + crate::workspace::DELETE_LIMIT
+        );
+        ends[0]
+    }
+
+    #[test]
+    fn a_deletion_ends_30_s_after_its_start_within_60_s_of_the_stop() {
+        let at = Instant::now();
+        let s = Duration::from_secs;
+        assert_eq!(super::super::delete_end(at, at), at + s(30));
+        // After a copy that took most of the limit: the stop plus 60 s, not 30 s later.
+        assert_eq!(super::super::delete_end(at + s(50), at), at + s(60));
+        assert_eq!(super::super::delete_end(at + s(3600), at), at + STOP_LIMIT);
+    }
+
+    /// `drop_workspace` takes the end from the moment of the stop.
+    #[test]
+    fn a_stopped_attempt_after_a_long_copy_gets_the_end_of_the_stop_and_not_30_s_more() {
+        let node = Node::new();
+        let work = node.tmp.path().join("work");
+        let space = node.shared.parts.workspace(&work, "long").unwrap();
+        let stop = Instant::now().checked_sub(Duration::from_secs(45)).unwrap();
+        node.shared.stop.set((stop, "stopped")).unwrap();
+        node.shared.drop_workspace("long".into(), space);
+        assert_eq!(*lock(&node.stand.ends), [stop + STOP_LIMIT]);
+        assert!(!work.join("long/out").exists());
+        assert_eq!(*lock(&node.shared.dead), [std::ffi::OsString::from("long")]);
+    }
+
+    /// The evidence is copied before `out/` goes, by the order of the calls.
+    #[test]
+    fn the_files_are_copied_before_a_stop_deletes_out() {
+        let node = Node::new();
+        replay(&node, &success(&mut Events::new()), "exit 0;");
+        let shared = Arc::clone(&node.shared);
+        *lock(&node.stand.on_collect) = Some(Box::new(move || {
+            let _ = shared.stop.set((Instant::now(), "stopped"));
+        }));
+        node.dispatch(command(1));
+        node.wait();
+        let log = lock(&node.stand.log).clone();
+        let at = |line: &str| log.iter().position(|l| l == line).unwrap_or(usize::MAX);
+        assert!(at("collect result.json") < at("delete run"), "{log:?}");
+        assert!(
+            at("collect transcript.ndjson") < at("delete run"),
+            "{log:?}"
+        );
+        assert_eq!(lock(&node.stand.ends).len(), 1, "{log:?}");
+    }
+
+    /// With the real folders: the copy stands in `artifacts/` when `out/` is gone.
+    #[test]
+    fn the_copy_of_the_evidence_stays_when_the_stop_deletes_out() {
+        use super::super::Space as _;
+        let tmp = crate::identity::testing::TempDir::new();
+        let work = tmp.path().join("work");
+        let attempt = crate::workspace::Attempt::create(&work, "e-1").unwrap();
+        fs::write(work.join("e-1/out/result.json"), "{}").unwrap();
+        let artifacts = tmp.path().join("artifacts");
+        let redactor = Arc::new(wb_domain::redact::Redactor::new(None));
+        let mut copier = attempt
+            .evidence(&artifacts, Uuid::nil(), redactor, 1024)
+            .unwrap();
+        let declared = EvidenceCreatedPayload {
+            logical_path: "result.json".into(),
+            sha256: "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a".into(),
+            size_bytes: 2,
+            media_type: "application/json".into(),
+        };
+        assert!(copier.collect(&declared, &|| false).is_ok());
+        drop(copier);
+        attempt.delete_run(Instant::now() + STOP_LIMIT).unwrap();
+        assert!(!work.join("e-1/out").exists() && work.join("e-1/repo").exists());
+        // Stored by its hash: the copy has the content of the file that went with `out/`.
+        let copied = fs::read_dir(artifacts.join(Uuid::nil().to_string()))
+            .unwrap()
+            .any(|e| fs::read(e.unwrap().path()).unwrap() == b"{}");
+        assert!(copied);
+    }
+
     #[test]
     fn a_stop_that_leaves_no_time_for_the_files_leaves_the_attempt_open() {
         let node = Node::new();
@@ -3070,7 +3156,7 @@ mod tests {
         assert!(work.join("b").exists());
     }
 
-    /// A stop deletes `run/` only; the last pass deletes the rest.
+    /// A stop deletes all but the copy of the repository; the last pass deletes that.
     #[test]
     fn a_stopped_attempt_keeps_its_workspace_until_the_last_pass() {
         let node = Node::new();
@@ -3086,7 +3172,14 @@ mod tests {
             entry["fence"]
         );
         let workspace = node.tmp.path().join("work").join(name);
-        assert!(workspace.exists() && !workspace.join("run").exists());
+        assert!(workspace.exists() && workspace.join("repo").exists());
+        for gone in ["run", "home", "tmp", "out"] {
+            assert!(!workspace.join(gone).exists(), "{gone}");
+        }
+        // One end for the four folders, within the limit of the stop.
+        let (stop, _) = node.shared.stop.get().copied().unwrap();
+        delete_end_of(&node, stop);
+        assert_eq!(lock(&node.shared.dead).len(), 1);
         node.shared.sweep_last();
         assert!(!workspace.exists());
     }

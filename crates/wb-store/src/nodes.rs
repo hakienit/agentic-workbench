@@ -107,7 +107,7 @@ fn token_from(row: &tokio_postgres::Row) -> Result<EnrollmentTokenRow, StoreErro
 /// A node is visible to `$1` when it is a personal node they own, or they hold a membership at its organization or at its
 /// workspace (`node.read` is held by every role), and neither is archived. The scope comes from the
 /// stored row. `n` is the node, `o` its organization.
-const VISIBLE: &str = "o.archived_at IS NULL
+pub(crate) const VISIBLE: &str = "o.archived_at IS NULL
      AND (n.workspace_id IS NULL OR NOT EXISTS
             (SELECT 1 FROM workspace w WHERE w.id = n.workspace_id AND w.archived_at IS NOT NULL))
      AND ((n.kind = 'personal' AND n.owner_user_id = $1) OR EXISTS

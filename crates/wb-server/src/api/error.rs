@@ -37,6 +37,16 @@ impl ApiError {
         }
     }
 
+    /// 422, for the two `create` routes of definitions only (`answers_422`; WB-011-tasks 2.1): the
+    /// body has the declared shape but a value breaks a rule of the definition. `field` is the path
+    /// of the bad field, never its value; `msg` must be fixed text.
+    pub fn unprocessable(field: &str, msg: &'static str) -> ApiError {
+        ApiError {
+            field: Some(field.to_owned()),
+            ..ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "input.unprocessable", msg)
+        }
+    }
+
     pub fn unauthenticated() -> ApiError {
         ApiError::new(
             StatusCode::UNAUTHORIZED,
@@ -92,6 +102,16 @@ impl ApiError {
             StatusCode::CONFLICT,
             "conflict.concurrent_change",
             "the account changed during the request; retry",
+        )
+    }
+
+    /// Two creations of one name at the same moment (WB-011-tasks 2.2): the other one won the
+    /// version number. Nothing was written; the caller may send the request again.
+    pub fn creation_conflict() -> ApiError {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "conflict.concurrent_change",
+            "another version of this name was created at the same moment; retry",
         )
     }
 
@@ -274,6 +294,18 @@ mod tests {
                 409,
                 "conflict.concurrent_change",
                 "the account changed during the request; retry",
+            ),
+            (
+                ApiError::creation_conflict(),
+                409,
+                "conflict.concurrent_change",
+                "another version of this name was created at the same moment; retry",
+            ),
+            (
+                ApiError::unprocessable("spec.tasks", "x"),
+                422,
+                "input.unprocessable",
+                "x",
             ),
             (
                 ApiError::too_large(),

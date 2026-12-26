@@ -2325,3 +2325,34 @@ async fn t10i03c_a_container_refuses_a_denied_path_that_git_ignores() {
     ran_contained(&ended);
     assert_eq!(ended.failure(), None);
 }
+
+// ---- 12A-02 and 12A-08 (WB-012) ----
+
+/// 12A-02 and 12A-08 with a runtime: neither refusal makes a container; the same execution from the
+/// owner with `relay` starts one.
+#[tokio::test]
+#[ignore = "job sandbox-container (scripts/container-check.sh)"]
+async fn t12a02k_a_refused_execution_makes_no_container() {
+    guard();
+    let (_swept, mut node) = sandbox(Image::Good).await;
+    let mut stranger = offer(&node, hang());
+    stranger.snapshot.submitter_user_id = Uuid::now_v7().to_string().parse().expect("an id");
+    let mut env = offer(&node, hang());
+    env.credential_injection = "env".to_owned();
+    // One filter for the refusals and for the control, which shows that it can find a container.
+    let made = |node: &Node, execution: &str| {
+        let of_it = |c: &&Value| c["Labels"]["wb.execution_id"] == execution;
+        of_node(&node.id).iter().filter(of_it).count()
+    };
+    for (command, reason) in [(stranger, "consent_missing"), (env, "adapter_unavailable")] {
+        node.dispatch(&command);
+        assert_eq!(node.refused(&command).await, reason);
+        let found = made(&node, &command.execution);
+        assert_eq!(found, 0, "{reason}: a container was made");
+    }
+    // Control: the right owner and `relay`.
+    let command = offer(&node, hang());
+    node.dispatch(&command);
+    node.worker_sent(&command, Kind::AgentStarted).await;
+    assert_eq!(made(&node, &command.execution), 1, "control");
+}

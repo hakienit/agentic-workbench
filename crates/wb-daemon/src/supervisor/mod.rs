@@ -219,7 +219,8 @@ trait Space: Send {
     ) -> io::Result<Box<dyn Copier>>;
     /// The empty files in `home/` that a container gets its own ones bound over (part D, 1.3).
     fn home_files(&self, files: &[PathBuf]) -> io::Result<()>;
-    fn delete_run(&self) -> io::Result<()>;
+    /// A stop: `run/`, `home/`, `tmp/` and `out/` (not `repo/`), until `until` at the latest.
+    fn delete_run(&self, until: Instant) -> io::Result<()>;
     fn delete(self: Box<Self>) -> io::Result<()>;
 }
 
@@ -264,8 +265,8 @@ impl Space for Attempt {
         Attempt::home_files(self, files)
     }
 
-    fn delete_run(&self) -> io::Result<()> {
-        Attempt::delete_run(self)
+    fn delete_run(&self, until: Instant) -> io::Result<()> {
+        Attempt::delete_run(self, until)
     }
 
     fn delete(self: Box<Self>) -> io::Result<()> {
@@ -550,6 +551,12 @@ impl Supervisor {
     }
 }
 
+/// When the deletion of a stopped attempt ends: `DELETE_LIMIT` after it began, within `STOP_LIMIT`
+/// of the stop. A long copy of the evidence takes from the first, not from the second.
+fn delete_end(began: Instant, stop: Instant) -> Instant {
+    (began + workspace::DELETE_LIMIT).min(stop + STOP_LIMIT)
+}
+
 /// The runtime of the container of an open attempt; `None`: `process`.
 fn runtime_of(open: &Open, record: Option<&Record>) -> Option<Socket> {
     // `ended` is written only after the end of the container was confirmed.
@@ -798,18 +805,19 @@ impl Shared {
         }
     }
 
-    /// A stop deletes only `run/`, which holds the prompts.
+    /// After a stop `run/`, `home/`, `tmp/` and `out/` go, and the rest waits for the last pass or
+    /// the next start. Call it after the copy of the evidence: `out/` goes.
     fn drop_workspace(&self, name: String, space: Box<dyn Space>) {
-        let stopped = self.stop.get().is_some();
-        let deleted = if stopped {
-            space.delete_run()
-        } else {
-            space.delete()
+        // One look: a stop that comes between two would leave the folder out of the list.
+        let stop = self.stop.get().map(|&(at, _)| at);
+        let stopped = stop.is_some();
+        let deleted = match stop {
+            Some(at) => space.delete_run(delete_end(Instant::now(), at)),
+            None => space.delete(),
         };
         if let Err(e) = &deleted {
             log!("cannot delete a workspace: {e}");
         }
-        // After a stop the rest waits for the last pass or the next start.
         if stopped || deleted.is_err() {
             lock(&self.dead).push_back(name.into());
         }
