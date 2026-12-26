@@ -763,3 +763,56 @@ pub const ENOSYS: i64 = 38;
 pub const ENOENT: i64 = 2;
 
 pub const EPERM: i64 = 1;
+
+// ---- 12A-10, one body for the three kinds of node ----
+
+/// What the agent of 12A-10 writes to `marker` in `out/`, `home/` and `tmp/`.
+const LEFT: &str = "wb-12a10-left-behind";
+
+impl Node {
+    /// The prompt of an agent that leaves a marker in `out/`, `home/` and `tmp/` and then stays.
+    /// The recording is copied into the repository: every profile lets the agent read it there.
+    pub fn leaving(&self) -> String {
+        std::fs::copy(recording(), self.repo.join("recording.jsonl")).expect("the recording");
+        agent(json!(["hang", "recording.jsonl", 1, LEFT]))
+    }
+
+    /// 12A-10: with the attempt of `command` running, a clean stop; within the 60 s of
+    /// `STOP_LIMIT` none of the three folders exists. Returns the worker for the check of the
+    /// profile it ran in.
+    pub async fn stopped_cleanly_deletes(
+        &mut self,
+        command: &Dispatch,
+    ) -> pb::WorkerStartedPayload {
+        self.dispatch(command);
+        let worker = self.worker_sent(command, Kind::AgentStarted).await;
+        let attempt = self.workspace(command);
+        let folders = ["out", "home", "tmp"].map(|name| attempt.join(name));
+        // Control: they are there, with what the agent wrote, and the attempt still runs.
+        for folder in &folders {
+            let found = std::fs::read_to_string(folder.join("marker")).ok();
+            assert_eq!(found.as_deref(), Some(LEFT), "{}", folder.display());
+        }
+        let ended = Ended::read(&self.data(), &command.execution);
+        assert!(ended.exited.is_none() && ended.failed.is_none(), "ended");
+
+        let signal = Instant::now();
+        self.run.as_ref().expect("a daemon").terminate();
+        let limit = Duration::from_secs(60);
+        while folders.iter().any(|folder| folder.exists()) {
+            assert!(
+                signal.elapsed() < limit,
+                "after {limit:?} still there: {:?}\n{}",
+                folders.iter().filter(|f| f.exists()).collect::<Vec<_>>(),
+                log_tail(self.run.as_ref().expect("a daemon").log_path())
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        fact(format_args!(
+            "12A-10: the folders were gone {:?} after the signal",
+            signal.elapsed()
+        ));
+        assert_eq!(self.gone().await.code(), Some(0), "a clean stop");
+        worker
+    }
+}

@@ -2356,3 +2356,16 @@ async fn t12a02k_a_refused_execution_makes_no_container() {
     node.worker_sent(&command, Kind::AgentStarted).await;
     assert_eq!(made(&node, &command.execution), 1, "control");
 }
+
+// ---- 12A-10 (WB-012), `container` ----
+
+#[tokio::test]
+#[ignore = "job sandbox-container (scripts/container-check.sh)"]
+async fn t12a10c_a_clean_stop_deletes_out_home_and_tmp_of_a_contained_attempt() {
+    guard();
+    let (_swept, mut node) = sandbox(Image::Good).await;
+    let prompt = node.leaving();
+    let command = offer(&node, prompt);
+    let worker = node.stopped_cleanly_deletes(&command).await;
+    assert_eq!(worker.isolation, "container");
+}

@@ -683,6 +683,10 @@ mod tests {
     use crate::identity::testing::TempDir;
 
     const NODE_ID: &str = "0195c3a0-0000-7000-8000-000000000001";
+    /// The full text for a node of an unknown kind, written out here and not taken from `who`.
+    const NO_KIND: &str = "node_kind: unknown\nThis node will refuse all work: the control plane \
+        did not report the kind of the node. Update the control plane and enroll the node \
+        again (wb-daemon enroll --force).\n";
     const OWNER: &str = "0195c3a0-0000-7000-8000-000000000042";
 
     #[derive(Clone, Copy, PartialEq)]
@@ -888,11 +892,10 @@ mod tests {
         let (sent, hash) = seen.lock().unwrap()[0].clone();
         assert_eq!(sent, secret());
         // The fake plane sends no kind, as an old server: the node is stored with an unknown kind.
-        assert!(
-            out.starts_with(&format!(
-                "node_id: {NODE_ID}\npubkey_sha256: {hash}\nnode_kind: unknown\n"
-            )),
-            "{out}"
+        // The old two lines stay as they were; the new lines follow in full.
+        assert_eq!(
+            out,
+            format!("node_id: {NODE_ID}\npubkey_sha256: {hash}\n{NO_KIND}")
         );
         let identity = data.join("identity");
         assert_eq!(mode(identity.clone()), 0o700);
@@ -937,7 +940,6 @@ mod tests {
         let toml = |port: u16| {
             format!("node_id = \"{NODE_ID}\"\ncontrol_plane_url = \"https://127.0.0.1:{port}\"\n")
         };
-        let no_kind = "node_kind: unknown\nThis node will refuse all work";
         let cases = [
             (
                 Answer::Kinded("personal", Some(OWNER)),
@@ -949,8 +951,8 @@ mod tests {
                 "node_kind: shared\n".to_owned(),
                 3,
             ),
-            (Answer::Kinded("", None), no_kind.to_owned(), 2),
-            (Answer::Good, no_kind.to_owned(), 2),
+            (Answer::Kinded("", None), NO_KIND.to_owned(), 2),
+            (Answer::Good, NO_KIND.to_owned(), 2),
         ];
         for (answer, printed, lines) in cases {
             let (port, _) = serve(&ca, ca.chain(), answer);
@@ -958,7 +960,7 @@ mod tests {
             let out = run(tmp.path(), false, token(port, &ca)).await.unwrap();
             let (_, tail) = out.split_once("pubkey_sha256: ").unwrap();
             let (_, tail) = tail.split_once('\n').unwrap();
-            assert!(tail.starts_with(&printed), "{out}");
+            assert_eq!(tail, printed, "{out}");
             let stored = stored_toml(tmp.path());
             assert_eq!(stored.lines().count(), lines, "{stored}");
             let own = match answer {

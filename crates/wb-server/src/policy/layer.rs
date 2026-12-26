@@ -75,6 +75,24 @@ fn is_object_shaped(text: &str) -> bool {
             .is_none_or(|hosts| hosts.iter().all(Value::is_object))
 }
 
+/// The name that the caller sent for a field that `PolicyError::Invalid` names. `wb-domain` writes
+/// the limits in snake case (`limits.memory_mb`); every other field is already the API name.
+pub(super) fn api_name(field: &'static str) -> &'static str {
+    match field {
+        "limits.wall_clock_seconds" => "limits.wallClockSeconds",
+        "limits.tool_call_timeout_seconds" => "limits.toolCallTimeoutSeconds",
+        "limits.memory_mb" => "limits.memoryMb",
+        "limits.max_processes" => "limits.maxProcesses",
+        "limits.cpu_cores" => "limits.cpuCores",
+        "limits.max_file_bytes" => "limits.maxFileBytes",
+        "limits.max_event_bytes" => "limits.maxEventBytes",
+        "limits.max_events" => "limits.maxEvents",
+        "limits.max_artifact_bytes" => "limits.maxArtifactBytes",
+        "limits.max_policy_denials" => "limits.maxPolicyDenials",
+        other => other,
+    }
+}
+
 const SHAPE: PolicyParseError = PolicyParseError {
     field: "defaultPolicy",
 };
@@ -251,7 +269,7 @@ mod tests {
             (r#"{"tools":{"mcpServers":["UPPER"]}}"#, "tools.mcpServers"),
             (
                 r#"{"limits":{"memoryMb":9007199254740992}}"#,
-                "limits.memory_mb",
+                "limits.memoryMb",
             ),
             (
                 r#"{"shell":{"approvalTimeoutSeconds":9007199254740992}}"#,
@@ -273,6 +291,26 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn every_limit_is_named_as_the_caller_sent_it() {
+        for name in [
+            "wallClockSeconds",
+            "toolCallTimeoutSeconds",
+            "memoryMb",
+            "maxProcesses",
+            "cpuCores",
+            "maxFileBytes",
+            "maxEventBytes",
+            "maxEvents",
+            "maxArtifactBytes",
+            "maxPolicyDenials",
+        ] {
+            let text = format!(r#"{{"limits":{{"{name}":9007199254740992}}}}"#);
+            let e = parse(&text, Source::Tier).unwrap_err();
+            assert_eq!(e.field, format!("limits.{name}"));
+        }
     }
 
     #[test]

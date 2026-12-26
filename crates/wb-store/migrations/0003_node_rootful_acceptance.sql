@@ -9,6 +9,12 @@
 -- A blocked ALTER would queue behind long readers and stop every later one of the table.
 SET LOCAL lock_timeout = '10s';
 
+-- The foreign key takes a lock on `app_user` after the ALTER has locked `execution_node`; the server
+-- locks them the other way round (`app_user`, then `execution_node`, see `nodes.rs`). Taking
+-- `app_user` first, in the order of the server, leaves no cycle. SHARE ROW EXCLUSIVE: the mode that
+-- the foreign key needs, and it lets plain reads go on.
+LOCK TABLE app_user IN SHARE ROW EXCLUSIVE MODE;
+
 ALTER TABLE execution_node
     ADD COLUMN rootful_accepted_at timestamptz,
     ADD COLUMN rootful_accepted_by uuid REFERENCES app_user (id),

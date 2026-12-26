@@ -24,7 +24,8 @@ const LOGIN_OUTCOMES: [&str; 5] = [
 /// The attempted actions of the write routes (the table of 2.11): the only values `deny_action`
 /// takes, and the label set of `wb_authz_denied_total`. A handler that passes another action is a
 /// programming error: its 403 is still recorded, but no series counts it.
-pub(crate) const WRITE_ACTIONS: [&str; 13] = [
+pub(crate) const WRITE_ACTIONS: [&str; 14] = [
+    "agent_definition.created",
     "membership.removed",
     "membership.set",
     "node.activated",
@@ -222,6 +223,7 @@ wb_auth_logins_total{outcome=\"unknown_email\"} 0
     const EMPTY_DENIED: &str = "\
 # HELP wb_authz_denied_total Refused (403) write requests by attempted action.
 # TYPE wb_authz_denied_total counter
+wb_authz_denied_total{action=\"agent_definition.created\"} 0
 wb_authz_denied_total{action=\"membership.removed\"} 0
 wb_authz_denied_total{action=\"membership.set\"} 0
 wb_authz_denied_total{action=\"node.activated\"} 0
@@ -379,12 +381,18 @@ wb_auth_logins_total{outcome=\"unknown_email\"} 1
             m.render()
                 .contains("wb_authz_denied_total{action=\"node.rootful_runtime_accepted\"} 1\n")
         );
+        // The 403 of `createAgentDefinition` is counted under the action the guard receives.
+        m.authz_denied("agent_definition.created");
+        assert!(
+            m.render()
+                .contains("wb_authz_denied_total{action=\"agent_definition.created\"} 1\n")
+        );
         let text = m.render();
         let series = text
             .lines()
             .filter(|l| l.starts_with("wb_authz_denied_total{"))
             .count();
-        assert_eq!(series, 13, "the label set is fixed:\n{text}");
+        assert_eq!(series, 14, "the label set is fixed:\n{text}");
         assert!(!text.contains("made.up"));
     }
 

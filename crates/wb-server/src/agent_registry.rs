@@ -78,13 +78,16 @@ fn checked_policy(
             field: "defaultPolicy",
         })
     };
-    let Some(raw) = raw.filter(|v| !v.is_null()) else {
-        return Ok(None);
+    // `null` reads as unset. A raw value and a typed one that disagree on presence cannot come
+    // from the handler: refuse, so that a wiring fault never stores a policy that was not checked.
+    let (raw, typed) = match (raw.filter(|v| !v.is_null()), typed) {
+        (None, None) => return Ok(None),
+        (Some(raw), Some(typed)) => (raw, typed),
+        _ => return Err(shape()),
     };
     layer::parse(&raw.to_string(), Source::Agent).map_err(policy_error)?;
     // A struct made of options and serialized with `skip_serializing_if`: always an object.
-    let stored =
-        serde_json::to_value(typed.ok_or_else(shape)?).map_err(|_| ApiError::internal())?;
+    let stored = serde_json::to_value(typed).map_err(|_| ApiError::internal())?;
     if !stored.is_object() || has_nul(&stored) {
         return Err(shape());
     }
@@ -145,6 +148,18 @@ fn check(
     })
 }
 
+/// The lost race for a version number is the 409 of 2.2; any other store error is what it is.
+fn creation_error(e: StoreError) -> ApiError {
+    match e {
+        StoreError::UniqueViolation { constraint }
+            if constraint == wb_store::agents::VERSION_CONSTRAINT =>
+        {
+            ApiError::creation_conflict()
+        }
+        other => other.into(),
+    }
+}
+
 /// `POST /projects/{projectId}/agent-definitions` (`agent.edit`). `chain` is the project's, from
 /// the guard: the organization and workspace ids come from it, never from the body. 201 data is
 /// the stored row. 422: unknown or disabled framework, invalid tool name, invalid `defaultPolicy`.
@@ -182,15 +197,10 @@ pub async fn create(
         model: checked.model.as_deref(),
         created_by: caller.user_id,
     };
-    let row = match wb_store::agents::insert_agent_definition(&tx, &new).await {
-        Err(StoreError::UniqueViolation { constraint })
-            if constraint == wb_store::agents::VERSION_CONSTRAINT =>
-        {
-            // The transaction is dropped here, which rolls it back.
-            return Err(ApiError::creation_conflict());
-        }
-        other => other?,
-    };
+    // On an error the transaction is dropped, which rolls it back.
+    let row = wb_store::agents::insert_agent_definition(&tx, &new)
+        .await
+        .map_err(creation_error)?;
     // Name, version and project only: no prompt, no policy value (docs/p0/08 section 12).
     wb_store::audit::append(
         &tx,
@@ -567,6 +577,40 @@ mod tests {
         let mut with_d = refs.clone();
         with_d.push(&d);
         assert_eq!(best_health(&id, &with_d), "degraded");
+    }
+
+    #[test]
+    fn the_lost_race_for_a_version_is_409_and_any_other_store_error_is_500() {
+        let unique = |c: &str| StoreError::UniqueViolation {
+            constraint: c.to_owned(),
+        };
+        let e = creation_error(unique(wb_store::agents::VERSION_CONSTRAINT));
+        assert_eq!(field(&e), (409, "conflict.concurrent_change", None));
+        for other in [
+            unique("agent_definition_pkey"),
+            StoreError::Unavailable("down".into()),
+            StoreError::Other("x".into()),
+        ] {
+            assert_eq!(creation_error(other).status.as_u16(), 500);
+        }
+    }
+
+    #[test]
+    fn a_raw_and_a_typed_policy_that_disagree_on_presence_fail_closed() {
+        let typed = DefaultPolicy::default();
+        for (raw, typed) in [
+            (None, Some(&typed)),
+            (Some(json!(null)), Some(&typed)),
+            (Some(json!({})), None),
+        ] {
+            let e = checked_policy(raw.as_ref(), typed).unwrap_err();
+            assert_eq!(
+                field(&e),
+                (422, "input.unprocessable", Some("defaultPolicy"))
+            );
+        }
+        assert_eq!(checked_policy(None, None).unwrap(), None);
+        assert_eq!(checked_policy(Some(&json!(null)), None).unwrap(), None);
     }
 
     #[test]

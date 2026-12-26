@@ -2179,3 +2179,15 @@ fn the_probe_agent_reports_error_numbers() {
         (&json!("result"), &json!(false))
     );
 }
+
+// ---- 12A-10 (WB-012), `process` ----
+
+#[tokio::test]
+#[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
+async fn t12a10p_a_clean_stop_deletes_out_home_and_tmp_of_a_sandboxed_attempt() {
+    let mut node = sandbox().await;
+    let prompt = node.leaving();
+    let command = node.command(prompt);
+    let worker = node.stopped_cleanly_deletes(&command).await;
+    assert_eq!(worker.isolation, "process");
+}

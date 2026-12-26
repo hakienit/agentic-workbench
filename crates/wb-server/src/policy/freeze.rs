@@ -42,6 +42,9 @@ use super::layer::{self, PolicyParseError, Source};
 /// `sources[].version` of a tier and of the task: they have no version column (docs/p0/07
 /// section 3.1), so the number is 1. Only an agent has a version.
 const UNVERSIONED: u32 = 1;
+/// `subagents.maxDepth` has no ceiling to choose: docs/p0/08 section 3 fixes it at 1 and docs/p0/03
+/// section 7 allows one level, so no source may ask for more.
+const MAX_SUBAGENT_DEPTH: u32 = 1;
 const ZERO_HASH: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 
 /// The model provider of an adapter and its host (docs/p0/08 section 3: `network.allow` is "only the
@@ -420,7 +423,9 @@ pub(super) fn check_values(layer: &PolicyLayer) -> Result<(), PolicyParseError> 
         .sealed()
         .validate()
         .map_err(|e| match e {
-            PolicyError::Invalid(field) => PolicyParseError { field },
+            PolicyError::Invalid(field) => PolicyParseError {
+                field: layer::api_name(field),
+            },
             _ => SHAPE,
         })
 }
@@ -499,6 +504,23 @@ pub fn freeze(input: &FreezeInput) -> Result<PolicySnapshot, ValidationFailure> 
         ("workspace", &workspace),
         ("project", &project),
     ];
+
+    // The depth is capped, whoever sets it. An unset depth gets the baseline (1).
+    for (who, layer) in [
+        ("organization", tiers[0].1),
+        ("workspace", tiers[1].1),
+        ("project", tiers[2].1),
+        ("agent", &request),
+    ] {
+        if layer
+            .subagents_max_depth
+            .is_some_and(|d| d > MAX_SUBAGENT_DEPTH)
+        {
+            return Err(ceiling(format!(
+                "subagents.maxDepth of the {who} is above {MAX_SUBAGENT_DEPTH}"
+            )));
+        }
+    }
 
     // 2. What the request sets, against every ceiling. The agent sets its policy and its tools; the
     // task sets two timeouts. Each is compared as it was set, before `min` joins them.
@@ -598,6 +620,11 @@ pub fn freeze(input: &FreezeInput) -> Result<PolicySnapshot, ValidationFailure> 
 
     // 5. The finished snapshot, against every tier.
     check_finished(&snapshot, &tiers)?;
+    if snapshot.subagents.max_depth > MAX_SUBAGENT_DEPTH {
+        return Err(ceiling(
+            "subagents.maxDepth of the snapshot is above the cap",
+        ));
+    }
 
     // The credential: `api-key`, with the key of the installation for the provider.
     let mode_failure = |text: &str| failure(ErrorCode::ValidationCredentialMode, text);
@@ -611,7 +638,10 @@ pub fn freeze(input: &FreezeInput) -> Result<PolicySnapshot, ValidationFailure> 
 
     let snapshot = snapshot.sealed();
     snapshot.validate().map_err(|e| match e {
-        PolicyError::Invalid(field) => ceiling(format!("the snapshot is invalid at {field}")),
+        PolicyError::Invalid(field) => ceiling(format!(
+            "the snapshot is invalid at {}",
+            layer::api_name(field)
+        )),
         _ => ceiling("the snapshot is invalid"),
     })?;
     Ok(snapshot)
@@ -970,14 +1000,6 @@ mod tests {
                 closed_without_organization: false,
             },
             Field {
-                name: "subagents.maxDepth",
-                open: r#"{"subagents":{"maxDepth":3}}"#,
-                closed: r#"{"subagents":{"maxDepth":1}}"#,
-                ask: Ask::Policy(r#"{"subagents":{"maxDepth":3}}"#),
-                is_open: |s| s.subagents.max_depth == 3,
-                closed_without_organization: false,
-            },
-            Field {
                 name: "shell.approvalTimeoutSeconds",
                 open: r#"{"shell":{"approvalTimeoutSeconds":1800}}"#,
                 closed: r#"{"shell":{"approvalTimeoutSeconds":600}}"#,
@@ -1266,14 +1288,14 @@ mod tests {
         let mut i = input();
         i.agent.tools = vec!["fs.read".to_owned(), "fs.write".to_owned()];
         i.agent.policy = Some(
-            r#"{"tools":{"mcpServers":["docs"]},"limits":{"memoryMb":16384},"subagents":{"maxDepth":4}}"#
+            r#"{"tools":{"mcpServers":["docs"]},"limits":{"memoryMb":16384},"subagents":{"maxDepth":0}}"#
                 .to_owned(),
         );
         let s = freeze(&i).unwrap();
         assert_eq!(s.tools.allow.len(), 2);
         assert_eq!(s.tools.mcp_servers, vec!["docs".to_owned()]);
         assert_eq!(s.limits.memory_mb, 16384);
-        assert_eq!(s.subagents.max_depth, 4);
+        assert_eq!(s.subagents.max_depth, 0);
     }
 
     #[test]
@@ -1430,6 +1452,63 @@ mod tests {
         // A tier that closes it again.
         i.project_policy = Some(r#"{"shell":{"mode":"deny"}}"#.to_owned());
         assert_ceiling(&freeze(&i), "the project denies");
+    }
+
+    #[test]
+    fn subagent_depth_above_one_fails_from_every_source_and_the_boundary_holds() {
+        let depth = |n: u32| format!(r#"{{"subagents":{{"maxDepth":{n}}}}}"#);
+        // 2 fails in each tier and in the agent, naming the field and the source.
+        for t in TIERS {
+            let mut i = input();
+            t.set(&mut i, Some(&depth(2)));
+            let r = freeze(&i);
+            assert_ceiling(&r, t.name());
+            let text = r.unwrap_err().text;
+            assert!(
+                text.contains("subagents.maxDepth") && text.contains(t.name()),
+                "{text}"
+            );
+            // 1 passes.
+            t.set(&mut i, Some(&depth(1)));
+            assert_eq!(freeze(&i).unwrap().subagents.max_depth, 1, "{}", t.name());
+            // 0 passes and narrows.
+            t.set(&mut i, Some(&depth(0)));
+            assert_eq!(freeze(&i).unwrap().subagents.max_depth, 0, "{}", t.name());
+        }
+        let mut i = input();
+        i.agent.policy = Some(depth(2));
+        let r = freeze(&i);
+        assert_ceiling(&r, "agent");
+        let text = r.unwrap_err().text;
+        assert!(
+            text.contains("subagents.maxDepth") && text.contains("agent"),
+            "{text}"
+        );
+        i.agent.policy = Some(depth(1));
+        assert_eq!(freeze(&i).unwrap().subagents.max_depth, 1);
+        // Far above, and the largest value a policy holds.
+        for n in [3, 100, u32::MAX] {
+            i.agent.policy = Some(depth(n));
+            assert_ceiling(&freeze(&i), "above");
+        }
+        // Unset: the baseline.
+        assert_eq!(freeze(&input()).unwrap().subagents.max_depth, 1);
+    }
+
+    #[test]
+    fn a_depth_below_the_ceiling_of_a_tier_is_still_compared() {
+        // The tier says 0; the agent asks for 1: wider than the tier, inside the cap.
+        for t in TIERS {
+            let mut i = input();
+            t.set(&mut i, Some(r#"{"subagents":{"maxDepth":0}}"#));
+            i.agent.policy = Some(r#"{"subagents":{"maxDepth":1}}"#.to_owned());
+            let r = freeze(&i);
+            assert_ceiling(&r, t.name());
+            assert!(r.unwrap_err().text.contains(t.name()));
+            // A tier of 0 and nothing asked: 0.
+            i.agent.policy = None;
+            assert_eq!(freeze(&i).unwrap().subagents.max_depth, 0);
+        }
     }
 
     // ---- a policy that does not parse, and the values

@@ -206,8 +206,9 @@ async fn a_creation_that_waits_for_another_of_the_name_loses_and_can_repeat() {
         waiting = owner
             .query_one(
                 "SELECT count(*) FROM pg_stat_activity
-                  WHERE wait_event_type = 'Lock' AND query LIKE 'INSERT INTO agent_definition%'",
-                &[],
+                  WHERE datname = $1 AND wait_event_type = 'Lock'
+                    AND query LIKE 'INSERT INTO agent_definition%'",
+                &[&t.name],
             )
             .await
             .unwrap()

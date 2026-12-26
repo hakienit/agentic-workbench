@@ -203,6 +203,7 @@ fn target_type(action: &str) -> &'static str {
         Some("audit") => "audit_record",
         Some("install") => "installation",
         Some("node") => "execution_node",
+        Some("agent_definition") => "agent_definition",
         _ => "unknown",
     }
 }
@@ -455,6 +456,7 @@ mod tests {
             ("audit.read", "audit_record"),
             ("node.disabled", "execution_node"),
             ("node.rootful_runtime_accepted", "execution_node"),
+            ("agent_definition.created", "agent_definition"),
             ("install.config_changed", "installation"),
             ("something.else", "unknown"),
         ] {
