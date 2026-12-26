@@ -10,7 +10,7 @@ mod support;
 
 use b_common::*;
 use serde_json::{Value, json};
-use support::{Client, Response, Server, ServerOpts, admin_create};
+use support::{Client, DENIED_ACTIONS, Response, Server, ServerOpts, admin_create};
 
 // ---------------------------------------------------------------------------------------------
 // 3B-01
@@ -480,8 +480,8 @@ async fn t3b05_a_403_on_a_write_route_is_audited_as_denied_and_401_404_are_not()
     let series_before = authz_denied_series(&w.server).await;
     assert_eq!(
         series_before.len(),
-        13,
-        "thirteen series: {series_before:?}"
+        DENIED_ACTIONS.len(),
+        "one series per action: {series_before:?}"
     );
     let mut refusals = 0u64;
     for (action, client, method, path, body, actor) in cases {
@@ -554,7 +554,7 @@ async fn t3b05_a_403_on_a_write_route_is_audited_as_denied_and_401_404_are_not()
     assert_eq!(
         series_after.iter().map(|s| s.1).sum::<u64>(),
         series_before.iter().map(|s| s.1).sum::<u64>() + refusals,
-        "the sum of the thirteen series: {series_after:?}"
+        "the sum of the series: {series_after:?}"
     );
     // The membership of `target` is unchanged by the refused PUT and DELETE.
     assert_eq!(
@@ -939,40 +939,24 @@ fn body_json() -> Option<Value> {
 }
 
 /// 3B-05 / D-2, the metric: Given a fresh server with `WB_METRICS_TOKEN`, then
-/// `wb_authz_denied_total` is declared as a counter and has exactly the thirteen action labels of the
-/// write routes (four of them for nodes, WB-008 A-04; one of WB-012 3.4, `node.rootful_runtime_accepted`), all at 0; a 400, a 401, a 404, an Origin refusal, a successful write and a wrong
+/// `wb_authz_denied_total` is declared as a counter and has exactly the action labels (`DENIED_ACTIONS`) of the
+/// write routes , all at 0; a 400, a 401, a 404, an Origin refusal, a successful write and a wrong
 /// current password on `POST /me/password` (which keeps its own rule: every one is audited, none
-/// is windowed) leave all thirteen at 0.
+/// is windowed) leave all of them at 0.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn t3b05_d2_the_denied_metric_has_thirteen_labels_and_only_counts_guard_refusals() {
+async fn t3b05_d2_the_denied_metric_has_one_label_per_write_action_and_only_counts_guard_refusals()
+{
     let w = world_with(|o| o.metrics_token(METRICS_TOKEN)).await;
     let text = metrics_text(&w.server).await;
     assert!(
         text.contains("# TYPE wb_authz_denied_total counter\n"),
         "no counter declaration:\n{text}"
     );
-    let expected: Vec<(String, u64)> = [
-        "membership.removed",
-        "membership.set",
-        "node.activated",
-        "node.disabled",
-        "node.enabled",
-        "node.rootful_runtime_accepted",
-        "node.token_created",
-        "organization.created",
-        "project.created",
-        "user.created",
-        "user.disabled",
-        "user.password_reset",
-        "workspace.created",
-    ]
-    .iter()
-    .map(|a| (a.to_string(), 0))
-    .collect();
+    let expected: Vec<(String, u64)> = DENIED_ACTIONS.iter().map(|a| (a.to_string(), 0)).collect();
     assert_eq!(
         authz_denied_series(&w.server).await,
         expected,
-        "the thirteen series at 0"
+        "the series at 0"
     );
 
     let org = mk_org(&w.admin, "metric-org").await; // a successful write

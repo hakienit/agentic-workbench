@@ -656,7 +656,7 @@ async fn schema_status_missing_current_ahead_and_checksum_mismatch() {
         schema_status(&conn).await.unwrap(),
         SchemaStatus::Ahead {
             db: 9999,
-            binary: 2
+            binary: 3
         }
     );
     owner

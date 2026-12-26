@@ -519,7 +519,7 @@ async fn t5a16_the_route_table_sweeps_hold_with_the_web_dir_set() {
     let rows = routes();
     assert_eq!(rows.len(), 68, "rows in the committed table");
     let planned = planned_keys();
-    assert_eq!(planned.len(), 32, "planned rows");
+    assert_eq!(planned.len(), 28, "planned rows");
     for key in &planned {
         assert!(
             rows.iter().any(|r| &r.key() == key),
@@ -593,7 +593,7 @@ async fn t5a16_the_route_table_sweeps_hold_with_the_web_dir_set() {
         answered_404, planned,
         "rows that answer 404 vs the planned list"
     );
-    assert_eq!(rows.len() - planned.len(), 36, "mounted rows");
+    assert_eq!(rows.len() - planned.len(), 40, "mounted rows");
     assert!(swept.len() >= 25, "only {} session rows swept", swept.len());
     let r = nobody.get("/metrics").send().await;
     assert_eq!(

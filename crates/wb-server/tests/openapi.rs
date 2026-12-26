@@ -527,7 +527,7 @@ fn t3b29_row_67_change_my_password_shape() {
 }
 
 #[test]
-fn a27_transcribed_table_has_67_distinct_rows() {
+fn a27_transcribed_table_has_68_distinct_rows() {
     let rows = expected();
     assert_eq!(
         rows.len(),

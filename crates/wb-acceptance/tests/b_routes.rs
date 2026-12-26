@@ -12,7 +12,7 @@
 //!
 //! Guard against a vacuous pass: a test built only from "table minus planned list" is green on a
 //! server that mounts nothing of part B, so the 16 part B rows and the size of the planned list
-//! (32 since WB-008 mounted the six node routes; 38 before) are asserted by name.
+//! (28 since WB-011 part A mounted the four agent routes; 32 before) are asserted by name.
 
 mod a_common;
 mod b_common;
@@ -29,9 +29,10 @@ use serde_json::{Value, json};
 use support::db::TestDb;
 use support::{Client, Response, Server, ServerOpts};
 
-/// 68 rows of the table, 36 mounted: 13 of WB-003 part A, 16 of part B, the 6 node routes of
-/// WB-008 (docs/specs/WB-008-tasks.md 2.8) and `setNodeRootfulRuntime` (WB-012 3.4).
-const MAX_PLANNED: usize = 32;
+/// 68 rows of the table, 40 mounted: 13 of WB-003 part A, 16 of part B, the 6 node routes of
+/// WB-008 (docs/specs/WB-008-tasks.md 2.8) `setNodeRootfulRuntime` (WB-012 3.4) and the
+/// 4 agent routes of WB-011 part A.
+const MAX_PLANNED: usize = 28;
 const ROWS: usize = 68;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -226,7 +227,7 @@ async fn t3b24_the_served_table_and_the_mounted_set_match_the_committed_files() 
         probed_planned, planned,
         "the rows that answer 404 without a session differ from planned-routes.txt"
     );
-    assert_eq!(rows.len() - planned.len(), 36, "mounted rows");
+    assert_eq!(rows.len() - planned.len(), 40, "mounted rows");
     w.server.finish().await;
 }
 
@@ -313,9 +314,9 @@ async fn t3b27_planned_routes_answer_404_and_the_planned_list_is_the_unmounted_s
     );
     assert_eq!(
         planned.len(),
-        rows.len() - 36,
+        rows.len() - 40,
         "after part B the planned list holds the {} rows that are not mounted",
-        rows.len() - 36
+        rows.len() - 40
     );
     let nobody = w.server.client();
 

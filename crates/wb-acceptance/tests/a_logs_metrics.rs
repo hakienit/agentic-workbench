@@ -8,7 +8,7 @@ use a_common::*;
 use serde_json::Value;
 use support::db::TestDb;
 use support::server::{finish_commands, serve_once};
-use support::{Response, Server, ServerOpts};
+use support::{DENIED_ACTIONS, Response, Server, ServerOpts};
 
 fn status(r: &Response) -> u16 {
     r.status.as_u16()
@@ -237,17 +237,12 @@ async fn t3a33_metrics_need_the_bearer_token() {
         body.contains("# TYPE wb_authz_denied_total counter\n"),
         "wb_authz_denied_total is missing"
     );
-    assert_eq!(
-        body.lines()
-            .filter(|l| l.starts_with("wb_authz_denied_total{action=\""))
-            .count(),
-        13,
-        "thirteen wb_authz_denied_total series"
-    );
-    assert!(
-        body.contains("wb_authz_denied_total{action=\"node.rootful_runtime_accepted\"}"),
-        "the series of WB-012 3.4 is missing"
-    );
+    let labels: Vec<&str> = body
+        .lines()
+        .filter_map(|l| l.strip_prefix("wb_authz_denied_total{action=\""))
+        .filter_map(|rest| rest.split('"').next())
+        .collect();
+    assert_eq!(labels, DENIED_ACTIONS, "one series per write action");
     assert!(
         body.lines()
             .any(|l| l.starts_with("wb_auth_logins_total{") && l.contains("outcome=\"ok\"")),

@@ -55,12 +55,13 @@ const READER_NAMES: [&str; 3] = ["scope_chain", "schema_status", "append"];
 /// Modules of `wb-store` that write no table: any name is fine.
 const INFRA_MODULES: [&str; 3] = ["db", "migrate", "failpoint"];
 /// Modules that must exist and have a writer, with their file.
-const WRITER_MODULES: [(&str, &str); 5] = [
+const WRITER_MODULES: [(&str, &str); 6] = [
     ("auth", "crates/wb-store/src/auth.rs"),
     ("projects", "crates/wb-store/src/projects.rs"),
     ("nodes", "crates/wb-store/src/nodes.rs"),
     ("events", "crates/wb-store/src/events.rs"),
     ("break_glass", "crates/wb-store/src/break_glass.rs"),
+    ("agents", "crates/wb-store/src/agents.rs"),
 ];
 /// Pure functions (no database access) whose name has no prefix of the rule: (module, name).
 /// `canonical_json` builds the bytes of an audit row; `for_test` builds a value in tests.
@@ -71,6 +72,8 @@ const STORE_SRC: &str = "crates/wb-store/src/";
 const STORE_LIB: &str = "crates/wb-store/src/lib.rs";
 const AUTH_CALLERS: &str = "crates/wb-server/src/api/auth/";
 const PROJECTS_CALLER: &str = "crates/wb-server/src/projects.rs";
+/// WB-011-tasks 2.8: the agent registry is the only caller of the writers of `agents`.
+const AGENTS_CALLER: &str = "crates/wb-server/src/agent_registry.rs";
 /// WB-009 2.8: the one command that changes a stored event or audit record.
 const BREAK_GLASS_CALLER: &str = "crates/wb-server/src/break_glass.rs";
 /// WB-008 2.9: the node gateway is the only caller of the writers of `nodes` and `events`.
@@ -108,6 +111,7 @@ fn may_write(module: &str, path: &str) -> bool {
     match module {
         "auth" => path.starts_with(AUTH_CALLERS),
         "projects" => path == PROJECTS_CALLER,
+        "agents" => path == AGENTS_CALLER,
         "break_glass" => path == BREAK_GLASS_CALLER,
         "nodes" | "events" => path.starts_with(NODE_CALLERS),
         _ => false,
@@ -590,6 +594,11 @@ fn ci03_t3c02_the_scan_sees_the_writers_it_guards() {
             "D-1 lock {w} not found in {projects:?}"
         );
     }
+    let agents = writers_of(&files, "crates/wb-store/src/agents.rs");
+    assert!(
+        agents.iter().any(|n| n == "insert_agent_definition"),
+        "agents writer not found in {agents:?}"
+    );
     // The real callers are inside the allowed files, so the guard passes for a reason.
     let hits = |dir: &str, module: &str| {
         files
@@ -598,6 +607,7 @@ fn ci03_t3c02_the_scan_sees_the_writers_it_guards() {
             .any(|(_, t)| t.contains(&format!("wb_store::{module}::")))
     };
     assert!(hits(AUTH_CALLERS, "auth") && hits(PROJECTS_CALLER, "projects"));
+    assert!(hits(AGENTS_CALLER, "agents"));
 }
 
 #[test]
@@ -889,26 +899,44 @@ fn ci03_t3c02_store_modules_do_not_call_each_others_writers() {
 
 #[test]
 fn ci03_t3c02_a_scan_that_finds_no_writer_fails_closed() {
-    // lib.rs and the five writer modules are all missing.
+    // lib.rs and the six writer modules are all missing.
     let v = check(&[]);
-    assert_eq!(v.len(), 6, "{v:?}");
+    assert_eq!(v.len(), 7, "{v:?}");
     assert!(v.iter().all(|m| m.contains("file not found")), "{v:?}");
     for (_, file) in WRITER_MODULES {
         assert!(v.iter().any(|m| m.starts_with(file)), "{file}: {v:?}");
     }
     let mut empty = vec![(
         STORE_LIB.to_string(),
-        "pub mod auth;\npub mod projects;\npub mod nodes;\npub mod events;\npub mod break_glass;"
+        "pub mod auth;\npub mod projects;\npub mod nodes;\npub mod events;\npub mod break_glass;\npub mod agents;"
             .to_string(),
     )];
     for (_, file) in WRITER_MODULES {
         empty.push((file.to_string(), "pub fn get_x() {}".to_string()));
     }
     let v = check(&empty);
-    assert_eq!(v.len(), 5, "{v:?}");
+    assert_eq!(v.len(), 6, "{v:?}");
     assert!(v.iter().all(|m| m.contains("no writer found")), "{v:?}");
     for (_, file) in WRITER_MODULES {
         assert!(v.iter().any(|m| m.starts_with(file)), "{file}: {v:?}");
+    }
+}
+
+#[test]
+fn ci03_t3c02_agents_writer_called_from_another_file_is_named() {
+    let files = live();
+    for path in [
+        "crates/wb-server/src/api/agents.rs",
+        "crates/wb-server/src/projects.rs",
+        "crates/wb-workflow/src/lib.rs",
+    ] {
+        assert_named(
+            &files,
+            path,
+            "fn f() { wb_store::agents::insert_agent_definition(); }",
+            1,
+            "wb_store::agents::insert_agent_definition",
+        );
     }
 }
 
