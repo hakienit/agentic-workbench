@@ -240,6 +240,8 @@ Khai báo trong mỗi task của `WorkflowDefinition`. Giá trị đã hợp nh�
 | `approval.timeout_ms` | số | 900 000 | hạn duyệt; quá hạn coi là từ chối |
 | `required_evidence` | danh sách đường dẫn logic | rỗng | điều kiện của T11 (AP-09) |
 
+**Giới hạn của định nghĩa** (bổ sung 2026-12-26, quyết định thay PM 13; đã dựng). Một `WorkflowDefinition` có tối đa 50 task. `maxRetries` của mỗi lớp retry tối đa 10. Vượt thì tạo định nghĩa trả 422 `input.unprocessable`; Validating kiểm lại cùng luật.
+
 **Hạn duyệt có hiệu lực** (bổ sung 2026-12-26, WB-011 phần A). Lúc chạy chỉ một giá trị được dùng: `shell.approvalTimeoutSeconds` của policy snapshot của execution (08 §3). Timer `approval_expiry` và mọi nơi khác đọc giá trị này. `freeze` lấy số nhỏ nhất trong các giá trị của task, agent và các tầng policy (không ai đặt thì 900 giây), rồi hạ xuống tối đa `limits.wallClockSeconds` trừ 1, không dưới 1 giây. Nhờ vậy hạn duyệt hết trước timeout của attempt, trừ khi timeout đó từ 1 giây trở xuống. `approval.timeoutMs` trong `workflow_task.retry_policy` chỉ là bản chép từ định nghĩa: nó không biết trần của policy nên có thể lớn hơn, và không được dùng để đặt timer.
 
 Bộ đếm theo lớp nằm ở `workflow_task.retry_counts`. Bộ đếm attempt nằm ở `agent_execution.attempt`.

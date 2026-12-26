@@ -223,6 +223,8 @@ Two traps in the present code:
 
 12A-02 and 12A-08 also run in `sandbox-container` [K], for "no container starts" (`t12a02k_`).
 
+12A-08 is **partial** in this wave: its clause "no key is requested" has no test, because the protocol has no key request yet. The test comes with `FetchSecret` in WB-011 part D.
+
 The [L] and [K] cases above use the test feed of WB-010, not the new dispatch path. They do not wait for 12-R-1.
 
 ## 6. Risks, reviews, gates
@@ -265,12 +267,14 @@ Security review of 2026-12-26: T0, T0-q, T0-w, T1-q, T1, T2 and T3 may start. It
 
 **Condition before the first dispatch to a shared node** (security review, 2026-12-26, medium). A maximum for `memoryMb` and `wallClockSeconds` must exist, for the installation or for the node. A request above it is refused, not cut. Reason: `docs/p0/08` §3 sets no ceiling for numbers when the organization sets none, and the daemon caps the CPU cores and the number of processes but not memory and time, so one agent could starve the others on the node.
 
-The architect recommends a maximum for the installation: it is one setting, always has a value, and the user learns of the refusal at submit. The runs of this wave are frozen before the maximum exists, so the dispatcher checks it as well. Proposed criteria, 12B-23 to 12B-25; they count when the product-analyst has added them to `WB-012.md`.
+Decided (advisor decision 13): the maximum is for the installation. It is the fixed baseline of `docs/p0/08` §3 (4096 MB, 3600 s), and no route changes it in M4. The user learns of the refusal at submit. The runs of this wave are frozen before the maximum exists, so the dispatcher checks it as well. Criteria: 12B-23 to 12B-25 in `WB-012.md`.
+
+**Also before the first dispatch:** the submitter is checked again at Validating (12B-26) and at E3 (12B-27); the event cursor with more than 64 streams and the open point on `maxRetries` (both in `WB-011-tasks.md` section 7).
 
 | Part | Waits for |
 |---|---|
 | 12A-13 to 12A-15; 12B-08 to 12B-12; 12B-21b | WB-011 part B; runs need 12-R-1 |
-| 12B-23 to 12B-25 (proposed: maximum of memory and time) | the product-analyst; built with the dispatcher of WB-011 part B, before any dispatch to a shared node |
+| 12B-23 to 12B-25 (maximum of memory and time), 12B-26, 12B-27 (the submitter checked again) | built with the dispatcher of WB-011 part B, before the first dispatch |
 | 12A-11 | 11-PM-2 |
 | 12B-06, 12B-07 | WB-011 part D |
 | 12B-13, 12B-14, 12B-16, 12B-17, 12B-19 | WB-011 part C |

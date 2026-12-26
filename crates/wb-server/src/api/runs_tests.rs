@@ -1355,8 +1355,11 @@ async fn a_short_timeout_runs_with_a_clamped_approval_and_an_explicit_one_above_
 async fn an_agent_with_a_subagent_depth_above_the_cap_is_refused_at_creation() {
     let w = world().await;
     let uri = format!("/api/v1/projects/{}/agent-definitions", w.project);
+    // The one enabled framework of the seed, read back: CI-02 allows no framework literal here.
+    let framework =
+        text_rows(&w, "SELECT id FROM agent_framework WHERE enabled", None).await[0][0].clone();
     let body = |depth: u32| {
-        json!({"name": format!("d{depth}"), "frameworkId": "claude-code", "promptTemplate": "p",
+        json!({"name": format!("d{depth}"), "frameworkId": framework, "promptTemplate": "p",
                "tools": ["fs.read"], "defaultPolicy": {"subagents": {"maxDepth": depth}}})
     };
     let (status, e) = send(&w, &w.caller, "POST", &uri, None, Some(body(2))).await;

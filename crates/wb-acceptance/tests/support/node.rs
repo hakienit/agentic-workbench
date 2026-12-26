@@ -788,25 +788,17 @@ impl Node {
         let worker = self.worker_sent(command, Kind::AgentStarted).await;
         let attempt = self.workspace(command);
         let folders = ["out", "home", "tmp"].map(|name| attempt.join(name));
-        // Control: they are there, with what the agent wrote, and the attempt still runs. The
-        // start of the agent is reported before the agent writes, so wait for what it writes.
-        let limit = Duration::from_secs(60);
-        let waited = Instant::now();
-        while !folders.iter().all(|folder| {
-            std::fs::read_to_string(folder.join("marker")).is_ok_and(|found| found == LEFT)
-        }) {
-            assert!(
-                waited.elapsed() < limit,
-                "after {limit:?} no marker in {folders:?}\n{}",
-                log_tail(self.run.as_ref().expect("a daemon").log_path())
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        // Control: they are there, with what the agent wrote, and the attempt still runs.
+        for folder in &folders {
+            let found = std::fs::read_to_string(folder.join("marker")).ok();
+            assert_eq!(found.as_deref(), Some(LEFT), "{}", folder.display());
         }
         let ended = Ended::read(&self.data(), &command.execution);
         assert!(ended.exited.is_none() && ended.failed.is_none(), "ended");
 
         let signal = Instant::now();
         self.run.as_ref().expect("a daemon").terminate();
+        let limit = Duration::from_secs(60);
         while folders.iter().any(|folder| folder.exists()) {
             assert!(
                 signal.elapsed() < limit,

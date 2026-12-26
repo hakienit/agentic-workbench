@@ -87,7 +87,7 @@ Ngoại lệ duy nhất của luật 404 (PM duyệt 2026-12-22, WB-008): chủ 
 | `GET /nodes/{nodeId}` | `node.read` ở scope của node, hoặc là chủ của node `personal` đó; còn lại 404 (PM duyệt 2026-12-22) |
 | `POST /nodes/{nodeId}/disable` | chủ node hoặc `node.revoke`; ghi `disabled_by` |
 | `POST /nodes/{nodeId}/enable` | `node.revoke`; hoặc chủ node khi `disabled_by` là chủ node (chủ node không gỡ được việc vô hiệu của admin). Đưa node về `pending` (shared) hoặc `online` (personal); enroll lại không bao giờ gỡ `disabled` (ADR-0017 điểm 7). Node bị vô hiệu tự động phải đăng ký lại trước, nếu không thì 409 (§10); audit `node.enabled` |
-| `PUT /nodes/{nodeId}/rootful-runtime` | `node.enroll_shared` (quyền mức cài đặt có sẵn; 12-PM-3 (a), 2026-12-26). Đặt hoặc gỡ chấp nhận runtime rootful của node `shared` hoặc `personal` (§6.4). Không thấy node thì 404; thấy mà thiếu quyền thì 403 và một bản ghi `denied`. Node không báo `rootless = false` thì đặt trả 409; gỡ luôn được. Chưa dựng (WB-012 phần B-1) |
+| `PUT /nodes/{nodeId}/rootful-runtime` | `node.enroll_shared` (quyền mức cài đặt có sẵn; 12-PM-3 (a), 2026-12-26). Đặt hoặc gỡ chấp nhận runtime rootful của node `shared` hoặc `personal` (§6.4). Không thấy node thì 404; thấy mà thiếu quyền thì 403 và một bản ghi `denied`. Node không báo `rootless = false` thì đặt trả 409; gỡ luôn được. Đã dựng, chưa nghiệm thu (WB-012 phần B-1) |
 | `GET /nodes/{nodeId}/trust-grants` | chỉ chủ node. Không có route ghi: xác nhận chỉ được tạo và thu hồi tại máy node (mục 04 §16) |
 | `POST .../agent-definitions`, `POST .../workflow-definitions` | `agent.edit` |
 | `PUT .../execution-policy` | `policy.edit`; ở scope organization thêm điều kiện người gọi là admin cài đặt (`is_installation_admin`), vai trò `admin` của organization không đủ (02 §6.2; WB-001 §10, D40; PM duyệt P-3 (b), 2026-12-15; đoạn "Ai sửa trần policy của organization" ở trên) |
@@ -185,6 +185,11 @@ Luật gộp: danh sách allow lấy giao, danh sách deny lấy hợp, giới h
 Chi tiết của luật gộp (WB-001 W2, D5): `shell.mode` lấy giá trị chặt nhất theo thứ tự `deny` > `allowlist` > `approval` (mục 5: với `approval` lệnh ngoài `allow` chờ người duyệt, với `allowlist` nó là vi phạm); `repoAgentConfig = allow` chỉ khi mọi tầng có đặt đều `allow`; giao danh sách allow so khớp đúng từng phần tử (wildcard không được thu hẹp, nên kết quả chỉ hẹp hơn). Tầng không đặt một trường thì không ràng buộc trường đó. Với năm giá trị nới quyền (`allowIpLiterals`, `allowPrivateRanges`, `allowPlainHttp`, `repoAgentConfig`, `shell.mode`), giá trị mà `default_policy` của organization không đặt lấy mặc định ở trên (07 §3.1: rỗng = baseline của cài đặt), nên chúng chỉ nới khi tầng organization nới. Danh sách allow và giới hạn số không được điền như vậy; không tầng nào đặt thì dùng mặc định ở trên.
 
 **Trần của organization chưa đặt** trong phép kiểm "yêu cầu ⊆ trần" của mục 4 (PM duyệt 2026-12-15: WB-001-tasks 9.6, P-1 (b)). Khi organization không có policy, hoặc policy của nó không đặt một danh sách, tầng organization không giới hạn `tools.allow`, `shell.allow` (argv chính xác) và `mcpServers`: định nghĩa agent và tham số task quyết các danh sách đó, trong phạm vi tầng workspace và project nếu các tầng này có đặt. Phần còn lại vẫn đóng theo mặc định: `network.allow` lấy baseline ở trên (chỉ host của nhà cung cấp mô hình), và năm giá trị nới quyền (`allowIpLiterals`, `allowPrivateRanges`, `allowPlainHttp`, `repoAgentConfig`, `shell.mode`) lấy mặc định của organization như đoạn trên, nên host, chế độ shell và các cờ boolean chỉ mở khi tầng organization mở. Lý do: tool vẫn chạy trong sandbox, egress proxy và cổng shell; đọc chặt (phương án (a)) chặn lần chạy đầu của cài đặt mới mà không thêm an toàn so với các lớp đó. Luật này thuộc phép kiểm của Policy Engine (M1), không thuộc `merge`: `merge`, `policy.rs` và hash của C4 không đổi. `filesystem.readOnly` (danh sách allow thứ tư mà baseline để rỗng): câu trả lời của PM không nêu (câu đầu của phương án (b) đọc được là không giới hạn, câu cuối chỉ nêu ba danh sách trên). PM duyệt 2026-12-16 theo đề xuất của kiến trúc sư ("readOnly: giữ đọc chặt", `00-gaps.md` duyệt lần 10): Policy Engine áp đọc chặt cho trường này (trần chưa đặt = `[]`, fail closed).
+
+**Mức tối đa của cài đặt và độ sâu subagent** (bổ sung 2026-12-26, quyết định thay PM 13):
+- `memoryMb` và `wallClockSeconds` có mức tối đa cho cả cài đặt, bằng đúng baseline cố định ở trên (4096 MB, 3600 giây). M4 không có route để đổi. Yêu cầu vượt mức bị từ chối, không bị cắt. Chưa dựng (WB-012 12B-23 đến 12B-25); phải xong trước lần giao việc đầu tiên. Tới lúc đó, không tầng nào đặt thì hai số này không có trần.
+- `subagents.maxDepth` tối đa 1. Tạo agent với số lớn hơn trả 422; policy của một tầng có số lớn hơn làm run hỏng với `validation.policy_ceiling`. Đã dựng.
+- `shell.approvalTimeoutSeconds` trong snapshot bị hạ xuống `min(giá trị đã gộp, wallClockSeconds - 1)`, ít nhất 1 giây (05 §6.1). Đã dựng.
 
 Phần tử của `network.allow` (WB-001 §10, D42): trước khi giao, `merge` sắp xếp và bỏ trùng `ports` của mỗi phần tử, nên `[443, 8443]` và `[8443, 443, 443]` là cùng một phần tử. Sau đó giao vẫn so khớp đúng cả phần tử (`host` và tập `ports`), không giao theo từng cổng: `{host, [443]}` và `{host, [443, 8443]}` không có phần chung. Validate snapshot không đổi.
 
@@ -380,8 +385,8 @@ Không có hồ sơ `process` cho agent trong P0 (ADR-0003). Node Windows chỉ 
   - API tương thích Docker không có công tắc tắt tmpfs tự động của podman. Thay vào đó ta mount một tmpfs rỗng, chỉ đọc lên `/var/tmp` và lên `/dev/mqueue` (cả hai runtime đều để `/dev/mqueue` ghi được). `/run` của podman vẫn là tmpfs nhưng worker không ghi được vào đó; `/dev/shm` không có, nhờ chế độ IPC `none`.
   - `StdinOnce` luôn được yêu cầu, nhưng podman luôn hiện `false`. Đầu vào của worker vẫn đóng khi daemon chết, trên cả hai.
   - "Chỉ mount workspace và socket proxy" được đọc là không có chỗ nào khác của máy: các tmpfs rỗng, và file của workspace mount lên chính nó, không phải ngoại lệ. PM đã xác nhận cách đọc này (R-1, cùng lần duyệt).
-  - Docker rootful cần `accept_rootful = true` trong `daemon.toml`. Phần của control plane (cờ, `AuditRecord`, không dispatch tới node thiếu cờ) chưa dựng, phải xong trước khi M4 giao việc.
-  - Bổ sung 2026-12-26 (WB-012 phần B-1, chưa dựng): cờ là hai cột của `execution_node` (07 §3.2), đặt và gỡ bằng `PUT /nodes/{nodeId}/rootful-runtime` (§2). Đặt ghi `node.rootful_runtime_accepted`, gỡ ghi `node.rootful_runtime_revoked`; gửi lại cùng giá trị không ghi thêm. Enroll lại xoá cờ, vì danh tính mới phải được chấp nhận lại. Dispatcher đọc cờ từ WB-011 phần B.
+  - Docker rootful cần `accept_rootful = true` trong `daemon.toml`. Phần của control plane: cờ và `AuditRecord` đã dựng (WB-012 phần B-1, chưa nghiệm thu); việc không dispatch tới node thiếu cờ chưa dựng (12B-08, WB-011 phần B), phải xong trước khi M4 giao việc.
+  - Bổ sung 2026-12-26 (WB-012 phần B-1, đã dựng, chưa nghiệm thu): cờ là hai cột của `execution_node` (07 §3.2), đặt và gỡ bằng `PUT /nodes/{nodeId}/rootful-runtime` (§2). Đặt ghi `node.rootful_runtime_accepted`, gỡ ghi `node.rootful_runtime_revoked`; gửi lại cùng giá trị không ghi thêm. Enroll lại xoá cờ, vì danh tính mới phải được chấp nhận lại. Dispatcher đọc cờ từ WB-011 phần B (chưa dựng).
   - Podman rootful và Docker rootless bị từ chối, vì chưa đo; với Docker rootless đây là lựa chọn D-1 (a) ("Quyết định thay PM (advisor) 8").
   - Chi tiết: `docs/specs/WB-010-tasks-d.md`.
 
@@ -610,7 +615,7 @@ Bảng `AuditRecord` (G-08, mục 07 sở hữu cột), tách khỏi event log: 
 | `node.quarantine_flood` | node chạm trần placeholder (06 §5.1), `denied`; có `client_ip` | `node` | `{"count": n, "certSerial": s}` |
 | `node.cert_refused` | serial không khớp serial hiện tại hay serial trước, hoặc là serial trước sau khi serial mới đã dùng mà không làm node bị vô hiệu (§10), `denied` | `node` | `{"certSerial": s}` |
 
-**Hành động của M4, đợt đầu** (WB-012 phần B-1 và WB-011 phần A, 2026-12-26, chưa dựng). `organization_id` là của đích. Không ghi prompt, input của run hay giá trị của policy.
+**Hành động của M4, đợt đầu** (WB-012 phần B-1 và WB-011 phần A, 2026-12-26; đã dựng, chưa nghiệm thu). `organization_id` là của đích. Không ghi prompt, input của run hay giá trị của policy.
 
 | `action` | Khi nào | Người làm | `details` |
 |---|---|---|---|
@@ -791,7 +796,7 @@ Thêm sau SP-01:
   - Sau `enroll --force` với token thường (node mới, id mới; token đăng ký lại thì giữ id), container của danh tính node cũ mà không thuộc attempt nào còn mở thì không được xoá: vòng dọn chỉ tìm id mới. Người vận hành xoá tay theo nhãn `wb.node_id`.
   - Máy mà Docker dùng runtime mặc định khác `runc`, hoặc podman chạy ngoài `user.slice`, không báo `container`: chỉ các giá trị đã đo được nhận.
   - Container mà runtime không xác nhận đã kết thúc giữ slot của nó; với `max_workers = 1` node không nhận việc cho tới khi runtime trả lời.
-  - Ba việc phải xong trước M4, chưa dựng: từ chối `credentialInjection = env` cho hồ sơ này trước khi key đầu tiên tới được một node; khoá cho chỗ bị `filesystem.deny` (D-2), kèm thay đổi của 10D-03 mà PM phải duyệt; dispatcher kiểm xác nhận quyền cho cả hồ sơ này (mục 4).
+  - Ba việc phải xong trước M4. Đã dựng (WB-012 phần A, 2026-12-26, chưa nghiệm thu): daemon từ chối `credentialInjection = env` cho hồ sơ này. Chưa dựng: khoá cho chỗ bị `filesystem.deny` (D-2), kèm thay đổi của 10D-03 mà PM phải duyệt; dispatcher kiểm xác nhận quyền cho cả hồ sơ này (mục 4).
 - Windows: không có hồ sơ `process`.
 - Artifact nhị phân không được quét secret.
 - Chuỗi cung ứng của binary CLI đã cài trên node: P0 kiểm phiên bản tối thiểu, không kiểm chữ ký.

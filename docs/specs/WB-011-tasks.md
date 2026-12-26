@@ -42,6 +42,7 @@ Generic bodies of routes that were never served become schemas. Requests refuse 
 - The version is `max(version) + 1` for the same name: per organization for an agent, per project for a workflow (the keys of migration 0001). Two creations at once: one gets 409 `conflict.concurrent_change` and can be repeated.
 - The version of an agent name can therefore start above 1 when another project of the organization uses the name. This shows that the name exists, nothing else. The security-reviewer confirms that this is acceptable.
 - 422 for an agent: unknown or disabled framework, invalid tool name, invalid `defaultPolicy`. 422 for a workflow: empty list, duplicate `taskKey`, unknown name in `dependsOn`, a cycle, an agent that is not in this project, a retry field against `docs/p0/05` §6.3, `approval.timeoutMs` not below `timeoutMs`. An agent of another project gets the same answer as one that does not exist.
+- Limits (advisor decision 13): at most 50 tasks in a definition, `maxRetries` at most 10 per class, `subagents.maxDepth` of an agent at most 1: else 422. A prompt template has at most 32 KiB: else 400. Every body is a JSON object: else 400. An array where `defaultPolicy` or `spec` needs an object: 422.
 - Audit in the same transaction: `agent_definition.created`, `workflow_definition.created`.
 
 ### 2.3 JSON of `default_policy` (organization, workspace, project, agent)
@@ -205,11 +206,18 @@ Gates: each task runs `cargo fmt`, `clippy -D warnings` and the tests of its cra
 2. **The error codes** are decided (`WB-012-tasks.md` section 8).
 3. **ADR-0035** stays "proposed". The security-reviewer reads it before 11A-T2. Its change of `docs/p0/07` §4 takes effect when it is accepted.
 4. For part B, not now: may an organization that set no policy use `process`? `docs/p0/08` names the ceiling but no default.
-5. **Not built: the second permission check of the submitter.** `docs/p0/05` §2.1 asks Validating to check that the submitter may run each agent on the project. Today the permission is checked only for the caller of the submit request. If the submitter loses the right between R1 and Validating, and another user with `run.submit` sends the request again, the run still goes on with the first submitter. The check needs the roles of the submitter, which `wb-workflow` cannot read: `wb-server` must hand it one more function. Nothing is dispatched in this wave. The architect recommends that it is built before the first dispatch (part B).
-6. **Comes later: a maximum of the installation for memory and time** (proposed criteria 12B-23 to 12B-25, `WB-012-tasks.md` section 9), before the first dispatch to a shared node. Until then these numbers have no ceiling when no tier sets one.
+5. **Not built: the second permission check of the submitter.** `docs/p0/05` §2.1 asks Validating to check that the submitter may run each agent on the project. Today the permission is checked only for the caller of the submit request. If the submitter loses the right between R1 and Validating, and another user with `run.submit` sends the request again, the run still goes on with the first submitter. The check needs the roles of the submitter, which `wb-workflow` cannot read: `wb-server` must hand it one more function. Nothing is dispatched in this wave. It is built before the first dispatch, at two points: Validating (12B-26) and E3 (12B-27).
+6. **Comes later: a maximum of the installation for memory and time** (12B-23 to 12B-25), before the first dispatch. Its value is the fixed baseline of `docs/p0/08` §3; no route changes it in M4. Until then these numbers have no ceiling when no tier sets one.
 7. **Told to the PM afterwards: the approval timeout.** When a task sets none, the default of 15 minutes is cut to just below the timeout of the task, so a short task does not fail on a value that nobody set. When the task sets a value that is not below its own timeout, the definition is refused with 422 on `approval.timeoutMs`. A value that is accepted is still lowered in the snapshot when a policy tier or the agent shortens the wall clock below it (2.4 step 4, `docs/p0/05` §6.1).
 
 ## 7. Later
+
+**Before the first dispatch**, work that this wave leaves to part B. The gate itself is in `WB-012.md`, "Gate before the first dispatch".
+
+- The submitter is checked again at Validating (12B-26) and at E3 (12B-27).
+- The maximum of the installation for memory and time (12B-23 to 12B-25).
+- The event cursor: `GET /workflow-runs/{runId}/events` refuses a cursor with more than 64 streams (`MAX_CURSOR_STREAMS` in `api/runs.rs`), but the server can itself give out such a cursor when a run has more streams. The client then gets 400 and cannot read the rest. This wave has one stream per run; part B adds more.
+- `maxRetries`: the limit of 10 holds for each retry class, not for the sum of the classes, and no code reads it yet. The task that builds retries decides whether a task needs a total.
 
 | Part | Waits for |
 |---|---|
