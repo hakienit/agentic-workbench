@@ -1269,11 +1269,7 @@ async fn t10d02_an_execution_in_a_pinned_image_ends_and_its_container_is_removed
     // read from the container before that was removed.
     for (mode, code, succeeds) in [(json!(["dump"]), 0, true), (json!(["exit", 1]), 10, false)] {
         let command = offer(&node, agent(mode.clone()));
-        // A released stop stays released while its files are there: arm both again.
-        for name in STOPS {
-            let _ = std::fs::remove_file(stops.0.join(name));
-            let _ = std::fs::remove_file(stops.0.join(format!("{name}.go")));
-        }
+        rearm(&mut node, &stops).await;
         node.dispatch(&command);
         let id = node.id.clone();
         let look = |stop: &str| {
@@ -2233,4 +2229,99 @@ async fn t10d_the_limits_of_memory_and_of_the_size_of_a_file_hold() {
     let ended = node.closed(&command).await;
     ran_contained(&ended);
     assert_eq!(ends(&ended), ["limit.memory"]);
+}
+
+// ---- WB-010: files that git ignores (I-1, I-3) ----
+
+const IGNORED: &str = "WB_IGNORED_7f3a";
+
+/// One execution of `command`, held before its workspace is deleted: has anything below the
+/// attempt the name `.env` or its content?
+async fn env_below_attempt(node: &mut Node, stops: &Stops, command: Dispatch) -> bool {
+    rearm(node, stops).await;
+    node.dispatch(&command);
+    let attempt = node.workspace(&command);
+    let seen = std::cell::RefCell::new(None);
+    let (_, ended) = through_stops(node, &command, stops, |_| {
+        if seen.borrow().is_none() && attempt.join("repo").is_dir() {
+            let named = tree(&attempt)
+                .iter()
+                .any(|p| p.file_name().is_some_and(|n| n == ".env"));
+            let held = regular_files(&attempt)
+                .iter()
+                .any(|(_, b)| b.windows(IGNORED.len()).any(|w| w == IGNORED.as_bytes()));
+            *seen.borrow_mut() = Some(named || held);
+        }
+    })
+    .await;
+    assert_eq!(ended.failure(), None);
+    seen.into_inner().expect("the attempt was seen")
+}
+
+/// I-1: `container`, and `process` as the copy step of a daemon that skips the isolation.
+#[tokio::test]
+#[ignore = "job sandbox-container (scripts/container-check.sh)"]
+async fn t10i01_a_file_that_git_ignores_is_in_no_workspace() {
+    guard();
+    let (_swept, mut contained_node) = prepared(&image(Image::Good), !podman()).await;
+    let contained_stops = Stops::new(&contained_node.root());
+    contained_node.run_with(&[contained_stops.var()]);
+    reported(&mut contained_node).await;
+
+    let agent_path = beside_the_daemon("wb-fake-agent");
+    let mut node = Node::enrolled(
+        "max_workers = 4\n",
+        &agent_path,
+        "granted/repo",
+        Some("granted"),
+    )
+    .await;
+    let stops = Stops::new(&node.root());
+    node.start(&[stops.var()]);
+
+    for (node, stops, container) in [
+        (&mut contained_node, &contained_stops, true),
+        (&mut node, &stops, false),
+    ] {
+        let repo = node.repo();
+        std::fs::write(repo.join(".env"), format!("KEY={IGNORED}\n")).expect(".env");
+        for (rules, there) in [(".env\n", false), ("", true)] {
+            std::fs::write(repo.join(".gitignore"), rules).expect(".gitignore");
+            let command = match container {
+                true => offer(node, agent(json!(["dump"]))),
+                false => node.command(dump()),
+            };
+            assert_eq!(
+                env_below_attempt(node, stops, command).await,
+                there,
+                "container: {container}, rules {rules:?}"
+            );
+        }
+    }
+}
+
+/// I-3, the `container` half: an entry of `filesystem.deny` is refused as before, ignored or not.
+#[tokio::test]
+#[ignore = "job sandbox-container (scripts/container-check.sh)"]
+async fn t10i03c_a_container_refuses_a_denied_path_that_git_ignores() {
+    guard();
+    let (_swept, mut node) = sandbox(Image::Good).await;
+    let repo = node.repo();
+    std::fs::write(repo.join(".env"), format!("KEY={IGNORED}\n")).expect(".env");
+    std::fs::write(repo.join(".gitignore"), ".env\n").expect(".gitignore");
+
+    let mut command = offer(&node, agent(json!(["dump"])));
+    command.snapshot.filesystem.deny = vec![repo.join(".env").display().to_string()];
+    node.dispatch(&command);
+    assert_eq!(node.refused(&command).await, "policy_unsatisfiable");
+    let execution = command.execution.to_string();
+    let made = |c: &Value| c["Labels"]["wb.execution_id"] == execution.as_str();
+    assert!(!of_node(&node.id).iter().any(made), "a container was made");
+
+    // Control: without the entry it runs.
+    let command = offer(&node, agent(json!(["dump"])));
+    node.dispatch(&command);
+    let ended = node.closed(&command).await;
+    ran_contained(&ended);
+    assert_eq!(ended.failure(), None);
 }

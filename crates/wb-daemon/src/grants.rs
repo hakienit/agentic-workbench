@@ -90,13 +90,13 @@ impl Source {
 
 /// Where an open folder is, without a link on the way.
 #[cfg(target_os = "linux")]
-fn path_of(folder: &OwnedFd) -> io::Result<PathBuf> {
+pub fn path_of(folder: &OwnedFd) -> io::Result<PathBuf> {
     use std::os::fd::AsRawFd as _;
     fs::read_link(format!("/proc/self/fd/{}", folder.as_raw_fd()))
 }
 
 #[cfg(not(target_os = "linux"))]
-fn path_of(folder: &OwnedFd) -> io::Result<PathBuf> {
+pub fn path_of(folder: &OwnedFd) -> io::Result<PathBuf> {
     use std::os::unix::ffi::OsStringExt as _;
     let path = rustix::fs::getpath(folder)?.into_bytes();
     Ok(OsString::from_vec(path).into())
@@ -266,7 +266,7 @@ fn blocked(data: &Path, env: Env) -> Option<Vec<PathBuf>> {
 }
 
 /// At, below or above an entry of the list.
-fn opens(path: &Path, blocked: &[PathBuf]) -> bool {
+pub fn opens(path: &Path, blocked: &[PathBuf]) -> bool {
     // Where `..` or a relative path leads is not what the names say.
     if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
         return true;
@@ -541,8 +541,11 @@ fn run(
              Folder:  {shown}\n\
              Scope:   the daemon copies this folder into a workspace. The agent runs shell and\n\
              \x20        network as the policy of each execution allows, inside the sandbox.\n\n\
-             Warning: everything in this folder is copied and readable by the agent, also files\n\
-             that git ignores, such as .env, unless a policy denies them.\n\n\
+             Warning: the agent can read everything that is copied. Files that git ignores are left out,\n\
+             as far as this machine can tell; deploy/README.md lists the gaps. Copied are all other files,\n\
+             also a .env that no ignore rule matches, and the .git folder with its history and stashes.\n\
+             Settings, remotes and logs of git are left out; a token in a commit or a stash is not.\n\
+             A folder that a policy adds as read-only is shown whole, ignored files included.\n\n\
              Type yes to grant: "
         ))
         .map_err(|_| failed("the answer cannot be read"))?;
@@ -717,13 +720,15 @@ mod tests {
                 .starts_with(&format!("granted project {PROJECT}"))
         );
         let asked = &terminal.asked[0];
-        for part in [
-            PROJECT,
-            m.repo.to_str().unwrap(),
-            "everything in this folder is copied and readable by the agent",
-            "also files\nthat git ignores, such as .env, unless a policy denies them",
-            "Type yes",
-        ] {
+        // The warning as the design has it (WB-010 tasks-ignored-files, section 6, with I-04).
+        let warning = concat!(
+            "Warning: the agent can read everything that is copied. Files that git ignores are left out,\n",
+            "as far as this machine can tell; deploy/README.md lists the gaps. Copied are all other files,\n",
+            "also a .env that no ignore rule matches, and the .git folder with its history and stashes.\n",
+            "Settings, remotes and logs of git are left out; a token in a commit or a stash is not.\n",
+            "A folder that a policy adds as read-only is shown whole, ignored files included.\n",
+        );
+        for part in [PROJECT, m.repo.to_str().unwrap(), warning, "Type yes"] {
             assert!(asked.contains(part), "{part}: {asked}");
         }
         let mode = fs::metadata(m.data.join(NAME))

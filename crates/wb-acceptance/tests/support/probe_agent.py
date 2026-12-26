@@ -45,6 +45,10 @@ def act(op, path, to=None):
         while written < to:
             written += os.write(fd, b"x" * min(65536, to - written))
         os.close(fd)
+    elif op == "git":
+        # The exit status of `git status` in `path`, not an error number.
+        command = ["/usr/bin/git", "-C", path, "status"]
+        return subprocess.run(command, capture_output=True).returncode
     elif op == "mkdir":
         os.mkdir(path)
     elif op == "rename":

@@ -347,6 +347,14 @@ Câu trả lời này KHÔNG duyệt:
 - Chưa chạy hoặc chưa chứng minh: máy Linux thường, arm64, SELinux, phiên bản runtime khác, CLI thật, thử phá mã trên Linux.
 - PM có thể đảo quyết định này. Chưa có đường giao việc thật nào khởi động worker.
 
+**Quyết định thay PM (advisor) 9 (2026-12-25): hai lựa chọn cho "không chép .env".** Thiết kế: `docs/specs/WB-010-tasks-ignored-files.md`. PM yêu cầu làm việc này trong lúc chờ lượt cuối của phần D.
+- Daemon không đọc index của git. File đã commit mà vẫn khớp luật bỏ qua thì không có trong bản sao và trông như bị xoá; nội dung vẫn nằm trong lịch sử. Trước khi nhận commit hay bản vá của agent (M4), việc xoá các file đó phải được phát hiện và không tự áp dụng.
+- Trong `.git`, chỉ chép danh sách đóng những phần git cần, và `config` do ta viết. Cái giá: bản sao không có remote, tên người dùng, reflog, danh sách stash và hook. Token trong lịch sử hoặc trong nội dung đã stash vẫn đọc được.
+- Hệ quả báo PM: policy có mục `readOnly` là, chứa hoặc nằm trong repository thì từ nay bị từ chối.
+- Cũng báo PM: thư mục khác mà policy thêm dạng chỉ đọc thì hiện nguyên vẹn, gồm cả file bị bỏ qua; repository lưu ref kiểu `reftable` thì git không chạy trong bản sao; merge hoặc rebase đang dở bị mất.
+- Bổ sung cùng ngày, sau câu trả lời của security-reviewer: repo bare nằm bên trong nguồn, tên gì cũng vậy, được chép theo cùng danh sách đóng. Cái giá: repo bare đã commit làm dữ liệu kiểm thử trông như bị sửa (`config` bị đổi, `hooks` và `info` bị xoá), nên điều kiện của M4 ở trên áp cho cả các file này, kể cả `config` bị đổi; worktree nằm bên trong một repo bare như vậy không được chép; worktree trỏ vào `.bare` bằng đường dẫn tương đối không còn chạy trong bản sao (chưa đo); nơi tách file của git bằng `git init --separate-git-dir` ngay trong nguồn thì `git status` báo lỗi trong bản sao (chưa đo).
+- Cũng báo PM: repository có dòng bỏ qua kiểu `a**/b`, `a**\/b` hoặc `x/a**` thì bị từ chối cho tới khi viết lại dòng đó, vì các phiên bản git hiểu khác nhau.
+
 ## Khoảng trống
 
 **G-01. "12 component" nhưng digest liệt kê 16.** Đã giải quyết bằng văn bản gốc (source-details.md §1): 12 là bảng trách nhiệm (API Gateway, Project Service, Workflow Orchestrator, Task Dispatcher, Agent Registry, Policy Engine, Workflow Backend, Event Store, Message Transport, Node Daemon, Worker Runtime, Framework Adapter). Artifact Storage và 3 nhóm adapter còn lại (LLM Provider, Tool, Testing) không được đếm. Cách đọc trước đây của kiến trúc sư (4 nhóm Extensibility là extension point) bị thay. P0 vẫn cần Artifact Storage cho AC-13: là module `artifacts` của `wb-server`, không phải component thứ 13.

@@ -109,6 +109,7 @@ Thư viện bên thứ ba có cùng luật (đề xuất của kiến trúc sư)
 - `wb-worker` không phụ thuộc client HTTP: mọi mạng của agent do tiến trình agent tự làm, qua egress proxy.
 - Bổ sung 2026-12-25 (WB-010 phần C, ADR-0029): `wb-domain` giữ bộ lọc seccomp dùng chung (`seccomp.rs`), chỉ trên Linux và sau cargo feature `seccomp`, mặc định tắt. Hàm này không IO và không gọi hệ thống; nơi gọi tự cài kết quả. Chỉ `wb-daemon` và `wb-worker` (và test) bật feature; `wb-server` không bật, nên không nhận `seccompiler`. Crate mới, chỉ cho Linux: `seccompiler` và `libc` (`wb-domain` sau feature, `wb-daemon`, `wb-worker`), `landlock` (chỉ `wb-daemon`).
 - Bổ sung 2026-12-25 (WB-010 phần D, ADR-0003 điểm 4): chỉ `wb-daemon` phụ thuộc `bollard`, chỉ trên Linux, không bật TLS. Trong `wb-daemon`, chỉ module `container/` gọi runtime. Không có binary mới: launcher của container là một chế độ nội bộ của `wb-daemon`.
+- Bổ sung 2026-12-25 (WB-010, file mà git bỏ qua, ADR-0030; trạng thái ở `docs/specs/WB-010.md`): chỉ `wb-daemon` phụ thuộc `gix-ignore`, ghim đúng phiên bản. Trong `wb-daemon`, chỉ module `ignored.rs` gọi crate này, và chỉ qua hai hàm; module này không khởi động chương trình nào.
 
 ## 4. Cách kiểm luật
 

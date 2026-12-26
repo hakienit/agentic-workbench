@@ -3,7 +3,10 @@
 # deploy/service/, wb-daemon and wb-worker installed at /usr/local/bin, then the ignored tests of the
 # criteria 10C-01 to 10C-21, one at a time.
 #
-#   scripts/sandbox-check.sh              every key 10C-01 .. 10C-21; a missing or failed key fails the run
+#   scripts/sandbox-check.sh              every key 10C-01 .. 10C-21, then the four keys of the ignored-files task that need the
+#                                         sandbox (t10i03p_, t10i04p_, t10i08_, t10i09p_ of d_sandbox.rs, found by their prefix
+#                                         and run by their full name); a missing or failed key fails the run. The keys that run
+#                                         everywhere (t10i02, 04, 05, 07, 09 of d_ignored.rs) are counted by scripts/check.sh
 #                                         After the 21 keys it also runs the two tests of wb-daemon on the installed
 #                                         programs, launcher_starts_worker and probe_passes, and a last step (EXTRA normal_build) with the
 #                                         daemon and worker built with no feature: no criteria, but a failure fails the run.
@@ -160,6 +163,7 @@ else
   die "the AppArmor profile wb-daemon is NOT LOADED after apparmor_parser -r; without it the sandbox cannot start, so no test can say anything. Read the machine lines above (kernel.apparmor_restrict_unprivileged_userns, lsm)"
 fi
 echo "session cgroup: $(cat /proc/self/cgroup 2>/dev/null || echo 'cannot read')"
+echo "git: $(git --version 2>&1 | head -n 1)"
 echo "disk:"
 df -h / /mnt "$repo" 2>/dev/null || df -h /
 
@@ -241,6 +245,47 @@ done
 
 restore_worker "after the last key"
 
+# 4c. The keys of the ignored-files task that need the installed sandbox (docs/specs/WB-010-tasks-ignored-files.md, I-02). Each
+# is found in d_sandbox.rs by the prefix of its name (exactly one test), run by its full name, and must pass once. The prefix
+# ends in an underscore, so t10i04p_ is never taken for t10i04_ of d_ignored.rs. These tests need git 2.45 or newer: without
+# it each key is MISSING with that reason (counted, and it fails the run).
+step "the 4 keys of the ignored-files task (I-02)"
+git_ok=0
+git_line=$(git --version 2>&1 | head -n 1)
+git_nums=$(printf '%s' "$git_line" | sed -nE 's/^git version ([0-9]+)\.([0-9]+).*/\1 \2/p')
+if [ -n "$git_nums" ]; then
+  read -r git_major git_minor <<<"$git_nums"
+  if [ "$git_major" -gt 2 ] || { [ "$git_major" -eq 2 ] && [ "$git_minor" -ge 45 ]; }; then git_ok=1; fi
+fi
+i_prefixes=(t10i03p_ t10i04p_ t10i08_ t10i09p_)
+i_pass=0
+i_fail=0
+i_missing=0
+for prefix in "${i_prefixes[@]}"; do
+  step "$prefix"
+  restore_worker "before $prefix"
+  mapfile -t found < <(awk -v p="$prefix" '/^(async )?fn / { n = $0; sub(/^(async )?fn /, "", n); sub(/\(.*/, "", n); if (index(n, p) == 1) print n }' "$tests_dir/d_sandbox.rs")
+  if [ "${#found[@]}" -ne 1 ]; then
+    verdict="MISSING (${#found[@]} tests of d_sandbox.rs start with $prefix, expected 1)"
+    i_missing=$((i_missing + 1))
+  elif [ "$git_ok" -ne 1 ]; then
+    verdict="MISSING (NOT RUN: git 2.45 or newer is needed, this is: ${git_line:-no git})"
+    i_missing=$((i_missing + 1))
+  else
+    WB_DAEMON_BIN=/usr/local/bin/wb-daemon run_tests "$work/i-$prefix.log" -p wb-acceptance --test d_sandbox -- --include-ignored --exact "${found[0]}" --test-threads=1
+    if [ "$rc" -eq 0 ] && [ "$passed" -eq 1 ]; then
+      verdict="PASS (${found[0]})"
+      i_pass=$((i_pass + 1))
+    else
+      verdict="FAIL (${found[0]}: rc=$rc, $passed passed)"
+      i_fail=$((i_fail + 1))
+    fi
+  fi
+  echo "sandbox-check: KEY $prefix $verdict"
+  summary="$summary$prefix $verdict"$'\n'
+done
+restore_worker "after the keys of the ignored-files task"
+
 # The two Linux tests of wb-daemon that run on the installed programs. They are no criteria and count no key, but a
 # failure is a failure of the run, and so is a test that does not run (exactly one test must pass, found by its exact name).
 step "the two tests of wb-daemon on the installed programs (no criteria)"
@@ -294,6 +339,8 @@ fi
 step "summary"
 printf '%s' "$summary"
 echo "sandbox-check: KEYS pass=$n_pass fail=$n_fail missing=$n_missing of 21; extra tests failed: $n_extra_fail of 3"
+echo "sandbox-check: IGNORED-FILES KEYS pass=$i_pass fail=$i_fail missing=$i_missing of 4"
 if [ "$n_pass" -ne 21 ] || [ "$n_fail" -ne 0 ] || [ "$n_missing" -ne 0 ]; then die "not all 21 keys passed"; fi
+if [ "$i_pass" -ne 4 ] || [ "$i_fail" -ne 0 ] || [ "$i_missing" -ne 0 ]; then die "not all 4 keys of the ignored-files task passed"; fi
 if [ "$n_extra_fail" -ne 0 ]; then die "$n_extra_fail of the 3 extra steps (launcher_starts_worker, probe_passes, normal_build) failed"; fi
 echo "sandbox-check: passed"

@@ -408,6 +408,34 @@ fn ci11_wb010_only_the_daemon_on_linux_has_bollard() {
     assert_eq!(ours("x86_64-pc-windows-msvc"), [""; 0]);
 }
 
+/// WB-010, files that git ignores (ADR-0030): the matcher is in the daemon only, and `gix-trace`,
+/// which it brings, records nothing.
+#[test]
+fn ci11_wb010_only_the_daemon_has_gix_ignore_and_gix_trace_has_no_tracing() {
+    let listing = cargo_tree(&["--workspace", "-i", "gix-ignore"], &[]);
+    let mut ours: Vec<&str> = package_lines(&listing)
+        .into_iter()
+        .map(|(_, package, _)| package)
+        .filter(|package| package.starts_with("wb-"))
+        .collect();
+    ours.sort_unstable();
+    ours.dedup();
+    assert_eq!(ours, ["wb-daemon"]);
+    let listing = cargo_tree(&["--workspace"], &[]);
+    let traces: Vec<_> = package_lines(&listing)
+        .into_iter()
+        .filter(|(_, package, _)| *package == "gix-trace")
+        .collect();
+    assert!(
+        !traces.is_empty(),
+        "no gix-trace in the tree: nothing checked"
+    );
+    assert!(
+        traces.iter().all(|(_, _, f)| !f.contains(&"tracing")),
+        "{traces:?}"
+    );
+}
+
 /// The live control for the third binary, as for server and daemon (security review of part C).
 #[test]
 fn ci11_wb010_control_a_failpoints_build_of_the_worker_is_flagged() {

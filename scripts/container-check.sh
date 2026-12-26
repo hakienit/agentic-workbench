@@ -8,9 +8,10 @@
 #   - lists every folder and file that the worker's user can write in a container with the options of 1.3 (only /tmp and
 #     /work may appear) and every top-level folder that 1.4 does not name (empty or closed), each with a control,
 #   - runs the probe test container_probe_passes with the test build of the daemon FIRST. If the profile is not reported
-#     there, the 9 tests of that runtime are not run: each is printed as NOT RUN and counts as missing, so the job stays red
+#     there, the 11 tests of that runtime are not run: each is printed as NOT RUN and counts as missing, so the job stays red
 #     and no test waits for a profile that is not there,
-#   - runs the 9 ignored tests of crates/wb-acceptance/tests/d_container.rs one at a time and counts them itself.
+#   - runs the 11 ignored tests of crates/wb-acceptance/tests/d_container.rs one at a time and counts them itself: the 8 keys
+#     10D-01 .. 10D-08, the limits test, and the two keys of the ignored-files task, t10i01_ and t10i03c_.
 # The two runtimes run at the same time, each in its own subshell with its own engine, images, containers and output
 # (every line is prefixed with the runtime); the service setup comes first and is done one runtime after the other, because
 # it changes the machine. The tests of one runtime run one after another.
@@ -51,9 +52,16 @@ fail() { echo "container-check: FAIL $*"; fails=$((fails + 1)); }
 [ "$(uname -s)" = Linux ] || die "this needs Linux, this is $(uname -s)"
 [ "$(id -u)" -ne 0 ] || die "run as the normal runner user, not root"
 sudo -n true 2>/dev/null || die "sudo needs a password; a hosted runner has none"
-for tool in jq curl python3 tar awk od; do
-  command -v "$tool" >/dev/null 2>&1 || die "$tool not found"
+for tool in jq curl python3 tar awk od git; do
+  command -v "$tool" >/dev/null 2>&1 || die "NOT RUN: $tool not found"
 done
+# The ignored-files tests use git; reftable needs 2.45. Printed, and a missing or older git is a failure, never a pass.
+git_line=$(git --version 2>&1 | head -n 1)
+echo "container-check: git: $git_line"
+git_nums=$(printf '%s' "$git_line" | sed -nE 's/^git version ([0-9]+)\.([0-9]+).*/\1 \2/p')
+[ -n "$git_nums" ] || die "NOT RUN: cannot read the version of git ($git_line)"
+read -r git_major git_minor <<<"$git_nums"
+{ [ "$git_major" -gt 2 ] || { [ "$git_major" -eq 2 ] && [ "$git_minor" -ge 45 ]; }; } || die "NOT RUN: git 2.45 or newer is needed (reftable), this is $git_line"
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 repo=$PWD
@@ -82,7 +90,8 @@ trap 'rm -rf "$work"' EXIT
 # ---------------------------------------------------------------- the tests that this script must run
 
 # The names are read from the test file; the count is checked, so that a missing, renamed or extra test is a failure
-# of the run and not a smaller run. Eight keys t10d01 .. t10d08 and the one without a criterion.
+# of the run and not a smaller run. Eight keys t10d01 .. t10d08, the one without a criterion, and the two keys of the
+# ignored-files task (t10i01_, t10i03c_): 11 in all, so 22 with the two runtimes.
 limits_test=t10d_the_limits_of_memory_and_of_the_size_of_a_file_hold
 test_names=()
 if [ -f "$tests_file" ]; then
@@ -91,9 +100,13 @@ fi
 check_test_list() {
   local n all i
   [ -f "$tests_file" ] || { echo "container-check: NOT RUN: $tests_file does not exist (task D-07), so no key of 10D-01 .. 10D-08 can run. This is a failure, not a pass"; return 1; }
-  [ "${#test_names[@]}" -eq 9 ] || { echo "container-check: expected 9 ignored tests of the job in d_container.rs, found ${#test_names[@]}"; return 1; }
-  all=$(grep -cE '^(async )?fn t10d' "$tests_file")
-  [ "$all" -eq 9 ] || { echo "container-check: d_container.rs has $all tests named t10d..., expected 9: a test outside the list would never run here"; return 1; }
+  [ "${#test_names[@]}" -eq 11 ] || { echo "container-check: expected 11 ignored tests of the job in d_container.rs, found ${#test_names[@]}"; return 1; }
+  all=$(grep -cE '^(async )?fn t10[di]' "$tests_file")
+  [ "$all" -eq 11 ] || { echo "container-check: d_container.rs has $all tests named t10d... or t10i..., expected 11: a test outside the list would never run here"; return 1; }
+  for i in 01 03c; do
+    n=$(printf '%s\n' "${test_names[@]}" | grep -c "^t10i${i}_")
+    [ "$n" -eq 1 ] || { echo "container-check: key t10i${i}_ has $n tests, expected exactly 1"; return 1; }
+  done
   for i in 1 2 3 4 5 6 7 8; do
     n=$(printf '%s\n' "${test_names[@]}" | grep -c "^t10d0${i}_")
     [ "$n" -eq 1 ] || { echo "container-check: key 10D-0$i has $n tests, expected exactly 1"; return 1; }

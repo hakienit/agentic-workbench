@@ -13,7 +13,7 @@ use wb_proto::pb;
 use super::deny;
 use super::journal::{self, Entry};
 use crate::adapters::Adapter;
-use crate::grants::Source;
+use crate::grants::{self, Source};
 use crate::sandbox::{self, Launch, Places};
 
 /// The smallest `killGraceMs` the daemon can keep.
@@ -286,6 +286,13 @@ fn filesystem(
     let Some(repo) = repo else {
         return Ok((read_only, Places::default()));
     };
+    // Every `readOnly` folder is shown whole, ignored files included: none may be, hold or lie in
+    // the source (WB-010 tasks-ignored-files, rule 5). By name, and by device and inode.
+    let held = [repo.to_owned()];
+    let entries = &filesystem.read_only;
+    if entries.iter().any(|p| grants::opens(Path::new(p), &held)) {
+        return Err("filesystem.readOnly");
+    }
     let moved = match filesystem.repo_agent_config {
         RepoAgentConfig::Ignore => adapter.health.repo_config_paths.as_slice(),
         RepoAgentConfig::Allow => &[],
@@ -900,6 +907,72 @@ pub(super) mod tests {
                 w.takes = Some("launcher");
             },
         )
+    }
+
+    /// Rule 5 of the ignored files, through admission with the real consent: the field and the
+    /// reason are those of a policy that cannot be met, and the blocked list still comes first.
+    #[test]
+    fn a_read_only_entry_at_above_or_below_the_source_is_unsatisfiable() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+        let tmp = TempDir::beside_the_tests();
+        let root = tmp.path().canonicalize().unwrap();
+        for folder in ["data", "home/.ssh", "work/repo/sub", "work/ref"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        let (data, home, work) = (root.join("data"), root.join("home"), root.join("work"));
+        let (repo, sub) = (work.join("repo"), work.join("repo/sub"));
+        // Links to the source and to the folder that holds it: an entry with a link in it is
+        // refused before rule 5, with the same field.
+        symlink(&repo, work.join("ref/to-repo")).unwrap();
+        symlink(&work, work.join("ref/to-work")).unwrap();
+        let user = std::fs::metadata(&data).unwrap().uid();
+        let project = dispatch(&mut testing::command(1)).project_id.clone();
+        let grant = format!(
+            "[project.{project}]\npath = \"{}\"\ngranted_at = \"2026-12-25T00:00:00.000000Z\"\n\
+             user = {user}\nscope = \"policy\"\n",
+            work.display()
+        );
+        std::fs::write(data.join("grants.toml"), grant).unwrap();
+        for (path, mode) in [(data.clone(), 0o700), (data.join("grants.toml"), 0o600)] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let answered = |source: &Path, entry: &Path| {
+            let order = testing::Order {
+                read_only: vec![entry.display().to_string()],
+                ..Default::default()
+            };
+            answer(
+                &root.join("data/work"),
+                |c| {
+                    *c = testing::order(1, &order);
+                    let source = source.display().to_string();
+                    dispatch(c).workspace.as_mut().unwrap().repo_path = Some(source);
+                },
+                |w| w.node = Some((data.clone(), home.clone())),
+            )
+        };
+        let unsatisfiable = "PolicyUnsatisfiable filesystem.readOnly";
+        for (source, entry) in [
+            (&repo, repo.clone()),
+            (&sub, repo.clone()),
+            (&repo, sub.clone()),
+            (&repo, work.clone()),
+            (&repo, work.join("ref/to-repo")),
+            (&sub, work.join("ref/to-work")),
+        ] {
+            assert_eq!(
+                answered(source, &entry),
+                unsatisfiable,
+                "{source:?} {entry:?}"
+            );
+        }
+        assert_eq!(answered(&repo, &work.join("ref")), "accept");
+        // 10C-12: an entry on the always-blocked list is missing its consent, also when it holds
+        // the source.
+        for entry in [home.join(".ssh"), root.clone()] {
+            let got = answered(&repo, &entry);
+            assert_eq!(got, "ConsentMissing filesystem.readOnly", "{entry:?}");
+        }
     }
 
     /// WB-010 part D, 1.4: an image runs in `container`, a program of the machine never there.

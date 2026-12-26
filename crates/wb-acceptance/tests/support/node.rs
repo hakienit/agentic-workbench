@@ -612,6 +612,23 @@ pub fn filtered() -> Vec<String> {
     unreachable!("Linux only")
 }
 
+/// Arms both stops again for the next execution: a released stop stays released while its files are
+/// there. `closed` is written, and the stop `delete` released, before an attempt has seen its
+/// release. So the files go only once no folder of an attempt is left, each attempt then being past
+/// its stops. Else an earlier one waits on and keeps its slot, and `max_workers` of them make the
+/// next command `Capacity`.
+pub async fn rearm(node: &mut Node, stops: &Stops) {
+    node.until("the folders of the earlier attempts to go", SOON, |data| {
+        let left = std::fs::read_dir(data.join("work")).map_or(0, Iterator::count);
+        (left == 0).then_some(())
+    })
+    .await;
+    for name in STOPS {
+        let _ = std::fs::remove_file(stops.0.join(name));
+        let _ = std::fs::remove_file(stops.0.join(format!("{name}.go")));
+    }
+}
+
 /// Lets the daemon go on at every stop until the attempt is closed, after `look`. Gives the stops
 /// that it waited at.
 pub async fn through_stops(
