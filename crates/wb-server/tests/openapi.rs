@@ -382,6 +382,14 @@ fn expected_statuses(method: &str, path: &str, permission: &str) -> BTreeSet<&'s
     let node_enrollment = method == "post" && path == format!("{API}/node-enrollments");
     add_if(path.contains('{') || metrics || node_enrollment, "404");
     add_if(not_get, "409");
+    // 02 §6.1 (2026-12-26): 422 `input.unprocessable` on the two routes that create a definition.
+    let creates_a_definition = method == "post"
+        && [
+            "/projects/{projectId}/agent-definitions",
+            "/projects/{projectId}/workflow-definitions",
+        ]
+        .contains(&shape(path).as_str());
+    add_if(creates_a_definition, "422");
     add_if(not_get, "413");
     add_if(not_get, "415");
     add_if(login, "429");

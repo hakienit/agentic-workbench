@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use wb_domain::error::{ErrorCode, RetryClass};
 
-use RetryClass::{AgentReasoning, Framework, Infrastructure, NotApplicable, Policy};
+use RetryClass::{AgentReasoning, Framework, Infrastructure, NotApplicable, Policy, Validation};
 
 /// (code, class), in the order of the 09 section 1 table.
 const TABLE: &[(&str, RetryClass)] = &[
@@ -43,6 +43,10 @@ const TABLE: &[(&str, RetryClass)] = &[
     ("agent.no_result", AgentReasoning),
     ("agent.output_invalid", AgentReasoning),
     ("evidence.missing", AgentReasoning),
+    // 09: errors of a run (05 R4, `workflow_run.failure`), never of an execution
+    ("validation.definition", Validation),
+    ("validation.policy_ceiling", Validation),
+    ("validation.credential_mode", Validation),
 ];
 
 fn all_strings() -> Vec<&'static str> {
@@ -50,10 +54,10 @@ fn all_strings() -> Vec<&'static str> {
 }
 
 #[test]
-fn a18_the_transcription_has_30_distinct_codes() {
+fn a18_the_transcription_has_33_distinct_codes() {
     let codes: BTreeSet<&str> = TABLE.iter().map(|(c, _)| *c).collect();
-    assert_eq!(TABLE.len(), 30);
-    assert_eq!(codes.len(), 30, "the transcription repeats a code");
+    assert_eq!(TABLE.len(), 33);
+    assert_eq!(codes.len(), 33, "the transcription repeats a code");
 }
 
 #[test]
@@ -68,7 +72,7 @@ fn a18_error_code_all_equals_the_09_table() {
         extra.is_empty() && missing.is_empty(),
         "ErrorCode::ALL has {extra:?} that 09 does not, and lacks {missing:?}"
     );
-    assert_eq!(ErrorCode::ALL.len(), 30);
+    assert_eq!(ErrorCode::ALL.len(), 33);
 }
 
 #[test]
@@ -96,17 +100,20 @@ fn a18_each_code_has_exactly_one_class() {
     let total: usize = by_class.values().map(Vec::len).sum();
     assert_eq!(total, ErrorCode::ALL.len());
     let counts: BTreeMap<&str, usize> = by_class.iter().map(|(k, v)| (*k, v.len())).collect();
-    // 12 infrastructure, 7 framework, 3 agent_reasoning, 6 policy, 2 not applicable; testing none
+    // 12 infrastructure, 7 framework, 3 agent_reasoning, 6 policy, 2 not applicable, 3 validation;
+    // testing none
     assert_eq!(counts.get("infrastructure"), Some(&12));
     assert_eq!(counts.get("framework"), Some(&7));
     assert_eq!(counts.get("agent_reasoning"), Some(&3));
     assert_eq!(counts.get("policy"), Some(&6));
+    assert_eq!(counts.get("not_applicable"), Some(&2));
+    assert_eq!(counts.get("validation"), Some(&3));
     assert_eq!(
         counts.get("testing"),
         None,
         "no code of class testing in P0"
     );
-    assert_eq!(counts.values().sum::<usize>(), 30);
+    assert_eq!(counts.values().sum::<usize>(), 33);
 }
 
 #[test]
@@ -116,6 +123,7 @@ fn a18_class_names_are_the_09_names() {
     assert_eq!(AgentReasoning.as_str(), "agent_reasoning");
     assert_eq!(RetryClass::Testing.as_str(), "testing");
     assert_eq!(Policy.as_str(), "policy");
+    assert_eq!(Validation.as_str(), "validation");
     assert!(
         ErrorCode::ALL
             .iter()
@@ -159,13 +167,40 @@ fn a18_the_policy_class_is_policy_dot_star_and_three_limits() {
     );
 }
 
-/// 09 section 1 and D11 (WB-001 W2): `validation.*` codes are not in the catalogue yet.
+/// 09 section 1: the catalogue has exactly three `validation.*` codes (05 R4). Any other word of
+/// that group is refused, like every unknown code (D11, WB-001 W2).
 #[test]
 fn a18_unknown_codes_are_rejected() {
+    let validation: BTreeSet<&str> = all_strings()
+        .into_iter()
+        .filter(|c| c.starts_with("validation."))
+        .collect();
+    assert_eq!(
+        validation,
+        BTreeSet::from([
+            "validation.definition",
+            "validation.policy_ceiling",
+            "validation.credential_mode"
+        ])
+    );
+    for good in [
+        "validation.definition",
+        "validation.policy_ceiling",
+        "validation.credential_mode",
+    ] {
+        assert!(good.parse::<ErrorCode>().is_ok(), "{good:?}");
+    }
     for bad in [
         "",
         "validation.cycle",
         "validation.policy",
+        "validation",
+        "validation.",
+        "validation.credential",
+        "validation.definitions",
+        "validation.definition ",
+        "validation.Definition",
+        "validation.policy-ceiling",
         "policy",
         "worker",
         "Policy.Revoked",
@@ -253,14 +288,17 @@ const RETRY_BY_DEFAULT: &[(&str, bool)] = &[
     ("agent.no_result", true),
     ("agent.output_invalid", true),
     ("evidence.missing", true),
+    ("validation.definition", false),
+    ("validation.policy_ceiling", false),
+    ("validation.credential_mode", false),
 ];
 
 #[test]
-fn d34_the_flag_transcription_covers_the_same_30_codes_as_the_class_table() {
+fn d34_the_flag_transcription_covers_the_same_33_codes_as_the_class_table() {
     let flags: BTreeSet<&str> = RETRY_BY_DEFAULT.iter().map(|(c, _)| *c).collect();
     let classes: BTreeSet<&str> = TABLE.iter().map(|(c, _)| *c).collect();
-    assert_eq!(RETRY_BY_DEFAULT.len(), 30);
-    assert_eq!(flags.len(), 30, "the transcription repeats a code");
+    assert_eq!(RETRY_BY_DEFAULT.len(), 33);
+    assert_eq!(flags.len(), 33, "the transcription repeats a code");
     assert_eq!(flags, classes);
 }
 
@@ -284,12 +322,12 @@ fn d34_every_code_of_all_has_a_transcribed_flag() {
             "{c}"
         );
     }
-    // 15 codes retry by default and 15 do not
+    // 15 codes retry by default and 18 do not
     let yes = ErrorCode::ALL
         .iter()
         .filter(|c| c.retryable_by_default())
         .count();
-    assert_eq!((yes, ErrorCode::ALL.len() - yes), (15, 15));
+    assert_eq!((yes, ErrorCode::ALL.len() - yes), (15, 18));
 }
 
 /// 09 section 1: the class does not decide the flag. A framework code may or may not retry, and
@@ -321,11 +359,12 @@ fn d34_the_flag_is_not_a_function_of_the_class() {
     }
 }
 
-/// 09 section 1: class `policy` is "khong bao gio" retried, and `not applicable` codes are "khong".
+/// 09 section 1: class `policy` is "khong bao gio" retried; `not applicable` and `validation` codes
+/// are "khong".
 #[test]
-fn d34_policy_and_not_applicable_codes_never_retry_by_default() {
+fn d34_policy_not_applicable_and_validation_codes_never_retry_by_default() {
     for c in ErrorCode::ALL {
-        if matches!(c.retry_class(), Policy | NotApplicable) {
+        if matches!(c.retry_class(), Policy | NotApplicable | Validation) {
             assert!(!c.retryable_by_default(), "{c}");
         }
     }
