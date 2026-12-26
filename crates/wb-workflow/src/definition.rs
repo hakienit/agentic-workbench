@@ -341,6 +341,18 @@ pub fn check(spec: &Spec) -> Result<(), DefinitionError> {
     Ok(())
 }
 
+/// The approval timeout that applies: the value of the spec, or, when the spec sets none, the default
+/// clamped below the timeout of the task, so a short timeout never fails on a value that nobody set
+/// (05 section 6.1: Validating requires approval < timeout). An explicit value is never changed;
+/// `check` refuses one that is not below the timeout.
+fn approval_timeout_ms(task: &TaskSpec) -> u64 {
+    let set = task.approval.as_ref().and_then(|a| a.timeout_ms);
+    set.unwrap_or_else(|| {
+        let timeout = task.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
+        DEFAULT_APPROVAL_TIMEOUT_MS.min(timeout.saturating_sub(1))
+    })
+}
+
 /// The spec of a task merged with the defaults of `docs/p0/05` section 6.1, in the camelCase of
 /// the spec. It is copied into `workflow_task.retry_policy` at step R5, so a run never changes
 /// when its definition does. The framework class defaults to 1 retry for an idempotent task, 0
@@ -375,7 +387,7 @@ pub fn task_policy(task: &TaskSpec) -> Value {
             "graceMs": task.cancel.as_ref().and_then(|c| c.grace_ms).unwrap_or(DEFAULT_CANCEL_GRACE_MS),
         },
         "approval": {
-            "timeoutMs": task.approval.as_ref().and_then(|a| a.timeout_ms).unwrap_or(DEFAULT_APPROVAL_TIMEOUT_MS),
+            "timeoutMs": approval_timeout_ms(task),
         },
         "requiredEvidence": task.required_evidence,
     })
@@ -622,6 +634,37 @@ mod tests {
         assert_eq!(p["retry"]["infrastructure"]["backoff"]["initialMs"], 7);
         assert_eq!(p["retry"]["infrastructure"]["backoff"]["maxMs"], 60_000);
         assert_eq!(p["requiredEvidence"], json!(["report.md"]));
+    }
+
+    #[test]
+    fn an_unset_approval_timeout_is_clamped_below_the_task_timeout_and_a_set_one_is_kept() {
+        let policy = |timeout: Option<u64>, approval: Option<u64>| {
+            let mut t = task("a", &[]);
+            if let Some(v) = timeout {
+                t["timeoutMs"] = json!(v);
+            }
+            if let Some(v) = approval {
+                t["approval"] = json!({"timeoutMs": v});
+            }
+            let t: TaskSpec = serde_json::from_value(t).unwrap();
+            (
+                check(&Spec {
+                    tasks: vec![t.clone()],
+                })
+                .is_ok(),
+                task_policy(&t)["approval"]["timeoutMs"].clone(),
+            )
+        };
+        // Nothing set: the default of 900000 under the default timeout of one hour.
+        assert_eq!(policy(None, None), (true, json!(900_000)));
+        // A short timeout: the default is clamped below it, and the task is valid.
+        assert_eq!(policy(Some(5_000), None), (true, json!(4_999)));
+        assert_eq!(policy(Some(900_001), None), (true, json!(900_000)));
+        assert_eq!(policy(Some(900_000), None), (true, json!(899_999)));
+        // Set and below: kept. Set and not below: refused, and not changed.
+        assert_eq!(policy(Some(5_000), Some(1_000)), (true, json!(1_000)));
+        assert_eq!(policy(Some(5_000), Some(5_000)), (false, json!(5_000)));
+        assert_eq!(policy(Some(5_000), Some(900_000)), (false, json!(900_000)));
     }
 
     #[test]

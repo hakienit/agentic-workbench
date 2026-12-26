@@ -90,7 +90,7 @@ The nested names of `docs/p0/08` §3, every key optional, unknown keys refused: 
 
 ### 2.6 Submit and its steps (11A-T3)
 
-The trait `WorkflowBackend` (`docs/p0/05` §9) gets only the operations used now, `submit_run` and `query_run`. The two functions of ADR-0035 are given at construction.
+The trait `WorkflowBackend` (`docs/p0/05` §9) gets only the operations used now, `submit_run` and `query_run`. The three functions of ADR-0035 are given at construction.
 
 | Transaction | Steps | Events on the run stream, in this order |
 |---|---|---|
@@ -205,6 +205,9 @@ Gates: each task runs `cargo fmt`, `clippy -D warnings` and the tests of its cra
 2. **The error codes** are decided (`WB-012-tasks.md` section 8).
 3. **ADR-0035** stays "proposed". The security-reviewer reads it before 11A-T2. Its change of `docs/p0/07` §4 takes effect when it is accepted.
 4. For part B, not now: may an organization that set no policy use `process`? `docs/p0/08` names the ceiling but no default.
+5. **Not built: the second permission check of the submitter.** `docs/p0/05` §2.1 asks Validating to check that the submitter may run each agent on the project. Today the permission is checked only for the caller of the submit request. If the submitter loses the right between R1 and Validating, and another user with `run.submit` sends the request again, the run still goes on with the first submitter. The check needs the roles of the submitter, which `wb-workflow` cannot read: `wb-server` must hand it one more function. Nothing is dispatched in this wave. The architect recommends that it is built before the first dispatch (part B).
+6. **Comes later: a maximum of the installation for memory and time** (proposed criteria 12B-23 to 12B-25, `WB-012-tasks.md` section 9), before the first dispatch to a shared node. Until then these numbers have no ceiling when no tier sets one.
+7. **Told to the PM afterwards: the approval timeout.** When a task sets none, the default of 15 minutes is cut to just below the timeout of the task, so a short task does not fail on a value that nobody set. A value that the task sets is never changed: when it is not below the timeout of the task, the definition is refused with 422 on `approval.timeoutMs` (`docs/p0/05` §6.1).
 
 ## 7. Later
 

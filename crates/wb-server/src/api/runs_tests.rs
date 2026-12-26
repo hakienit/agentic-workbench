@@ -1195,3 +1195,135 @@ async fn a_shell_argv_with_a_space_is_left_out_and_named_by_the_execution_dto() 
     );
     w.db.drop_database().await;
 }
+
+/// A fault in transaction 3 after R2 (here: the run stream is missing, so the events cannot be
+/// written, after the rows were): everything of the step rolls back, the run stays `validating`, and
+/// the same request, once the fault is gone, redoes the step from `validating` exactly as from
+/// `created`: nothing is written twice and the stream has no gap.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fault_in_transaction_3_rolls_back_and_the_same_request_redoes_the_step() {
+    let w = world().await;
+    let def = definition(
+        &w,
+        "wf",
+        vec![task("a", w.agent, &[]), task("b", w.agent, &["a"])],
+    )
+    .await;
+    let run = left_in_created(&w, def, "k", &w.caller).await;
+    w.db.run(&format!(
+        "DELETE FROM event_stream WHERE stream_id = '{run}'"
+    ))
+    .await;
+    w.db.run(&format!(
+        "UPDATE workflow_run SET state = 'validating' WHERE id = '{run}'"
+    ))
+    .await;
+    let req = request(&w, def, "k", &w.caller);
+    match w.state.workflow.submit_run(&req).await {
+        Err(Error::Workflow(WorkflowError::Internal(_))) => {}
+        other => panic!("{other:?}"),
+    }
+    for table in [
+        "workflow_task",
+        "agent_execution",
+        "execution_policy_snapshot",
+        "platform_event",
+    ] {
+        assert_eq!(
+            w.db.count(&format!("SELECT count(*) FROM {table}")).await,
+            0,
+            "{table}"
+        );
+    }
+    let state = text_rows(&w, "SELECT state FROM workflow_run", None).await;
+    assert_eq!(state, [["validating"]]);
+    // The fault is gone; the same key and body, by another user, redoes the step.
+    w.db.run(&format!(
+        "INSERT INTO event_stream (stream_id, kind, organization_id, workflow_run_id)
+         VALUES ('{run}', 'run', '{}', '{run}')",
+        w.org
+    ))
+    .await;
+    let again = w
+        .state
+        .workflow
+        .submit_run(&request(&w, def, "k", &member(&w, "admin").await))
+        .await
+        .unwrap();
+    assert_eq!((again.id.as_uuid(), again.state.as_str()), (run, "running"));
+    assert_eq!(again.submitted_by.as_uuid(), w.caller.user_id);
+    assert_eq!(w.db.count("SELECT count(*) FROM workflow_task").await, 2);
+    assert_eq!(w.db.count("SELECT count(*) FROM agent_execution").await, 1);
+    let seqs: Vec<String> = events(&w, run)
+        .await
+        .into_iter()
+        .map(|e| e[0].clone())
+        .collect();
+    assert_eq!(
+        seqs,
+        (1..=seqs.len()).map(|n| n.to_string()).collect::<Vec<_>>()
+    );
+    assert!(!seqs.is_empty());
+    // A third request changes nothing.
+    let after = w.db.count("SELECT count(*) FROM platform_event").await;
+    w.state.workflow.submit_run(&req).await.unwrap();
+    assert_eq!(
+        w.db.count("SELECT count(*) FROM platform_event").await,
+        after
+    );
+    w.db.drop_database().await;
+}
+
+/// A short timeout with no approval set: the run starts, and the stored approval is below it. An
+/// explicit approval not below the timeout, in a definition stored by an older version of the rules
+/// (written by SQL here), fails the run at Validating with `validation.definition` naming the field.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_short_timeout_runs_with_a_clamped_approval_and_an_explicit_one_above_it_fails_validating()
+ {
+    let w = world().await;
+    let mut t = task("a", w.agent, &[]);
+    t["timeoutMs"] = json!(5000);
+    let def = definition(&w, "short", vec![t]).await;
+    let run = w
+        .state
+        .workflow
+        .submit_run(&request(&w, def, "k", &w.caller))
+        .await
+        .unwrap();
+    assert_eq!(run.state.as_str(), "running");
+    let stored = text_rows(
+        &w,
+        "SELECT retry_policy #>> '{approval,timeoutMs}' FROM workflow_task",
+        None,
+    )
+    .await;
+    assert_eq!(stored, [["4999"]]);
+
+    // A definition that the rules of today refuse: written by SQL.
+    let spec = json!({"tasks": [{"taskKey": "a", "agentDefinitionId": w.agent.to_string(),
+        "timeoutMs": 1000, "approval": {"timeoutMs": 2000}}]});
+    let bad_id = Uuid::now_v7();
+    w.db.sql().await.execute(
+        "INSERT INTO workflow_definition (id, organization_id, workspace_id, project_id, name, version,
+                                          spec, spec_sha256, created_by)
+         VALUES ($1, $2, $3, $4, 'worse', 1, $5, 'x', $6)",
+        &[&bad_id, &w.org, &w.workspace, &w.project, &spec, &w.caller.user_id],
+    ).await.unwrap();
+    let failed = w
+        .state
+        .workflow
+        .submit_run(&request(&w, bad_id, "k2", &w.caller))
+        .await
+        .unwrap();
+    assert_eq!(failed.state.as_str(), "failed");
+    let failure = failed.failure.unwrap();
+    assert_eq!(failure["code"], "validation.definition");
+    assert!(
+        failure["message"]
+            .as_str()
+            .unwrap()
+            .contains("spec.tasks[0].approval.timeoutMs"),
+        "{failure}"
+    );
+    w.db.drop_database().await;
+}
