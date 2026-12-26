@@ -581,6 +581,15 @@ Các điểm **Chưa xác minh** còn lại trong mục 01 đến 08 không ch�
 - Rủi ro đã nêu rõ cho PM (12-PM-6, 12-PM-7): sau M4, kẻ cướp phiên của node có thể đọc `DISPATCH_TASK`, lấy khoá nhà cung cấp của cả bản cài đặt và làm giả kết quả; cách xử lý là vô hiệu node và đổi khoá.
 - PM có thể đảo quyết định này. Chưa có mã nào được xây từ hai spec này.
 
+**Quyết định thay PM (advisor) 15 (2026-12-27): kế hoạch tách việc của đợt xây thứ hai (WB-012 và WB-011).** Căn cứ: lần 46, 49 và 50. Tệp: `docs/specs/WB-012-tasks-2.md`, `docs/specs/WB-011-tasks-2.md`. Đợt hai chỉ gồm việc không cần câu trả lời nào của PM (12B-23, 12B-25 nửa nộp, 12B-26, 12E-01 đến 12E-10, 12E-12, 12E-13 một phần, 12E-18, 12E-20 đến 12E-22, cùng văn bản ADR-0033). Phần B, C, D, E của WB-011 và phần C, D của WB-012 chờ PM (11-PM-1, 12-PM-9, 12-PM-1).
+- Mã lỗi `validation.submitter` được duyệt là tên cộng thêm: `docs/p0/05` R4 buộc lý do của lần kiểm lại lúc Validating là mã `validation.*`; lúc E3 vẫn dùng `policy.revoked`.
+- 12B-27 chia đôi: 12B-27a (E3) nằm trong Gate; 12B-27b (T9(b)) cần trạng thái Suspended của M5, ghi NOT RUN tới khi có. 12B-25 chia đôi tương tự 12B-21.
+- 12E-05 giữ nguyên chữ (cũng chặn TLS tới địa chỉ IP trần). 12E-07: bài kiểm "gửi truy vấn thất bại, đối chứng không có hồ sơ thì tới nơi" thay cho "người nghe trên bộ phân giải công cộng" (không thể dựng), vì chữ của tiêu chí vẫn đúng. 12E-08 đến 12E-10 chạy ở job `service-linux`.
+- Chấp nhận 12C-35 đến 12C-41, 11E-21 và phần thêm cho 12-PM-9 (`--orphans` sau khi khôi phục thư mục) khi security-reviewer xác nhận chúng bao đủ sáu điểm đã nêu; 12C-17 giữ nguyên.
+- Phần B và C của WB-011 có thể bắt đầu chỉ với "11-PM-1: (a)"; riêng 11E-15a chờ câu "11-PM-1, 403: (i)". Dòng 110, 111, 113 của `WB-011.md` ("không cần PM") phải sửa cho khớp dòng 74.
+- Điểm 10 và 11 của đợt ba (tổ chức không có chính sách có được dùng `process` không; `WB_API_KEY_TO_PERSONAL_NODES` phải bật để một lần chạy tới node cá nhân) chưa quyết; ghi vào danh sách sẽ báo PM vì chúng đổi những gì một bản cài mặc định chạy được.
+- PM có thể đảo quyết định này.
+
 **Quyết định thay PM (advisor) 14 (2026-12-27): nghiệm thu đợt xây đầu của WB-012 và WB-011 theo danh sách tiêu chí.** Căn cứ: lần 46, 49 và 50. Bằng chứng: pull request #12, run 51972678934 trên cây `08145c9af1da` (commit `dfe318e`), 11 job xanh (lần 1 xanh chín job, hai job macOS bị huỷ vì không có máy nên chỉ hai job đó được chạy lại, xanh). Security-reviewer và code-reviewer đã đọc vòng cuối, không còn phát hiện nghiêm trọng hay cao. Kết quả đã ghi trong `docs/specs/WB-012.md` và `docs/specs/WB-011.md` trước khi nghiệm thu.
 - Nghiệm thu: 12A-01 đến 12A-07, 12A-09, 12A-12; 12B-01 đến 12B-05, 12B-20, 12B-22; 12E-14; 11A-01 đến 11A-15.
 - Chưa nghiệm thu: 12A-08 (câu "không có khoá nào được yêu cầu" chưa có bài kiểm), 12A-10 (lần dừng sạch bình thường đã chứng minh; hai trường hợp ngoại lệ chờ PM, xem quyết định 13), 12B-21 (chưa có 12B-21b), 12A-11, 12A-13 đến 12A-15. Không tính chúng cho Gate.

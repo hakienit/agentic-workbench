@@ -38,7 +38,9 @@ If the reply on 11-PM-1 is (b) or (c), stop and come back to the architect: sect
   - A length that is not a multiple of 24, a repeated or unordered stream, a sequence above `i64::MAX`, and a cursor of the old JSON form are 400, as every bad cursor.
   - `ponytail:` comment: a reverse proxy with an 8 KB limit of the request line stops at about 240 streams; a stored cursor is the way out if a run ever gets there.
 - No contract change: the cursor is opaque (`docs/p0/02` §6), and no release has given one out. `docs/p0/06` §12 fixes its content, a table of stream and highest sequence, and not its form; the content stays.
-- Unit tests: 65 streams read to the end page by page, every event exactly once; 1,500 pass and 1,501 fail in both directions; each bad form.
+- Unit tests: 65 streams read to the end page by page, every event exactly once; 1,500 pass and 1,501 fail in both directions; each bad form, with padding and with the letters `+` and `/` among them. One test sends a cursor of 1,500 streams (48,000 characters) through the real HTTP listener, because a limit of the server library would not show in a unit test.
+- An empty cursor needs no rule of its own: `?cursor=` is 400 for every list already (`PageQuery`), and text that is not empty never decodes to 0 entries. The first page is a request without `cursor`.
+- **Tests to rewrite, never weaken:** the existing cursor tests in `runs_tests.rs` that build the JSON form build the new one, and one keeps the JSON form and expects 400.
 - Covers: no criterion. It closes a debt that `WB-011-tasks.md` section 7 sets before the first dispatch.
 
 ## 3. Contracts of part B (Wave 3)
@@ -177,6 +179,8 @@ Ending an execution with `policy.revoked` stays inside the dispatcher; T3 never 
 ### 11B-T5. Tests
 - Owner qa. Tier: critical. securityReview: no. Files: new `crates/wb-acceptance/tests/{r_dispatch,n_dispatch}.rs`, `d_supervisor.rs`, `d_container.rs`, `n_common/mod.rs`, `ci11` test.
 - Do: with the fake node client: 11B-01 to 11B-05, 11B-07, 11B-09, 11B-10, 12A-15, 12B-08 to 12B-12, 12B-21b, 12B-24, 12B-25b, 12B-27a. With the fake plane: 12A-13, 12A-14, 11B-15. With both real programs, after 12-R-1: 11B-06, 11B-08, 11B-12, 11B-14.
+- 12B-24: submit refuses every request above the maximum (12B-23), so the test seeds the execution and its snapshot as rows. The exemption of a personal node in 3.3 follows the word "shared" of 12B-24 and cannot be reached through the API; `WB-012-tasks-2.md` section 8, S-2, asks whether it is wanted.
+- 12B-27a: roles are a union over the chain, as at Validating (`WB-012-tasks-2.md` 3.3). An installation admin without a membership is refused.
 - Each test for "no node is chosen" has its control in the same test, and waits for at least two rounds of the dispatcher before it says "nothing was sent".
 
 ## 5. Risks and gates

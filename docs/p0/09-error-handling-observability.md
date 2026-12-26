@@ -270,7 +270,7 @@ Nơi đến:
 
 **Redaction log**: hai lớp như mục 08 §9 (daemon trước khi spool hoặc ghi log node; control plane trước khi ghi DB hoặc log). Áp cho payload event, log, transcript, artifact văn bản, `message` và `detail` của lỗi. Thêm:
 - Không bao giờ ghi giá trị secret, token session, enrollment token, khoá riêng, header `Authorization` và `Cookie`.
-- Prompt và output đầy đủ không vào log; log chỉ ghi độ dài và hash, nội dung nằm trong artifact transcript.
+- Prompt và output đầy đủ không vào log; log chỉ ghi độ dài và hash, nội dung nằm trong artifact transcript. Ngoại lệ (2026-12-27, ADR-0033, proposed): không ghi hash của nội dung evidence, kể cả khi hash không khớp, và không ghi đường dẫn trong kho, vì đường dẫn chứa hash; chỉ ghi id evidence và mã lỗi. Hash còn trong log thì sau khi xoá nội dung vẫn xác nhận được một lần đoán secret yếu.
 - Log truy cập HTTP ghi mẫu route, không ghi đường dẫn thô và query.
 - Kiểu secret không in được, nên `{:?}` một struct chứa secret không làm lộ giá trị. Test SEC-11 (mục 08 §15) kiểm từng lớp riêng.
 

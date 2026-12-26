@@ -24,7 +24,7 @@ Wave 2 does not finish the gate. This table says what is left and why.
 | 12A-13 to 12A-15, 12B-08 to 12B-12, 12B-21b, 12B-24, dispatch half of 12B-25, 12B-27 | 11-PM-1 (WB-011 part B). The [K] case of 12A-14 also waits for 12-R-1 | Wave 3 |
 | 12B-13, 12B-14, 12B-16, 12B-17, 12B-19 | 11-PM-1 (WB-011 part C, after part B) | Wave 4, with the ingest |
 | 12B-06, 12B-07 | `FetchSecret` and `UploadArtifact` (WB-011 parts D and E) | with parts D and E |
-| 12C-01 to 12C-34 (evidence and break-glass) | 12-PM-9, then T16 accepted by the security-reviewer | the command half (migration, store functions, `redact`, `search`, on seeded rows) in its own lane after both; accepted only together with WB-011 part E, on the real upload path |
+| 12C-01 to 12C-41 and those from 12C-42 on (evidence and break-glass) | 12-PM-9, and the text of ADR-0033 with its added rules accepted by the security-reviewer (T16) | the command half (migration, store functions, `redact`, `search`, on seeded rows) in its own lane after both; accepted only together with WB-011 part E, on the real upload path |
 | 12D-01 to 12D-06 (lock of `filesystem.deny` in a container) | 12-PM-1. The answer (b) stands in its place at the gate | own wave, daemon only |
 | 12E-11 | 12-PM-2 | after the answer; the harness of T10 is enough for it |
 | 12A-11 | 11-PM-2 | after the answer |
@@ -39,7 +39,7 @@ Wave 2 does not finish the gate. This table says what is left and why.
 |---|---|
 | "11-PM-1: (a)" and "11-PM-1, 403: (i)" | WB-011 part B, then C, then D and E. The largest block |
 | "12-R-1: (a)" | the runs of the new path with `failpoints` ([L], [K]) and part F of WB-011 |
-| "12-PM-9: (a)", with an answer on the addition of T16 | the command half of WB-012 part C |
+| "12-PM-9: (a)", and "12-PM-9, restore: (a)" or "12-PM-9, restore: (b)" | the command half of WB-012 part C, once the security-reviewer has accepted ADR-0033 |
 | "12-PM-1: (a)" | WB-012 part D. "12-PM-1: (b)" drops it and closes the point |
 | "12-PM-2: (a)" | 12E-11 |
 | "12-PM-6: (a)" and "12-PM-7: (a)" | the gate, once everything else is accepted |
@@ -56,29 +56,32 @@ Wave 2 does not finish the gate. This table says what is left and why.
 | 1 | T7 ClientHello check in the proxy | backend (daemon) | the security-reviewer has read 3.2 | T8, T9, T10, T13, T14, 11A-T5 |
 | 1 | T8 `ignoredEntries` in `WORKER_STARTED` | backend (daemon) | nothing | T7, T9, T10, T13, T14, 11A-T5 |
 | 1 | T10 actions of the fake agent | backend | nothing | all |
-| 1 | T13 option for a machine that is not hosted | devops | the security-reviewer has read 3.4 | all but T15 |
+| 1 | T13a option for a machine that is not hosted | devops | the security-reviewer has read 3.4 | all but T15 |
 | 1 | T14 version record and operator text | devops | nothing | all |
 | 1 | 11A-T5 event cursor (`WB-011-tasks-2.md`) | backend (server) | nothing | all |
-| 1 | T16 text of ADR-0033 (docs only) | architect | nothing | all |
-| 2 | T9 ceiling, then submitter at Validating | backend (server) | T9a: nothing. T9b: T6, and the security-reviewer has read 3.3 | T7, T8, T10 |
-| 1 | T11, harness only (`support/sandbox.rs`, `s_service.rs`) | qa | the guard edit of T13 in `support/sandbox.rs` | all |
-| 2 | T11 attack tests, `process` | qa | the harness, T13; T10 for its actions; T7 to be green | T12 |
-| 2 | T12 attack tests, `container`; `ignoredEntries` | qa | T13; T10 for its actions; T8 to be green | T11 |
-| 3 | T15 key lists of the three scripts | devops | T13, T11, T12 | 11D-T0 |
+| 1 | T16 text of ADR-0033 (docs only): written; the reading is open | architect, then security-reviewer | nothing | all |
+| 2 | T9 ceiling, then submitter at Validating | backend (server) | T9a: nothing. T9b: T6 merged, the lock order in `docs/p0/05` §10, and the security-reviewer has read 3.3 | T7, T8, T10 |
+| 1 | T11, harness only (new `support/hello.rs`, `harness_selftest.rs`, `s_service.rs`) | qa | nothing | all |
+| 2 | T12a `d_ignored.rs` | qa | T8 | all |
+| 2 | T12b `r_submit.rs` | qa | T9a | all |
+| 2 | T11 attack tests, `process` | qa | the harness; T10 for its actions; T7 to be green | T12a to T12c |
+| 2 | T12c attack tests, `container` | qa | the harness; T10 for its actions | T11 |
+| 3 | T15 key lists of the four scripts | devops | T11, T12a to T12c | 11D-T0 |
+| 4 | T13b new guard at its call sites | devops | T13a, T11, T12c, T15 | nothing |
 | 3 | 11D-T0 relay criteria 11D-11 to 11D-19, 11D-23, 11D-24, 11D-28, 11D-29 read against `egress.rs`; result: a list of conflicts for the EM, no code | architect, security-reviewer | T7 merged | T15 |
 
-Critical path: T13 (the guard, after its security reading) and T10, then T11, then T15. T6 holds back only T9b. Do not put another task behind it.
+Critical path: the harness and T10 with T7, then T11, then T15 and the first hosted run with its repair round. T13 is not on it: no attack test waits for the security reading of the guard. T6 holds back only T9b. Do not put another task behind it.
 
 Lanes with disjoint files:
 
 | Lane | Tasks | Files |
 |---|---|---|
-| Contracts | T6 | `crates/wb-domain/src/{error,event}.rs`, `proto/workbench/node/v1/event.proto`, the descriptor baseline, `docs/p0/contracts/freeze.json` (architect) |
+| Contracts | T6 | `crates/wb-domain/src/{error,event}.rs`, `crates/wb-domain/tests/errors.rs`, `proto/workbench/node/v1/event.proto`, the descriptor baseline, `docs/p0/contracts/freeze.json` (architect) |
 | Daemon proxy | T7 | `crates/wb-daemon/src/egress.rs`, new `crates/wb-daemon/src/egress/hello.rs` |
 | Daemon supervisor | T8 | `crates/wb-daemon/src/supervisor/{attempt,journal}.rs` |
 | Server | T9, 11A-T5 | `crates/wb-server/src/policy.rs`, `policy/freeze.rs`, `api/{state,runs,runs_tests}.rs`; `crates/wb-workflow/src/{freeze.rs,native/mod.rs}`; `crates/wb-store/src/workflow.rs` |
 | Fake agent | T10 | `crates/wb-fake-agent/src/{main,probe}.rs` |
-| Tests | T11, T12 | `crates/wb-acceptance/tests/{d_sandbox,s_service,d_container,d_ignored,n_spool,r_submit}.rs`, `support/sandbox.rs` (see section 7) |
+| Tests | T11, T12 | `crates/wb-acceptance/tests/{d_sandbox,s_service,d_container,d_ignored,r_submit,harness_selftest}.rs`, `support/{hello,mod}.rs` (see section 7) |
 | Docs | T16 | `docs/adr/0033-break-glass-for-stored-evidence.md`, `docs/p0/05` §10, `docs/p0/07` §3 and §8, `docs/p0/08` §12a |
 | Scripts and operator text | T13, T14, T15 | `scripts/`, `.github/workflows/ci.yml`, `deploy/README.md`, new `crates/wb-acceptance/tests/g_records.rs` and its data file, the guard lines named in T13 |
 
@@ -88,7 +91,7 @@ Lanes with disjoint files:
 
 1. Wave 3: WB-011 part B (`WB-011-tasks-2.md`, tasks 11B-T0 to 11B-T5). Starts with the two replies on 11-PM-1. Its [L] and [K] runs of the new path wait for 12-R-1; its other tests do not.
 2. Wave 4: WB-011 part C with 12B-13, 12B-14, 12B-16, 12B-17, 12B-19.
-3. Wave 5, two lanes: part D of WB-011 (key and relay, on the result of 11D-T0) with 12B-06 and 12B-07; part E of WB-011 with WB-012 part C. Both touch `node_gateway/service.rs`, so the RPC skeletons come first, in one task. The command half of WB-012 part C (`break_glass.rs` of server and store, one migration) shares no file with part B and may run beside Wave 3 after 12-PM-9.
+3. Wave 5, two lanes: part D of WB-011 (key and relay, on the result of 11D-T0) with 12B-06 and 12B-07; part E of WB-011 with WB-012 part C. Both touch `node_gateway/service.rs`, so the RPC skeletons come first, in one task. The command half of WB-012 part C (`break_glass.rs` of server and store, one migration) shares no file with part B and may run beside Wave 3 once the conditions of T16 are met.
 4. WB-012 part D: any time after 12-PM-1, but not while a task of WB-011 changes `supervisor/attempt.rs`.
 5. Part F of WB-011, then the gate.
 
@@ -96,7 +99,7 @@ Lanes with disjoint files:
 
 ### 2.3 Cut lines
 
-- **Cut 1, after step 1:** T7, T8, T9a, T14 and 11A-T5 are complete with their unit tests. Nothing [L] is accepted yet.
+- **Cut 1, after step 1:** T7, T8, T9a, T14 and 11A-T5 are complete with their unit tests, and T12a and T12b are merged: 12E-12, 12E-13 (partial), 12E-18, 12E-21, 12B-23 and 12B-25a are proven. Nothing [L] is accepted yet.
 - **Cut 2, end of Wave 2:** every criterion of section 5. This is the smallest state worth a merge to `main`.
 - **Cut 3, end of Wave 3:** a run of the fake agent is offered and accepted, only in a test build.
 
@@ -153,13 +156,18 @@ pub(super) fn first(bytes: &[u8], plain_http: bool) -> First;
 | `Http` | cannot occur: the first byte that is not `0x16` gives `Other` | passes (12E-04) |
 | `Other` | refused (12E-03) | refused (12E-22) |
 | `More` at 16 KiB | refused (12E-06) | refused |
-| `More` at 10 s, or the client closes | closes, counts nothing | closes, counts nothing |
+| `More` at 10 s, or the client closes: no byte came, or the first byte is `0x16` | closes, counts nothing (12E-06, time case) | closes, counts nothing |
+| `More` at 10 s, or the client closes: at least one byte came and the first is not `0x16` | cannot occur | refused and counted (12E-22) |
 
-The last row follows the rule of today's head: a client that sends nothing or stops in the middle broke no rule, and nothing of it reached the server. Existing tests rely on it: the fake agent of `t10c04` and of `s_service.rs` closes after the `200` and expects no denial.
+- **16 KiB** is 16,384 bytes read from the client after the head of the `CONNECT`, with record headers and with the bytes that came behind the head. A hello that is complete within them passes; one that needs byte 16,385 is refused. At most 16,384 bytes are read before the verdict.
+- The last row exists because 12E-22 asks for `policy.denied` for every kind of bytes that is not HTTP, also for text without an end of line, which stays undecided until the time is over. A ClientHello that stops in the middle may still be an honest slow client: 12E-06 asks only that the tunnel closes in time.
+
+A client that sends nothing or stops inside a ClientHello broke no rule, and nothing of it reached the server. Existing tests rely on it: the fake agent of `t10c04` and of `s_service.rs` closes after the `200` and expects no denial.
 
 Rules of the parser:
 - A record has type `0x16`, major version 3 and a length from 1 to 16,384. The message starts with type 1 and a 3-byte length. A ClientHello that is split over several records or several reads is put together first. A record of another type before its end gives `Other`.
 - Every length is checked against what is there. A length that does not fit its container gives `Other`. No index can panic: the crate forbids it by lint, and a test with random bytes and with every prefix of a real ClientHello checks it.
+- The block of extensions fills the rest of the ClientHello exactly, the ClientHello fills its message, and the list of names fills the extension `server_name` exactly. Left-over bytes in any of them give `Other`: another parser could read a second name there.
 - Extension `server_name`: exactly one extension, and in it exactly one entry of type 0. A second extension, a second entry, an empty name, a byte that is not printable ASCII: `Other`.
 - Comparison with the host of the `CONNECT`: without upper and lower case, after one dot at the end is removed on both sides. It is compared with **the host of this `CONNECT`**, never with an entry of the allowlist, so `*.example.com` in the list does not let `a.example.com` carry `b.example.com`.
 - HTTP: a token, one space, a target without a space or control character, one space, `HTTP/1.0` or `HTTP/1.1`, then CR LF. The HTTP/2 preface is `Other`.
@@ -167,6 +175,7 @@ Rules of the parser:
 
 Known limits, for `docs/p0/08` §8 (written there):
 - After the first ClientHello the tunnel is opaque. A client that works together with an allowed server can send anything.
+- A shared host or a CDN may route by the `Host` header inside TLS, to another site than the server name says, without working together with the client. The proxy cannot see this.
 - A name inside an encrypted ClientHello is not visible; the outer name is compared.
 - With `allowPlainHttp`, the header `Host` inside the tunnel is not compared.
 - A TLS client sends no server name for an address. So `allowIpLiterals` lets no TLS through any more. 12E-05 says so without an exception, and the build follows it. Whether that is wanted is question 2 of section 8.
@@ -193,7 +202,7 @@ pub struct SubmitterRoles {
 pub type MaySubmitFn = fn(&SubmitterRoles) -> bool;
 ```
 
-- `wb-server::policy` implements it as `decide(Permission::RunSubmit, false, Some(roles)) == Decision::Allow`. The flag of an installation admin gives nothing here, as in every scoped permission.
+- `wb-server::policy` implements it as `decide(Permission::RunSubmit, false, Some(roles)) == Decision::Allow`. The flag of an installation admin gives nothing here, as in every scoped permission: an installation admin without a membership is refused. The roles of the chain are a **union**, as `decide` works today: one role on organization, workspace or project that grants `run.submit` is enough, and a lower role on the project takes nothing away. So "loses the membership" and "is lowered to `viewer`" mean that no role on the whole chain grants the right any more.
 - `wb_store::workflow::lock_run_submitter(tx, user, organization, workspace, project) -> Result<Option<..>, StoreError>` reads `app_user` with `status = 'active' FOR SHARE`, then the memberships `FOR SHARE OF m`. It is the statement pair of `read_grant` in `nodes.rs`, with the project level added. `None`: the user is not active. The prefix `lock_` keeps it a writer for CI-03, and `workflow` may already be called from `native/`, so the rule table does not change.
 - `check_run` calls it first, before it reads the definition. `None` or `false` ends the run by R4 with `validation.submitter` and the text `submitter_not_allowed`. The text has no name, email or role.
 - Race: a disable takes `FOR UPDATE` on the user, and a change of a role updates the membership row. Both conflict with `FOR SHARE`. So a change that commits first is seen, and one that commits later is caught at E3 (12B-27, Wave 3). Lock order: run, then user, then membership. The paths of `projects.rs` never lock a run, and they lock the organization `FOR NO KEY UPDATE`, which does not conflict with the foreign keys of the new rows.
@@ -201,11 +210,24 @@ pub type MaySubmitFn = fn(&SubmitterRoles) -> bool;
 ### 3.4 Running the scripts on a machine that is not hosted (T13)
 
 - One variable, `WB_SANDBOX_CHECK_MACHINE`, with one exact value: `this-machine-may-be-changed`. Any other value counts as not set.
-- Two scripts get it: `sandbox-check.sh` and `container-check.sh`. They run when the three conditions of today hold, **or** when the variable has that value. In the second case they still need Linux, a user that is not root, and `sudo -n`; they print first what they change (programs in `/usr/local/bin`, an AppArmor file, services, a drop-in of the Docker service, images) and that nothing is put back.
+- Two scripts get it: `sandbox-check.sh` and `container-check.sh`. They run when the three conditions of today hold, **or** when the variable has that value **and** the system is Linux **and** the user is not root. Linux and "not root" are part of the condition itself, not a later check. `d_sandbox.rs`, `d_container.rs` and `container_probe_passes.rs` also compile on macOS, so without this a person's Mac with the variable set and a cached `sudo` would reach `sudo` through `--include-ignored`.
+- The guard line of both scripts is exactly this text:
+
+```bash
+if { [ "${WB_SERVICE_TESTS:-}" != 1 ] || [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ] || [ "$(id -un)" != runner ]; } && { [ "${WB_SANDBOX_CHECK_MACHINE:-}" != this-machine-may-be-changed ] || [ "$(uname -s)" != Linux ] || ! [ "$(id -u)" -gt 0 ]; }; then
+```
+
+- The guards of the tests use one pure function with the same rule. It takes the lookup of variables, the user name, the name of the system and the user id, so its unit test runs on every system: the right value on macOS is refused, the right value as root is refused, a wrong value on Linux is refused, the right value on Linux as a normal user passes. `wb-daemon` cannot use the helpers of `wb-acceptance`, so its four test files take the function from one shared file below `crates/wb-daemon/tests/`, with the same unit test.
+- With the option, the scripts then refuse, before the build and the first change, if `sudo -n` does not work, if the service `wb-daemon` is active (system or user), or if any process named `wb-daemon` runs.
+- Then they print what they change and leave behind:
+  - `sandbox-check.sh`: replaces `wb-daemon` and `wb-worker` in `/usr/local/bin`, and an AppArmor file; it can tighten the owner and mode of the folders above them.
+  - `container-check.sh`: turns on lingering and writes a drop-in for the user manager, then **restarts the session manager of the user**, which ends the user's running services; **restarts Docker**, which can stop running containers; leaves images in both stores; and **leaves Docker with a proxy setting that points nowhere**, so image pulls fail until `/etc/systemd/system/docker.service.d/wb-marker.conf` is removed and Docker is restarted. The text gives these commands.
+- **No test build stays installed.** `sandbox-check.sh` installs the `failpoints` daemon early and replaces it only in its last step; a failed run, an interrupted one and the run of one named test leave it there. So the script sets an EXIT trap before the first install, and turns INT, TERM and HUP into an exit. The trap removes both programs from `/usr/local/bin`, unless the last step has installed both normal builds. It is joined with the trap that deletes the work folder, because a second `trap ... EXIT` replaces the first. It runs in the hosted job too. A `kill -9` or a power cut runs no trap: the operator text says to delete both programs then. In every case part G of WB-011 installs the release build again before the key is typed.
 - **`service-check.sh` and `s_service.rs` do not get it here.** 12F-01 needs them on another machine (12E-08 to 12E-10 and the keys of WB-010 with the daemon as a system unit), so the task of 12F designs it, after 12-PM-8. Three facts it starts from: `Installed` empties the data folder of the installed service at the start and at the end, so a real node on that machine would lose its identity; its helpers name the user `runner`; and the tests on macOS use the same guard function. For the last one T13 gives the new condition its own function, and `guard()` as `s_service.rs` calls it stays exactly as it is.
 - The first statement of each script stays the guard. It stays inline: a sourced file would run before the refusal.
 - The hosted jobs never set the variable. `pipeline-check.sh` fails if `ci.yml` names it, except in the one step of the proof below.
-- Proof of 12E-20, in one step of `sandbox-linux`, because no job of CI runs `pipeline-check.sh`. With `RUNNER_ENVIRONMENT` removed: both scripts without the option, and with a wrong value of it, exit 1 with the refusal and install nothing; then `sandbox-check.sh proc_visibility` with the option passes. `container-check.sh` with the option gets no hosted run: it would double the job. Its guard is the same text, and `pipeline-check.sh` compares the two.
+- Proof of 12E-20, in one step of `sandbox-linux`, because no job of CI runs `pipeline-check.sh`. With `RUNNER_ENVIRONMENT` removed: both scripts without the option, and with a wrong value of it, exit 1 with the refusal and install nothing; then `sandbox-check.sh proc_visibility` with the option passes. `container-check.sh` with the option gets no hosted run: it would double the job. Its guard is the same text, and `pipeline-check.sh` compares both with it. The step also proves the trap: after the measurement neither program is in `/usr/local/bin`. It runs after the full run of the job.
+- `pipeline-check.sh`: `chk_guard` looks for parts of the line today and forbids `&&`, so it cannot check the new line. For `sandbox-check.sh` and `container-check.sh` a new check compares the **whole** guard line with the one exact text above, and still asks that it is the first statement and ends in `exit 1`. `chk_guard` stays as it is for `service-check.sh`. `chk_sandbox_job` allows one call without argument today; it must allow exactly this one more step, by its whole text.
 
 ## 4. Tasks
 
@@ -213,106 +235,149 @@ pub type MaySubmitFn = fn(&SubmitterRoles) -> bool;
 - Owner: backend; the architect edits `freeze.json`. Tier: mechanical. securityReview: no.
 - Files: lane "Contracts".
 - Do: 3.1. The table of codes in the unit test of `error.rs` gets its row. `docs/p0/09` §1 names the code already.
+- **Tests to rewrite, never weaken** (in the same commit; both files belong to this task): `crates/wb-domain/tests/errors.rs` pins 33 codes in four places and "exactly three `validation.*`" in `a18_unknown_codes_are_rejected`; they become 34 and four, with a row for the new code and near misses of its name that must be rejected. `error.rs` (about line 130) pins 33 too.
 - Unit tests: the existing table test of the codes; `proto_check`; round trip unchanged.
 - Covers: the code of 12B-26.
 
 ### T7. The proxy reads the ClientHello
 - Owner: backend (daemon). Tier: critical. securityReview: yes, before the build (3.2) and the diff (network boundary, hostile input).
 - Files: `crates/wb-daemon/src/egress.rs`, new `egress/hello.rs`.
-- Do: 3.2. Change the unit tests of `egress.rs` that send free text through a tunnel: they send a ClientHello first. Do not weaken them.
+- Do: 3.2.
+- **Tests to rewrite, never weaken** (`egress.rs`):
+  - `an_allowed_host_gets_a_tunnel_to_the_address_that_was_checked` sends free text. It sends a hello first; the two byte counts change with it.
+  - `a_stop_ends_the_open_tunnels`, `a_stop_reports_the_line...` and `the_65th_connection...` now stop in the wait for the hello. They keep that case and each gets a second one with a hello sent, so that the open tunnel is still tested.
+  - `t10c04` and `t10d05` must stay green without a change: the fake agent closes after the `200`.
+- Names of the unit tests: `t12e01_` to `t12e06_`, `t12e22_`.
 - Unit tests: one per row of the verdict table, with the listener asserting that a refused connection delivered 0 bytes; each prefix of a ClientHello gives `More`; a hello split over two records and over single bytes; two `server_name` extensions; two names; other case and a dot at the end; a wildcard entry with another name of the same domain; exactly 16 KiB and one byte more; the time limit with a short `Net.limit`; bytes that came with the head of the `CONNECT`; one refusal counts one.
+  Also: left-over bytes behind the extensions, behind the list of names and behind the ClientHello; `stop()` while a connection waits for its verdict.
+- **The security-reviewer reads in the diff:** no byte passes in either direction before the verdict; one deadline of 10 s for the whole read, not 10 s for each read; the read timeout of that phase is cleared before the tunnel starts; `stop()` ends a connection that waits; one refusal counts once.
 - Covers: 12E-01 to 12E-06, 12E-22 (code).
 
 ### T8. `ignoredEntries`
 - Owner: backend (daemon). Tier: standard. securityReview: no.
 - Files: `supervisor/attempt.rs`, `supervisor/journal.rs`.
 - Do: keep the number that `copy_repo` returns (today it is dropped) and hand it to `journal::worker_started`, which sets `ignored_entries: Some(n)`. 0 is sent as 0, not left out.
-- Unit tests: the number of the copy arrives in the event; 0 arrives.
+- What counts, as `copy_repo` counts today: only an entry that the rules of git leave out. A place of `filesystem.deny` does not count, also when git ignores it, because it stands in the copy as an empty file or folder. What `move_config` moves away afterwards does not count.
+- `None` means "not reported" (`docs/p0/06` §4). Every attempt of today copies its source, so this daemon always sends `Some`, and `Some(0)` for a folder without a repository. A later source that is not copied sends `None`.
+- **Tests to rewrite, never weaken:** the test in `journal.rs` (about line 1000) that calls `worker_started` gets the new argument and asserts it.
+- Unit tests, `t12e12u_`: the number of the copy arrives in the event; 0 arrives; a denied place that git ignores is not counted.
 - Covers: 12E-12, 12E-13 (code).
 
 ### T9. Ceiling and submitter at Validating
 - Owner: backend (server). Tier: critical. securityReview: yes, before T9b (3.3: locks, no user data in the failure) and the diff.
-- Files: lane "Server" without `api/runs.rs`.
-- Do: T9a the ceiling, T9b the submitter. T9a does not wait for T6.
-- Unit tests: 12B-23 per field and per source (agent, task, both above); at the maximum; organization ceiling above the maximum with no request; 12B-26 per case (disabled, no membership, viewer) and the control for three roles, with a run left in Created and then advanced; a role on the workspace alone and on the project alone passes; the change and the check at the same moment, with a second connection that holds the lock.
+- Files: lane "Server" without `api/runs.rs`, and `crates/wb-acceptance/tests/ci03_writers.rs` (one name).
+- **Tests to rewrite, never weaken** (`policy/freeze.rs`):
+  - The fixture `input()` has 7,200,000 ms. It becomes 3,000,000 ms, which stays different from the baseline of 3600 s; the assertion near line 779 becomes 3000.
+  - The case where the agent asks for `memoryMb` 16384 and gets it (near lines 1354 and 1360) uses a value up to 4096. The claim "no tier means no limit" moves to a field without an installation maximum.
+  - The `HIGH` rows of `limit_fields()` (2^53 - 1) cannot hold for `memoryMb` and `wallClockSeconds` any more. Exactly these two fields leave the two generic loops (`the_control_where_every_tier_opens...`, `a_ceiling_grants_nothing...`), with a comment, and get explicit tests of 12B-23 instead.
+  - `a_snapshot_made_wider_by_hand...` gets a case above the maximum for each of the two fields, so that step 5 is proven by itself.
+  - `ci03_writers.rs`: the rule table does not change, because `lock_` makes the function a writer and `native/` may call `workflow`. Its list of known writers of `workflow.rs` gets `lock_run_submitter`.
+- Do: T9a the ceiling, T9b the submitter. T9a waits for nothing. T9b waits for T6 **merged**, and for the lock order of `docs/p0/05` §10 with `app_user` and `membership` after `workflow_run`: today's list does not hold these two tables, and a table outside the list may not be locked. The architect who owns that section adds them.
+- **The security-reviewer reads in the diff:** the request **and** the finished snapshot are compared with the maximum; the submitter check comes first under the lock of the run; the test with a held lock.
+- Unit tests: 12B-23 per field and per source (agent, task, both above); at the maximum; organization ceiling above the maximum with no request; 12B-26 per case (disabled, no membership, viewer) and the control for three roles, with a run left in Created and then advanced (the test calls `submit_run` directly, with `left_in_created` of `runs_tests.rs`); an installation admin without a membership is refused; a role of `admin` on the organization with the project role removed passes; a role on the workspace alone and on the project alone passes; the change and the check at the same moment, with a second connection that holds the lock. Names: `t12b23u_`, `t12b25au_`, `t12b26u_`.
+- **The server test is the proof of 12B-26.** Over HTTP the case cannot be reached: the route refuses such a user before a run exists, and only `submit_run` moves a run out of Created. The criterion does not ask for HTTP.
 - Covers: 12B-23, submit half of 12B-25, 12B-26.
 
 ### T10. Actions of the fake agent
 - Owner: backend. Tier: standard. securityReview: no. The crate is a test program and is in no release image (CI-11 keeps its texts out).
 - Files: `crates/wb-fake-agent/src/{main,probe}.rs`.
 - Do: four additions.
-  - `["proxy", target, bytes]`: after a `200` it sends `bytes` (a string or a list of numbers, as `worker-fd` takes them), reads up to 1 KiB until the peer closes, at most 30 s, and reports `status`, `received` (number of bytes) and `closed`. Without the third item it behaves as today.
+  - `["proxy", target, bytes]`: after a `200` it sends `bytes` (a string, a list of numbers as `worker-fd` takes them, or a list that also holds `{"repeat": [byte, count]}`, so that 16 KiB fit into the input), reads up to 1 KiB until the peer closes, at most 30 s, and reports `status`, `received` (number of bytes) and `closed`. Without the third item it behaves as today.
   - `["udp", address, bytes]`: sends one datagram and waits 5 s for an answer; reports `errno` or `answered`.
   - `["fork-bomb", seconds]`: starts children that start children, for at most 60 s, then ends the ones it can reach. It reports the highest number it saw.
   - `["eat-memory", megabytes_per_step]`: takes and touches memory until it is stopped.
-- The last two need the word `"in-a-limit"` as last item, so that a slip in a test cannot start them on a developer's machine. Without it: "not tried".
+- The last two need the word `"in-a-limit"` as last item, so that a slip in a test cannot start them on a developer's machine. Without it: "not tried". Both start only after the gate of the test opens (the existing `wait` step), and end at a second gate, so that the test can read the cgroup before and after.
 - Unit tests: the first two; the refusal without the word. The bombs themselves are never started by a unit test.
 
 ### T11. Attack tests of the `process` profile
 - Owner: qa. Tier: critical. securityReview: no, but the security-reviewer reads the report of the first hosted run.
-- Files: `d_sandbox.rs`, `s_service.rs`, `support/sandbox.rs` (helpers only).
-- **Harness first.** Before the attack tests: the builder of the ClientHello and the listener that counts bytes (`support/sandbox.rs`), and in `s_service.rs` the reader of `pids.current`, `pids.peak` and `memory.peak` of an attempt, taken out of the existing test that reads the leaf of a worker, so that both use it. The daemon under a cgroup exists already: `Installed::new(Unit::System, ..)`. `d_sandbox.rs` starts the daemon as a child process and has no delegated cgroup, so the limit tests cannot live there.
-- Do: in `d_sandbox.rs` the keys `t12e01p_` to `t12e07p_` and `t12e22p_`; in `s_service.rs` the tests `s_wb012_e08_`, `s_wb012_e09_`, `s_wb012_e10_`, on the system unit only. The test builds the bytes of the ClientHello itself; a small builder in `support/sandbox.rs` takes the name, or none.
-  - Every refused case asserts three things: the tunnel closed, `policy.denied` for that host and port, and the listener received 0 bytes. Every control asserts that the listener received exactly the bytes sent.
-  - 12E-06: two connections, one with 16 KiB + 1 and one that stops; a third connection made meanwhile passes.
-  - 12E-07: a UDP listener on port 53 of the node's private address, started through `sudo -n`, removed by the test. The control without the profile arrives. The public resolver: see question 7 of section 8.
-  - 12E-08 to 12E-10: a run without the cgroup of the worker fails; it is never a pass through the watchdog. For 12E-10, a machine that does not account swap reports memory as not enforced (P9): there the test asserts `memory.max`, and that `memory.peak` stays under it, and the report names the case. The count of 12E-08 is `pids.peak`, or samples of `pids.current` where the kernel has no `pids.peak`, at most `maxProcesses` + 160.
-  - 12E-09: the fake plane of `Installed` records the heartbeats, as `t10b13` does; the second execution emits steps before, during and after the bomb.
+- Files: `d_sandbox.rs`, `s_service.rs`, new `support/hello.rs`, `support/mod.rs` (one line), `harness_selftest.rs`. Not `support/sandbox.rs`: that file is T13's.
+- **Harness first, at once.** It starts with T10 and T7 and waits for no other task, not for T13 either:
+  - `support/hello.rs`: the builder of a ClientHello for the hostile cases; the bytes of a real `rustls` client for the controls; a TCP listener that gives `accepted`, `bytes` and `eof` for each connection (`connected()` is not enough, because the proxy has dialled before it refuses); a UDP listener.
+  - `harness_selftest.rs`: `rustls::server::Acceptor` reads a hello of the builder and finds the same name. Builder and parser are both written by hand and could share a mistake.
+  - `s_service.rs`: the reader of `pids.max`, `pids.current`, `pids.peak`, `pids.events`, `memory.max`, `memory.peak` and `memory.events`, taken out of the existing test that reads the leaf of a worker, so that both use it. The daemon under a cgroup exists already: `Installed::new(Unit::System, ..)`. `d_sandbox.rs` starts the daemon as a child process and has no delegated cgroup, so the limit tests cannot live there.
+- Do: in `d_sandbox.rs` the keys `t12e01p_` to `t12e07p_` and `t12e22p_`; in `s_service.rs` the tests `s_wb012_e08_`, `s_wb012_e09_`, `s_wb012_e10_`, on the system unit only. These three use the `cfg_attr(target_os = "linux", ...)` form of their neighbours, so that they are no tests on macOS and `service-macos` does not run them. The first name is `t12e01p_the_proxy_closes_a_tunnel_whose_sni_names_another_host`.
+  - Every test is written first and seen to fail on the code before T7.
+  - Every refused case asserts: the tunnel closed; the agent received 0 bytes; the listener accepted, received 0 bytes and saw the end; the sum of `policy.denied` for that host and port is exactly 1. No case expects a 403 after the `200`. Each case has a host name of its own. Every control differs in one thing only and asserts that the listener received exactly the bytes sent.
+  - 12E-01: the other name is itself on the allowlist and resolves to the same address, else the test cannot tell "differs from the `CONNECT`" from "not allowed". A second case has a wildcard entry.
+  - 12E-06, size: a valid beginning of a hello whose length promises more than 16 KiB, and 16,385 bytes of it; refused and counted once. Time: a hello that stops; the tunnel closes within 15 s, and `policy.denied` is **not** asserted. A third connection made meanwhile passes.
+  - 12E-22: raw bytes, an SSH banner, and text without an end of line (counted at 10 s).
+  - 12E-07: a UDP listener on port 53 of the node's private address, and one on an address of a documentation range that the test puts on `lo` in the place of a public resolver, as `t10c05` does for the metadata address (`Restore`, `net.ipv4.ip_unprivileged_port_start`). The query holds a name that is unique for the case. Neither listener sees it; without the profile both do.
+  - 12E-08 to 12E-10: a run without the cgroup of the worker fails; it is never a pass through the watchdog. Before the test opens the gate of the bomb it reads `pids.max` and `memory.max` and stops if they are not the expected limits. Before the second gate it reads the counters.
+  - 12E-08: `pids.peak` is at most `maxProcesses` + 160, and the counter `max` of `pids.events` is above 0, else the bomb never reached the limit and the test fails. A kernel without `pids.peak`: the pass then means `pids.max` has the right value, the kernel refused at least one `fork` (`pids.events`), and no sample of `pids.current` was above the limit; the report says that the peak was not read.
+  - 12E-09: `max_workers` of `Installed` is 4 already. The fake plane records the heartbeats, as `t10b13` does. "On time": no gap above 3 times the interval of `Welcome`. "Keeps its progress": the second execution emits numbered steps before, during and after the bomb, without a gap.
+  - 12E-10: `memory.peak` is at most `memory.max`, and `memory.events` shows that the limit was reached. "The host keeps its memory": `oom_kill` of `/proc/vmstat` grows by no more than `oom_kill` of the attempt's `memory.events` (the first counter includes kills inside a cgroup), and `MemAvailable` never falls by more than `memoryMb` + 1 GiB. On a machine that does not account swap (P9) the report names the case. `max_rss_bytes` of `WORKER_EXITED` is a second witness.
 - Covers: 12E-01 to 12E-10, 12E-22 for `process`.
 
 ### T12. Attack tests of the `container` profile, and `ignoredEntries`
 - Owner: qa. Tier: standard. securityReview: no.
-- Files: `d_container.rs`, `d_ignored.rs`, `n_spool.rs`, `r_submit.rs`.
-- Do: `t12e07k_` and `t12e10k_` in `d_container.rs`, on both runtimes. `t12e12_` and `t12e13_` in `d_ignored.rs` (N entries, an ignored folder as one, a file name that looks like a key; event bytes and node log). In `n_spool.rs`: the audit record that the real server writes for such an event holds no name. In `r_submit.rs`: `t12b23_`, `t12b25a_`, `t12b26_` over HTTP. For 12B-26 the run is left in Created by the same means as the crash tests of 11A; if none can stop there, tell the EM and keep the server test of T9 as the proof.
-- Covers: 12E-07 and 12E-10 for `container`, 12E-12, 12E-13, 12B-23, 12B-25a, 12B-26.
+- Three pieces, each merged by itself:
+  - **T12a**, `d_ignored.rs`, after T8 only: `t12e12_` (N entries, an ignored folder as one) and `t12e13_` (a left-out file whose name looks like a key and holds a unique mark; the raw spool and the node log are searched with `support/scan.rs`, and a control proves that the search finds the mark). The audit record is not tested here: the daemon sends no name, so such a test proves nothing. 12E-13 stays partial.
+  - **T12b**, `r_submit.rs`, after T9a only: `t12b23_` (3,600,001 ms and 4097 MB refused) and `t12b25a_` (3,600,000 ms and 4096 MB pass, and the snapshot holds exactly these values). No `t12b26_`: see T9.
+  - **T12c**, `d_container.rs`, after T10: `t12e07k_` and `t12e10k_`, on both runtimes, with the rules of T11 for the listener and the counters.
+- Covers: 12E-07 and 12E-10 for `container`, 12E-12, 12E-13 (partial), 12B-23, 12B-25a.
 
 ### T13. The option of 12E-20
 - Owner: devops. Tier: critical. securityReview: yes, before the build (3.4) and the diff (it loosens where a script with `sudo` may run).
-- Files: `scripts/{sandbox-check,container-check,pipeline-check}.sh`, `ci.yml` (one step), `deploy/README.md` (one section), and the guard in `support/sandbox.rs` and in `crates/wb-daemon/tests/{container_probe_passes,launcher_starts_worker,probe_passes,proc_visibility}.rs`.
-- Do: 3.4. The tests of the two scripts get the same second condition, by the same name and value, in a function of their own; the calls in `d_sandbox.rs` and `d_container.rs` change to it before T11 and T12 start on these files. The shared helpers `sysctl` and `Restore` call `guard()` too and must accept what their caller accepted. `pipeline-check.sh` looks for the three old conditions as text; it must also look for the exact new one, and its mutation test gets a case that accepts any value.
+- Files: `scripts/{sandbox-check,container-check,pipeline-check}.sh`, `ci.yml` (one step), `deploy/README.md` (one section), the guard in `support/sandbox.rs`, its calls in `d_sandbox.rs` and `d_container.rs`, the guard in `crates/wb-daemon/tests/{container_probe_passes,launcher_starts_worker,probe_passes,proc_visibility}.rs`, and one new shared file for these four below `crates/wb-daemon/tests/`.
+- Do: 3.4. The tests of the two scripts get the same second condition, by the same name and value, in a function of their own. Two pieces:
+  - **T13a:** the function, the two scripts, `pipeline-check.sh`, the step of `ci.yml`, and the **four copies of the guard** in `wb-daemon`: `fn guard()` in three files and an inline check in `proc_visibility.rs` (about line 76), which a rename alone would miss.
+  - **T13b:** the calls in `d_sandbox.rs` and `d_container.rs` change to the new function. It is a mechanical merge and the **last** one of these files, after T11 and T12c. Until then their tests refuse on a machine that is not hosted, also with the option.
+  The shared helpers `sysctl` and `Restore` call `guard()` too and must accept what their caller accepted. `pipeline-check.sh` as in 3.4; its mutation test gets these cases, each refused: any value accepted, Linux missing, "not root" missing, `&&` and `||` exchanged, `!=` turned into `=`, a match of the beginning of the value only.
+- **Tests to rewrite, never weaken:** the four copies above keep the hosted condition word for word and get the second one beside it.
+- `t12e20_` in `g_records.rs` (after T14) runs in `check.sh`, so on every machine, and changes nothing: it starts both scripts with an empty environment and a `PATH` that begins with stand-ins for `id` (a normal user), `uname` (Linux) and `sudo` (writes its arguments to a file and fails). Without the option, and with `1`, an empty value, a space at the end and a beginning of the value, each script refuses and `sudo` was never called. With the right value it passes the guard and ends at the check of `sudo`, whose only call was `sudo -n true`. With a `uname` that says Darwin, and with user id 0, the right value is refused. `service-check.sh` refuses in every case.
+- **The security-reviewer reads in the diff:** every guard (both scripts, `support/sandbox.rs`, `d_sandbox.rs`, `d_container.rs`, the four files of `wb-daemon`); the new step of `ci.yml`; the trap; and that `guard()` and `allowed()` as `s_service.rs` uses them are unchanged.
 - Covers: 12E-20.
 
 ### T14. Version record and operator text
 - Owner: devops. Tier: standard. securityReview: yes, for the text on a stolen identity.
 - Files: `deploy/README.md`, new `crates/wb-acceptance/tests/g_records.rs`, new `crates/wb-acceptance/tests/data/ignore-crates.json`.
 - Do:
-  - 12E-18: the data file lists, for a pair of versions of `gix-ignore` and `gix-glob`, the runs of I-2: version of git, `older` or `newer`, date, where. The first entry is 0.24.1 with 0.29.1 and the runs that `WB-010.md` and ADR-0030 already record; copy only what those texts prove. `t12e18_` reads `Cargo.lock` and fails unless the locked pair has an entry with one `older` and one `newer` run of different versions. A second case feeds a changed lock text and expects the failure.
-  - 12E-21: the three texts of the criterion in `deploy/README.md`. `t12e21_` looks for each required element: stop the service, no `wb-worker` left, delete `work/`; disable, enroll again, rotate the provider key; the four traces. A second case removes one element and expects the failure.
+  - 12E-18: the data file lists, for a pair of versions of `gix-ignore` and `gix-glob`, the runs of I-2: version of git, date, where, and the document of this repository that records the run. "Older" and "newer" are relative to **git 2.54.0**, the version against which the rules were measured by hand (`WB-010-tasks-ignored-files.md`, section 3); the file names it as `reference`, and the test compares the numbers, so no entry says the word itself. The first entry is 0.24.1 with 0.29.1 and the runs with 2.47.3 and 2.56.1, if ADR-0030 and `WB-010.md` prove them for this pair; copy only what those texts prove. `t12e18_` reads `Cargo.lock`, takes every locked version of both crates, and fails unless each pair has a run with an older and one with a newer git, and the named document holds both crate versions and the version of git. A second case feeds a changed lock text and expects the failure.
+  - 12E-21: the three texts of the criterion in `deploy/README.md`, in two new sections with exactly these headings: `## Disable a node: what stays on the machine` (text 1) and `## A stolen or copied node identity` (text 2, and text 3 as its part "Traces"). `t12e21_` looks for each required element **inside its section**: stop the service, no `wb-worker` or agent process left, delete `work/`; disable, enroll again, rotate the provider key; the four traces. For each element a second case removes it and expects the failure. The names of the traces must also stand in `docs/p0/08` or in the code, so that the text cannot name one that does not exist.
 - `t12e18_` and `t12e21_` run in `check.sh`, so in `linux` and `macos`.
 - Covers: 12E-18, 12E-21.
 
 ### T15. Key lists
 - Owner: devops. Tier: mechanical. securityReview: no.
 - Files: `scripts/{sandbox-check,container-check,service-check,check}.sh`.
-- Do: `service-check.sh` runs every ignored test of `s_service.rs` already; it must fail if one of the three names `s_wb012_e08_` to `s_wb012_e10_` did not run. `sandbox-check.sh`: a third group with the 8 keys of T11 (`t12e01p_` to `t12e07p_`, `t12e22p_`) and its own counts; the two old groups keep theirs. The step of a key may last 900 s; add up the new keys and raise the limit of the job in `ci.yml` only if the sum needs it. `container-check.sh`: 13 tests become 15, in the count, in the pattern and in the comments. `check.sh`: the summary knows the group 12E.
+- Do: `service-check.sh` runs every ignored test of `s_service.rs` already; it must fail if one of the three names `s_wb012_e08_` to `s_wb012_e10_` did not run. `sandbox-check.sh`: a third group with the 8 keys of T11 (`t12e01p_` to `t12e07p_`, `t12e22p_`) and its own counts; the two old groups keep theirs. The step of a key may last 900 s; add up the new keys and raise the limit of the job in `ci.yml` only if the sum needs it. `service-check.sh` counts nothing today, so the check of the three names is new, and only for `linux`. `container-check.sh`: 13 tests become 15, in the two counts, in both patterns and in the comments (lines 11, 13, 95, 104 to 106).
+- `check.sh`: the pattern `t1[12][ab]` becomes `t1[12][abe]`. Keys:
+  - group 12E: `t12e01_` to `t12e06_` and `t12e22_` (at least 1 each, the units of T7); `t12e12_`, `t12e13_`, `t12e18_`, `t12e20_`, `t12e21_` (exactly 1 each). 12E-14 stays with `t12a07_` of the first wave;
+  - group 12B, added: `t12b23_`, `t12b25a_` (exactly 1 each), `t12b26u_` (at least 1);
+  - printed as run by other jobs: 12E-07 to 12E-10;
+  - printed as partial: 12E-13;
+  - printed as NOT RUN with the reason: 12E-11, 12E-15 to 12E-17, 12B-24, 12B-25b, 12B-27, and part 12C with 11E-21.
+- **Never weaken:** the old counts (21 and 5 in `sandbox-check.sh`, the names in `container-check.sh`) stay and the new ones come beside them.
 - A key without a test is MISSING and fails the run, as today.
 
 ### T16. Text of ADR-0033 (docs only)
 - Owner: solution-architect. Tier: critical. securityReview: yes, the security-reviewer reads the new text; no code of WB-012 part C starts before it is accepted **and** 12-PM-9 is answered.
 - Files: lane "Docs". `WB-012.md` is changed by the EM only, with the new criteria that it accepts.
-- Do: put the six required points of the security review into the ADR, with these rules.
-  1. **The right store at a restart.** Before the commit of step 1 the command writes a small file with a new redaction id into the folder of the organization, outside `sha256/`, and syncs it. `data.break_glass_started` holds the id. A restart goes on only if the file with that id is there; else it changes nothing and exits 1. Without this a restart with a wrong `WB_ARTIFACT_DIR` takes every file as "missing already" and finishes. The file is removed after step 3, and when step 1 fails. It holds the id and nothing else. The orphan removal uses the same file.
-  2. **The path.** The migration has a CHECK on both hash columns: NULL or 64 characters of `0-9a-f`. The command checks the form again before it builds a path. Step 2 opens folders without following links and deletes only a regular file; anything else stops it. The ingest refuses a hash of another form before the insert, so that a hostile value becomes a placeholder and never a database error that stops the stream.
-  3. **A search that is not complete says so.** A missing folder of an organization that has `stored` rows, a missing file of a `stored` row, and a file that cannot be read: `search` goes on, prints the evidence ids, says that the search is not complete, and exits non-zero.
-  4. **Other places of a hash.** Step 3 sets `failure` to NULL in every matched row. For WB-011 part E: no hash of content in `failure`, in audit details of an upload or in a log.
-  5. **Orphans after a restore.** 12C-17 stays as it is. Point 11 of the ADR names only a restore of the database; it must also name the folder, as 12C-17 does. The gap is stated: after a restore of the folder, a file that a redaction had removed can be back, and no command may remove it.
-  6. **Restart and locks.** A restart looks for the `data.break_glass_started` record that names its rows and has no finished record, and uses the reason of that record. The finished record names the redaction id and every event that got a tombstone. An upload answers `FAILED_PRECONDITION` for a marked or redacted row before any lock; else it **tries** the shared lock and answers `UNAVAILABLE` when it does not get it. It never waits. The command waits for its lock at most 30 s, then changes nothing and exits 1. This lock comes before every row lock in the order of `docs/p0/05` §10.
-- Low points, in the same text:
-  - Until step 3 the route for the events of a run still returns the hash in `EVIDENCE_CREATED`; say so in point 6.
-  - A stored file is raw text, so it can hold `\/` and `\u00xx`, which `forms()` does not produce. The search of files must also find these two forms; mixed forms stay a stated limit.
-  - `wb-migrate` in `compose.yaml` has no artifact volume. The documented command names the volume and `WB_ARTIFACT_DIR` itself.
-  - `NOT_CHANGED` and `NOT_SEARCHED` in `break_glass.rs` say that evidence is not touched and not searched. Both texts change with the command.
-- **New criteria, proposed to the EM (none exists until the EM accepts it; no old one changes):**
-  - 12C-35: given a started redaction and another store folder (per case: no file of the id, another id), when the command is restarted, then nothing is changed, no `data.break_glass` is written and it exits 1; with the right folder it finishes (control).
-  - 12C-36: given a hash that is not 64 characters of lower-case hex (per case: upper case, `../`, 63 characters), when a row is written, then the database refuses; and given a link or a folder in the place of the file, when step 2 runs, then it stops and the target of the link is unchanged.
-  - 12C-37: given a missing store folder, a missing file of a `stored` row, or a file that cannot be read (per case), when `search` runs, then it prints the evidence ids, says that it is not complete and exits non-zero; hits elsewhere are still printed.
-  - 12C-38: given a matched row with a text in `failure`, when the redaction ends, then `failure` is empty.
-  - 12C-39: given the command holds the lock, when an upload for another row opens, then it gets `UNAVAILABLE` at once; and given an upload that holds the lock longer than 30 s, when the command starts, then it changes nothing and exits 1.
-  - 12C-40: given a restart with another `--reason`, when it finishes, then the tombstone holds the reason of the start record, and the finished record names the redaction id and each event that got a tombstone.
-  - 12C-41: given a file that holds the secret with `\/` or `\u00xx` (per case), when `search` runs, then it is found.
-  - For WB-011 part E, 11E-21: given an upload that fails for each reason, when `failure`, the audit record and the logs are read, then none holds a hash of the content.
-- **Addition to 12-PM-9 for the PM (nothing changes until the PM answers):** "After a restore of the evidence folder from a backup, a file that was removed earlier can come back without a row. Today's text (12C-17) forbids the removal of such files after any restore, because a wrong removal cannot be undone. May the operator run it after a restore of **the folder**, when the database is the current one, and only for files that hold the secret that he types in? (a) Recommended: no, keep the prohibition for now; the operator rotates the secret and restores a backup made after the redaction. (b) Yes, with that guard; one more design and new criteria." The proposal for the replies: "12-PM-9, restore: (a)" or "(b)".
-- Covers: no criterion. It is the condition for part C.
+- **Done (2026-12-27):** the ADR is rewritten; its text governs, and this task does not repeat it. Where the six required points of the first security review are:
+
+  | Required point | ADR-0033 |
+  |---|---|
+  | The right store at a restart (marker file with a redaction id) | point 5 |
+  | Form of a hash, only regular files, no link followed | points 2 and 4 (step 2), migration |
+  | A search that is not complete says so and exits 1 | point 9 |
+  | `failure` is cleared; no hash in audit details or logs of an upload | points 4 (step 3) and 10 |
+  | `--orphans` never after a restore of the database or of the folder; the gap is stated | point 11 |
+  | Restart identity; an upload tries the lock; the command waits at most 30 s | points 4, 5 and 7 |
+
+  The low points are in it too: the hash that the events route returns until step 3 (point 6), JSON escapes in stored files (point 9), the artifact volume of `wb-migrate` (Consequences), and the two fixed texts `NOT_CHANGED` and `NOT_SEARCHED` (point 12).
+- **Rules that the rewrite adds to what the review asked.** They are part of the build, not options:
+  - a matched row of another unfinished redaction stops the command (point 2);
+  - the rows are matched again under the row locks, and another result undoes step 1 (point 4);
+  - step 3 also puts the tombstone on events that hold the hash and have no row (point 4);
+  - the same command after the finish says "redacted already" and exits 0; the lookup also reads `events` and `evidenceIds` (point 5);
+  - an upload reads its row again under the lock, before the rename, and its end runs as a task of its own (point 7);
+  - the search decodes JSON escapes once and twice, also across two pieces (point 9).
+- **Open: the security-reviewer reads the new text** and accepts it or sends it back. To read with most care: points 4, 5, 7, 9 and 11, the added rules above, and the limits of the marker file under Consequences. The migration is read later, before its merge.
+- **Criteria.** 12C-35 to 12C-41 are in `WB-012.md` (advisor decision 15). The product-analyst is adding more, from 12C-42 on, for the added rules; their text is only in `WB-012.md`. 11E-21 belongs to WB-011 part E.
+- **When the build of part C may start.** All three: the security-reviewer has accepted the ADR text with the added rules; the PM has answered 12-PM-9; the criteria from 12C-42 on are in `WB-012.md`. This holds for the command half on seeded rows too. The part is accepted only together with WB-011 part E.
+- **Second question of 12-PM-9, `--orphans` after a restore of the folder.** The text and the letters are those of `WB-012.md`: "12-PM-9, restore: (a)" **allows** it, with the guard of the value read from stdin; "12-PM-9, restore: (b)" **keeps** the prohibition of 12C-17. Opinion of the architect: (b) until a design of the guard exists, because a wrong removal cannot be undone. The security-reviewer recommends (a) with the guard. The EM settles the recommendation before the PM answers. Until the answer the prohibition holds and the guard is not built.
+- Covers: no criterion. It is a condition for part C.
 
 ## 5. Criteria
 
@@ -324,8 +389,9 @@ pub type MaySubmitFn = fn(&SubmitterRoles) -> bool;
 | 12E-10 | WB-010 parts C, D | T11, T12 | `service-linux`, `sandbox-container` |
 | 12E-12, 12E-13 (partial) | T8 | T12 | `linux`, `macos` |
 | 12E-18, 12E-21 | T14 | T14 | `linux`, `macos` |
-| 12E-20 | T13 | T13 | `sandbox-linux` |
-| 12B-23, 12B-25a (submit half), 12B-26 | T9 | T9, T12 | `linux`, `macos` |
+| 12E-20 | T13 | T13 | `linux`, `macos` (`t12e20_`), `sandbox-linux` |
+| 12B-23, 12B-25a (submit half) | T9a | T9, T12b | `linux`, `macos` |
+| 12B-26 | T9b | T9 (server test, not over HTTP) | `linux`, `macos` |
 
 12E-13 is **partial** in this wave, as 12A-08 was in the first: the event and the node log are proven. Its clause on the audit record says little yet, because the server stores such an event only as a placeholder and its audit record holds a count. The clause is proven with 11C-16, in the ingest.
 
@@ -355,17 +421,17 @@ The [L] and [K] tests use the feed of WB-010 and the fake agent, as in the first
 
 **Not possible on a developer's machine:** `sandbox-linux`, `sandbox-container`, `service-*`. T11 and T12 get their first real run on the hosted runner, so plan one repair round.
 
-**Not proven by design:** the proxy with a real TLS client of the CLI (part G); DNS to a public resolver beyond "the query fails"; the ordinary Linux machine (12F-01); macOS, which has no profile.
+**Not proven by design:** the proxy with a real TLS client of the CLI (part G); the ordinary Linux machine (12F-01); macOS, which has no profile.
 
 ## 7. Files that several tasks touch
 
 | File | Order |
 |---|---|
-| `scripts/{sandbox,container}-check.sh` | T13, then T15; one owner |
-| `d_sandbox.rs`, `d_container.rs` | T13 (calls of the guard), then T11, T12 |
-| `support/sandbox.rs` | T13 (guard, first), then T11 (builder of the hello) |
-| `deploy/README.md` | T14, then T13's section; one owner |
-| `.github/workflows/ci.yml` | T13, then T15 |
+| `scripts/{sandbox,container}-check.sh`, `ci.yml` | T13a and T15 have one owner; the order is free, and T15 does not wait for the security reading of T13a |
+| `d_sandbox.rs`, `d_container.rs` | T11 and T12c, then T13b last |
+| `support/sandbox.rs` | T13 only |
+| `s_service.rs` | T11 only |
+| `deploy/README.md`, `g_records.rs` | T14, then T13a; one owner |
 | `api/runs_tests.rs` | 11A-T5, then T9 |
 
 ## 8. Questions for the EM or the advisor
@@ -378,8 +444,15 @@ None stops the tasks named beside it, except where said.
 4. **12B-27, path T9(b).** The route `resolve` does not exist before M5. Recommended: 12B-27a (E3) in Wave 3; 12B-27b stays NOT RUN, is never reported as passed, and the task that builds `resolve` cannot merge without it. The gate text lists 12B-27 whole, so the EM must decide how the gate reads it.
 5. **11-PM-1.** The table "Needs from the PM" in `WB-011.md` says "nothing" for parts B, C and E, and the section "What a PM answer blocks" says 11-PM-1 blocks them. This plan follows the second. The table should be corrected.
 6. **ADR-0035** gets a fourth function (point 6). It is still "proposed"; the reading of the security-reviewer covers the new point.
-7. **12E-07, public resolver.** The criterion asks that a listener sees no query. A listener on a public resolver is not possible. The test proves that the send fails, and that the same send works without the profile. Is that enough for this case? Recommended: yes, and the report says it. Until the EM answers, this case is NOT RUN as proven.
+7. **12E-07, public resolver: settled, no question.** The test puts an address of a documentation range on `lo` and listens there (T11). The case is proven and not NOT RUN.
 8. **Job of 12E-08 to 12E-10.** The text above the criteria names `sandbox-linux` and also "through the installed system unit". The installed unit exists only in the harness of `service-linux`, so the tests run there. Recommended: yes; the criteria do not change, the EM corrects the sentence.
 9. **Names:** `WB_SANDBOX_CHECK_MACHINE` and its value; the actions of T10.
 10. **The option for `service-check.sh`** (3.4). 12F-01 cannot run whole without it, and it loosens a third guard. Recommended: design it in the task of 12F, when 12-PM-8 is answered.
-11. **The new criteria of T16** (12C-35 to 12C-41, 11E-21) and the addition to 12-PM-9.
+11. **12-PM-9, restore:** which recommendation goes to the PM, (a) or (b)? The two opinions are in T16.
+
+**Needs a change of the spec** (by the EM or the product-analyst; no task of Wave 2 waits for it, and no criterion gets weaker):
+
+- S-1. The sentence above the criteria of part E: 12E-08 to 12E-10 run in `service-linux`, not in `sandbox-linux` (question 8).
+- S-2. 12B-23 and 12B-24 together: 12B-23 refuses every request above the maximum, also for a run that only a personal node would take. So a snapshot above the maximum can come only from the time before this wave or from a seeded row, and the words "no **shared** node" in 12B-24 let nobody through in practice. Is the maximum meant for personal nodes too? As built: yes at submit. If no, 12B-23 needs an exception, and that is a decision of the PM, because it loosens a control. If yes, 12B-24 could say "no node"; it stays testable with a seeded row in either case.
+- S-3. 12E-13: its clause on the audit record moves to WB-011 11C-16, or stays here as partial. Recommended: a note in the spec that 11C-16 completes it.
+- S-4. 12E-06 and 12E-22 are read as in 3.2: the time case of 12E-06 records no denial; 12E-22 records one for every kind of bytes. A note in the spec would help the next reader; the build does not need it.
