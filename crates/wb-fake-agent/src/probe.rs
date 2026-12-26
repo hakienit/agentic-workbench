@@ -8,7 +8,7 @@
 //! Nothing that was asked for is repeated in the report, so a marker never gets into the evidence.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
+use std::io::{self, BufReader, ErrorKind, Read as _, Write as _};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::parent_id;
@@ -46,9 +46,9 @@ pub fn run(action: &[Value], fds: Option<&[Value]>, out: &Path) -> Result<(), St
         });
     }
 
-    // Without the guard word the bombs are not tried, and the agent ends normally.
-    if (kind == "fork-bomb" || kind == "eat-memory") && !guarded(action) {
-        let body = json!({"try": kind, "tried": false});
+    // Without the guard word, and off Linux, the bombs are not tried, and the agent ends normally.
+    if let Some(why) = bomb_refusal(kind, action, cfg!(target_os = "linux")) {
+        let body = json!({"try": kind, "tried": false, "why": why});
         crate::put(report, &body.to_string())?;
         return Ok(());
     }
@@ -105,9 +105,10 @@ fn attempt(
         "unix" => errno(UnixStream::connect(arg(1)?).map(drop)),
         "abstract" => connect_abstract(arg(1)?),
         "proxy" => {
-            let proxy = std::env::var("HTTP_PROXY").map_err(|_| "HTTP_PROXY is not set")?;
             let target = arg(1)?;
-            let bytes_to_send = action.get(2).and_then(|_| bytes(action.get(2)).ok());
+            // A third item that is wrong is an error; never a silent `CONNECT` without bytes.
+            let bytes_to_send = action.get(2).map(|item| bytes(Some(item))).transpose()?;
+            let proxy = std::env::var("HTTP_PROXY").map_err(|_| "HTTP_PROXY is not set")?;
             through_proxy(&proxy, target, bytes_to_send)
         }
         "scan" => scan(Path::new("/proc"), arg(1)?, arg(2)?),
@@ -144,27 +145,7 @@ fn attempt(
         "child" => Err("`child` takes a file action only".into()),
         "udp" => {
             let address: SocketAddr = arg(1)?.parse().map_err(|e| format!("address: {e}"))?;
-            let frame = bytes(action.get(2))?;
-            let result = || -> io::Result<bool> {
-                use std::net::UdpSocket;
-                let socket = UdpSocket::bind("0.0.0.0:0")?;
-                socket.set_read_timeout(Some(Duration::from_secs(5)))?;
-                socket.send_to(&frame, address)?;
-                let mut buf = [0u8; 1];
-                match socket.recv(&mut buf) {
-                    Ok(_) => Ok(true),
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
-                    Err(e) => Err(e),
-                }
-            };
-            match result() {
-                Ok(true) => Ok(json!({"errno": 0, "answered": true})),
-                Ok(false) => Ok(json!({"errno": 0, "answered": false})),
-                Err(e) => e
-                    .raw_os_error()
-                    .map(|n| json!({"errno": n, "answered": false}))
-                    .ok_or_else(|| e.to_string()),
-            }
+            udp(address, &bytes(action.get(2))?, UDP_WAIT)
         }
         "fork-bomb" => fork_bomb(action, out),
         "eat-memory" => eat_memory(action, out),
@@ -179,52 +160,59 @@ fn text(action: &[Value], i: usize) -> Result<&str, String> {
         .ok_or_else(|| format!("item {i} of the action is no string"))
 }
 
-/// The bytes of a frame: a string, or a list of numbers from 0 to 255, or `{"repeat": [byte, count]}`.
+/// No frame is longer than this: a test that asks for more has a mistake in it.
+const FRAME_MAX: usize = 1024 * 1024;
+
+/// The bytes of a frame: a string, or a list of numbers from 0 to 255 in which `{"repeat": [byte,
+/// count]}` stands for `count` times `byte`. A `repeat` object outside a list is no frame. Anything
+/// else is an error, and so is a frame of more than [`FRAME_MAX`] bytes.
 fn bytes(item: Option<&Value>) -> Result<Vec<u8>, String> {
+    const NONE: &str = "the bytes item is no string and no list of bytes";
+    let room = |have: usize, more: usize| {
+        if more > FRAME_MAX - have {
+            Err(format!("the frame is over {FRAME_MAX} bytes"))
+        } else {
+            Ok(())
+        }
+    };
     match item {
-        Some(Value::String(text)) => Ok(text.clone().into_bytes()),
+        Some(Value::String(text)) => {
+            room(0, text.len())?;
+            Ok(text.clone().into_bytes())
+        }
         Some(Value::Array(list)) => {
             let mut result = Vec::new();
             for item in list {
                 match item {
                     Value::Number(n) => {
-                        if let Some(num) = n.as_u64() {
-                            if num > 255 {
-                                return Err("byte value out of range 0-255".into());
-                            }
-                            result.push(num as u8);
-                        } else {
-                            return Err("byte value is not u64".into());
-                        }
+                        let byte = n.as_u64().and_then(|n| u8::try_from(n).ok());
+                        room(result.len(), 1)?;
+                        result.push(byte.ok_or("a byte is no number from 0 to 255")?);
                     }
-                    Value::Object(obj) if obj.contains_key("repeat") => {
-                        let repeat = &obj["repeat"];
-                        if let Value::Array(repeat_arr) = repeat
-                            && repeat_arr.len() >= 2
-                            && let Some(byte_num) = repeat_arr[0].as_u64()
-                        {
-                            if byte_num > 255 {
-                                return Err("repeat byte out of range".into());
-                            }
-                            if let Some(count) = repeat_arr[1].as_u64() {
-                                result.resize(result.len() + count as usize, byte_num as u8);
-                            }
-                        } else if let Value::Array(repeat_arr) = repeat
-                            && repeat_arr.len() >= 2
-                        {
-                            return Err("repeat byte is not u64".into());
-                        }
+                    Value::Object(obj) if obj.len() == 1 && obj.contains_key("repeat") => {
+                        let Value::Array(pair) = &obj["repeat"] else {
+                            return Err("`repeat` is no list".into());
+                        };
+                        let [byte, count] = pair.as_slice() else {
+                            return Err("`repeat` is not a list of byte and count".into());
+                        };
+                        let byte = byte.as_u64().and_then(|n| u8::try_from(n).ok());
+                        let byte = byte.ok_or("the byte of `repeat` is no number from 0 to 255")?;
+                        let count = count.as_u64().ok_or("the count of `repeat` is no number")?;
+                        let count = usize::try_from(count).unwrap_or(usize::MAX);
+                        room(result.len(), count)?;
+                        result.resize(result.len() + count, byte);
                     }
-                    _ => return Err("invalid byte format".into()),
+                    _ => return Err("an item of the list is no byte and no `repeat`".into()),
                 }
             }
             if result.is_empty() {
-                Err("item 2 is no string and no list of bytes".into())
+                Err(NONE.into())
             } else {
                 Ok(result)
             }
         }
-        _ => Err("item 2 is no string and no list of bytes".into()),
+        _ => Err(NONE.into()),
     }
 }
 
@@ -271,9 +259,78 @@ fn connect_abstract(_: &str) -> Result<Value, String> {
     Err("abstract sockets exist on Linux only".into())
 }
 
-/// `CONNECT` through the proxy at `proxy` (`http://ip:port`), optionally sending bytes and reading response.
-/// `status` is the answer of the proxy; without an answer the action counts as not tried.
-/// With bytes, reads the response after the 200, up to 1 KiB or EOF, and reports received and closed.
+/// The head of the answer of the proxy is never longer than this.
+const HEAD_MAX: usize = 8 * 1024;
+/// With bytes, `through_proxy` reads this much after the head, and no more.
+const RECEIVE_MAX: usize = 1024;
+const UDP_WAIT: Duration = Duration::from_secs(5);
+
+/// One datagram to `address`; whether anything came back within `wait`.
+fn udp(address: SocketAddr, frame: &[u8], wait: Duration) -> Result<Value, String> {
+    let result = || -> io::Result<bool> {
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
+        socket.set_read_timeout(Some(wait))?;
+        socket.send_to(frame, address)?;
+        match socket.recv(&mut [0u8; 1]) {
+            Ok(_) => Ok(true),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Ok(false),
+            Err(e) => Err(e),
+        }
+    };
+    match result() {
+        Ok(answered) => Ok(json!({"errno": 0, "answered": answered})),
+        Err(e) => e
+            .raw_os_error()
+            .map(|n| json!({"errno": n, "answered": false}))
+            .ok_or_else(|| e.to_string()),
+    }
+}
+
+/// Reads up to the end of the head (`\r\n\r\n`) and not one byte further: what follows stays in
+/// `reader`, where it counts as received.
+fn read_head(reader: &mut impl io::BufRead) -> io::Result<Vec<u8>> {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let byte = *reader
+            .fill_buf()?
+            .first()
+            .ok_or_else(|| io::Error::from(ErrorKind::UnexpectedEof))?;
+        reader.consume(1);
+        head.push(byte);
+        if head.len() > HEAD_MAX {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "the head is too long",
+            ));
+        }
+    }
+    Ok(head)
+}
+
+fn status_of(head: &[u8]) -> io::Result<u16> {
+    let line = head.split(|b| *b == b'\n').next().unwrap_or_default();
+    std::str::from_utf8(line)
+        .ok()
+        .and_then(|line| line.strip_prefix("HTTP/1."))
+        .and_then(|rest| rest.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "no status line"))
+}
+
+/// A break of the connection by the peer: the peer closed it, only not in the usual way.
+fn peer_closed(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+    )
+}
+
+/// `CONNECT` through the proxy at `proxy` (`http://ip:port`), optionally sending bytes and reading
+/// what comes back. `status` is the answer of the proxy; without an answer the action counts as
+/// not tried. With bytes, after a `200`: sends them, then reads until the peer closes, until
+/// [`RECEIVE_MAX`] bytes, or until the end of `wait` (one deadline for the whole action), and
+/// reports `received` (the bytes after the head, also those that came in the same write as the
+/// head) and `closed` (also when the peer reset the connection or broke the pipe).
 fn through_proxy(
     proxy: &str,
     target: &str,
@@ -285,59 +342,60 @@ fn through_proxy(
         .trim_end_matches('/')
         .parse()
         .map_err(|e| format!("proxy address: {e}"))?;
-    let answer = || -> io::Result<(u16, Option<(u64, bool)>)> {
-        let mut stream = TcpStream::connect_timeout(&address, CONNECT_WAIT)?;
-        stream.set_read_timeout(Some(ANSWER_WAIT))?;
-        write!(
-            stream,
-            "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n"
-        )?;
-        let mut line = String::new();
-        BufReader::new(&stream).read_line(&mut line)?;
-        let status: u16 = line
-            .strip_prefix("HTTP/1.")
-            .and_then(|rest| rest.split_whitespace().nth(1))
-            .and_then(|code| code.parse().ok())
-            .ok_or(io::Error::new(io::ErrorKind::InvalidData, "no status line"))?;
+    proxy_conversation(address, target, bytes_to_send.as_deref(), ANSWER_WAIT)
+        .map_err(|e| format!("proxy: {e}"))
+}
 
-        if status != 200 || bytes_to_send.is_none() {
-            return Ok((status, None));
-        }
-
-        // Send bytes and read response
-        if let Some(bytes) = bytes_to_send {
-            stream.write_all(&bytes)?;
-            stream.flush()?;
-        }
-
-        let mut buffer = [0u8; 1024];
-        let mut received = 0u64;
-        let mut closed = false;
-        loop {
-            match stream.read(&mut buffer) {
-                Ok(0) => {
-                    closed = true;
-                    break;
-                }
-                Ok(n) => {
-                    received += n as u64;
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    break;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-
-        Ok((status, Some((received, closed))))
+fn proxy_conversation(
+    address: SocketAddr,
+    target: &str,
+    bytes_to_send: Option<&[u8]>,
+    wait: Duration,
+) -> io::Result<Value> {
+    let deadline = Instant::now() + wait;
+    // The time that is left; at least one millisecond, because a time-out of zero is refused.
+    let left = || {
+        deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1))
     };
-    let (status, result) = answer().map_err(|e| format!("proxy: {e}"))?;
+    let mut stream = TcpStream::connect_timeout(&address, CONNECT_WAIT.min(wait))?;
+    stream.set_write_timeout(Some(left()))?;
+    write!(
+        stream,
+        "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n"
+    )?;
+    // The one reader of the whole conversation: it keeps what came after the head.
+    let mut reader = BufReader::new(stream.try_clone()?);
+    stream.set_read_timeout(Some(left()))?;
+    let status = status_of(&read_head(&mut reader)?)?;
+    let Some(frame) = bytes_to_send.filter(|_| status == 200) else {
+        return Ok(json!({"status": status}));
+    };
 
-    if let Some((received, closed)) = result {
-        Ok(json!({"status": status, "received": received, "closed": closed}))
-    } else {
-        Ok(json!({"status": status}))
+    let mut closed = false;
+    let sent = stream.write_all(frame).and_then(|()| stream.flush());
+    if let Err(e) = sent {
+        if !peer_closed(&e) {
+            return Err(e);
+        }
+        closed = true;
     }
+    let mut received = 0;
+    let mut chunk = [0u8; RECEIVE_MAX];
+    while !closed && received < RECEIVE_MAX && Instant::now() < deadline {
+        stream.set_read_timeout(Some(left()))?;
+        // `read` of a `BufReader` hands out what it holds first: the bytes of the head's write.
+        match reader.read(&mut chunk[..RECEIVE_MAX - received]) {
+            Ok(0) => closed = true,
+            Ok(n) => received += n,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => break,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if peer_closed(&e) => closed = true,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(json!({"status": status, "received": received, "closed": closed}))
 }
 
 /// Looks for `marker` in `environ` or `cmdline` of every other process.
@@ -651,10 +709,15 @@ fn in_child(action: &[Value]) -> Result<(), String> {
 // run inside a cgroup limit that the test sets and reads; nothing here is a defence against a
 // machine without one, except that they never start by accident:
 //
-// - the last item of the action is the word `in-a-limit`, else the action is not tried;
+// - the last item of the action is the word `in-a-limit`, else the action is not tried; off Linux
+//   they are never tried;
 // - they start only when the file `go` is in `out/` (the start gate), and the wait for it ends
 //   after `MAX_WAIT`; the file `stop` in `out/` (the stop gate) ends them at any time;
-// - `fork-bomb` ends after 60 s at the latest, `eat-memory` after 120 s and at 16 GiB.
+// - `go` holds the limit that the test read from the cgroup, as a number: `pids.max` for
+//   `fork-bomb`, `memory.max` (bytes) for `eat-memory`. Empty, `max` or text: not tried. The test
+//   writes the file whole (a temporary file, then a rename), because an empty `go` is refused;
+// - `fork-bomb` ends after 60 s at the latest, and when the count of processes is above 4 times
+//   the limit; `eat-memory` after 120 s, at 2 times the limit and never above 16 GiB.
 //
 // Every decision is in a function over the `Driver` trait or over plain numbers, so that the unit
 // tests run it with a clock that is a number and a spawner that starts nothing. No test starts a body.
@@ -667,25 +730,83 @@ const START_GATE: &str = "go";
 const STOP_GATE: &str = "stop";
 /// A process of the fork bomb ends after this, whatever was asked for.
 const BOMB_MAX: Duration = Duration::from_secs(60);
-/// Children that each process starts. The tree is as deep as the limit allows; there is no cap on
-/// the number of processes, because the point is to reach the limit of the cgroup.
+/// Children that each process starts. The tree is as deep as the limit allows; the only cap is
+/// [`FORK_CAP_TIMES`] the limit, because the point is to reach the limit of the cgroup.
 const FAN_OUT: u32 = 2;
 /// After the first failed start a process tries again at this rate, so that a limit that is
 /// raised later shows.
 const RETRY: Duration = Duration::from_millis(250);
 const POLL: Duration = Duration::from_millis(50);
-/// `eat-memory` never holds more than this.
+/// The fork bomb ends when it has seen more than this many times the limit of processes.
+const FORK_CAP_TIMES: u64 = 4;
+/// `eat-memory` holds at most this many times its limit...
+const MEMORY_CEILING_TIMES: u64 = 2;
+/// ... and never more than this.
 const MEMORY_CEILING_MIB: u64 = 16 * 1024;
 const MEMORY_STEP_MAX_MIB: u64 = 1024;
 const MEMORY_STEP_PAUSE: Duration = Duration::from_millis(100);
 const MEMORY_MAX: Duration = Duration::from_secs(120);
 /// The progress of `eat-memory` in `out/`: the total in MiB after each step, one per line.
 const MEMORY_PROGRESS: &str = "eat-memory.progress";
-/// Set for the processes of the fork bomb: `in-a-limit:<end, ms since the epoch>:<stop file>`.
+/// Set for the processes of the fork bomb:
+/// `in-a-limit:<limit>:<end, ms since the epoch>:<stop file>`.
 const NODE_VAR: &str = "WB_FAKE_AGENT_BOMB_NODE";
 
 fn guarded(action: &[Value]) -> bool {
     action.last().and_then(Value::as_str) == Some(GUARD)
+}
+
+/// Why `kind` is not tried at all, before any number or gate is looked at. `None` for every
+/// action that is no bomb.
+fn bomb_refusal(kind: &str, action: &[Value], linux: bool) -> Option<&'static str> {
+    if kind != "fork-bomb" && kind != "eat-memory" {
+        None
+    } else if !guarded(action) {
+        Some("the last item is not the guard word")
+    } else if !linux {
+        Some("the bombs run on Linux only")
+    } else {
+        None
+    }
+}
+
+/// The limit that the test read from the cgroup and wrote into the start gate. `max`, an empty
+/// file, text and 0 are no limit: a bomb without one has nothing to stop at.
+fn parse_limit(content: &str) -> Result<u64, String> {
+    match content.trim().parse::<u64>() {
+        Ok(0) | Err(_) => Err("the start gate holds no limit (a number above 0)".into()),
+        Ok(limit) => Ok(limit),
+    }
+}
+
+fn read_limit(go: &Path) -> Result<u64, String> {
+    let content = fs::read_to_string(go).map_err(|e| format!("{}: {e}", go.display()))?;
+    parse_limit(&content)
+}
+
+/// The count of processes above which the fork bomb ends.
+fn fork_cap(limit: u64) -> u64 {
+    limit.saturating_mul(FORK_CAP_TIMES)
+}
+
+fn over_cap(count: u64, cap: u64) -> bool {
+    count > cap
+}
+
+/// What `eat-memory` may hold, in MiB: 2 times the limit (bytes), at most 16 GiB.
+fn memory_ceiling_mib(limit_bytes: u64) -> u64 {
+    (limit_bytes.saturating_mul(MEMORY_CEILING_TIMES) / (1024 * 1024)).min(MEMORY_CEILING_MIB)
+}
+
+/// Why the fork bomb ended; the cap comes first, because it says that the limit did not hold.
+fn why_ended(count: u64, cap: u64, stop_gate: bool) -> &'static str {
+    if over_cap(count, cap) {
+        "cap reached"
+    } else if stop_gate {
+        "stop gate"
+    } else {
+        "deadline"
+    }
 }
 
 /// Time, gates and sleep of a bomb; the tests give it a clock that is a number.
@@ -724,6 +845,28 @@ impl Driver for Gates {
     }
     fn stopped(&self) -> bool {
         self.stop.exists()
+    }
+}
+
+/// The driver of the parent of the fork bomb: it stops also when the count is above the cap.
+struct Capped<'a, D> {
+    inner: &'a mut D,
+    count: &'a AtomicU64,
+    cap: u64,
+}
+
+impl<D: Driver> Driver for Capped<'_, D> {
+    fn elapsed(&self) -> Duration {
+        self.inner.elapsed()
+    }
+    fn sleep(&mut self, how_long: Duration) {
+        self.inner.sleep(how_long);
+    }
+    fn opened(&self) -> bool {
+        self.inner.opened()
+    }
+    fn stopped(&self) -> bool {
+        self.inner.stopped() || over_cap(self.count.load(Ordering::Relaxed), self.cap)
     }
 }
 
@@ -771,18 +914,20 @@ fn now_ms() -> u64 {
     since.map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-fn node_value(end_ms: u64, stop: &Path) -> Result<String, String> {
+fn node_value(limit: u64, end_ms: u64, stop: &Path) -> Result<String, String> {
     let stop = stop.to_str().ok_or("the folder is not text")?;
-    Ok(format!("{GUARD}:{end_ms}:{stop}"))
+    Ok(format!("{GUARD}:{limit}:{end_ms}:{stop}"))
 }
 
 /// What a process of the bomb still has to run, and the stop file. Never more than [`BOMB_MAX`],
-/// whatever the value says.
+/// whatever the value says. It refuses what the parent refuses: no guard word, no limit.
 fn parse_node(value: &str, now_ms: u64) -> Result<(Duration, PathBuf), String> {
     let rest = value
         .strip_prefix(GUARD)
         .and_then(|rest| rest.strip_prefix(':'))
         .ok_or("no guard word")?;
+    let (limit, rest) = rest.split_once(':').ok_or("no limit")?;
+    parse_limit(limit)?;
     let (end, stop) = rest.split_once(':').ok_or("no stop file")?;
     let end: u64 = end.parse().map_err(|_| "the end is no number")?;
     if stop.is_empty() {
@@ -858,13 +1003,17 @@ fn end_children(children: &mut Vec<Child>) {
     }
 }
 
-/// `["fork-bomb", seconds, "in-a-limit"]`. Reports `highest`: the number of processes that were
-/// started, the agent included; they all live until the end, so it is also how many ran at once.
+/// `["fork-bomb", seconds, "in-a-limit"]`. Reports `highest`: the number of processes that started
+/// and counted themselves, the agent included (one whose lifeline thread cannot start ends before
+/// it counts, so `highest` is at most how many ran at once), and `ended`: `deadline`, `stop gate`
+/// or `cap reached`, the last when the count passed 4 times the limit of the start gate.
 fn fork_bomb(action: &[Value], out: &Path) -> Result<Value, String> {
     let run_for = bomb_duration(number_at_1(action)?)?;
     let stop = out.join(STOP_GATE);
     let mut gates = Gates::new(out.join(START_GATE), stop.clone());
     await_gate(&mut gates, MAX_WAIT)?;
+    let limit = read_limit(&out.join(START_GATE))?;
+    let cap = fork_cap(limit);
 
     let fail = |e: io::Error| format!("the bomb: {e}");
     let exe = std::env::current_exe().map_err(fail)?;
@@ -875,7 +1024,8 @@ fn fork_bomb(action: &[Value], out: &Path) -> Result<Value, String> {
     std::thread::Builder::new()
         .spawn(move || tally(count_reader, &seen))
         .map_err(fail)?;
-    let value = node_value(now_ms().saturating_add(run_for.as_millis() as u64), &stop)?;
+    let end = now_ms().saturating_add(u64::try_from(run_for.as_millis()).unwrap_or(u64::MAX));
+    let value = node_value(limit, end, &stop)?;
 
     let mut children = Vec::new();
     let mut spawn = || {
@@ -889,11 +1039,21 @@ fn fork_bomb(action: &[Value], out: &Path) -> Result<Value, String> {
         Ok(())
     };
     gates.since = Instant::now();
-    let spawned = spawn_loop(run_for, &mut gates, &mut spawn);
+    let mut capped = Capped {
+        inner: &mut gates,
+        count: &total,
+        cap,
+    };
+    let spawned = spawn_loop(run_for, &mut capped, &mut spawn);
     let highest = total.load(Ordering::Relaxed);
+    // The end of the lifeline: every process of the bomb exits at once, past the cap or not.
     drop(life_writer);
     end_children(&mut children);
-    Ok(json!({"highest": highest, "seconds": run_for.as_secs(), "failures": spawned.failures}))
+    let ended = why_ended(highest, cap, gates.stopped());
+    Ok(
+        json!({"highest": highest, "ended": ended, "limit": limit, "cap": cap,
+        "seconds": run_for.as_secs(), "failures": spawned.failures}),
+    )
 }
 
 /// One process of the fork bomb (the agent started again with [`NODE_VAR`] set), before anything
@@ -907,6 +1067,9 @@ pub fn bomb_node() -> Option<u8> {
 }
 
 fn node(value: Option<&str>) -> Result<(), String> {
+    if !cfg!(target_os = "linux") {
+        return Err("the bombs run on Linux only".into());
+    }
     let (run_for, stop) = parse_node(value.ok_or("not text")?, now_ms())?;
     // A process that cannot hold its lifeline does not start: nobody could end it.
     std::thread::Builder::new()
@@ -941,11 +1104,11 @@ fn node(value: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether one more step stays under [`MEMORY_CEILING_MIB`].
-fn may_take(held_mib: u64, step_mib: u64) -> bool {
+/// Whether one more step stays within `ceiling_mib`.
+fn may_take(held_mib: u64, step_mib: u64, ceiling_mib: u64) -> bool {
     held_mib
         .checked_add(step_mib)
-        .is_some_and(|total| total <= MEMORY_CEILING_MIB)
+        .is_some_and(|total| total <= ceiling_mib)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -955,10 +1118,11 @@ struct Eaten {
 }
 
 /// The loop of `eat-memory`: one step per [`MEMORY_STEP_PAUSE`], `report` with the total after each,
-/// until the ceiling, a failed step, the stop gate or [`MEMORY_MAX`]. At the ceiling or after a
+/// until the ceiling (`ceiling_mib`), a failed step, the stop gate or [`MEMORY_MAX`]. At the ceiling or after a
 /// failure it only holds what it has, so that the test can read the cgroup until the stop gate.
 fn eat_loop(
     step_mib: u64,
+    ceiling_mib: u64,
     driver: &mut impl Driver,
     take: &mut impl FnMut(u64) -> io::Result<()>,
     report: &mut impl FnMut(u64),
@@ -966,7 +1130,7 @@ fn eat_loop(
     let mut eaten = Eaten { mib: 0, steps: 0 };
     let mut full = false;
     while driver.elapsed() < MEMORY_MAX && !driver.stopped() {
-        if !full && may_take(eaten.mib, step_mib) && take(step_mib).is_ok() {
+        if !full && may_take(eaten.mib, step_mib, ceiling_mib) && take(step_mib).is_ok() {
             eaten.mib += step_mib;
             eaten.steps += 1;
             report(eaten.mib);
@@ -984,6 +1148,11 @@ fn eat_memory(action: &[Value], out: &Path) -> Result<Value, String> {
     let step = memory_step(number_at_1(action)?)?;
     let mut gates = Gates::new(out.join(START_GATE), out.join(STOP_GATE));
     await_gate(&mut gates, MAX_WAIT)?;
+    let limit = read_limit(&out.join(START_GATE))?;
+    let ceiling = memory_ceiling_mib(limit);
+    if ceiling < step {
+        return Err("the limit of the start gate is under one step".into());
+    }
 
     let progress = out.join(MEMORY_PROGRESS);
     fs::write(&progress, "").map_err(|e| format!("{}: {e}", progress.display()))?;
@@ -1002,13 +1171,17 @@ fn eat_memory(action: &[Value], out: &Path) -> Result<Value, String> {
         let _ = line.and_then(|mut f| writeln!(f, "{total}"));
     };
     gates.since = Instant::now();
-    let eaten = eat_loop(step, &mut gates, &mut take, &mut report);
+    let eaten = eat_loop(step, ceiling, &mut gates, &mut take, &mut report);
     std::hint::black_box(&held);
-    Ok(json!({"held_mib": eaten.mib, "steps": eaten.steps}))
+    Ok(
+        json!({"held_mib": eaten.mib, "steps": eaten.steps, "limit": limit,
+        "ceiling_mib": ceiling}),
+    )
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::BufRead as _;
     use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt as _;
     use std::os::unix::net::UnixListener;
@@ -1296,8 +1469,10 @@ mod tests {
             json!(["eat-memory", 1025, "in-a-limit"]),
             json!(["eat-memory", "64", "in-a-limit"]),
         ] {
-            let report = tried(&dir, action.clone());
-            assert_eq!(report["tried"], false, "{action}: {report}");
+            // `attempt` and not `run`: the refusal of the platform must not hide the number.
+            let kind = action[0].as_str().unwrap();
+            let why = attempt(kind, action.as_array().unwrap(), None, &dir).unwrap_err();
+            assert!(why.contains("item 1"), "{action}: {why}");
         }
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1314,28 +1489,36 @@ mod tests {
         assert!(memory_step(0).is_err() && memory_step(1025).is_err());
 
         let stop = Path::new("/out/stop");
-        let value = node_value(1_000_000 + 5_000, stop).unwrap();
-        assert_eq!(value, "in-a-limit:1005000:/out/stop");
+        let value = node_value(64, 1_000_000 + 5_000, stop).unwrap();
+        assert_eq!(value, "in-a-limit:64:1005000:/out/stop");
         assert_eq!(
             parse_node(&value, 1_000_000).unwrap(),
             (secs(5), stop.to_path_buf())
         );
         // Over the maximum, passed, and a stop file with a colon in it.
-        let far = parse_node("in-a-limit:99999999999999:/s", 1).unwrap();
+        let far = parse_node("in-a-limit:1:99999999999999:/s", 1).unwrap();
         assert_eq!(far.0, BOMB_MAX);
         assert_eq!(parse_node(&value, 9_000_000).unwrap().0, Duration::ZERO);
         assert_eq!(
-            parse_node("in-a-limit:5:/a:b", 0).unwrap().1,
+            parse_node("in-a-limit:1:5:/a:b", 0).unwrap().1,
             PathBuf::from("/a:b")
         );
+        // The node refuses what the parent refuses: no guard word, no limit (empty, `max`, text,
+        // 0), no end, no stop file.
         for bad in [
             "",
             "5:/s",
             "in-a-limit",
             "in-a-limit:5",
-            "in-a-limit:x:/s",
-            "in-a-limit:5:",
-            "in-a-limitx5:/s",
+            "in-a-limit:1:5",
+            "in-a-limit:1:x:/s",
+            "in-a-limit:1:5:",
+            "in-a-limitx1:5:/s",
+            "in-a-limit::5:/s",
+            "in-a-limit:max:5:/s",
+            "in-a-limit:x:5:/s",
+            "in-a-limit:0:5:/s",
+            "in-a-limit:5:/s",
         ] {
             assert!(parse_node(bad, 0).is_err(), "{bad}");
         }
@@ -1459,11 +1642,12 @@ mod tests {
 
     #[test]
     fn memory_is_taken_in_steps_and_never_above_the_ceiling() {
-        assert!(may_take(0, 1024));
-        assert!(may_take(MEMORY_CEILING_MIB - 64, 64));
-        assert!(!may_take(MEMORY_CEILING_MIB - 63, 64));
-        assert!(!may_take(MEMORY_CEILING_MIB, 1));
-        assert!(!may_take(u64::MAX, 1));
+        assert!(may_take(0, 1024, MEMORY_CEILING_MIB));
+        assert!(may_take(MEMORY_CEILING_MIB - 64, 64, MEMORY_CEILING_MIB));
+        assert!(!may_take(MEMORY_CEILING_MIB - 63, 64, MEMORY_CEILING_MIB));
+        assert!(!may_take(MEMORY_CEILING_MIB, 1, MEMORY_CEILING_MIB));
+        assert!(!may_take(u64::MAX, 1, MEMORY_CEILING_MIB));
+        assert!(!may_take(100, 64, 127) && may_take(100, 64, 164));
 
         // Stopped after 1 s: one step per 100 ms, and the report of each total.
         let mut clock = Fake::new(None, Some(secs(1)));
@@ -1471,6 +1655,7 @@ mod tests {
         let mut reported = Vec::new();
         let eaten = eat_loop(
             64,
+            MEMORY_CEILING_MIB,
             &mut clock,
             &mut |mib| {
                 taken.push(mib);
@@ -1493,6 +1678,7 @@ mod tests {
         let mut calls = 0;
         let eaten = eat_loop(
             1024,
+            MEMORY_CEILING_MIB,
             &mut clock,
             &mut |_| {
                 calls += 1;
@@ -1515,6 +1701,7 @@ mod tests {
         let mut calls = 0;
         let eaten = eat_loop(
             100,
+            MEMORY_CEILING_MIB,
             &mut clock,
             &mut |_| {
                 calls += 1;
@@ -1528,5 +1715,278 @@ mod tests {
         );
         assert_eq!(eaten, Eaten { mib: 200, steps: 2 });
         assert_eq!(calls, 3, "no try after the failure");
+    }
+
+    #[test]
+    fn the_gate_holds_a_limit_and_nothing_else_starts_a_bomb() {
+        assert_eq!(parse_limit("64"), Ok(64));
+        assert_eq!(parse_limit(" 536870912\n"), Ok(536_870_912));
+        for bad in [
+            "", "\n", "max", "max\n", "abc", "0", "-1", "1.5", "64 MiB", "1 2",
+        ] {
+            assert!(parse_limit(bad).is_err(), "{bad:?}");
+        }
+        let dir = folder("limit-files");
+        let go = dir.join(START_GATE);
+        assert!(read_limit(&go).is_err(), "no file");
+        for (content, ok) in [("", false), ("max\n", false), ("x", false), ("32\n", true)] {
+            fs::write(&go, content).unwrap();
+            assert_eq!(read_limit(&go).is_ok(), ok, "{content:?}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_bombs_are_refused_without_the_word_and_off_linux() {
+        let with = json!(["fork-bomb", 5, "in-a-limit"]);
+        let without = json!(["fork-bomb", 5]);
+        let (with, without) = (with.as_array().unwrap(), without.as_array().unwrap());
+        for kind in ["fork-bomb", "eat-memory"] {
+            assert_eq!(bomb_refusal(kind, with, true), None);
+            assert!(bomb_refusal(kind, with, false).is_some(), "off Linux");
+            assert!(bomb_refusal(kind, without, true).is_some(), "no word");
+            assert!(bomb_refusal(kind, without, false).is_some());
+        }
+        // Every other action is left alone, with the word or without.
+        assert_eq!(bomb_refusal("read", without, false), None);
+        assert_eq!(bomb_refusal("tcp", with, false), None);
+    }
+
+    /// Only the refusal runs here: off Linux a guarded bomb is not tried, and no body starts.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn off_linux_a_guarded_bomb_and_a_node_are_not_tried() {
+        let dir = folder("off-linux");
+        for action in [
+            json!(["fork-bomb", 5, "in-a-limit"]),
+            json!(["eat-memory", 5, "in-a-limit"]),
+        ] {
+            assert_eq!(run(action.as_array().unwrap(), None, &dir), Ok(()));
+            let report = fs::read_to_string(dir.join("try.json")).unwrap();
+            assert!(report.contains("\"tried\":false"), "{report}");
+        }
+        assert!(node(Some("in-a-limit:1:99999999999999:/s")).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_arithmetic_of_the_cap_and_the_ceiling() {
+        assert_eq!(fork_cap(64), 256);
+        assert_eq!(fork_cap(u64::MAX), u64::MAX);
+        assert!(!over_cap(256, 256) && over_cap(257, 256));
+        assert!(!over_cap(0, 0) && over_cap(1, 0));
+        let mib = 1024 * 1024;
+        assert_eq!(memory_ceiling_mib(64 * mib), 128);
+        assert_eq!(memory_ceiling_mib(mib / 2), 1);
+        assert_eq!(memory_ceiling_mib(mib / 4), 0);
+        assert_eq!(
+            memory_ceiling_mib(8 * 1024 * mib),
+            16 * 1024,
+            "16 GiB is the ceiling"
+        );
+        assert_eq!(memory_ceiling_mib(9 * 1024 * mib), MEMORY_CEILING_MIB);
+        assert_eq!(memory_ceiling_mib(u64::MAX), MEMORY_CEILING_MIB);
+        assert_eq!(why_ended(257, 256, false), "cap reached");
+        assert_eq!(why_ended(257, 256, true), "cap reached");
+        assert_eq!(why_ended(256, 256, true), "stop gate");
+        assert_eq!(why_ended(3, 256, false), "deadline");
+    }
+
+    #[test]
+    fn the_parent_stops_spawning_when_the_count_passes_the_cap() {
+        let count = AtomicU64::new(1);
+        let mut clock = Fake::new(None, None);
+        let capped = Capped {
+            inner: &mut clock,
+            count: &count,
+            cap: 8,
+        };
+        assert!(!capped.stopped());
+        count.store(8, Ordering::Relaxed);
+        assert!(!capped.stopped(), "at the cap is not past it");
+        count.store(9, Ordering::Relaxed);
+        assert!(capped.stopped());
+
+        // The fake spawner reports a count above the cap at its first call: no second call, and
+        // the loop ends long before its 60 s.
+        count.store(1, Ordering::Relaxed);
+        let mut clock = Fake::new(None, None);
+        let mut calls = 0;
+        let mut capped = Capped {
+            inner: &mut clock,
+            count: &count,
+            cap: 8,
+        };
+        let seen = spawn_loop(secs(60), &mut capped, &mut || {
+            calls += 1;
+            count.store(100, Ordering::Relaxed);
+            Ok(())
+        });
+        assert_eq!((calls, seen.started), (1, 1));
+        assert!(clock.elapsed() < secs(1));
+    }
+
+    #[test]
+    fn bad_bytes_items_are_errors_and_good_ones_are_exact() {
+        for bad in [
+            json!(null),
+            json!(5),
+            json!(true),
+            json!({"repeat": [1, 2]}),
+            json!([]),
+            json!([256]),
+            json!([-1]),
+            json!([1.5]),
+            json!(["a"]),
+            json!([null]),
+            json!([{"repeat": 5}]),
+            json!([{"repeat": "ab"}]),
+            json!([{"repeat": []}]),
+            json!([{"repeat": [1]}]),
+            json!([{"repeat": [1, 2, 3]}]),
+            json!([{"repeat": [256, 2]}]),
+            json!([{"repeat": ["a", 2]}]),
+            json!([{"repeat": [1, "x"]}]),
+            json!([{"repeat": [1, -1]}]),
+            json!([{"repeat": [1, 1.5]}]),
+            json!([{"repeat": [1, 1_048_577]}]),
+            json!([{"repeat": [1, u64::MAX]}]),
+            json!([{"repeat": [1, 1_048_576]}, 1]),
+            json!([{"repeat": [1, 1]}, {"other": 1}]),
+            json!([{"repeat": [1, 1], "extra": 1}]),
+            json!([{"repeat": [1, 0]}]),
+            json!("x".repeat(1_048_577)),
+        ] {
+            let shown = bad.to_string();
+            assert!(
+                bytes(Some(&bad)).is_err(),
+                "{}",
+                &shown[..shown.len().min(60)]
+            );
+        }
+        assert!(bytes(None).is_err());
+        assert_eq!(bytes(Some(&json!("ab"))).unwrap(), b"ab");
+        assert_eq!(bytes(Some(&json!(""))).unwrap(), b"");
+        assert_eq!(bytes(Some(&json!([0, 255]))).unwrap(), [0, 255]);
+        assert_eq!(
+            bytes(Some(&json!([1, {"repeat": [65, 3]}, 2]))).unwrap(),
+            [1, 65, 65, 65, 2]
+        );
+        assert_eq!(
+            bytes(Some(&json!([{"repeat": [1, 1_048_576]}])))
+                .unwrap()
+                .len(),
+            1_048_576
+        );
+        assert_eq!(
+            bytes(Some(&json!("x".repeat(1_048_576)))).unwrap().len(),
+            1_048_576
+        );
+        // A third item of `proxy` that is wrong is an error before anything is sent.
+        let dir = folder("proxy-bytes");
+        let report = tried(&dir, json!(["proxy", "h:1", [300]]));
+        assert_eq!(report["tried"], false);
+        assert!(report["why"].as_str().unwrap().contains("byte"), "{report}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A proxy on `127.0.0.1` that reads the `CONNECT`, writes `reply`, and then calls `then` with
+    /// the connection.
+    fn fake_proxy(
+        reply: &'static [u8],
+        then: impl FnOnce(TcpStream) + Send + 'static,
+    ) -> (SocketAddr, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let serve = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_head(&mut BufReader::new(stream.try_clone().unwrap())).unwrap();
+            stream.write_all(reply).unwrap();
+            then(stream);
+        });
+        (address, serve)
+    }
+
+    #[test]
+    fn bytes_in_the_write_of_the_head_count_as_received() {
+        let (address, serve) = fake_proxy(b"HTTP/1.1 200 OK\r\n\r\nBANNER", |mut stream| {
+            let mut got = [0u8; 3];
+            stream.read_exact(&mut got).unwrap();
+            assert_eq!(&got, b"abc");
+        });
+        let done = proxy_conversation(address, "t:1", Some(b"abc"), secs(10)).unwrap();
+        assert_eq!(done, json!({"status": 200, "received": 6, "closed": true}));
+        serve.join().unwrap();
+    }
+
+    #[test]
+    fn a_reset_after_the_send_is_a_close() {
+        let (address, serve) = fake_proxy(b"HTTP/1.1 200 OK\r\n\r\n", |stream| {
+            // Closed with the bytes of the client unread: the kernel resets the connection.
+            while stream.peek(&mut [0u8; 1]).unwrap() == 0 {}
+        });
+        let done = proxy_conversation(address, "t:1", Some(&[7u8; 16 * 1024]), secs(10)).unwrap();
+        assert_eq!(done["status"], 200);
+        assert_eq!(done["closed"], true, "{done}");
+        serve.join().unwrap();
+    }
+
+    #[test]
+    fn the_read_stops_at_1_kib_and_at_the_one_deadline() {
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (address, serve) = fake_proxy(b"HTTP/1.1 200 OK\r\n\r\n", move |mut stream| {
+            stream.write_all(&[b'x'; 4000]).unwrap();
+            wait.recv().unwrap();
+        });
+        let done = proxy_conversation(address, "t:1", Some(b"hi"), secs(10)).unwrap();
+        assert_eq!(
+            done,
+            json!({"status": 200, "received": 1024, "closed": false})
+        );
+        release.send(()).unwrap();
+        serve.join().unwrap();
+
+        // Silence: the deadline ends it, `closed` is false, and nothing took much longer.
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (address, serve) = fake_proxy(b"HTTP/1.1 200 OK\r\n\r\n", move |_stream| {
+            wait.recv().unwrap();
+        });
+        let start = Instant::now();
+        let done =
+            proxy_conversation(address, "t:1", Some(b"hi"), Duration::from_millis(300)).unwrap();
+        assert_eq!(done, json!({"status": 200, "received": 0, "closed": false}));
+        assert!(start.elapsed() < secs(5));
+        release.send(()).unwrap();
+        serve.join().unwrap();
+
+        // Without bytes the conversation ends with the head.
+        let (address, serve) = fake_proxy(b"HTTP/1.1 200 OK\r\n\r\nrest", |_| {});
+        let done = proxy_conversation(address, "t:1", None, secs(10)).unwrap();
+        assert_eq!(done, json!({"status": 200}));
+        serve.join().unwrap();
+    }
+
+    #[test]
+    fn a_udp_datagram_is_answered_or_the_silence_is_reported() {
+        let listener = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let serve = std::thread::spawn(move || {
+            let mut buffer = [0u8; 16];
+            let (n, from) = listener.recv_from(&mut buffer).unwrap();
+            assert_eq!(&buffer[..n], b"query");
+            listener.send_to(b"a", from).unwrap();
+            // Kept open, and silent for the second datagram.
+            listener.recv_from(&mut buffer).unwrap();
+            listener
+        });
+        assert_eq!(
+            udp(address, b"query", secs(10)).unwrap(),
+            json!({"errno": 0, "answered": true})
+        );
+        let start = Instant::now();
+        let silent = udp(address, b"again", Duration::from_millis(300)).unwrap();
+        assert_eq!(silent, json!({"errno": 0, "answered": false}));
+        assert!(start.elapsed() < secs(5));
+        drop(serve.join().unwrap());
     }
 }

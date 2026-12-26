@@ -97,7 +97,8 @@ fn baseline(host: &str) -> PolicyLayer {
 /// have no installation maximum: a tier that sets them wider than a default is not fault.
 /// These two fields are checked in both step 2 (request) and step 5 (finished snapshot);
 /// they are excluded from the generic test loops and get explicit tests instead (12B-23).
-/// ponytail: applies to shared nodes only; a personal node exemption may be added per site policy if needed.
+/// ponytail: applies to every request, personal nodes included (S-2 of WB-012-tasks-2.md); an
+/// exemption for personal nodes loosens a control and is a decision of the PM.
 pub(super) fn installation_maximum() -> LimitsLayer {
     let base = baseline("api.anthropic.com");
     LimitsLayer {
@@ -1255,16 +1256,14 @@ mod tests {
     #[test]
     fn a_ceiling_grants_nothing_for_every_field_and_every_tier() {
         // Every tier alone opens every field, far above the baseline; the agent and the task set
-        // nothing. The snapshot holds the baseline, never the ceiling.
-        for f in all_fields().iter().filter(|f| {
-            ![
-                "tools.allow",
-                "subagents.allowed",
-                "limits.wallClockSeconds",
-                "limits.memoryMb",
-            ]
-            .contains(&f.name.as_str())
-        }) {
+        // nothing. The snapshot holds the baseline, never the ceiling. This includes
+        // `limits.wallClockSeconds` and `limits.memoryMb`: an organization ceiling above the
+        // installation maximum with no request is no fault (the ceiling only limits, 12B-23), and
+        // the snapshot holds the baseline, which is the maximum itself.
+        for f in all_fields()
+            .iter()
+            .filter(|f| !["tools.allow", "subagents.allowed"].contains(&f.name.as_str()))
+        {
             for opening in TIERS {
                 let mut i = input();
                 i.task = TaskInput {
@@ -1787,21 +1786,24 @@ mod tests {
 
     #[test]
     fn t12b23u_above_installation_maximum_is_refused_at_submit() {
-        // 3,600,001 ms is refused, 3,600,000 passes. 4,097 MB is refused, 4,096 passes.
+        // 3,600,001 ms and 4,097 MB are refused (the values that pass are in `t12b25au_`).
         let mut i = input();
         i.task.timeout_ms = Some(3_600_001);
         let r = freeze(&i);
         assert_ceiling(&r, "limits.wallClockSeconds at installation");
 
         let mut i = input();
-        i.task.timeout_ms = Some(3_600_000);
-        let s = freeze(&i).unwrap();
-        assert_eq!(s.limits.wall_clock_seconds, 3600);
-
-        let mut i = input();
         i.agent.policy = Some(r#"{"limits":{"memoryMb":4097}}"#.to_owned());
         let r = freeze(&i);
         assert_ceiling(&r, "limits.memoryMb at installation");
+    }
+
+    #[test]
+    fn t12b25au_exactly_at_the_installation_maximum_passes() {
+        let mut i = input();
+        i.task.timeout_ms = Some(3_600_000);
+        let s = freeze(&i).unwrap();
+        assert_eq!(s.limits.wall_clock_seconds, 3600);
 
         let mut i = input();
         i.agent.policy = Some(r#"{"limits":{"memoryMb":4096}}"#.to_owned());
@@ -1810,7 +1812,7 @@ mod tests {
     }
 
     #[test]
-    fn t12b25au_snapshot_above_installation_maximum_is_refused() {
+    fn t12b23u_snapshot_above_installation_maximum_is_refused_at_step_5() {
         // Hand-made snapshot with limits above the maximum.
         let mut s = tight_snapshot();
         s.limits.wall_clock_seconds = 3601;
@@ -1832,9 +1834,8 @@ mod tests {
         i.task.timeout_ms = Some(3_600_001);
         i.agent.policy = Some(r#"{"limits":{"memoryMb":4097}}"#.to_owned());
         let r = freeze(&i);
-        // Should fail on one of them; we just verify it's a ceiling error.
-        assert!(r.is_err());
-        assert_eq!(r.unwrap_err().code, ErrorCode::ValidationPolicyCeiling);
+        // The agent is checked before the task: its memory is the first refusal.
+        assert_ceiling(&r, "limits.memoryMb at installation");
     }
 
     #[test]
@@ -1849,9 +1850,8 @@ mod tests {
             approval_timeout_ms: None,
         };
         let r = freeze(&i);
-        // Should fail: agent asks for 5000s but installation maximum is 3600s.
-        assert!(r.is_err());
-        assert_eq!(r.unwrap_err().code, ErrorCode::ValidationPolicyCeiling);
+        // The agent asks for 5000 s, inside the organization ceiling, above the maximum of 3600 s.
+        assert_ceiling(&r, "limits.wallClockSeconds at installation");
     }
 
     #[test]

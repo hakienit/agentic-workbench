@@ -65,8 +65,8 @@ Wave 2 does not finish the gate. This table says what is left and why.
 | 1 | T11, harness only (new `support/hello.rs`, `harness_selftest.rs`, `s_service.rs`) | qa | nothing | all |
 | 2 | T12a `d_ignored.rs` | qa | T8 | all |
 | 2 | T12b `r_submit.rs` | qa | T9a | all |
-| 2 | T11 attack tests, `process` | qa | the harness; T10 for its actions; T7 to be green | T12a to T12c |
-| 2 | T12c attack tests, `container` | qa | the harness; T10 for its actions | T11 |
+| 2 | T11 attack tests, `process` | qa | the harness; T10 for its actions, with B1 before a bomb starts; T7 to be green | T12a to T12c |
+| 2 | T12c attack tests, `container` | qa | the harness; T10 for its actions, with B1 before a bomb starts | T11 |
 | 3 | T15 key lists of the four scripts | devops | T11, T12a to T12c | 11D-T0 |
 | 4 | T13b new guard at its call sites | devops | T13a, T11, T12c, T15 | nothing |
 | 3 | 11D-T0 relay criteria 11D-11 to 11D-19, 11D-23, 11D-24, 11D-28, 11D-29 read against `egress.rs`; result: a list of conflicts for the EM, no code | architect, security-reviewer | T7 merged | T15 |
@@ -88,6 +88,8 @@ Lanes with disjoint files:
 | Scripts and operator text | T13, T14, T15 | `scripts/`, `.github/workflows/ci.yml`, `deploy/README.md`, new `crates/wb-acceptance/tests/g_records.rs` and its data file, the guard lines named in T13 |
 
 11A-T5 and T9 share `api/runs_tests.rs`. One engineer does both; if two do, 11A-T5 merges first.
+
+11A-T5 as built: one constant, `MAX_CURSOR_STREAMS` = 1,500, holds in both directions. The encoder refuses a cursor of more than 1,500 streams: the client gets a 500 and the server writes a log line. The decoder rejects more than 1,500 with a 400. So the events of a run with more than 1,500 streams cannot be paged to the end. A run has one stream today, and from part B one more for each node that ran an execution of it. The later fix is a cursor that the server stores; no task has it yet (section 8, note 14).
 
 ### 2.2 Wave 3 and later
 
@@ -187,7 +189,7 @@ Known limits, for `docs/p0/08` §8 (written there):
 ### 3.3 Ceiling and submitter (T9)
 
 **Ceiling (12B-23, submit half of 12B-25).** In `policy/freeze.rs`:
-- `pub(crate) fn installation_maximum() -> LimitsLayer`: `memory_mb` 4096 and `wall_clock_seconds` 3600, taken from `baseline`; every other field unset. Wave 3 reads the same function for 12B-24.
+- `pub(super) fn installation_maximum() -> LimitsLayer` in `policy/freeze.rs`: `memory_mb` 4096 and `wall_clock_seconds` 3600, taken from `baseline`; every other field unset. `pub(super)` is enough: it opens the function to the whole module `policy`, and today only `freeze.rs` calls it. Wave 3 reads the same function for 12B-24; if that code is outside `policy`, that task widens it to `pub(crate)`.
 - Step 2 compares the request (agent and task) with it, as one more tier, after the project. Step 5 compares the finished snapshot with it. Failure: `validation.policy_ceiling`; the text names the field `limits.memoryMb` or `limits.wallClockSeconds` and the tier "installation".
 - A tier that sets a ceiling above the maximum is no fault. Only a request above the maximum is.
 - `timeoutMs` becomes whole seconds rounded **up**, so 3,600,001 ms is 3,601 s and is refused, never cut. Two cases of the unit test pin 3,600,000 and 3,600,001.
@@ -299,15 +301,20 @@ if { [ "${WB_SERVICE_TESTS:-}" != 1 ] || [ "${RUNNER_ENVIRONMENT:-}" != github-h
 - Covers: 12B-23, submit half of 12B-25, 12B-26.
 
 ### T10. Actions of the fake agent
-- Owner: backend. Tier: standard. securityReview: no. The crate is a test program and is in no release image (CI-11 keeps its texts out).
+- Owner: backend. Tier: standard. securityReview: yes, for the two bombs (requirement B1 below). The crate is a test program and is in no release image (CI-11 keeps its texts out).
 - Files: `crates/wb-fake-agent/src/{main,probe}.rs`.
 - Do: four additions.
   - `["proxy", target, bytes]`: after a `200` it sends `bytes` (a string, a list of numbers as `worker-fd` takes them, or a list that also holds `{"repeat": [byte, count]}`, so that 16 KiB fit into the input), reads up to 1 KiB until the peer closes, at most 30 s, and reports `status`, `received` (number of bytes) and `closed`. Without the third item it behaves as today.
   - `["udp", address, bytes]`: sends one datagram and waits 5 s for an answer; reports `errno` or `answered`.
-  - `["fork-bomb", seconds]`: starts children that start children, for at most 60 s, then ends the ones it can reach. It reports the highest number it saw.
-  - `["eat-memory", megabytes_per_step]`: takes and touches memory until it is stopped.
-- The last two need the word `"in-a-limit"` as last item, so that a slip in a test cannot start them on a developer's machine. Without it: "not tried". Both start only after the gate of the test opens (the existing `wait` step), and end at a second gate, so that the test can read the cgroup before and after.
-- Unit tests: the first two; the refusal without the word. The bombs themselves are never started by a unit test.
+  - `["fork-bomb", seconds, "in-a-limit"]`: starts children that start children, for at most 60 s. It reports `highest`, the number of processes that were started. The children hold a pipe of the agent as stdin and end when the agent dies, however it dies.
+  - `["eat-memory", megabytes_per_step, "in-a-limit"]`: takes and touches memory, for at most 120 s and at most 16 GiB, and writes the total after each step to `out/eat-memory.progress`. At its ceiling it takes no more and holds what it has.
+- The two bombs do nothing unless every guard holds. A guard that does not hold gives "not tried":
+  - **The word** `"in-a-limit"` is the last item, so that a slip in a test cannot start them on a developer's machine.
+  - **The start gate** is the file `go` in the output directory (`WB_OUTPUT_DIR`, called `out/` here). The agent waits for it for at most 600 s. **The stop gate** is the file `stop` there; it ends a bomb at any time. The test creates both, so it can read the cgroup before and after.
+  - **The limit (B1, security-reviewer; not in the first build of T10, to be added before T11 and T12c start a bomb).** `out/go` holds the limit that the test read from the cgroup file: the text of `pids.max` for `fork-bomb`, of `memory.max` (bytes) for `eat-memory`. Empty, `max` or not a number: not tried.
+  - **The cap (B1).** `fork-bomb` stops when the number of started processes reaches 4 times that limit, ends all of them and reports "cap reached". `eat-memory` holds at most 2 times that limit, and never more than 16 GiB. So a limit that does not hold costs a bounded number of processes and a bounded amount of memory.
+  - **The system (B1).** Both refuse on every system but Linux.
+- Unit tests: the first two actions; the refusal without the word; a `go` that is empty, `max`, text or a number; the two caps, with the clock and the spawner of the test; the refusal off Linux as a pure function. The bombs themselves are never started by a unit test.
 
 ### T11. Attack tests of the `process` profile
 - Owner: qa. Tier: critical. securityReview: no, but the security-reviewer reads the report of the first hosted run.
@@ -323,7 +330,11 @@ if { [ "${WB_SERVICE_TESTS:-}" != 1 ] || [ "${RUNNER_ENVIRONMENT:-}" != github-h
   - 12E-06, size: a valid beginning of a hello whose length promises more than 16 KiB, and 16,385 bytes of it; refused and counted once. Time: a hello that stops; the tunnel closes within 15 s, and `policy.denied` is **not** asserted. A third connection made meanwhile passes.
   - 12E-22: raw bytes, an SSH banner, and text without an end of line (counted at 10 s).
   - 12E-07: a UDP listener on port 53 of the node's private address, and one on an address of a documentation range that the test puts on `lo` in the place of a public resolver, as `t10c05` does for the metadata address (`Restore`, `net.ipv4.ip_unprivileged_port_start`). The query holds a name that is unique for the case. Neither listener sees it; without the profile both do.
-  - 12E-08 to 12E-10: a run without the cgroup of the worker fails; it is never a pass through the watchdog. Before the test opens the gate of the bomb it reads `pids.max` and `memory.max` and stops if they are not the expected limits. Before the second gate it reads the counters.
+  - 12E-08 to 12E-10: a run without the cgroup of the worker fails; it is never a pass through the watchdog. The order of each test is fixed:
+    1. The agent waits for `out/go`. The test finds the cgroup of this worker and reads `pids.max` and `memory.max`. If one is missing, is `max` or is not the expected limit, the test fails and never creates `go`.
+    2. It creates `out/go` with the value it read, `pids.max` for `fork-bomb` and `memory.max` for `eat-memory`; never a constant of the test. It writes the value to another name in `out/` and renames it, because the agent looks every 50 ms and must not see an empty file.
+    3. It reads the counters while the bomb runs, and then creates `out/stop`. It creates `stop` also when an assertion fails.
+    4. A report "not tried" or "cap reached" fails the test: the first proves nothing, the second says that the limit did not hold.
   - 12E-08: `pids.peak` is at most `maxProcesses` + 160, and the counter `max` of `pids.events` is above 0, else the bomb never reached the limit and the test fails. A kernel without `pids.peak`: the pass then means `pids.max` has the right value, the kernel refused at least one `fork` (`pids.events`), and no sample of `pids.current` was above the limit; the report says that the peak was not read.
   - 12E-09: `max_workers` of `Installed` is 4 already. The fake plane records the heartbeats, as `t10b13` does. "On time": no gap above 3 times the interval of `Welcome`. "Keeps its progress": the second execution emits numbered steps before, during and after the bomb, without a gap.
   - 12E-10: `memory.peak` is at most `memory.max`, and `memory.events` shows that the limit was reached. "The host keeps its memory": `oom_kill` of `/proc/vmstat` grows by no more than `oom_kill` of the attempt's `memory.events` (the first counter includes kills inside a cgroup), and `MemAvailable` never falls by more than `memoryMb` + 1 GiB. On a machine that does not account swap (P9) the report names the case. `max_rss_bytes` of `WORKER_EXITED` is a second witness.
@@ -334,7 +345,7 @@ if { [ "${WB_SERVICE_TESTS:-}" != 1 ] || [ "${RUNNER_ENVIRONMENT:-}" != github-h
 - Three pieces, each merged by itself:
   - **T12a**, `d_ignored.rs`, after T8 only: `t12e12_` (N entries, an ignored folder as one) and `t12e13_` (a left-out file whose name looks like a key and holds a unique mark; the raw spool and the node log are searched with `support/scan.rs`, and a control proves that the search finds the mark). The audit record is not tested here: the daemon sends no name, so such a test proves nothing. 12E-13 stays partial.
   - **T12b**, `r_submit.rs`, after T9a only: `t12b23_` (3,600,001 ms and 4097 MB refused) and `t12b25a_` (3,600,000 ms and 4096 MB pass, and the snapshot holds exactly these values). No `t12b26_`: see T9.
-  - **T12c**, `d_container.rs`, after T10: `t12e07k_` and `t12e10k_`, on both runtimes, with the rules of T11 for the listener and the counters.
+  - **T12c**, `d_container.rs`, after T10: `t12e07k_` and `t12e10k_`, on both runtimes, with the rules of T11 for the listener and the counters. `t12e10k_` follows the four steps of T11: it reads `memory.max` of the cgroup of the container first, puts that value into `out/go`, and ends the bomb with `out/stop`. The test writes them in the folder of the host that is `/work/out` in the container.
 - Covers: 12E-07 and 12E-10 for `container`, 12E-12, 12E-13 (partial), 12B-23, 12B-25a.
 
 ### T13. The option of 12E-20
@@ -459,7 +470,7 @@ The [L] and [K] tests use the feed of WB-010 and the fake agent, as in the first
 | A slow client holds a place of the 64 for 10 s more | code-reviewer; the 65th still gets 503, 12E-06 |
 | A CLI opens spare connections and is counted as denied | rule "closes without bytes counts nothing"; the real CLI is seen first in part G |
 | The submitter check races with a disable, or deadlocks | security-reviewer (locks), code-reviewer (order); test with a held lock |
-| A fork bomb leaves the runner or a developer's machine unusable | code-reviewer, T10 (the word) and T11 (no run without the cgroup) |
+| A fork bomb leaves the runner or a developer's machine unusable | security-reviewer, T10 (B1: the limit in `out/go`, the caps, Linux only); code-reviewer, T11 and T12c (the cgroup is read before `go` exists) |
 | The option of T13 is set by habit, or in CI | security-reviewer; `pipeline-check.sh` |
 | The option reaches the service tests, which empty the data folder of a real node | security-reviewer, T13: `guard()` of `s_service.rs` is unchanged |
 | A definition with a timeout above 3600 s worked before and now fails at submit | wanted (12B-23); `deploy/README.md`, section "Upgrade", gets one line (T14) |
@@ -500,6 +511,9 @@ None stops the tasks named beside it, except where said.
 9. **Names:** `WB_SANDBOX_CHECK_MACHINE` and its value; the actions of T10.
 10. **The option for `service-check.sh`** (3.4). 12F-01 cannot run whole without it, and it loosens a third guard. Recommended: design it in the task of 12F, when 12-PM-8 is answered.
 11. **12-PM-9, restore:** which recommendation goes to the PM, (a) or (b)? The two opinions are in T16.
+12. **For the build of T11 and T12c: can the test user write to `out/`?** Not confirmed for the two places where the bombs run: under the system unit the folder belongs to the user of the service, and in a container to the user of the mapping. qa confirms both before it writes the tests of 12E-08 to 12E-10. If it cannot, the test creates `go` and `stop` with the `sudo` helper that the harness has already, readable for the agent. The mode of the folder in the product does not change for a test.
+13. **T17, the cluster gate.** The text of T17 says that the gate is held until the database is gone. In the code as built `create` releases it when it ends. The server engineer may change the code to hold it. Open until then; the text of T17 stays as it is.
+14. **To tell the PM later, no decision now:** the events of a run that used more than about 1,500 nodes cannot be read to the end through the API (11A-T5). The stored cursor removes this limit. It becomes a ticket when an installation comes near that size.
 
 **Needs a change of the spec** (by the EM or the product-analyst; no task of Wave 2 waits for it, and no criterion gets weaker):
 

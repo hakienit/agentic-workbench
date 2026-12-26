@@ -693,6 +693,10 @@ pub(crate) mod testing {
         super_url: String,
         pub app: Arc<Db>,
         owner: Db,
+        // The shared cluster gate stays held until the database is gone: these fields drop after
+        // `Drop::drop` has run `DROP DATABASE`, the connection before the pool that owns it.
+        _gate: Conn,
+        _admin: Db,
     }
 
     impl TestDb {
@@ -735,6 +739,8 @@ pub(crate) mod testing {
             TestDb {
                 app: Arc::new(Db::connect(&app_url, 8).await.expect("app role")),
                 owner: Db::connect(&owner_url, 2).await.expect("owner"),
+                _gate: gate,
+                _admin: admin,
                 owner_url,
                 super_url,
                 app_url,

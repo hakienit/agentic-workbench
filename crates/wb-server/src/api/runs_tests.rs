@@ -755,6 +755,24 @@ async fn a_definition_gets_the_next_version_and_an_agent_of_another_project_is_r
 
 // ---- HTTP ----
 
+/// The routes with `caller` already authenticated, over the state of `w`.
+fn app(w: &World, caller: &Caller) -> Router {
+    let mut router = Router::new();
+    for m in mounts::all() {
+        router = router.route(m.path, m.handler);
+    }
+    let caller = caller.clone();
+    router
+        .layer(middleware::from_fn(move |mut req: Request, next: Next| {
+            let caller = caller.clone();
+            async move {
+                req.extensions_mut().insert(caller);
+                next.run(req).await
+            }
+        }))
+        .with_state(w.state.clone())
+}
+
 async fn send(
     w: &World,
     caller: &Caller,
@@ -763,20 +781,7 @@ async fn send(
     key: Option<&str>,
     body: Option<Value>,
 ) -> (u16, Value) {
-    let mut router = Router::new();
-    for m in mounts::all() {
-        router = router.route(m.path, m.handler);
-    }
-    let caller = caller.clone();
-    let app = router
-        .layer(middleware::from_fn(move |mut req: Request, next: Next| {
-            let caller = caller.clone();
-            async move {
-                req.extensions_mut().insert(caller);
-                next.run(req).await
-            }
-        }))
-        .with_state(w.state.clone());
+    let app = app(w, caller);
     let mut b = crate::api::state::testing::request(method, uri);
     if let Some(k) = key {
         b = b.header("idempotency-key", k);
@@ -1484,5 +1489,85 @@ async fn a_run_with_more_streams_than_a_cursor_holds_ends_in_an_internal_error()
     }
     // Seven full pages carry at most 1,400 streams; the eighth needs more than 1,500.
     assert_eq!(statuses, [200, 200, 200, 200, 200, 200, 200, 500]);
+    w.db.drop_database().await;
+}
+
+/// A cursor of `n` invented streams (ids 1 to `n`, sequence 0), in the form of the server.
+fn invented_cursor(n: u128) -> String {
+    use base64::Engine as _;
+    let mut bytes = Vec::new();
+    for i in 1..=n {
+        bytes.extend_from_slice(Uuid::from_u128(i).as_bytes());
+        bytes.extend_from_slice(&0u64.to_be_bytes());
+    }
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// 11A-T5: a cursor of 1,500 streams is 48,000 characters in the request line. A unit test of
+/// `decode_cursor` cannot show that the HTTP server library takes such a line (the `http` crate
+/// refuses a URI above 65,534), so this goes through `axum::serve` and a socket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cursor_of_1500_streams_crosses_the_real_listener_and_1501_is_refused_cleanly() {
+    let w = world().await;
+    let def = definition(&w, "one", vec![task("a", w.agent, &[])]).await;
+    let run = w
+        .state
+        .workflow
+        .submit_run(&request(&w, def, "k", &w.caller))
+        .await
+        .unwrap()
+        .id
+        .as_uuid();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(axum::serve(listener, app(&w, &w.caller)).into_future());
+    let get = move |n: u128, limit: u32| {
+        let uri = format!(
+            "/api/v1/workflow-runs/{run}/events?limit={limit}&cursor={}",
+            invented_cursor(n)
+        );
+        tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            let line = format!("GET {uri} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            assert!(
+                line.len() > 48_000,
+                "the request line is the 48,000 characters"
+            );
+            s.write_all(line.as_bytes()).unwrap();
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).unwrap();
+            String::from_utf8_lossy(&out).into_owned()
+        })
+    };
+    // 1,500 streams, a page that is not full: 200 and the events of the run stream.
+    let ok = get(1_500, 200).await.unwrap();
+    assert!(
+        ok.starts_with("HTTP/1.1 200 "),
+        "{}",
+        &ok[..ok.len().min(300)]
+    );
+    assert!(ok.contains("\"items\":[{"), "{}", &ok[..ok.len().min(300)]);
+    assert!(!ok.contains("nextCursor"));
+    // 1,501 streams: 400 on the field `cursor`, not a reset and not a 414/431 of the library.
+    let bad = get(1_501, 200).await.unwrap();
+    assert!(
+        bad.starts_with("HTTP/1.1 400 "),
+        "{}",
+        &bad[..bad.len().min(300)]
+    );
+    assert!(bad.contains("\"field\":\"cursor\""), "{bad}");
+    // 1,500 invented streams and a full page: the next cursor would hold 1,501. The server says
+    // so with a plain 500 (a limit of the server, logged); the answer is complete, not a reset.
+    let full = get(1_500, 1).await.unwrap();
+    assert!(
+        full.starts_with("HTTP/1.1 500 "),
+        "{}",
+        &full[..full.len().min(300)]
+    );
+    assert!(full.contains("internal.error"));
+    server.abort();
     w.db.drop_database().await;
 }

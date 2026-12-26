@@ -283,7 +283,7 @@ fn decode_cursor(page: &PageQuery) -> Result<BTreeMap<Uuid, i64>, ApiError> {
     }
 
     let mut result = BTreeMap::new();
-    let mut last_stream = Uuid::nil();
+    let mut last_stream = None::<Uuid>;
     for i in 0..count {
         let offset = i * 24;
         let stream_bytes = &bytes[offset..offset + 16];
@@ -294,10 +294,10 @@ fn decode_cursor(page: &PageQuery) -> Result<BTreeMap<Uuid, i64>, ApiError> {
         let seq = i64::try_from(seq_u64).map_err(|_| bad())?;
 
         // Streams must be strictly ascending (no repeats, no unordered).
-        if stream_id <= last_stream {
+        if last_stream.is_some_and(|last| stream_id <= last) {
             return Err(bad());
         }
-        last_stream = stream_id;
+        last_stream = Some(stream_id);
         result.insert(stream_id, seq);
     }
 
@@ -372,6 +372,18 @@ async fn list_events(
         *at = (*at).max(seq);
     }
     let next_cursor = if rows.len() as i64 == page.limit {
+        // A caller may invent ids to fill the cursor, so this is warn, not error: it is a limit
+        // of the cursor, and the log line names the run (never the cursor).
+        // ponytail: ids that are no stream of the run stay in the cursor (dropping a stream that
+        // is only quiet would repeat its events); a stored cursor lifts the limit.
+        if cursor.len() > MAX_CURSOR_STREAMS {
+            tracing::warn!(
+                %run_id,
+                streams = cursor.len(),
+                "event cursor above the limit of {MAX_CURSOR_STREAMS} streams"
+            );
+            return Err(ApiError::internal());
+        }
         Some(encode_cursor(&cursor)?)
     } else {
         None
@@ -406,80 +418,68 @@ async fn list_evidence(
 mod cursor_tests {
     use super::*;
 
+    /// The cursor text of entries `(stream, sequence)` in the order given.
+    fn raw(entries: &[(u128, u64)]) -> String {
+        let mut bytes = Vec::new();
+        for (stream, seq) in entries {
+            bytes.extend_from_slice(Uuid::from_u128(*stream).as_bytes());
+            bytes.extend_from_slice(&seq.to_be_bytes());
+        }
+        URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    fn decode(text: String) -> Result<BTreeMap<Uuid, i64>, ApiError> {
+        decode_cursor(&PageQuery {
+            cursor: Some(text),
+            limit: 10,
+        })
+    }
+
+    /// Every bad cursor is the same 400 on the field `cursor`.
+    fn assert_bad(r: Result<BTreeMap<Uuid, i64>, ApiError>, what: &str) {
+        let e = r.expect_err(what);
+        assert_eq!(e.status, StatusCode::BAD_REQUEST, "{what}");
+        assert_eq!(e.code, "input.invalid", "{what}");
+        assert_eq!(e.field.as_deref(), Some("cursor"), "{what}");
+    }
+
     #[test]
     fn encode_decode_roundtrip() {
         let mut cursor = BTreeMap::new();
         cursor.insert(Uuid::from_u128(1), 100);
         cursor.insert(Uuid::from_u128(2), 200);
         cursor.insert(Uuid::from_u128(3), 300);
+        assert_eq!(
+            decode(encode_cursor(&cursor).expect("encode")).expect("decode"),
+            cursor
+        );
+    }
 
-        let encoded = encode_cursor(&cursor).expect("encode");
-        let decoded = decode_cursor(&PageQuery {
-            cursor: Some(encoded),
-            limit: 10,
-        })
-        .expect("decode");
-
-        assert_eq!(decoded, cursor);
+    #[test]
+    fn the_first_stream_may_be_the_nil_uuid() {
+        let got =
+            decode(raw(&[(0, 5), (1, 6)])).expect("a nil stream id is ordered like any other");
+        assert_eq!(got.len(), 2);
     }
 
     #[test]
     fn reject_unordered_streams() {
-        // Build a cursor with streams out of order by directly manipulating the binary format.
-        let binary = {
-            let mut bytes = Vec::new();
-            // First entry: stream id 2
-            bytes.extend_from_slice(Uuid::from_u128(2).as_bytes());
-            bytes.extend_from_slice(&(200u64).to_be_bytes());
-            // Second entry: stream id 1 (before 2, violates ascending order)
-            bytes.extend_from_slice(Uuid::from_u128(1).as_bytes());
-            bytes.extend_from_slice(&(100u64).to_be_bytes());
-            URL_SAFE_NO_PAD.encode(bytes)
-        };
-
-        let result = decode_cursor(&PageQuery {
-            cursor: Some(binary),
-            limit: 10,
-        });
-
-        assert!(result.is_err());
+        assert_bad(decode(raw(&[(2, 200), (1, 100)])), "unordered");
     }
 
     #[test]
     fn reject_repeated_streams() {
-        let binary = {
-            let mut bytes = Vec::new();
-            let stream = Uuid::from_u128(1);
-            bytes.extend_from_slice(stream.as_bytes());
-            bytes.extend_from_slice(&(100u64).to_be_bytes());
-            bytes.extend_from_slice(stream.as_bytes());
-            bytes.extend_from_slice(&(200u64).to_be_bytes());
-            URL_SAFE_NO_PAD.encode(bytes)
-        };
-
-        let result = decode_cursor(&PageQuery {
-            cursor: Some(binary),
-            limit: 10,
-        });
-
-        assert!(result.is_err());
+        assert_bad(decode(raw(&[(1, 100), (1, 200)])), "repeated");
     }
 
     #[test]
     fn max_1500_streams_pass() {
         let mut cursor = BTreeMap::new();
-        for i in 1..=1_500 {
-            cursor.insert(Uuid::from_u128(i as u128), i as i64);
+        for i in 1..=1_500u128 {
+            cursor.insert(Uuid::from_u128(i), i as i64);
         }
-
-        let encoded = encode_cursor(&cursor).expect("encode");
-        let decoded = decode_cursor(&PageQuery {
-            cursor: Some(encoded),
-            limit: 10,
-        })
-        .expect("decode");
-
-        assert_eq!(decoded.len(), 1_500);
+        let decoded = decode(encode_cursor(&cursor).expect("encode")).expect("decode");
+        assert_eq!(decoded, cursor);
     }
 
     #[test]
@@ -491,110 +491,62 @@ mod cursor_tests {
         // Out: the server never hands the client a cursor that it would refuse (an internal error).
         let out = encode_cursor(&cursor).expect_err("1,501 streams do not encode");
         assert_eq!(out.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(out.code, "internal.error");
         // In: a well-formed cursor of 1,501 streams, built by hand, is a 400.
-        let mut bytes = Vec::new();
-        for (stream, seq) in &cursor {
-            bytes.extend_from_slice(stream.as_bytes());
-            bytes.extend_from_slice(&u64::try_from(*seq).unwrap().to_be_bytes());
-        }
-        let back = decode_cursor(&PageQuery {
-            cursor: Some(URL_SAFE_NO_PAD.encode(bytes)),
-            limit: 10,
-        })
-        .expect_err("1,501 streams do not decode");
-        assert_eq!(back.status, StatusCode::BAD_REQUEST);
+        let entries: Vec<(u128, u64)> = (1..=1_501).map(|i| (i, i as u64)).collect();
+        assert_bad(decode(raw(&entries)), "1,501 streams");
     }
 
     #[test]
     fn reject_invalid_base64() {
-        let result = decode_cursor(&PageQuery {
-            cursor: Some("!!!".to_string()),
-            limit: 10,
-        });
-        assert!(result.is_err());
+        assert_bad(decode("!!!".to_owned()), "not base64");
     }
 
     #[test]
     fn reject_bad_length() {
-        let binary = URL_SAFE_NO_PAD.encode(b"not_multiple_of_24");
-        let result = decode_cursor(&PageQuery {
-            cursor: Some(binary),
-            limit: 10,
-        });
-        assert!(result.is_err());
+        assert_bad(
+            decode(URL_SAFE_NO_PAD.encode(b"not_multiple_of_24")),
+            "length",
+        );
     }
 
     #[test]
     fn reject_padding_in_base64url() {
-        let valid_cursor = {
-            let mut bytes = Vec::new();
-            let stream = Uuid::from_u128(1);
-            bytes.extend_from_slice(stream.as_bytes());
-            bytes.extend_from_slice(&(100u64).to_be_bytes());
-            URL_SAFE_NO_PAD.encode(bytes)
-        };
-
-        // Add padding to make it invalid.
-        let invalid_cursor = format!("{}=", valid_cursor);
-
-        let result = decode_cursor(&PageQuery {
-            cursor: Some(invalid_cursor),
-            limit: 10,
-        });
-        assert!(result.is_err());
+        // 24 bytes encode to 32 characters with no padding; `=` after them is refused.
+        let valid = raw(&[(1, 100)]);
+        assert!(decode(valid.clone()).is_ok());
+        assert_bad(decode(format!("{valid}=")), "padding");
+        // 25 bytes need padding to be a full group: the padded form is refused as well.
+        let padded = base64::engine::general_purpose::URL_SAFE.encode([7u8; 25]);
+        assert!(padded.ends_with('='));
+        assert_bad(decode(padded), "padded");
     }
 
     #[test]
     fn reject_plus_and_slash_in_base64url() {
-        let binary_with_plus_slash = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz+/";
-
-        let result = decode_cursor(&PageQuery {
-            cursor: Some(binary_with_plus_slash.to_string()),
-            limit: 10,
-        });
-        assert!(result.is_err());
+        // A valid 24-byte cursor whose text has `-` and `_`: the same text with `+` and `/` (the
+        // standard alphabet) must be refused although the bytes are the same.
+        let entries = [(0xfbff_fbff_fbff_u128, u64::MAX >> 1)];
+        let valid = raw(&entries);
+        assert!(
+            valid.contains('-') || valid.contains('_'),
+            "the fixture must use the URL-safe letters: {valid}"
+        );
+        assert_eq!(decode(valid.clone()).expect("the url-safe form").len(), 1);
+        let standard = valid.replace('-', "+").replace('_', "/");
+        assert_ne!(standard, valid);
+        assert_bad(decode(standard), "standard alphabet");
     }
 
     #[test]
     fn reject_old_json_format() {
-        // Old JSON format: {"uuid-string": sequence}
-        let old_json =
-            URL_SAFE_NO_PAD.encode(r#"{"00000000-0000-0000-0000-000000000001":100}"#.as_bytes());
-
-        let result = decode_cursor(&PageQuery {
-            cursor: Some(old_json),
-            limit: 10,
-        });
-        assert!(result.is_err());
+        let old_json = URL_SAFE_NO_PAD.encode(br#"{"00000000-0000-0000-0000-000000000001":100}"#);
+        assert_bad(decode(old_json), "json");
     }
 
     #[test]
     fn reject_sequence_above_i64_max() {
-        // A sequence value above i64::MAX is refused.
-        let binary = {
-            let mut bytes = Vec::new();
-            bytes.extend_from_slice(Uuid::from_u128(1).as_bytes());
-            // u64::MAX, which is above i64::MAX
-            bytes.extend_from_slice(&u64::MAX.to_be_bytes());
-            URL_SAFE_NO_PAD.encode(bytes)
-        };
-
-        let result = decode_cursor(&PageQuery {
-            cursor: Some(binary),
-            limit: 10,
-        });
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn encode_rejects_too_many_streams() {
-        // Encode should reject more than MAX_CURSOR_STREAMS.
-        let mut cursor = BTreeMap::new();
-        for i in 0..=MAX_CURSOR_STREAMS {
-            cursor.insert(Uuid::from_u128(i as u128), i as i64);
-        }
-
-        let result = encode_cursor(&cursor);
-        assert!(result.is_err());
+        assert_bad(decode(raw(&[(1, i64::MAX as u64 + 1)])), "above i64::MAX");
+        assert_eq!(decode(raw(&[(1, i64::MAX as u64)])).unwrap().len(), 1);
     }
 }
