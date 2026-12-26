@@ -17,6 +17,10 @@
 //!   line of each connection that is still open, is reported before it returns, so the last count is
 //!   written before `WORKER_EXITED`. No report comes after it. Drop does the same.
 //!
+//! - A `CONNECT` that is allowed gets the answer 200, and then the proxy reads the first bytes of the
+//!   client before one byte passes either way: they must be a ClientHello that names the host of the
+//!   `CONNECT`, or, with `allowPlainHttp`, a request line (docs/specs/WB-012-tasks-2.md section 3.2).
+//!
 //! The relay in the worker decides nothing: who can reach the socket meets these rules.
 
 use std::collections::HashMap;
@@ -35,11 +39,18 @@ use std::time::{Duration, Instant};
 use wb_domain::policy::Network;
 use wb_domain::redact::Redactor;
 
+use hello::First;
+
+mod hello;
+
 /// The name of the socket in `run/`.
 pub const SOCKET: &str = "proxy.sock";
 /// Connections of one execution at a time; an unfinished name resolution holds one too.
 const PLACES: usize = 64;
 const HEAD_MAX: usize = 16 * 1024;
+/// What is read from a client after the head of a `CONNECT` before it has a verdict: the bytes that
+/// came behind the head too.
+const HELLO_MAX: usize = 16 * 1024;
 /// The longest host name of the DNS.
 const HOST_SHOWN: usize = 253;
 /// For the head, the name resolution and the connection together.
@@ -321,26 +332,30 @@ impl Shared {
 
     /// Counts, then answers 403: who reads the answer finds the refusal counted.
     fn refuse(&self, client: &UnixStream, host: &str, port: u16) -> io::Result<()> {
-        let target = (label(&self.redactor, host), port);
-        {
-            let mut groups = lock(&self.groups);
-            if !groups.closed {
-                let now = Instant::now();
-                self.sums(&mut groups, now);
-                // Counted first: `count()` in the report has this refusal.
-                self.count.fetch_add(1, Ordering::SeqCst);
-                if groups.refusal(now) {
-                    (self.report)(Report::Refused {
-                        host: target.0.clone(),
-                        port,
-                    });
-                }
-                if let Some(due) = groups.note(target, now, self.net.window) {
-                    self.send(due);
-                }
-            }
-        }
+        self.deny(host, port);
         answer(client, "403 Forbidden")
+    }
+
+    /// Counts and reports one refusal, and answers nothing.
+    fn deny(&self, host: &str, port: u16) {
+        let target = (label(&self.redactor, host), port);
+        let mut groups = lock(&self.groups);
+        if groups.closed {
+            return;
+        }
+        let now = Instant::now();
+        self.sums(&mut groups, now);
+        // Counted first: `count()` in the report has this refusal.
+        self.count.fetch_add(1, Ordering::SeqCst);
+        if groups.refusal(now) {
+            (self.report)(Report::Refused {
+                host: target.0.clone(),
+                port,
+            });
+        }
+        if let Some(due) = groups.note(target, now, self.net.window) {
+            self.send(due);
+        }
     }
 }
 
@@ -643,12 +658,83 @@ fn serve(conn: &Conn, client: &UnixStream, place: &Arc<Place>) -> io::Result<()>
     if !conn.server(&server) {
         return Ok(());
     }
-    client.set_read_timeout(None)?;
     match request.body {
-        None => tunnel(client, &server, &rest, &line),
+        None => {
+            (&*client).write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
+            // The client speaks only after the 200; its time starts here.
+            let deadline = Instant::now() + shared.net.limit;
+            let heard = hear(conn, client, rest, &request.host, port, deadline)?;
+            let Some(heard) = heard else {
+                return Ok(());
+            };
+            // The wait is over: its time limit must not cut the tunnel.
+            client.set_read_timeout(None)?;
+            tunnel(client, &server, &heard, &line)
+        }
         Some(length) => {
+            client.set_read_timeout(None)?;
             server.set_read_timeout(Some(shared.net.idle))?;
             plain(client, &server, &request.forward, &rest, length, &line)
+        }
+    }
+}
+
+/// Reads from the client until the first bytes have a verdict. Nothing is written to either side
+/// here. `Some`: they pass, and these are the bytes read, which go to the server unchanged. `None`:
+/// the connection is over, and its refusal, if there is one, is counted. `rest` came behind the head
+/// of the `CONNECT`; it counts toward `HELLO_MAX` like the rest.
+fn hear(
+    conn: &Conn,
+    mut client: &UnixStream,
+    rest: Vec<u8>,
+    host: &str,
+    port: u16,
+    deadline: Instant,
+) -> io::Result<Option<Vec<u8>>> {
+    let shared = &conn.shared;
+    let plain = shared.rules.allow_plain_http;
+    let mut read = rest;
+    let mut block = [0; 4096];
+    loop {
+        match hello::first(&read, plain) {
+            First::Tls(Some(name)) if hello::same_host(&name, host) => return Ok(Some(read)),
+            First::Http if plain => return Ok(Some(read)),
+            First::More if read.len() < HELLO_MAX => {}
+            // Another name, no name, a hello that breaks a rule, other bytes, or too many bytes.
+            _ => {
+                conn.refused();
+                shared.deny(host, port);
+                return Ok(None);
+            }
+        }
+        let room = HELLO_MAX.saturating_sub(read.len()).min(block.len());
+        let left = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero());
+        let got = match left {
+            Some(left) => {
+                client.set_read_timeout(Some(left))?;
+                client.read(block.get_mut(..room).unwrap_or_default())
+            }
+            None => Err(io::ErrorKind::TimedOut.into()),
+        };
+        match got {
+            Ok(n) if n > 0 => read.extend_from_slice(block.get(..n).unwrap_or_default()),
+            // A signal is not the end of the client; the deadline bounds the loop.
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            // The end of the client, a failed read, or the time. A stop shuts the socket down: that
+            // is not the client, so it counts nothing, whatever came.
+            _ => {
+                if !lock(&shared.open).stopped
+                    && read.first().is_some_and(|b| *b != hello::HANDSHAKE)
+                {
+                    // Bytes that are not TLS and not decided: with `allowPlainHttp`, text that has no
+                    // end of line. 12E-22 asks for a refusal for every kind of bytes but HTTP.
+                    conn.refused();
+                    shared.deny(host, port);
+                }
+                return Ok(None);
+            }
         }
     }
 }
@@ -705,10 +791,10 @@ fn resolve(
 }
 
 /// Bytes pass both ways until both sides have ended.
-fn tunnel(mut client: &UnixStream, server: &TcpStream, rest: &[u8], line: &Line) -> io::Result<()> {
-    client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
+/// `first` is what the client has said so far; it is the first thing that the server gets.
+fn tunnel(client: &UnixStream, server: &TcpStream, first: &[u8], line: &Line) -> io::Result<()> {
     let mut to = Counted(server, &line.sent);
-    to.write_all(rest)?;
+    to.write_all(first)?;
     thread::scope(|scope| {
         thread::Builder::new().spawn_scoped(scope, || {
             match io::copy(&mut { server }, &mut Counted(client, &line.received)) {
@@ -1108,6 +1194,7 @@ mod tests {
 
     use wb_domain::policy::NetworkAllow;
 
+    use super::hello::build;
     use super::*;
     use crate::identity::testing::TempDir;
 
@@ -1571,11 +1658,71 @@ mod tests {
         }
     }
 
-    fn read_all(mut stream: &UnixStream) -> String {
+    fn read_all(stream: &UnixStream) -> String {
+        String::from_utf8_lossy(&read_bytes(stream)).into_owned()
+    }
+
+    fn read_bytes(mut stream: &UnixStream) -> Vec<u8> {
         let mut answer = Vec::new();
         // A reset after the answer is an end too.
         let _ = stream.read_to_end(&mut answer);
-        String::from_utf8_lossy(&answer).into_owned()
+        answer
+    }
+
+    const HEAD: &str = "CONNECT a.example:443 HTTP/1.1\r\n\r\n";
+    /// The 200 of a tunnel, and with it all that the proxy says when it refuses after the 200.
+    const OPEN: &str = "HTTP/1.1 200 Connection Established\r\n\r\n";
+
+    /// A server that records what each connection sends until its end, one record for each.
+    fn recorder() -> (SocketAddr, mpsc::Receiver<Vec<u8>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (send, got) = mpsc::channel();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let send = send.clone();
+                thread::spawn(move || {
+                    let mut read = Vec::new();
+                    let _ = (&stream).read_to_end(&mut read);
+                    let _ = send.send(read);
+                });
+            }
+        });
+        (address, got)
+    }
+
+    /// What the server of `recorder` got from the next connection that has ended.
+    fn delivered(got: &mpsc::Receiver<Vec<u8>>) -> Vec<u8> {
+        got.recv_timeout(Duration::from_secs(5))
+            .expect("the server connection ends")
+    }
+
+    /// The answer of the proxy to `CONNECT target` and then `bytes`, after which the client ends its
+    /// side; up to the close.
+    fn tunnel_answer(fixture: &Fixture, target: &str, bytes: &[u8]) -> Vec<u8> {
+        let mut stream = fixture.connect();
+        // The proxy may close before it has taken everything.
+        let _ = stream.write_all(format!("CONNECT {target} HTTP/1.1\r\n\r\n").as_bytes());
+        let _ = stream.write_all(bytes);
+        let _ = stream.shutdown(Shutdown::Write);
+        read_bytes(&stream)
+    }
+
+    /// Waits until no connection is left in the proxy.
+    fn quiet(fixture: &Fixture) {
+        let shared = Arc::clone(&fixture.proxy.as_ref().unwrap().shared);
+        let until = Instant::now() + Duration::from_secs(5);
+        while !lock(&shared.open).streams.is_empty() || shared.places.load(Ordering::SeqCst) > 0 {
+            assert!(Instant::now() < until, "a connection stays");
+            thread::sleep(TICK);
+        }
+    }
+
+    fn refused_line(host: &str, port: u16) -> Report {
+        Report::Refused {
+            host: host.to_owned(),
+            port,
+        }
     }
 
     /// A server that sends back what it gets, on every connection.
@@ -1630,21 +1777,26 @@ mod tests {
         });
         let fixture = Fixture::new(rules(&[("a.example", &[443])]), names, echo());
         let mut stream = fixture.connect();
-        // Bytes that come with the head belong to the tunnel.
+        // The first part of the hello comes with the head, and it belongs to the tunnel, after the
+        // verdict. What comes behind the hello is the tunnel's.
+        let hello = build::hello(Some("a.example"));
+        let (early, late) = hello.split_at(hello.len() / 2);
         stream
-            .write_all(b"CONNECT a.example:443 HTTP/1.1\r\n\r\nearly ")
+            .write_all(&[HEAD.as_bytes(), early].concat())
             .unwrap();
-        stream.write_all(b"late").unwrap();
+        stream.write_all(late).unwrap();
+        stream.write_all(b"after").unwrap();
         stream.shutdown(Shutdown::Write).unwrap();
         assert_eq!(
-            read_all(&stream),
-            "HTTP/1.1 200 Connection Established\r\n\r\nearly late"
+            read_bytes(&stream),
+            [OPEN.as_bytes(), &hello, b"after"].concat()
         );
         assert_eq!(*lock(&fixture.dialled), [SocketAddr::new(ip(PUBLIC), 443)]);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(fixture.count(), 0);
-        // "early late" there and back.
-        assert_eq!(fixture.logged(1), [allowed("a.example", 443, 10, 10)]);
+        // The hello and "after" there and back.
+        let bytes = hello.len() as u64 + 5;
+        assert_eq!(fixture.logged(1), [allowed("a.example", 443, bytes, bytes)]);
     }
 
     #[test]
@@ -1777,22 +1929,41 @@ mod tests {
         let allow = rules(&[("a.example", &[443])]);
         let mut fixture = Fixture::new(allow, names(|_| vec![PUBLIC]), echo());
         let mut stream = fixture.connect();
-        stream
-            .write_all(b"CONNECT a.example:443 HTTP/1.1\r\n\r\n")
-            .unwrap();
+        stream.write_all(HEAD.as_bytes()).unwrap();
         // The answer first: these bytes do not come with the head.
         let mut answer = [0; 39];
         stream.read_exact(&mut answer).unwrap();
-        stream.write_all(b"abc").unwrap();
-        let mut back = [0; 3];
+        let hello = build::hello(Some("a.example"));
+        stream.write_all(&hello).unwrap();
+        let mut back = vec![0; hello.len()];
         stream.read_exact(&mut back).unwrap();
-        assert_eq!(&back, b"abc");
+        assert_eq!(back, hello);
         thread::sleep(Duration::from_millis(50));
         fixture.stop();
-        let line = [allowed("a.example", 443, 3, 3)];
+        let n = hello.len() as u64;
+        let line = [allowed("a.example", 443, n, n)];
         assert_eq!(*lock(&fixture.logged), line);
         thread::sleep(Duration::from_millis(100));
         assert_eq!(*lock(&fixture.logged), line, "also its end reported it");
+    }
+
+    /// The same stop while the proxy still waits for the hello: the line is reported once, with
+    /// nothing sent, and no refusal comes with it.
+    #[test]
+    fn a_stop_reports_the_line_of_a_connection_that_waits_for_its_hello_once() {
+        let allow = rules(&[("a.example", &[443])]);
+        let mut fixture = Fixture::new(allow, names(|_| vec![PUBLIC]), echo());
+        let mut stream = fixture.connect();
+        stream.write_all(HEAD.as_bytes()).unwrap();
+        let mut answer = [0; 39];
+        stream.read_exact(&mut answer).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        assert!(fixture.stop().is_empty());
+        let line = [allowed("a.example", 443, 0, 0)];
+        assert_eq!(*lock(&fixture.logged), line);
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(*lock(&fixture.logged), line, "also its end reported it");
+        assert_eq!(read_bytes(&stream), b"");
     }
 
     /// The thread of this connection is still busy: only the stop can report it in time.
@@ -2155,6 +2326,63 @@ mod tests {
         }
     }
 
+    /// The same with the tunnels open: each has sent its hello and has it back.
+    #[test]
+    fn the_65th_connection_is_not_served_while_the_others_have_open_tunnels() {
+        let allow = rules(&[("a.example", &[443])]);
+        let fixture = Fixture::new(allow, names(|_| vec![PUBLIC]), echo());
+        let hello = build::hello(Some("a.example"));
+        let held: Vec<UnixStream> = (0..PLACES)
+            .map(|_| {
+                let mut stream = fixture.connect();
+                stream
+                    .write_all(&[HEAD.as_bytes(), &hello].concat())
+                    .unwrap();
+                let mut back = vec![0; OPEN.len() + hello.len()];
+                stream.read_exact(&mut back).unwrap();
+                assert_eq!(back, [OPEN.as_bytes(), &hello].concat());
+                stream
+            })
+            .collect();
+        assert!(
+            read_all(&fixture.connect()).starts_with("HTTP/1.1 503 "),
+            "the 65th"
+        );
+        drop(held);
+        let until = Instant::now() + Duration::from_secs(5);
+        while fixture.status("b.example:1") != FORBIDDEN {
+            assert!(Instant::now() < until, "no place came free");
+            thread::sleep(TICK);
+        }
+        assert_eq!(fixture.count(), 1, "only the last one was refused");
+    }
+
+    /// A connection that has its 200 and waits for its hello keeps its place too.
+    #[test]
+    fn the_65th_connection_is_not_served_while_the_others_wait_for_their_hello() {
+        let allow = rules(&[("a.example", &[443])]);
+        let fixture = Fixture::new(allow, names(|_| vec![PUBLIC]), echo());
+        let held: Vec<UnixStream> = (0..PLACES)
+            .map(|_| {
+                let mut stream = fixture.connect();
+                stream.write_all(HEAD.as_bytes()).unwrap();
+                stream.read_exact(&mut [0; 39]).unwrap();
+                stream
+            })
+            .collect();
+        assert!(
+            read_all(&fixture.connect()).starts_with("HTTP/1.1 503 "),
+            "the 65th"
+        );
+        drop(held);
+        let until = Instant::now() + Duration::from_secs(5);
+        while fixture.status("b.example:1") != FORBIDDEN {
+            assert!(Instant::now() < until, "no place came free");
+            thread::sleep(TICK);
+        }
+        assert_eq!(fixture.count(), 1, "only the last one was refused");
+    }
+
     #[test]
     fn an_unfinished_resolution_keeps_its_place() {
         let (release, held) = mpsc::channel::<()>();
@@ -2210,6 +2438,560 @@ mod tests {
             assert!(Instant::now() < until, "a connection stays");
             thread::sleep(TICK);
         }
+    }
+
+    /// A refused tunnel: the answer is the 200 and nothing else, the server got no byte, and the
+    /// refusal is counted once.
+    fn assert_refused_after_the_200(
+        fixture: &Fixture,
+        got: &mpsc::Receiver<Vec<u8>>,
+        answer: &[u8],
+        count: u32,
+        what: &str,
+    ) {
+        assert_eq!(String::from_utf8_lossy(answer), OPEN, "{what}");
+        assert_eq!(delivered(got), b"", "{what}: nothing reached the server");
+        assert_eq!(fixture.count(), count, "{what}");
+    }
+
+    #[test]
+    fn t12e01_a_hello_that_names_another_host_is_refused_and_nothing_reaches_the_server() {
+        let (server, got) = recorder();
+        let allow = rules(&[("a.example", &[443]), ("*.b.example", &[443])]);
+        let mut fixture = Fixture::new(allow, names(|_| vec![PUBLIC]), server);
+        let cases = [
+            ("a.example:443", "b.example"),
+            ("a.example:443", "a.example.evil"),
+            ("a.example:443", "xa.example"),
+            ("a.example:443", "*.example"),
+            // The wildcard entry lets a name of its domain pass, and no other name carries it.
+            ("x.b.example:443", "y.b.example"),
+            ("x.b.example:443", "*.b.example"),
+            ("x.b.example:443", "b.example"),
+        ];
+        for (i, (target, name)) in cases.into_iter().enumerate() {
+            let answer = tunnel_answer(&fixture, target, &build::hello(Some(name)));
+            let count = u32::try_from(i + 1).unwrap();
+            assert_refused_after_the_200(&fixture, &got, &answer, count, name);
+        }
+        // A real client, and bytes that come behind the head.
+        let mut stream = fixture.connect();
+        let hello = build::rustls("b.example");
+        stream
+            .write_all(&[HEAD.as_bytes(), &hello].concat())
+            .unwrap();
+        assert_eq!(read_all(&stream), OPEN);
+        assert_eq!(delivered(&got), b"");
+        assert_eq!(fixture.count(), 8);
+        // One refusal, one line and no line of an allowed connection; the event is grouped.
+        let denied = fixture.stop();
+        assert_eq!(denied.len(), 2, "{denied:?}");
+        assert_eq!(denied.last().map(|d| d.count), Some(8));
+        let logged = lock(&fixture.logged).clone();
+        assert_eq!(logged.len(), 8, "{logged:?}");
+        assert!(logged.iter().all(|l| matches!(l, Report::Refused { .. })));
+        assert_eq!(logged[0], refused_line("a.example", 443));
+        assert_eq!(logged[4], refused_line("x.b.example", 443));
+        assert!(unanswered(&fixture.socket));
+    }
+
+    #[test]
+    fn t12e02_a_hello_that_names_the_host_passes_unchanged() {
+        let allow = rules(&[("a.example", &[443]), ("*.b.example", &[443])]);
+        let fixture = Fixture::new(allow, names(|_| vec![PUBLIC]), echo());
+        let a = build::hello(Some("a.example"));
+        let cases = [
+            ("a.example:443", a.clone()),
+            // Case and a dot at the end, on either side.
+            ("a.example:443", build::hello(Some("A.Example"))),
+            ("a.example:443", build::hello(Some("a.example."))),
+            ("A.EXAMPLE:443", a.clone()),
+            ("x.b.example:443", build::hello(Some("x.b.example"))),
+            // A real client, and the longest hello that is complete within 16 KiB.
+            ("a.example:443", build::rustls("a.example")),
+            ("a.example:443", build::sized("a.example", HELLO_MAX)),
+            // The same hello in records of one byte.
+            ("a.example:443", build::records(&a[5..], 1)),
+        ];
+        let mut sent = 0;
+        for (target, hello) in &cases {
+            let answer = tunnel_answer(&fixture, target, hello);
+            assert_eq!(answer, [OPEN.as_bytes(), hello].concat(), "{target}");
+            sent += hello.len() as u64;
+        }
+        assert_eq!(fixture.count(), 0);
+        let logged = fixture.logged(cases.len());
+        let total: u64 = logged
+            .iter()
+            .map(|l| match l {
+                Report::Allowed { sent, received, .. } => {
+                    assert_eq!(sent, received);
+                    *sent
+                }
+                other => panic!("{other:?}"),
+            })
+            .sum();
+        assert_eq!(total, sent);
+    }
+
+    #[test]
+    fn t12e02_a_hello_that_comes_in_pieces_passes_unchanged() {
+        let fixture = Fixture::new(
+            rules(&[("a.example", &[443])]),
+            names(|_| vec![PUBLIC]),
+            echo(),
+        );
+        let hello = build::hello(Some("a.example"));
+        let mut stream = fixture.connect();
+        stream.write_all(HEAD.as_bytes()).unwrap();
+        // Pieces, with time between them: the proxy reads more than once.
+        for piece in hello.chunks(hello.len() / 5 + 1) {
+            stream.write_all(piece).unwrap();
+            thread::sleep(Duration::from_millis(30));
+        }
+        stream.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(read_bytes(&stream), [OPEN.as_bytes(), &hello].concat());
+        assert_eq!(fixture.count(), 0);
+    }
+
+    #[test]
+    fn t12e03_bytes_that_are_not_a_hello_are_refused_without_the_flag() {
+        let (server, got) = recorder();
+        let mut fixture = Fixture::new(
+            rules(&[("a.example", &[443])]),
+            names(|_| vec![PUBLIC]),
+            server,
+        );
+        let cases: [(&str, &[u8]); 6] = [
+            ("plain HTTP", b"GET / HTTP/1.1\r\nHost: a.example\r\n\r\n"),
+            ("SSH banner", b"SSH-2.0-OpenSSH_9.6\r\n"),
+            ("raw bytes", b"\x00\x01\x02\x03"),
+            ("alert record", b"\x15\x03\x03\x00\x02\x02\x28"),
+            ("record of data", b"\x17\x03\x03\x00\x01\x00"),
+            // One byte is enough, also when the client then ends.
+            ("one byte", b"G"),
+        ];
+        for (i, (what, bytes)) in cases.into_iter().enumerate() {
+            let answer = tunnel_answer(&fixture, "a.example:443", bytes);
+            let count = u32::try_from(i + 1).unwrap();
+            assert_refused_after_the_200(&fixture, &got, &answer, count, what);
+        }
+        assert_eq!(fixture.stop().last().map(|d| d.count), Some(6));
+        assert_eq!(lock(&fixture.logged).len(), 6);
+    }
+
+    #[test]
+    fn t12e04_a_request_line_passes_with_the_flag() {
+        let mut allow = rules(&[("a.example", &[80, 443])]);
+        allow.allow_plain_http = true;
+        let fixture = Fixture::new(allow, names(|_| vec![PUBLIC]), echo());
+        let get = b"GET / HTTP/1.1\r\nHost: a.example\r\n\r\n";
+        let old = b"POST /p HTTP/1.0\r\n\r\nbody";
+        for (target, bytes) in [
+            ("a.example:80", &get[..]),
+            ("a.example:80", old),
+            ("a.example:443", get),
+        ] {
+            let answer = tunnel_answer(&fixture, target, bytes);
+            assert_eq!(answer, [OPEN.as_bytes(), bytes].concat(), "{target}");
+        }
+        // The request line alone, then the client ends: the end of the line is the verdict.
+        let line = b"GET / HTTP/1.1\r\n";
+        let answer = tunnel_answer(&fixture, "a.example:80", line);
+        assert_eq!(answer, [OPEN.as_bytes(), line].concat());
+        // A hello passes too, with its name compared.
+        let hello = build::hello(Some("a.example"));
+        let answer = tunnel_answer(&fixture, "a.example:443", &hello);
+        assert_eq!(answer, [OPEN.as_bytes(), &hello].concat());
+        assert_eq!(fixture.count(), 0);
+        // The flag does not open another name in a hello.
+        let other = build::hello(Some("b.example"));
+        let answer = tunnel_answer(&fixture, "a.example:443", &other);
+        assert_eq!(answer, OPEN.as_bytes());
+        assert_eq!(fixture.count(), 1);
+    }
+
+    #[test]
+    fn t12e22_bytes_that_are_neither_http_nor_a_hello_are_refused_with_the_flag() {
+        let (server, got) = recorder();
+        let mut allow = rules(&[("a.example", &[80, 443])]);
+        allow.allow_plain_http = true;
+        let mut fixture = Fixture::new(allow, names(|_| vec![PUBLIC]), server);
+        let cases: [(&str, &[u8]); 7] = [
+            ("SSH banner", b"SSH-2.0-OpenSSH_9.6\r\n"),
+            ("raw bytes", b"\x00\x01\x02\x03"),
+            ("HTTP/2 preface", b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"),
+            ("a version that is no version", b"GET / HTTP/9.9\r\n"),
+            ("a record of data", b"\x17\x03\x03\x00\x01\x00"),
+            // Text that never gets an end of line, and then the client ends.
+            ("undecided text", b"SSH-2.0-no-end-of-line"),
+            ("a line that stops in its version", b"GET / HTTP/1."),
+        ];
+        for (i, (what, bytes)) in cases.into_iter().enumerate() {
+            let port = if i % 2 == 0 { "80" } else { "443" };
+            let answer = tunnel_answer(&fixture, &format!("a.example:{port}"), bytes);
+            let count = u32::try_from(i + 1).unwrap();
+            assert_refused_after_the_200(&fixture, &got, &answer, count, what);
+        }
+        assert_eq!(fixture.stop().last().map(|d| d.count), Some(7));
+    }
+
+    #[test]
+    fn t12e22_undecided_text_is_refused_when_the_time_is_over() {
+        let (server, got) = recorder();
+        let mut allow = rules(&[("a.example", &[443])]);
+        allow.allow_plain_http = true;
+        let limit = Duration::from_millis(300);
+        let fixture = Fixture::with(allow, names(|_| vec![PUBLIC]), server, limit, WINDOW);
+        let mut stream = fixture.connect();
+        // The client stays and says no more.
+        stream
+            .write_all(&[HEAD.as_bytes(), b"SSH-2.0-no-end-of-line"].concat())
+            .unwrap();
+        let began = Instant::now();
+        assert_eq!(read_all(&stream), OPEN);
+        assert!(began.elapsed() >= limit);
+        assert_eq!(delivered(&got), b"");
+        assert_eq!(fixture.count(), 1);
+        // The same bytes of TLS that stop inside the hello are not a refusal.
+        let hello = build::hello(Some("a.example"));
+        let mut stream = fixture.connect();
+        stream
+            .write_all(&[HEAD.as_bytes(), &hello[..20]].concat())
+            .unwrap();
+        assert_eq!(read_all(&stream), OPEN);
+        assert_eq!(delivered(&got), b"");
+        assert_eq!(fixture.count(), 1);
+    }
+
+    #[test]
+    fn t12e05_a_hello_without_a_server_name_is_refused() {
+        let (server, got) = recorder();
+        let mut allow = rules(&[("a.example", &[443]), (PUBLIC, &[443])]);
+        allow.allow_ip_literals = true;
+        let mut with_flag = allow.clone();
+        with_flag.allow_plain_http = true;
+        for rules in [allow, with_flag] {
+            let fixture = Fixture::new(rules, names(|_| vec![PUBLIC]), server);
+            let cases = [
+                (
+                    "a.example",
+                    "no extension",
+                    build::record(&build::message(&build::start())),
+                ),
+                (
+                    "a.example",
+                    "an empty block",
+                    build::record(&build::message(&build::body(&[]))),
+                ),
+                ("a.example", "other extensions only", build::hello(None)),
+                // A client that connects to an address sends no name; so no TLS passes there.
+                (PUBLIC, "a real client, an address", build::rustls(PUBLIC)),
+            ];
+            for (i, (host, what, hello)) in cases.into_iter().enumerate() {
+                let answer = tunnel_answer(&fixture, &format!("{host}:443"), &hello);
+                let count = u32::try_from(i + 1).unwrap();
+                assert_refused_after_the_200(&fixture, &got, &answer, count, what);
+            }
+        }
+    }
+
+    #[test]
+    fn t12e06_a_hello_that_needs_byte_16385_is_refused() {
+        let (server, got) = recorder();
+        let fixture = Fixture::new(
+            rules(&[("a.example", &[443])]),
+            names(|_| vec![PUBLIC]),
+            server,
+        );
+        // 16,384 bytes in all, with the record header and what came behind the head, pass; one byte
+        // more is refused, also when all of it is written at once.
+        let fits = build::sized("a.example", HELLO_MAX);
+        let answer = tunnel_answer(&fixture, "a.example:443", &fits);
+        // The recorder does not answer; what it got is what passed.
+        assert_eq!(answer, OPEN.as_bytes());
+        assert_eq!(delivered(&got), fits);
+        assert_eq!(fixture.count(), 0);
+        let over = build::sized("a.example", HELLO_MAX + 1);
+        let answer = tunnel_answer(&fixture, "a.example:443", &over);
+        assert_refused_after_the_200(&fixture, &got, &answer, 1, "16,385 bytes");
+        // A record that says it is the longest one allowed, with the bytes that come with the head.
+        let mut stream = fixture.connect();
+        let long = [vec![0x16, 3, 1, 0x40, 0], vec![1; HELLO_MAX]].concat();
+        stream
+            .write_all(&[HEAD.as_bytes(), &long[..4000]].concat())
+            .unwrap();
+        let _ = stream.write_all(&long[4000..]);
+        assert_eq!(read_all(&stream), OPEN);
+        assert_eq!(delivered(&got), b"");
+        // The record is the longest that is allowed, and its message never ends in time.
+        assert_eq!(fixture.count(), 2);
+    }
+
+    /// A client that stops inside a hello, or sends nothing, broke no rule.
+    #[test]
+    fn t12e06_a_hello_that_is_not_complete_in_time_closes_the_tunnel_and_counts_nothing() {
+        let (server, got) = recorder();
+        let limit = Duration::from_millis(300);
+        let allow = rules(&[("a.example", &[443])]);
+        let fixture = Fixture::with(allow, names(|_| vec![PUBLIC]), server, limit, WINDOW);
+        let hello = build::hello(Some("a.example"));
+        for (what, bytes) in [
+            ("no byte", &hello[..0]),
+            ("a part", &hello[..hello.len() - 1]),
+        ] {
+            let mut stream = fixture.connect();
+            stream
+                .write_all(&[HEAD.as_bytes(), bytes].concat())
+                .unwrap();
+            let began = Instant::now();
+            assert_eq!(read_all(&stream), OPEN, "{what}");
+            assert!(began.elapsed() >= limit, "{what}");
+            assert_eq!(delivered(&got), b"", "{what}");
+            assert_eq!(fixture.count(), 0, "{what}");
+            // The client ends instead: the same.
+            let answer = tunnel_answer(&fixture, "a.example:443", bytes);
+            assert_eq!(answer, OPEN.as_bytes(), "{what}, closed by the client");
+            assert_eq!(delivered(&got), b"", "{what}, closed by the client");
+            assert_eq!(fixture.count(), 0, "{what}, closed by the client");
+        }
+        quiet(&fixture);
+        let lines = lock(&fixture.logged).clone();
+        assert!(
+            lines
+                .iter()
+                .all(|l| matches!(l, Report::Allowed { sent: 0, .. })),
+            "{lines:?}"
+        );
+        assert!(lock(&fixture.reports).is_empty());
+    }
+
+    /// One time for the whole wait: a client that sends a byte now and then cannot hold it longer.
+    #[test]
+    fn t12e06_the_time_limit_is_one_deadline_and_not_one_for_each_read() {
+        let limit = Duration::from_millis(400);
+        let allow = rules(&[("a.example", &[443])]);
+        let fixture = Fixture::with(allow, names(|_| vec![PUBLIC]), echo(), limit, WINDOW);
+        let hello = build::hello(Some("a.example"));
+        let mut stream = fixture.connect();
+        stream.write_all(HEAD.as_bytes()).unwrap();
+        let writer = stream.try_clone().unwrap();
+        let drip = thread::spawn(move || {
+            let mut writer = writer;
+            // A byte each 100 ms: each is in time for a limit that starts again, and the hello
+            // would be complete after more than 10 s.
+            for byte in hello.iter().take(60) {
+                if writer.write_all(&[*byte]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let began = Instant::now();
+        assert_eq!(read_all(&stream), OPEN);
+        let took = began.elapsed();
+        assert!(took >= limit && took < Duration::from_secs(3), "{took:?}");
+        assert_eq!(fixture.count(), 0);
+        drip.join().unwrap();
+    }
+
+    /// The three cases of the stop in the wait: no byte, a part of a hello, and with the flag text
+    /// that is undecided. Nothing is counted or reported, and the connection ends at once.
+    #[test]
+    fn t12e06_a_stop_while_the_hello_is_awaited_closes_and_counts_nothing() {
+        let hello = build::hello(Some("a.example"));
+        let cases: [(&str, bool, &[u8]); 4] = [
+            ("no byte", false, b""),
+            ("a part of a hello", false, &hello[..30]),
+            (
+                "undecided text with the flag",
+                true,
+                b"SSH-2.0-no-end-of-line",
+            ),
+            ("a part of a hello with the flag", true, &hello[..30]),
+        ];
+        for (what, flag, bytes) in cases {
+            let mut allow = rules(&[("a.example", &[443])]);
+            allow.allow_plain_http = flag;
+            let mut fixture = Fixture::new(allow, names(|_| vec![PUBLIC]), echo());
+            let mut stream = fixture.connect();
+            stream.write_all(HEAD.as_bytes()).unwrap();
+            stream.read_exact(&mut [0; 39]).unwrap();
+            stream.write_all(bytes).unwrap();
+            // The proxy has read them when it has them in its buffer: no way to see that.
+            thread::sleep(Duration::from_millis(100));
+            let shared = Arc::clone(&fixture.proxy.as_ref().unwrap().shared);
+            let began = Instant::now();
+            assert!(fixture.stop().is_empty(), "{what}");
+            assert_eq!(read_bytes(&stream), b"", "{what}: it closes");
+            assert!(began.elapsed() < Duration::from_secs(5), "{what}");
+            let until = Instant::now() + Duration::from_secs(5);
+            while !lock(&shared.open).streams.is_empty() {
+                assert!(Instant::now() < until, "{what}: a connection stays");
+                thread::sleep(TICK);
+            }
+            assert_eq!(shared.count.load(Ordering::SeqCst), 0, "{what}");
+            assert!(lock(&fixture.reports).is_empty(), "{what}");
+            // The line that the stop reports is the allowed connection that sent nothing.
+            assert_eq!(
+                *lock(&fixture.logged),
+                [allowed("a.example", 443, 0, 0)],
+                "{what}"
+            );
+        }
+    }
+
+    /// The stop sets its flag first, and shuts the sockets down after it. A client that seems to end
+    /// when the flag is set is ended by the proxy, and counts nothing, whatever it had sent. The flag
+    /// is set by hand here, so that the stop has not closed the groups yet, which would hide it.
+    #[test]
+    fn t12e06_an_end_after_the_flag_of_the_stop_counts_nothing() {
+        let mut allow = rules(&[("a.example", &[443])]);
+        allow.allow_plain_http = true;
+        let fixture = Fixture::new(allow, names(|_| vec![PUBLIC]), echo());
+        let shared = Arc::clone(&fixture.proxy.as_ref().unwrap().shared);
+        let mut stream = fixture.connect();
+        stream.write_all(HEAD.as_bytes()).unwrap();
+        stream.read_exact(&mut [0; 39]).unwrap();
+        lock(&shared.open).stopped = true;
+        stream.write_all(b"SSH-2.0-no-end-of-line").unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(read_bytes(&stream), b"");
+        quiet(&fixture);
+        assert_eq!(shared.count.load(Ordering::SeqCst), 0);
+        // Without the flag the same bytes and the same end are a refusal.
+        let fixture = Fixture::new(
+            fixture.proxy.as_ref().unwrap().shared.rules.clone(),
+            names(|_| vec![PUBLIC]),
+            echo(),
+        );
+        let answer = tunnel_answer(&fixture, "a.example:443", b"SSH-2.0-no-end-of-line");
+        assert_eq!(answer, OPEN.as_bytes());
+        assert_eq!(fixture.count(), 1);
+    }
+
+    /// A connection that was refused before the stop stays counted, and once.
+    #[test]
+    fn t12e06_a_refusal_before_the_stop_stays_counted_once() {
+        let (server, got) = recorder();
+        let mut fixture = Fixture::new(
+            rules(&[("a.example", &[443])]),
+            names(|_| vec![PUBLIC]),
+            server,
+        );
+        let answer = tunnel_answer(&fixture, "a.example:443", b"GET / HTTP/1.1\r\n\r\n");
+        assert_refused_after_the_200(&fixture, &got, &answer, 1, "plain HTTP");
+        let denied = fixture.stop();
+        assert_eq!(
+            denied,
+            [Denied {
+                host: "a.example".into(),
+                port: 443,
+                count: 1
+            }]
+        );
+        assert_eq!(*lock(&fixture.logged), [refused_line("a.example", 443)]);
+    }
+
+    /// A server that speaks first, as SSH does, gets nothing and is heard by no one until the verdict.
+    #[test]
+    fn t12e03_nothing_of_the_server_reaches_the_client_before_the_verdict() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = listener.local_addr().unwrap();
+        let (seen, ended) = mpsc::channel();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let seen = seen.clone();
+                thread::spawn(move || {
+                    let _ = (&stream).write_all(b"SSH-2.0-banner\r\n");
+                    let mut got = Vec::new();
+                    let _ = (&stream).read_to_end(&mut got);
+                    let _ = seen.send(got);
+                });
+            }
+        });
+        let allow = rules(&[("a.example", &[443])]);
+        let limit = Duration::from_millis(300);
+        let fixture = Fixture::with(
+            allow.clone(),
+            names(|_| vec![PUBLIC]),
+            server,
+            limit,
+            WINDOW,
+        );
+        // A refused client, a client that is still undecided when its time is over, and one that
+        // ends. None of them reads the banner.
+        let hello = build::hello(Some("b.example"));
+        let answer = tunnel_answer(&fixture, "a.example:443", &hello);
+        assert_eq!(answer, OPEN.as_bytes(), "refused");
+        let mut stream = fixture.connect();
+        stream.write_all(HEAD.as_bytes()).unwrap();
+        assert_eq!(read_all(&stream), OPEN, "undecided, then the time");
+        let answer = tunnel_answer(&fixture, "a.example:443", b"");
+        assert_eq!(answer, OPEN.as_bytes(), "ended");
+        for _ in 0..3 {
+            let got = ended.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(got, b"", "nothing of the client reached the server");
+        }
+        // After the verdict the banner comes: the tunnel is open both ways.
+        let fixture = Fixture::new(allow, names(|_| vec![PUBLIC]), server);
+        let hello = build::hello(Some("a.example"));
+        let answer = tunnel_answer(&fixture, "a.example:443", &hello);
+        assert_eq!(answer, [OPEN.as_bytes(), b"SSH-2.0-banner\r\n"].concat());
+        assert_eq!(ended.recv_timeout(Duration::from_secs(5)).unwrap(), hello);
+    }
+
+    /// The time limit of the wait must not outlive it: an open tunnel that is silent for longer than
+    /// the limit stays open.
+    #[test]
+    fn t12e06_an_open_tunnel_stays_open_when_it_is_silent_for_longer_than_the_limit() {
+        let limit = Duration::from_millis(300);
+        let allow = rules(&[("a.example", &[443])]);
+        let fixture = Fixture::with(allow, names(|_| vec![PUBLIC]), echo(), limit, WINDOW);
+        let hello = build::hello(Some("a.example"));
+        let mut stream = fixture.connect();
+        stream
+            .write_all(&[HEAD.as_bytes(), &hello].concat())
+            .unwrap();
+        let mut back = vec![0; OPEN.len() + hello.len()];
+        stream.read_exact(&mut back).unwrap();
+        thread::sleep(limit * 2);
+        stream.write_all(b"x").unwrap();
+        let mut one = [0; 1];
+        stream.read_exact(&mut one).unwrap();
+        assert_eq!(&one, b"x");
+        assert_eq!(fixture.count(), 0);
+    }
+
+    /// The stop in the wait for the hello is the test above; this one stops an open tunnel.
+    #[test]
+    fn a_stop_ends_the_open_tunnels_after_the_hello() {
+        let allow = rules(&[("a.example", &[443])]);
+        let mut fixture = Fixture::new(allow, names(|_| vec![PUBLIC]), echo());
+        let mut stream = fixture.connect();
+        let hello = build::hello(Some("a.example"));
+        stream
+            .write_all(&[HEAD.as_bytes(), &hello].concat())
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.starts_with("HTTP/1.1 200"), "{line}");
+        // The tunnel carries the hello back: it is open.
+        reader.read_line(&mut String::new()).unwrap();
+        let mut back = vec![0; hello.len()];
+        reader.read_exact(&mut back).unwrap();
+        assert_eq!(back, hello);
+        let shared = Arc::clone(&fixture.proxy.as_ref().unwrap().shared);
+        assert!(fixture.stop().is_empty());
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).expect("the tunnel ends");
+        let until = Instant::now() + Duration::from_secs(5);
+        while !lock(&shared.open).streams.is_empty() {
+            assert!(Instant::now() < until, "a connection stays");
+            thread::sleep(TICK);
+        }
+        assert_eq!(shared.count.load(Ordering::SeqCst), 0);
     }
 
     /// The real resolver, connector and own-address rule, with no network beyond loopback.

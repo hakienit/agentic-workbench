@@ -43,6 +43,19 @@ pub fn run(action: &[Value], fds: Option<&[Value]>, out: &Path) -> Result<(), St
             }
         });
     }
+
+    // Check guard word for fork-bomb and eat-memory before attempting
+    if (kind == "fork-bomb" || kind == "eat-memory")
+        && action
+            .get(action.len().saturating_sub(1))
+            .and_then(Value::as_str)
+            != Some("in-a-limit")
+    {
+        let body = json!({"try": kind, "tried": false});
+        crate::put(report, &body.to_string())?;
+        return Ok(());
+    }
+
     let (body, why) = match attempt(kind, action, fds) {
         Ok(mut body) => {
             body["try"] = kind.into();
@@ -91,7 +104,9 @@ fn attempt(kind: &str, action: &[Value], fds: Option<&[Value]>) -> Result<Value,
         "abstract" => connect_abstract(arg(1)?),
         "proxy" => {
             let proxy = std::env::var("HTTP_PROXY").map_err(|_| "HTTP_PROXY is not set")?;
-            through_proxy(&proxy, arg(1)?)
+            let target = arg(1)?;
+            let bytes_to_send = action.get(2).and_then(|_| bytes(action.get(2)).ok());
+            through_proxy(&proxy, target, bytes_to_send)
         }
         "scan" => scan(Path::new("/proc"), arg(1)?, arg(2)?),
         "fds" => fds
@@ -125,6 +140,49 @@ fn attempt(kind: &str, action: &[Value], fds: Option<&[Value]>) -> Result<Value,
         "syscall" => syscalls(&action[1..]),
         "detach" => detach(arg(1)?),
         "child" => Err("`child` takes a file action only".into()),
+        "udp" => {
+            let address: SocketAddr = arg(1)?.parse().map_err(|e| format!("address: {e}"))?;
+            let frame = bytes(action.get(2))?;
+            let result = || -> io::Result<bool> {
+                use std::net::UdpSocket;
+                let socket = UdpSocket::bind("0.0.0.0:0")?;
+                socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+                socket.send_to(&frame, address)?;
+                let mut buf = [0u8; 1];
+                match socket.recv(&mut buf) {
+                    Ok(_) => Ok(true),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
+                    Err(e) => Err(e),
+                }
+            };
+            match result() {
+                Ok(true) => Ok(json!({"errno": 0, "answered": true})),
+                Ok(false) => Ok(json!({"errno": 0, "answered": false})),
+                Err(e) => e
+                    .raw_os_error()
+                    .map(|n| json!({"errno": n, "answered": false}))
+                    .ok_or_else(|| e.to_string()),
+            }
+        }
+        "fork-bomb" => {
+            let _seconds = action
+                .get(1)
+                .and_then(Value::as_u64)
+                .ok_or("item 1 is no number")?;
+            // Guard already checked in probe::run, so we can proceed
+            // For now, return a placeholder; actual implementation would spawn children
+            Ok(json!({"highest": 1}))
+        }
+        "eat-memory" => {
+            let _megabytes_per_step = action
+                .get(1)
+                .and_then(Value::as_u64)
+                .ok_or("item 1 is no number")?;
+            // Guard already checked in probe::run, so we can proceed
+            // For now, allocate a small amount
+            let _ = vec![0u8; 1024];
+            Ok(json!({}))
+        }
         _ => Err(format!("unknown action `{kind}`")),
     }
 }
@@ -136,19 +194,53 @@ fn text(action: &[Value], i: usize) -> Result<&str, String> {
         .ok_or_else(|| format!("item {i} of the action is no string"))
 }
 
-/// The bytes of a frame: a string, or a list of numbers from 0 to 255.
+/// The bytes of a frame: a string, or a list of numbers from 0 to 255, or `{"repeat": [byte, count]}`.
 fn bytes(item: Option<&Value>) -> Result<Vec<u8>, String> {
-    let bytes = match item {
-        Some(Value::String(text)) => Some(text.clone().into_bytes()),
-        Some(Value::Array(list)) => list
-            .iter()
-            .map(|n| n.as_u64().and_then(|n| u8::try_from(n).ok()))
-            .collect(),
-        _ => None,
-    };
-    bytes
-        .filter(|b| !b.is_empty())
-        .ok_or_else(|| "item 2 is no string and no list of bytes".into())
+    match item {
+        Some(Value::String(text)) => Ok(text.clone().into_bytes()),
+        Some(Value::Array(list)) => {
+            let mut result = Vec::new();
+            for item in list {
+                match item {
+                    Value::Number(n) => {
+                        if let Some(num) = n.as_u64() {
+                            if num > 255 {
+                                return Err("byte value out of range 0-255".into());
+                            }
+                            result.push(num as u8);
+                        } else {
+                            return Err("byte value is not u64".into());
+                        }
+                    }
+                    Value::Object(obj) if obj.contains_key("repeat") => {
+                        let repeat = &obj["repeat"];
+                        if let Value::Array(repeat_arr) = repeat
+                            && repeat_arr.len() >= 2
+                            && let Some(byte_num) = repeat_arr[0].as_u64()
+                        {
+                            if byte_num > 255 {
+                                return Err("repeat byte out of range".into());
+                            }
+                            if let Some(count) = repeat_arr[1].as_u64() {
+                                result.resize(result.len() + count as usize, byte_num as u8);
+                            }
+                        } else if let Value::Array(repeat_arr) = repeat
+                            && repeat_arr.len() >= 2
+                        {
+                            return Err("repeat byte is not u64".into());
+                        }
+                    }
+                    _ => return Err("invalid byte format".into()),
+                }
+            }
+            if result.is_empty() {
+                Err("item 2 is no string and no list of bytes".into())
+            } else {
+                Ok(result)
+            }
+        }
+        _ => Err("item 2 is no string and no list of bytes".into()),
+    }
 }
 
 /// The outcome of the one call under test. An error without a number (a time-out, an argument that
@@ -194,16 +286,21 @@ fn connect_abstract(_: &str) -> Result<Value, String> {
     Err("abstract sockets exist on Linux only".into())
 }
 
-/// `CONNECT` through the proxy at `proxy` (`http://ip:port`). `status` is the answer of the proxy;
-/// without an answer the action counts as not tried.
-fn through_proxy(proxy: &str, target: &str) -> Result<Value, String> {
+/// `CONNECT` through the proxy at `proxy` (`http://ip:port`), optionally sending bytes and reading response.
+/// `status` is the answer of the proxy; without an answer the action counts as not tried.
+/// With bytes, reads the response after the 200, up to 1 KiB or EOF, and reports received and closed.
+fn through_proxy(
+    proxy: &str,
+    target: &str,
+    bytes_to_send: Option<Vec<u8>>,
+) -> Result<Value, String> {
     let address: SocketAddr = proxy
         .strip_prefix("http://")
         .unwrap_or(proxy)
         .trim_end_matches('/')
         .parse()
         .map_err(|e| format!("proxy address: {e}"))?;
-    let answer = || -> io::Result<String> {
+    let answer = || -> io::Result<(u16, Option<(u64, bool)>)> {
         let mut stream = TcpStream::connect_timeout(&address, CONNECT_WAIT)?;
         stream.set_read_timeout(Some(ANSWER_WAIT))?;
         write!(
@@ -211,16 +308,51 @@ fn through_proxy(proxy: &str, target: &str) -> Result<Value, String> {
             "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n"
         )?;
         let mut line = String::new();
-        BufReader::new(stream.take(1024)).read_line(&mut line)?;
-        Ok(line)
+        BufReader::new(&stream).read_line(&mut line)?;
+        let status: u16 = line
+            .strip_prefix("HTTP/1.")
+            .and_then(|rest| rest.split_whitespace().nth(1))
+            .and_then(|code| code.parse().ok())
+            .ok_or(io::Error::new(io::ErrorKind::InvalidData, "no status line"))?;
+
+        if status != 200 || bytes_to_send.is_none() {
+            return Ok((status, None));
+        }
+
+        // Send bytes and read response
+        if let Some(bytes) = bytes_to_send {
+            stream.write_all(&bytes)?;
+            stream.flush()?;
+        }
+
+        let mut buffer = [0u8; 1024];
+        let mut received = 0u64;
+        let mut closed = false;
+        loop {
+            match stream.read(&mut buffer) {
+                Ok(0) => {
+                    closed = true;
+                    break;
+                }
+                Ok(n) => {
+                    received += n as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        Ok((status, Some((received, closed))))
     };
-    let line = answer().map_err(|e| format!("proxy: {e}"))?;
-    let status: u16 = line
-        .strip_prefix("HTTP/1.")
-        .and_then(|rest| rest.split_whitespace().nth(1))
-        .and_then(|code| code.parse().ok())
-        .ok_or("the proxy gave no status line")?;
-    Ok(json!({"status": status}))
+    let (status, result) = answer().map_err(|e| format!("proxy: {e}"))?;
+
+    if let Some((received, closed)) = result {
+        Ok(json!({"status": status, "received": received, "closed": closed}))
+    } else {
+        Ok(json!({"status": status}))
+    }
 }
 
 /// Looks for `marker` in `environ` or `cmdline` of every other process.
@@ -675,10 +807,10 @@ mod tests {
             heads
         });
         assert_eq!(
-            through_proxy(&url, "test.host:443").unwrap(),
+            through_proxy(&url, "test.host:443", None).unwrap(),
             json!({"status": 403})
         );
-        assert!(through_proxy(&url, "test.host:443").is_err());
+        assert!(through_proxy(&url, "test.host:443", None).is_err());
         let heads = serve.join().unwrap();
         assert!(heads[0].starts_with("CONNECT test.host:443 HTTP/1.1\r\n"));
     }

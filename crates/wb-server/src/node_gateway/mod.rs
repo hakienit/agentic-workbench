@@ -649,6 +649,7 @@ pub(crate) mod testing {
     use crate::config::MasterKey;
 
     const OWNER_VAR: &str = "WB_TEST_OWNER_DATABASE_URL";
+    const SUPER_VAR: &str = "WB_TEST_SUPER_DATABASE_URL";
 
     fn url(var: &str, database: &str) -> String {
         let url = std::env::var(var).unwrap_or_else(|_| {
@@ -663,16 +664,35 @@ pub(crate) mod testing {
         url
     }
 
+    /// Pure: check that superuser URL and owner URL have the same host and port.
+    /// Both must be in the form `postgres://...@host:port/...`.
+    fn same_host_and_port(super_url: &str, owner_url: &str) -> Result<(), String> {
+        // Extract host:port from postgres://...@host:port/db
+        let extract_host_port = |url: &str| -> Result<String, String> {
+            url.rfind('@')
+                .and_then(|at| url[at..].rfind('/').map(|slash| (at, slash)))
+                .map(|(at, slash)| url[at + 1..at + slash].to_string())
+                .ok_or_else(|| "invalid URL format".to_string())
+        };
+        let super_hp = extract_host_port(super_url)?;
+        let owner_hp = extract_host_port(owner_url)?;
+        if super_hp != owner_hp {
+            return Err(format!(
+                "superuser and owner URLs have different host:port: {} vs {}",
+                super_hp, owner_hp
+            ));
+        }
+        Ok(())
+    }
+
     pub struct TestDb {
         name: String,
         pub app_url: String,
         pub owner_url: String,
+        /// Checked in `create`, so that `Drop` reads no variable and cannot panic on one.
+        super_url: String,
         pub app: Arc<Db>,
         owner: Db,
-        admin: Db,
-        /// Holds the cluster gate shared, as the store tests do: one that changes cluster-wide
-        /// state takes it exclusive, and no other test may migrate then.
-        gate: Conn,
     }
 
     impl TestDb {
@@ -690,6 +710,11 @@ pub(crate) mod testing {
                 .and_then(|u| u.rsplit_once('/'))
                 .map(|(_, d)| d.to_owned())
                 .unwrap_or_default();
+            let owner_url = url(OWNER_VAR, &name);
+            let super_url = url(SUPER_VAR, "postgres");
+            // Verify superuser URL and owner URL have the same host and port before creating the database.
+            same_host_and_port(&super_url, &owner_url)
+                .unwrap_or_else(|why| panic!("superuser and owner URLs: {why}"));
             let admin = Db::connect_owner(&url(OWNER_VAR, &admin_db))
                 .await
                 .expect("the test cluster");
@@ -707,14 +732,12 @@ pub(crate) mod testing {
                 .await
                 .expect("migrate");
             let app_url = url(APP_VAR, &name);
-            let owner_url = url(OWNER_VAR, &name);
             TestDb {
                 app: Arc::new(Db::connect(&app_url, 8).await.expect("app role")),
                 owner: Db::connect(&owner_url, 2).await.expect("owner"),
                 owner_url,
+                super_url,
                 app_url,
-                admin,
-                gate,
                 name,
             }
         }
@@ -774,19 +797,63 @@ pub(crate) mod testing {
             (org, caller)
         }
 
-        /// Best effort: a session that is still open keeps the throwaway database.
+        /// Trigger the drop via the Drop impl (called on drop).
         pub async fn drop_database(self) {
-            let TestDb {
-                name,
-                app,
-                owner,
-                admin,
-                gate,
-                ..
-            } = self;
-            drop((app, owner));
-            let _ = gate.execute(&format!("DROP DATABASE {name}"), &[]).await;
-            drop((gate, admin));
+            drop(self);
+        }
+    }
+
+    impl Drop for TestDb {
+        fn drop(&mut self) {
+            let name = self.name.clone();
+            let super_url_string = self.super_url.clone();
+            // A fresh thread and runtime: `Drop` cannot await.
+            let outcome = std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| format!("cannot create runtime: {e}"))?;
+                rt.block_on(async move {
+                    let super_db = Db::connect_owner(&super_url_string)
+                        .await
+                        .map_err(|e| format!("cannot connect as superuser: {e}"))?;
+                    let client = super_db
+                        .client()
+                        .await
+                        .map_err(|e| format!("cannot get superuser connection: {e}"))?;
+                    client
+                        .execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"), &[])
+                        .await
+                        .map_err(|e| format!("cannot drop database: {e}"))
+                        .map(|_| ())
+                })
+            })
+            .join();
+            // Report failure only if not already panicking.
+            match outcome {
+                Ok(Ok(())) => {} // Success
+                Ok(Err(e)) => {
+                    if std::thread::panicking() {
+                        eprintln!("test database {} could not be dropped: {}", self.name, e);
+                    } else {
+                        panic!("test database {} could not be dropped: {}", self.name, e);
+                    }
+                }
+                Err(_) => {
+                    let message = "the cleanup thread panicked";
+                    if std::thread::panicking() {
+                        eprintln!(
+                            "test database {} could not be dropped: {}",
+                            self.name, message
+                        );
+                    } else {
+                        panic!(
+                            "test database {} could not be dropped: {}",
+                            self.name, message
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -820,6 +887,98 @@ pub(crate) mod testing {
         let loaded = crate::config::load_master_key(&path).expect("master key");
         std::fs::remove_file(&path).expect("remove");
         loaded.key
+    }
+
+    // ---- T17 database drop tests ----
+
+    /// Whether the cluster still has a database `name`.
+    async fn database_exists(name: &str) -> bool {
+        let admin = Db::connect_owner(&url(OWNER_VAR, "postgres"))
+            .await
+            .expect("admin connection");
+        let conn = admin.client().await.expect("connection");
+        let count: i64 = conn
+            .query_one(
+                "SELECT count(*) FROM pg_database WHERE datname = $1",
+                &[&name],
+            )
+            .await
+            .expect("query")
+            .get(0);
+        count > 0
+    }
+
+    #[tokio::test]
+    async fn fifty_test_databases_leave_none_behind() {
+        for _ in 0..50 {
+            let db = TestDb::create().await;
+            let name = db.name.clone();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            // A task that holds a pooled connection until it is aborted: the drop must not wait for it.
+            let task = tokio::spawn({
+                let app = db.app.clone();
+                async move {
+                    let conn = app.client().await.expect("the app role connects");
+                    tx.send(()).expect("the test waits");
+                    std::future::pending::<()>().await;
+                    drop(conn);
+                }
+            });
+            rx.await.expect("the task holds its connection");
+            assert!(database_exists(&name).await);
+            db.drop_database().await;
+            task.abort();
+            assert!(
+                !database_exists(&name).await,
+                "database {name} was not dropped"
+            );
+        }
+    }
+
+    /// A test that panics with its database alive: `Drop` runs during the unwinding (so it must
+    /// not panic itself) and the database is gone afterwards.
+    #[test]
+    fn a_panicking_test_leaves_no_database() {
+        use std::panic::AssertUnwindSafe;
+        use std::sync::Mutex;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let name = Mutex::new(None::<String>);
+        let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            rt.block_on(async {
+                let db = TestDb::create().await;
+                *name.lock().unwrap() = Some(db.name.clone());
+                panic!("simulated test failure");
+            })
+        }));
+        let payload = outcome.expect_err("the test body must have panicked");
+        assert_eq!(
+            payload.downcast_ref::<&str>().copied(),
+            Some("simulated test failure"),
+            "the panic is the simulated one, not one of the cleanup"
+        );
+        let name = name
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the database was created");
+        assert!(name.starts_with(&format!("wb_t_srv_{}_", std::process::id())));
+        let exists = rt.block_on(database_exists(&name));
+        assert!(!exists, "database {name} survived a panicking test");
+    }
+
+    #[test]
+    fn same_host_and_port_checks_host_and_port() {
+        let owner = "postgres://user:pass@127.0.0.1:12345/db";
+        let super_same = "postgres://user:pass@127.0.0.1:12345/postgres";
+        let super_port = "postgres://user:pass@127.0.0.1:12346/postgres";
+        let super_host = "postgres://user:pass@localhost:12345/postgres";
+        assert!(same_host_and_port(super_same, owner).is_ok());
+        assert!(same_host_and_port(super_port, owner).is_err());
+        assert!(same_host_and_port(super_host, owner).is_err());
     }
 }
 

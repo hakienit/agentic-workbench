@@ -471,7 +471,7 @@ pub struct WorkerStartedPayload {
     /// The isolation profile actually built.
     pub isolation: IsolationProfile,
     pub pid: u32,
-    /// How many entries the copy of the repository left out (ADR-0032). `None` means "not reported", never 0.
+    /// How many entries the copy of the repository left out (WB-012 12E-14). `None` means "not reported", never 0.
     pub ignored_entries: Option<u64>,
 }
 

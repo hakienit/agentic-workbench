@@ -1376,3 +1376,113 @@ async fn an_agent_with_a_subagent_depth_above_the_cap_is_refused_at_creation() {
     }
     w.db.drop_database().await;
 }
+
+/// A run with `extra` more streams of `per_stream` events each, next to its own run stream: every
+/// extra event copies the first event of the run stream. Returns the run id. One statement per table,
+/// so the seed of 1,500 streams takes a moment.
+async fn run_with_streams(w: &World, extra: i64, per_stream: i64) -> Uuid {
+    let def = definition(w, "one", vec![task("a", w.agent, &[])]).await;
+    let run = w
+        .state
+        .workflow
+        .submit_run(&request(w, def, "k", &w.caller))
+        .await
+        .unwrap()
+        .id
+        .as_uuid();
+    let c = w.db.sql().await;
+    c.execute(
+        "INSERT INTO event_stream (stream_id, kind, organization_id, workflow_run_id, last_seq)
+         SELECT gen_random_uuid(), 'worker', $2, $1, $4 FROM generate_series(1, $3::bigint)",
+        &[&run, &w.org, &extra, &per_stream],
+    )
+    .await
+    .expect("streams");
+    c.execute(
+        "INSERT INTO platform_event (stream_id, seq, event_id, event_type, schema_version,
+             organization_id, workspace_id, project_id, workflow_run_id, source_type, source_id,
+             correlation_id, occurred_at, payload)
+         SELECT s.stream_id, g, gen_random_uuid(), t.event_type, t.schema_version,
+             t.organization_id, t.workspace_id, t.project_id, t.workflow_run_id, t.source_type,
+             t.source_id, gen_random_uuid(), t.occurred_at, t.payload
+         FROM event_stream s
+         CROSS JOIN generate_series(1, $2::bigint) g
+         CROSS JOIN (SELECT * FROM platform_event WHERE stream_id = $1 AND seq = 1) t
+         WHERE s.workflow_run_id = $1 AND s.stream_id <> $1",
+        &[&run, &per_stream],
+    )
+    .await
+    .expect("events");
+    run
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sixty_five_streams_are_paged_to_the_end_with_every_event_once() {
+    let w = world().await;
+    let run = run_with_streams(&w, 64, 3).await;
+    let mut expected: Vec<(Uuid, i64)> =
+        w.db.sql()
+            .await
+            .query(
+                "SELECT stream_id, seq FROM platform_event WHERE workflow_run_id = $1",
+                &[&run],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+    expected.sort();
+    assert!(expected.len() > 64 * 3);
+
+    let mut seen = Vec::new();
+    let mut uri = format!("/api/v1/workflow-runs/{run}/events?limit=7");
+    for _ in 0..expected.len() {
+        let (status, page) = send(&w, &w.caller, "GET", &uri, None, None).await;
+        assert_eq!(status, 200, "{page}");
+        for e in page["items"].as_array().unwrap() {
+            let stream: Uuid = e["streamId"].as_str().unwrap().parse().unwrap();
+            seen.push((stream, e["sequence"].as_i64().unwrap()));
+        }
+        match page["nextCursor"].as_str() {
+            Some(c) => uri = format!("/api/v1/workflow-runs/{run}/events?limit=7&cursor={c}"),
+            None => break,
+        }
+    }
+    // Every event once, in the order of (stream, sequence), over 65 streams.
+    assert_eq!(seen, expected);
+    assert_eq!(
+        seen.iter()
+            .map(|e| e.0)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        65
+    );
+    w.db.drop_database().await;
+}
+
+/// More than 1,500 streams cannot ride in one cursor (docs/specs/WB-011-tasks-2.md 11A-T5). The server says
+/// so with 500 and a log line at the first full page whose cursor would need the 1,501st entry; it never ends the
+/// list early with no word and never hands out a cursor that it refuses on the next request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_with_more_streams_than_a_cursor_holds_ends_in_an_internal_error() {
+    let w = world().await;
+    let run = run_with_streams(&w, 1_700, 1).await;
+    let mut uri = format!("/api/v1/workflow-runs/{run}/events?limit=200");
+    let mut statuses = Vec::new();
+    for _ in 0..20 {
+        let (status, page) = send(&w, &w.caller, "GET", &uri, None, None).await;
+        statuses.push(status);
+        if status != 200 {
+            assert_eq!(page["error"]["code"], "internal.error", "{page}");
+            break;
+        }
+        let cursor = page["nextCursor"]
+            .as_str()
+            .expect("a full page has a cursor");
+        uri = format!("/api/v1/workflow-runs/{run}/events?limit=200&cursor={cursor}");
+    }
+    // Seven full pages carry at most 1,400 streams; the eighth needs more than 1,500.
+    assert_eq!(statuses, [200, 200, 200, 200, 200, 200, 200, 500]);
+    w.db.drop_database().await;
+}

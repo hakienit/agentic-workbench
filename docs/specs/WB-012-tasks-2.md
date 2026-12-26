@@ -423,6 +423,13 @@ if { [ "${WB_SERVICE_TESTS:-}" != 1 ] || [ "${RUNNER_ENVIRONMENT:-}" != github-h
 - Databases that leaked before the change stay and can still collide. Destroy and start the throwaway cluster once after the merge.
 - Covers: no criterion.
 
+### T18. A timing flake in a container unit test
+
+- Owner: backend (daemon), after T7 and T8 (the same crate). Standard tier, step 2. One file: `crates/wb-daemon/src/container/mod.rs`, test module only.
+- Evidence: the main run of the first wave on macOS (2026-12-26) failed once with `container::tests::kill_asks_until_the_container_does_not_run`: `called Result::unwrap() on an Err value: Custom { kind: Other, error: "no answer" }` at the first `kill_with` of the test. The code is unchanged since WB-010 and the same test passed in both runs of the pull request. The cause is in the test: `until` polls every 100 ms (`ASK_AGAIN`), the fake needs three answers before `exited`, and the budget `SOON` is 250 ms, so only 50 ms of slack remain; on a loaded runner a late wake-up makes the deadline pass while the fake answers silent, and `until` returns that error.
+- Fix: the cases that expect success use a long budget (for example 30 s: they return as soon as the state is reached, so they stay fast); the cases that expect a refusal by timeout keep `SOON`. No change to product code; no assertion is weakened.
+- Check: the test passes 200 times in a loop under load (run the daemon tests in parallel with a busy loop).
+
 ## 5. Criteria
 
 | Criteria | Product | Test | Where it runs |

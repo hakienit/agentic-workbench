@@ -171,7 +171,18 @@ mini_root() {  # a fixture root holding only scripts/gen-secrets.sh (the generat
 st_msg=""
 st_reset() { st_msg=""; }
 st_ok() { "$@" >/dev/null 2>&1 || st_msg="${st_msg:+$st_msg; }good fixture rejected: $*"; }
-st_bad() { if "$@" >/dev/null 2>&1; then st_msg="${st_msg:+$st_msg; }bad fixture accepted: $*"; fi; }
+# A bad fixture that is not there would be "refused" for the wrong reason: a file of $fx/ that does not exist FAILS the
+# self-test, unless its name says on purpose that it is missing (nosuch, no-such).
+st_bad() {
+  local a
+  for a in "$@"; do
+    case "$a" in
+      *nosuch* | *no-such*) ;;
+      "$fx"/*) [ -e "$a" ] || { st_msg="${st_msg:+$st_msg; }bad fixture missing: $a"; return 0; } ;;
+    esac
+  done
+  if "$@" >/dev/null 2>&1; then st_msg="${st_msg:+$st_msg; }bad fixture accepted: $*"; fi
+}
 # crit <id> <case> <checker> <args...>: PASS only if the self-test held and the checker accepts the real input
 crit() {
   local id=$1 cs=$2
@@ -446,6 +457,8 @@ chk_sandbox_job() {  # chk_sandbox_job <workflow> <job>
   chk_hosted_job "$1" "$2" 'scripts/sandbox-check\.sh' ubuntu-24.04 || return 1
   grep -Eq '^scripts/sandbox-check\.sh[[:space:]]*$' <<<"$(job_runs "$1" "$2")" \
     || { reason="job $2 does not call scripts/sandbox-check.sh with no argument"; return 1; }
+  # one more step, by its whole text, after the full run (12E-20, WB-012 3.4); chk_hosted_job above has refused any other call
+  chk_proof_step "$1" "$2"
 }
 # The job sandbox-container (WB-010 part D, task D-08) is the same shape and calls scripts/container-check.sh with no argument.
 chk_container_job() {  # chk_container_job <workflow> <job>
@@ -494,9 +507,9 @@ chk_service_var() {  # chk_service_var <workflow>
   [ -z "$hits" ] || { reason="WB_SERVICE_TESTS outside the two service jobs of $1 (line:job $(tr '\n' ' ' <<<"$hits"))"; return 1; }
 }
 
-# The guard of a script that changes the machine (service-check.sh, sandbox-check.sh) is the first statement after
-# `set -euo pipefail`, and one `if` line holds all three conditions, the last of which no variable can fake (the user is
-# runner); the statement ends in `exit 1`.
+# The guard of service-check.sh is the first statement after `set -euo pipefail`, and one `if` line holds all three
+# conditions, the last of which no variable can fake (the user is runner); the statement ends in `exit 1`.
+# sandbox-check.sh and container-check.sh have chk_guard_exact below.
 chk_guard() {  # chk_guard <script>
   chk_file "$1" || return 1
   local first stmt c
@@ -513,6 +526,109 @@ chk_guard() {  # chk_guard <script>
   fi
   stmt=$(awk 'f && /^if / { p = 1 } p { print } p && /^fi$/ { exit } /^set -euo pipefail[[:space:]]*$/ { f = 1 }' "$1")
   grep -qx '  exit 1' <<<"$stmt" || { reason="the guard of $1 does not end in exit 1"; return 1; }
+}
+
+# WB-012 T13a (docs/specs/WB-012-tasks-2.md 3.4): the guard of sandbox-check.sh and container-check.sh is ONE exact line:
+# the hosted condition, then (&&) the option, Linux and not root. The whole line is compared, not parts of it. It is still
+# the first statement after `set -euo pipefail`, and its statement ends in `exit 1` as the last line before `fi`.
+# shellcheck disable=SC2016  # text of the guard, not expansions
+guard_exact='if { [ "${WB_SERVICE_TESTS:-}" != 1 ] || [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ] || [ "$(id -un)" != runner ]; } && { [ "${WB_SANDBOX_CHECK_MACHINE:-}" != this-machine-may-be-changed ] || [ "$(uname -s)" != Linux ] || ! [ "$(id -u)" -gt 0 ]; }; then'
+chk_guard_exact() {  # chk_guard_exact <script>
+  chk_file "$1" || return 1
+  local first stmt last
+  first=$(awk 'f && !/^[[:space:]]*(#|$)/ { print; exit } /^set -euo pipefail[[:space:]]*$/ { f = 1 }' "$1")
+  [ -n "$first" ] || { reason="$1 has no statement after set -euo pipefail"; return 1; }
+  [ "$first" = "$guard_exact" ] || { reason="the first statement of $1 is not the exact guard line of WB-012 3.4: $first"; return 1; }
+  stmt=$(awk 'f && /^if / { p = 1 } p { print } p && /^fi$/ { exit } /^set -euo pipefail[[:space:]]*$/ { f = 1 }' "$1")
+  last=$(tail -n 2 <<<"$stmt" | head -n 1)
+  [ "$last" = '  exit 1' ] && [ "$(tail -n 1 <<<"$stmt")" = 'fi' ] || { reason="the guard of $1 does not end in exit 1"; return 1; }
+}
+
+# The function that asks for the unit wb-daemon is the same text in both scripts (a fix in one must not miss the other).
+unit_function() {  # unit_function <script>: the lines of wb_daemon_refusals
+  awk '/^wb_daemon_refusals\(\) \{/ { p = 1 } p { print } p && /^}/ { exit }' "$1"
+}
+chk_unit_function() {  # chk_unit_function <sandbox-check.sh> <container-check.sh>
+  chk_file "$1" || return 1
+  chk_file "$2" || return 1
+  local a b
+  a=$(unit_function "$1")
+  b=$(unit_function "$2")
+  [ -n "$a" ] || { reason="$1 has no function wb_daemon_refusals"; return 1; }
+  [ "$a" = "$b" ] || { reason="wb_daemon_refusals differs between $1 and $2"; return 1; }
+  # shellcheck disable=SC2016  # text of the function, not expansions
+  grep -qF 'systemctl "$scope" show -p LoadState,ActiveState,UnitFileState wb-daemon' <<<"$a" || { reason="wb_daemon_refusals does not ask for the three properties"; return 1; }
+  grep -qF -- '--global is-enabled wb-daemon' <<<"$a" || { reason="wb_daemon_refusals does not ask --global is-enabled"; return 1; }
+}
+
+# The ONE hosted proof step of 12E-20 (3.4), by its whole text, as it stands in ci.yml (6 spaces of indent). It is the last step of
+# sandbox-linux, after the full run. Only here (and in no other file below .github/) the variable of the option is named. The
+# step has no `sudo` and no cargo gate (chk_hosted_job refuses both).
+proof_step_text() {
+  cat <<'STEP'
+      - name: Prove the option of the sandbox scripts (12E-20)
+        run: |
+          # RUNNER_ENVIRONMENT is removed in every call, so only the option can admit a script. Without it, and with a wrong
+          # value, both scripts must refuse with exit 1 and install nothing. With it, one named test of sandbox-check.sh passes
+          # and the trap leaves neither program in /usr/local/bin.
+          sum() { cksum /usr/local/bin/wb-daemon /usr/local/bin/wb-worker 2>&1; }
+          refused() {
+            local rc=0 out
+            out=$("$@" 2>&1) || rc=$?
+            printf '%s\n' "$out"
+            [ "$rc" -eq 1 ] && grep -q 'refusing to run' <<<"$out"
+          }
+          before=$(sum)
+          for s in sandbox-check container-check; do
+            refused env -u RUNNER_ENVIRONMENT "scripts/$s.sh" || { echo "$s did not refuse without the option"; exit 1; }
+            refused env -u RUNNER_ENVIRONMENT WB_SANDBOX_CHECK_MACHINE=this-machine-may-be-changed-too "scripts/$s.sh" \
+              || { echo "$s did not refuse a wrong value"; exit 1; }
+          done
+          [ "$(sum)" = "$before" ] || { echo "a refused script changed /usr/local/bin"; exit 1; }
+          env -u RUNNER_ENVIRONMENT WB_SANDBOX_CHECK_MACHINE=this-machine-may-be-changed scripts/sandbox-check.sh proc_visibility
+          if [ -e /usr/local/bin/wb-daemon ] || [ -e /usr/local/bin/wb-worker ]; then
+            echo "a program of the test build is still in /usr/local/bin"
+            exit 1
+          fi
+STEP
+}
+machine_var=WB_SANDBOX_CHECK_MACHINE
+# chk_proof_step <workflow> <job>: the step is the last one of the job, once, by its whole text, right after the call of the full run.
+chk_proof_step() {
+  chk_file "$1" || return 1
+  local want got k name prev
+  want=$(proof_step_text)
+  k=$(wc -l <<<"$want" | tr -d ' ')
+  name=$(head -n 1 <<<"$want")
+  # blank lines and comments of the job level (indent 3 or less) are left out; the comments inside the step stay
+  got=$(job_block "$1" "$2" | awk '!/^[[:space:]]*$/ && !/^ {0,3}#/')
+  [ "$(grep -cxF -- "$name" <<<"$got")" -eq 1 ] || { reason="job $2 does not hold the proof step of 12E-20 exactly once"; return 1; }
+  [ "$(tail -n "$k" <<<"$got")" = "$want" ] || { reason="the proof step of 12E-20 in job $2 is not the last step, or differs from its text"; return 1; }
+  prev=$(tail -n "$((k + 1))" <<<"$got" | head -n 1)
+  grep -Eq 'run: scripts/sandbox-check\.sh[[:space:]]*$' <<<"$prev" || { reason="the proof step of 12E-20 does not follow the call of the full run in job $2"; return 1; }
+}
+# chk_machine_var <the workflow with the proof step> [other files below .github/]: the name of the variable stands in the
+# proof step and nowhere else, in no comment either; every other file names it zero times.
+chk_machine_var() {
+  chk_file "$1" || return 1
+  local n_step n_file f
+  n_step=$(proof_step_text | grep -cF -- "$machine_var" || true)
+  n_file=$(grep -cF -- "$machine_var" "$1" || true)
+  [ "$n_file" -eq "$n_step" ] || { reason="$1 names $machine_var on $n_file lines, the proof step has $n_step"; return 1; }
+  shift
+  for f in "$@"; do
+    [ -f "$f" ] || continue
+    if grep -qF -- "$machine_var" "$f"; then reason="$f names $machine_var"; return 1; fi
+  done
+}
+chk_machine_var_tree() {  # chk_machine_var_tree <workflow with the proof step>: every other file below .github/
+  local f others=()
+  while IFS= read -r f; do others+=("$f"); done < <(find "$root/.github" -type f ! -path "$1" | sort)
+  chk_machine_var "$1" ${others[@]+"${others[@]}"}
+}
+# mutate_guard <script> <out> <from> <to>: copy of the script with the first literal <from> of the guard line replaced.
+mutate_guard() {
+  awk -v from="$3" -v to="$4" '!d && index($0, "if { ") == 1 { i = index($0, from); if (i) { $0 = substr($0, 1, i - 1) to substr($0, i + length(from)); d = 1 } } { print }' "$1" >"$2"
 }
 
 # The three scripts that search or compare test-only texts read the one list of scripts/switch-texts.sh (WB-010 part C),
@@ -1464,7 +1580,7 @@ gen_reason=""
 # ---------------------------------------------------------------- WB-009 part A: units, README, script, jobs
 
 s_service() {
-  local ci=".github/workflows/ci.yml" us sy pl sc rd j wfs=""
+  local ci=".github/workflows/ci.yml" us sy pl sc rd j gs wfs=""
   us="$root/deploy/service/wb-daemon.user.service"
   sy="$root/deploy/service/wb-daemon.system.service"
   pl="$root/deploy/service/wb-daemon.plist"
@@ -1497,16 +1613,29 @@ s_service() {
   }
   awk '/^set -euo pipefail/ { print; print "true"; next } { print }' "$sc" >"$fx/guard-notfirst.sh"
   awk '/^  exit 1$/ && !d { d = 1; print "  :"; next } { print }' "$sc" >"$fx/guard-noexit.sh"
-  # fixtures: the job sandbox-linux (WB-010 part C)
-  printf 'on: push\njobs:\n  sandbox-linux:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 60\n    env:\n      WB_SERVICE_TESTS: "1"\n    steps:\n      - run: df -h /\n      - run: scripts/sandbox-check.sh\n  other:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: scripts/check.sh\n' >"$fx/sbx-good.yml"
-  sed 's|scripts/sandbox-check.sh|scripts/sandbox-check.sh proc_visibility|' "$fx/sbx-good.yml" >"$fx/sbx-arg.yml"
-  sed 's|scripts/sandbox-check.sh|echo scripts/sandbox-check.sh|' "$fx/sbx-good.yml" >"$fx/sbx-echo.yml"
-  sed 's|scripts/sandbox-check.sh|sudo apparmor_parser -r x\n      - run: scripts/sandbox-check.sh|' "$fx/sbx-good.yml" >"$fx/sbx-sudo.yml"
-  sed 's|scripts/sandbox-check.sh|cargo test -p x\n      - run: scripts/sandbox-check.sh|' "$fx/sbx-good.yml" >"$fx/sbx-cargo.yml"
+  # fixtures: the job sandbox-linux (WB-010 part C, and the proof step of 12E-20)
+  printf 'on: push\njobs:\n  sandbox-linux:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 60\n    env:\n      WB_SERVICE_TESTS: "1"\n    steps:\n      - run: df -h /\n      - run: scripts/sandbox-check.sh\n  other:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: scripts/check.sh\n' >"$fx/sbx-base.yml"
+  local full='^      - run: scripts/sandbox-check\.sh$'
+  { sed "\#$full#q" "$fx/sbx-base.yml"; proof_step_text; sed "1,\#$full#d" "$fx/sbx-base.yml"; } >"$fx/sbx-good.yml"
+  sed "s|$full|      - run: scripts/sandbox-check.sh proc_visibility|" "$fx/sbx-good.yml" >"$fx/sbx-arg.yml"
+  sed "s|$full|      - run: echo scripts/sandbox-check.sh|" "$fx/sbx-good.yml" >"$fx/sbx-echo.yml"
+  sed "s|$full|      - run: sudo apparmor_parser -r x\n      - run: scripts/sandbox-check.sh|" "$fx/sbx-good.yml" >"$fx/sbx-sudo.yml"
+  sed "s|$full|      - run: cargo test -p x\n      - run: scripts/sandbox-check.sh|" "$fx/sbx-good.yml" >"$fx/sbx-cargo.yml"
   awk '!d && /^    timeout-minutes: 60/ { d = 1; next } { print }' "$fx/sbx-good.yml" >"$fx/sbx-notimeout.yml"
   awk '!d && /^      WB_SERVICE_TESTS: "1"/ { d = 1; next } { print }' "$fx/sbx-good.yml" >"$fx/sbx-novar.yml"
   sed 's|    runs-on: ubuntu-24.04|    runs-on: macos-26|' "$fx/sbx-good.yml" >"$fx/sbx-wrongos.yml"
   sed 's|    runs-on: ubuntu-24.04|    runs-on: ubuntu-24.04\n    container:\n      image: x|' "$fx/sbx-good.yml" >"$fx/sbx-container.yml"
+  # the proof step: missing, changed (one line each), doubled, before the full run, not last, in another job
+  cp "$fx/sbx-base.yml" "$fx/sbx-nostep.yml"
+  sed 's|a refused script changed|a refused script did not change|' "$fx/sbx-good.yml" >"$fx/sbx-step-text.yml"
+  sed 's|for s in sandbox-check container-check; do|for s in sandbox-check; do|' "$fx/sbx-good.yml" >"$fx/sbx-step-one-script.yml"
+  sed 's|WB_SANDBOX_CHECK_MACHINE=this-machine-may-be-changed-too|WB_SANDBOX_CHECK_MACHINE=this-machine-may-be-changed|' "$fx/sbx-good.yml" >"$fx/sbx-step-value.yml"
+  # shellcheck disable=SC2016  # patterns of sed, not expansions
+  sed 's|^          before=\$(sum)$|          before=x|' "$fx/sbx-good.yml" >"$fx/sbx-step-before.yml"
+  { sed "\#$full#q" "$fx/sbx-base.yml"; proof_step_text; proof_step_text; sed "1,\#$full#d" "$fx/sbx-base.yml"; } >"$fx/sbx-step-twice.yml"
+  { sed "/^      - run: df -h \/\$/q" "$fx/sbx-base.yml"; proof_step_text; sed "1,/^      - run: df -h \/\$/d" "$fx/sbx-base.yml"; } >"$fx/sbx-step-first.yml"
+  { sed "\#$full#q" "$fx/sbx-base.yml"; proof_step_text; printf '      - run: df -h /\n'; sed "1,\#$full#d" "$fx/sbx-base.yml"; } >"$fx/sbx-step-notlast.yml"
+  { cat "$fx/sbx-base.yml"; proof_step_text; } >"$fx/sbx-step-other-job.yml"
   # fixtures: units, derived from the real files so that each bad one differs in one line
   sed 's/^UMask=0077$/UMask=0022/' "$us" >"$fx/unit-umask.service"
   sed 's/^RestartPreventExitStatus=3 4$/RestartPreventExitStatus=3/' "$us" >"$fx/unit-prevent.service"
@@ -1576,13 +1705,15 @@ s_service() {
   # the job sandbox-linux (WB-010 part C): the same shape, calls scripts/sandbox-check.sh with no argument
   st_reset
   st_ok chk_sandbox_job "$fx/sbx-good.yml" sandbox-linux
-  for j in arg echo sudo cargo notimeout novar wrongos container; do st_bad chk_sandbox_job "$fx/sbx-$j.yml" sandbox-linux; done
+  for j in arg echo sudo cargo notimeout novar wrongos container nostep step-text step-one-script step-value step-before step-twice step-first step-notlast step-other-job; do
+    st_bad chk_sandbox_job "$fx/sbx-$j.yml" sandbox-linux
+  done
   st_bad chk_sandbox_job "$fx/sbx-good.yml" nosuchjob
   st_bad chk_sandbox_job "$fx/svc-good.yml" service-linux
   crit 4A-13 sandbox-linux chk_sandbox_job "$root/$ci" sandbox-linux
   # the job sandbox-container (WB-010 part D): the same shape, calls scripts/container-check.sh with no argument
   st_reset
-  sed 's/sandbox-linux/sandbox-container/; s|scripts/sandbox-check.sh|scripts/container-check.sh|' "$fx/sbx-good.yml" >"$fx/ctr-good.yml"
+  sed 's/sandbox-linux/sandbox-container/; s|scripts/sandbox-check.sh|scripts/container-check.sh|' "$fx/sbx-base.yml" >"$fx/ctr-good.yml"
   sed 's|scripts/container-check.sh|scripts/container-check.sh x|' "$fx/ctr-good.yml" >"$fx/ctr-arg.yml"
   sed 's|scripts/container-check.sh|echo scripts/container-check.sh|' "$fx/ctr-good.yml" >"$fx/ctr-echo.yml"
   sed 's|scripts/container-check.sh|sudo systemctl restart docker\n      - run: scripts/container-check.sh|' "$fx/ctr-good.yml" >"$fx/ctr-sudo.yml"
@@ -1626,13 +1757,66 @@ s_service() {
     [ "$j" = sandbox-check ] || st_bad chk_switch_texts "$fx/st-nocontrol-$j.sh"
     crit 4A-13 "switch-texts-$j" chk_switch_texts "$root/scripts/$j.sh"
   done
-  # 4A-16: the guard of the two scripts
-  for j in service sandbox container; do
+  # 4A-16: the guard of service-check.sh (old check), and of the two scripts of WB-012 T13a (the whole line)
+  st_reset
+  st_ok chk_guard "$root/scripts/service-check.sh"
+  for k in nouser noenv and notfirst noexit; do st_bad chk_guard "$fx/guard-$k.sh"; done
+  crit 4A-16 guard-service-check chk_guard "$root/scripts/service-check.sh"
+  # shellcheck disable=SC2016  # literal pieces of the guard line, not expansions
+  local g_opt='[ "${WB_SANDBOX_CHECK_MACHINE:-}" != this-machine-may-be-changed ]' g_linux='[ "$(uname -s)" != Linux ]' g_root='! [ "$(id -u)" -gt 0 ]'
+  # shellcheck disable=SC2016
+  local g_env='[ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]' g_user='[ "$(id -un)" != runner ]'
+  for j in sandbox container; do
+    gs="$root/scripts/$j-check.sh"
     st_reset
-    st_ok chk_guard "$root/scripts/$j-check.sh"
-    for k in nouser noenv and notfirst noexit; do st_bad chk_guard "$fx/guard-$k.sh"; done
-    crit 4A-16 "guard-$j-check" chk_guard "$root/scripts/$j-check.sh"
+    st_ok chk_guard_exact "$gs"
+    # the old mutations, now on this script itself
+    mutate_guard "$gs" "$fx/ge-$j-nouser.sh" " || $g_user" ""
+    mutate_guard "$gs" "$fx/ge-$j-noenv.sh" " || $g_env" ""
+    mutate_guard "$gs" "$fx/ge-$j-and.sh" " || $g_user" " && $g_user"
+    awk '/^set -euo pipefail/ { print; print "true"; next } { print }' "$gs" >"$fx/ge-$j-notfirst.sh"
+    awk '/^  exit 1$/ && !d { d = 1; print "  :"; next } { print }' "$gs" >"$fx/ge-$j-noexit.sh"
+    awk '/^  exit 1$/ && !d { d = 1; print "  exit 0"; next } { print }' "$gs" >"$fx/ge-$j-exit0.sh"
+    # the new conditions
+    mutate_guard "$gs" "$fx/ge-$j-anyvalue.sh" "$g_opt || " ""
+    mutate_guard "$gs" "$fx/ge-$j-nolinux.sh" " || $g_linux" ""
+    mutate_guard "$gs" "$fx/ge-$j-noroot.sh" " || $g_root" ""
+    mutate_guard "$gs" "$fx/ge-$j-exchanged.sh" "; } && {" "; } || {"
+    mutate_guard "$gs" "$fx/ge-$j-equal.sh" 'MACHINE:-}" != this' 'MACHINE:-}" = this'
+    # shellcheck disable=SC2016  # text of the guard, not expansions
+    mutate_guard "$gs" "$fx/ge-$j-prefix.sh" "$g_opt" '[[ "${WB_SANDBOX_CHECK_MACHINE:-}" != this-machine-may-be-changed* ]]'
+    mutate_guard "$gs" "$fx/ge-$j-inchain.sh" "$g_user; } && { $g_opt || " "$g_user || $g_opt; } && { "
+    mutate_guard "$gs" "$fx/ge-$j-trailing.sh" "; then" "; then "
+    mutate_guard "$gs" "$fx/ge-$j-otherval.sh" "this-machine-may-be-changed ]" "this-machine-may-be-changed-too ]"
+    mutate_guard "$gs" "$fx/ge-$j-uid.sh" "-gt 0" "-ge 0"
+    for k in nouser noenv and notfirst noexit exit0 anyvalue nolinux noroot exchanged equal prefix inchain trailing otherval uid; do
+      st_bad chk_guard_exact "$fx/ge-$j-$k.sh"
+    done
+    st_bad chk_guard_exact "$root/scripts/service-check.sh"
+    crit 4A-16 "guard-exact-$j-check" chk_guard_exact "$gs"
   done
+  st_reset
+  st_ok chk_unit_function "$root/scripts/sandbox-check.sh" "$root/scripts/container-check.sh"
+  sed 's/inactive | failed/inactive/' "$root/scripts/container-check.sh" >"$fx/unitfn-other.sh"
+  grep -vF -- '--global is-enabled' "$root/scripts/sandbox-check.sh" >"$fx/unitfn-noglobal.sh" || true
+  st_bad chk_unit_function "$root/scripts/sandbox-check.sh" "$fx/unitfn-other.sh"
+  st_bad chk_unit_function "$fx/unitfn-noglobal.sh" "$fx/unitfn-noglobal.sh"
+  crit 4A-16 unit-function-same chk_unit_function "$root/scripts/sandbox-check.sh" "$root/scripts/container-check.sh"
+  # 4A-16: the variable of the option is named in the proof step and in no other file below .github/
+  st_reset
+  st_ok chk_machine_var "$fx/sbx-good.yml" "$fx/svc-good.yml"
+  st_bad chk_machine_var "$fx/sbx-nostep.yml"
+  printf 'on: push\n# WB_SANDBOX_CHECK_MACHINE=x\njobs: {}\n' >"$fx/other-wf-comment.yml"
+  printf 'on: push\njobs:\n  a:\n    runs-on: ubuntu-24.04\n    env:\n      WB_SANDBOX_CHECK_MACHINE: this-machine-may-be-changed\n    steps:\n      - run: true\n' >"$fx/other-wf-env.yml"
+  printf 'WB_SANDBOX_CHECK_MACHINE\n' >"$fx/other-file.md"
+  st_bad chk_machine_var "$fx/sbx-good.yml" "$fx/other-wf-comment.yml"
+  st_bad chk_machine_var "$fx/sbx-good.yml" "$fx/other-wf-env.yml"
+  st_bad chk_machine_var "$fx/sbx-good.yml" "$fx/other-file.md"
+  { cat "$fx/sbx-good.yml"; printf '# WB_SANDBOX_CHECK_MACHINE\n'; } >"$fx/sbx-var-comment.yml"
+  st_bad chk_machine_var "$fx/sbx-var-comment.yml"
+  sed 's|^  other:|  other:\n    env:\n      WB_SANDBOX_CHECK_MACHINE: x|' "$fx/sbx-good.yml" >"$fx/sbx-var-job.yml"
+  st_bad chk_machine_var "$fx/sbx-var-job.yml"
+  crit 4A-16 machine-variable chk_machine_var_tree "$root/$ci"
   # 4A-16: WB_SERVICE_TESTS is in no other job, no top-level env and no other workflow
   st_reset
   st_ok chk_service_var "$fx/svc-good.yml"
@@ -2692,7 +2876,7 @@ run_static() {
   s_ignored
   s_chrome
   s_web_image
-  finish 99
+  finish 101
 }
 
 run_msrv() {

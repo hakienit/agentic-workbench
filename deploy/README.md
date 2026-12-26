@@ -254,6 +254,10 @@ After a migration, an older `wb-server` refuses to start: it reports "database s
 newer wb-server". There is no down-migration. To go back, restore the backup into an empty `wb-pg-data`
 volume and start the old image; changes made after the backup are lost.
 
+A timeout above 3600 seconds in a definition is now refused at submit with `validation.policy_ceiling` and never
+dispatched. Existing definitions with longer timeouts must be updated before the next dispatch. The corresponding
+`memoryMb` maximum is 4096 MB.
+
 ### Upgrade that adds the kind and owner of a node (migration 0003)
 
 After this upgrade every node that was enrolled before refuses all work until it is enrolled again, personal
@@ -323,6 +327,112 @@ The command runs in a one-off `wb-migrate` container that `run --rm` removes. Th
 besides Postgres that mounts the owner secret, and `wb-entrypoint` builds the owner URL there from the file.
 `wb-server` (`serve`) never gets the owner secret and cannot run this command. Outside compose, never type
 the owner URL on a command line: it stays in the shell history and in the process list.
+
+## Running the sandbox scripts on a machine that is not hosted
+
+`scripts/sandbox-check.sh` and `scripts/container-check.sh` use `sudo` and change the machine. They run in the hosted
+CI jobs. On an ordinary Linux machine they refuse, unless you set one variable to one exact value, as a user that is
+not root:
+
+```
+WB_SANDBOX_CHECK_MACHINE=this-machine-may-be-changed scripts/sandbox-check.sh
+```
+
+Any other value counts as not set, and so does a system that is not Linux. `scripts/service-check.sh` has no such
+option. A script that the option admitted refuses again, before the build and before the first change, if `sudo -n true`
+fails, if the unit `wb-daemon` is not stopped and disabled (system manager, user manager and `systemctl --global
+is-enabled` are all asked; a daemon that keeps failing is `activating` between two restarts, so only `inactive` or
+`failed` together with `disabled` or `masked` passes), or if a process named `wb-daemon` runs. The script does
+not stop or disable the unit: you do. Units of other accounts are not seen by this check. Then it prints the list below.
+
+What `sandbox-check.sh` changes and leaves behind:
+
+- It replaces `wb-daemon` and `wb-worker` in `/usr/local/bin`, writes `/etc/apparmor.d/wb-daemon` and loads it, and
+  can tighten the owner and mode of the folders above them. A failed run, an interrupted run (INT, TERM, HUP) and the
+  run of one named test leave **neither program installed**, also when a release build was there before: an EXIT trap
+  removes both. Install the release build again afterwards (part G of WB-011 does it before the key is typed). If the
+  permission of `sudo` has run out by then, the trap prints the command and the script exits with a code other than 0.
+- While its tests run it sets `kernel.yama.ptrace_scope=0`, `net.ipv4.ip_unprivileged_port_start=80` and
+  `user.max_user_namespaces=0`, adds the address `169.254.169.254` on `lo`, makes mounts, unloads the AppArmor profile
+  of the daemon (one test), and adds lines of the form `<address> h<32 hex digits>.test` to `/etc/hosts`.
+
+What `container-check.sh` changes and leaves behind:
+
+- It turns on lingering for your user and writes `/etc/systemd/system/user@.service.d/delegate.conf`, then **restarts
+  the session manager of your user**, which ends your running user services and can end a desktop session and the
+  terminal that runs the script. Run it from SSH or a text console.
+- It writes `/etc/systemd/system/docker.service.d/wb-marker.conf` and **restarts Docker**, which can stop running
+  containers. It **leaves Docker with a proxy setting that points nowhere**, so image pulls fail until you run
+  `sudo rm /etc/systemd/system/docker.service.d/wb-marker.conf && sudo systemctl daemon-reload && sudo systemctl restart docker`.
+  To undo the rest: `sudo rm /etc/systemd/system/user@.service.d/delegate.conf`, `sudo systemctl daemon-reload` and, if
+  lingering was off before, `sudo loginctl disable-linger <user>`.
+- It leaves images in the stores of podman and Docker, and adds the same lines to `/etc/hosts` while its tests run.
+
+**Only the test process puts the settings back.** If it is killed (`kill -9`), the machine loses power, or a test
+hits its limit of 900 s, they stay and the machine is weaker than before. A test whose undo fails (for example the
+permission of `sudo` ran out) prints `NOT RESTORED` with the command. Then:
+
+1. Restart the machine. This puts back the sysctl settings, the address on `lo`, the mounts and the AppArmor profile.
+2. A restart does not clean `/etc/hosts`. Look into it and delete the lines that the tests added (the names have the
+   form `h<32 hex digits>.test`): `sudo sed -i '/ h[0-9a-f]\{32\}\.test$/d' /etc/hosts`.
+3. After a `kill -9`, or when the trap could not remove them, delete both programs:
+   `sudo rm -f /usr/local/bin/wb-daemon /usr/local/bin/wb-worker`. A `kill -9` runs no trap.
+4. Install the release build again after a failed run or the run of one named test (part G of WB-011 does it).
+
+## Disable a node: what stays on the machine
+
+Disabling happens in the control plane, not on the machine. After you disabled the node there, clean up the machine:
+
+1. Stop the service on the machine where the node runs, and disable the unit so that it does not start again at
+   boot:
+   - For a system unit: `sudo systemctl stop wb-daemon` and `sudo systemctl disable wb-daemon`
+   - For a user unit: `systemctl --user stop wb-daemon` and `systemctl --user disable wb-daemon`
+2. Check that no `wb-worker` or agent process is left running. The node halts all child processes during
+   a stop; verify with `ps` that none remain. If a process is stuck, signal it with `kill -9`.
+3. Delete the `work/` data directory of the node: `rm -rf <data-dir>/work/`. The identity and the key of the
+   node are in `identity/`, not in `work/`; `work/` holds only execution attempts, workspace copies and
+   intermediate files from the work that was done. A daemon that runs again sweeps leftovers of `work/` itself;
+   deleting it now leaves nothing of the old attempts on the machine.
+
+## A stolen or copied node identity
+
+After M4, a machine that holds a copy of the private key and the certificate of a node can open a session as
+that node, and fetch the provider key of the installation (the one key that every project of the
+installation uses). Until M4 it can only disturb the node. The copy keeps working until the control plane
+disables the node: stopping the daemon on the real machine does not stop it.
+
+### Traces
+
+These are records of the control plane. None of them proves a copy, and the copy may leave none, so act on
+the first one that you cannot explain.
+
+- `node.quarantine_flood`: the node reached its limit of 1,000 placeholder events in an hour. A copy of the key
+  can fill that limit and keep the real daemon out until its certificate ends.
+- `event.integrity`: an event of the node did not fit what the control plane had stored, for example a known
+  event id under another number or with other content. A copy that takes sequence numbers first can cause it.
+- `secret.denied`: the real daemon asked for a secret and was refused, for example because that secret was
+  already fetched once for the same run. Another holder of the identity may have fetched the provider key.
+- `node.cert_renewed` that nobody asked for: a new certificate was issued to this node. A re-enrollment writes
+  `node.reenrolled`, not this record. Compare the record with the log of the node: the daemon logs "the certificate
+  was renewed" when it renews its own certificate, so a record without that line on the node is a renewal that
+  nobody asked for.
+
+### What to do
+
+1. Disable the node in the control plane first. Stopping the service on the machine does not stop the copy.
+2. Rotate the provider key of the installation right after the disable, at its source, and give the new value
+   to the installation. Do not wait for the new enrollment. Do it also when you cannot tell when the copy was made
+   or when it last fetched the key: a holder of the identity can read the provider key and forge results and
+   evidence until it is rotated.
+3. Enroll the node again: create a re-enrollment token for that node and run `wb-daemon enroll --force` on
+   the machine. An ordinary token would make a new node. `--force` replaces the identity of the node on that
+   machine and keeps the node id, the spool and the grants (see the upgrade note on migration 0003).
+4. Enable the node only after the new enrollment: re-enrolling keeps a disabled node disabled. A shared node
+   must then be activated again by an installation administrator.
+
+The first dispatch to any node starts only after the security review of these controls and the
+fixes of the foundation. Never send real credentials to a node until this gate is passed and you are ready
+for hosted use.
 
 ## Backup
 

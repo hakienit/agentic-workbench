@@ -353,6 +353,7 @@ fn start_stubborn_child() -> Result<Child, String> {
     Ok(child)
 }
 
+/// Parse bytes from a string or array of numbers or repeat objects.
 #[cfg(test)]
 mod tests {
     use super::*;
