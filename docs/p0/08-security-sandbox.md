@@ -670,7 +670,7 @@ Ghi chú 2026-12-24 (WB-009, `docs/specs/WB-009-tasks.md` 2.5 đến 2.9, ADR-00
 - `--ticket` hay `--operator` trông giống khoá là lỗi cú pháp (thoát 2): `sk-` ở đầu một từ, `AKIA`, `ghp_`, `github_pat_`, hoặc tên có một từ dài quá 40 ký tự.
 - Hàm của migration 0002 không phải `SECURITY DEFINER` và đặt `search_path = pg_catalog, pg_temp`; một test kiểm không hàm nào trong `public` là `SECURITY DEFINER`.
 
-Bổ sung 2026-12-27 cho evidence (ADR-0033, proposed, chưa xây; chờ security-reviewer đọc lại và câu trả lời 12-PM-9). ADR giữ thiết kế đầy đủ:
+Bổ sung 2026-12-27 cho evidence (ADR-0033, proposed, chưa xây; security-reviewer đã đọc 2026-12-27, chờ câu trả lời 12-PM-9). ADR giữ thiết kế đầy đủ:
 - `redact --artifact <id> --rows <n>` xoá file, rồi xoá cả hai hash, `failure` và payload `EVIDENCE_CREATED` khỏi DB. Ba bước: đánh dấu và ghi `data.break_glass_started`; xoá file; ghi `data.break_glass`. Từ bước 1, route nội dung trả tombstone. Tới bước 3, route event của run vẫn có thể trả hash đã khai.
 - Chạy lại chỉ đi tiếp khi thư mục kho có file đánh dấu mang đúng id của lần xoá đó, và dùng lý do của bản ghi bắt đầu. Không có file đó thì không đổi gì và thoát 1; nếu file bị mất, operator kiểm đúng thư mục rồi tạo lại bằng tay.
 - Lệnh không phân biệt được một bản sao đầy đủ của kho với kho thật. Nó in thư mục đã dùng, số file đã xoá và số file không thấy; operator phải so thư mục đó với thư mục của `serve`.

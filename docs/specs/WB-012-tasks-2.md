@@ -56,10 +56,11 @@ Wave 2 does not finish the gate. This table says what is left and why.
 | 1 | T7 ClientHello check in the proxy | backend (daemon) | the security-reviewer has read 3.2 | T8, T9, T10, T13, T14, 11A-T5 |
 | 1 | T8 `ignoredEntries` in `WORKER_STARTED` | backend (daemon) | nothing | T7, T9, T10, T13, T14, 11A-T5 |
 | 1 | T10 actions of the fake agent | backend | nothing | all |
-| 1 | T13a option for a machine that is not hosted | devops | the security-reviewer has read 3.4 | all but T15 |
+| 1 | T13a option for a machine that is not hosted | devops | nothing: the security-reviewer has read 3.4, and its points are in the text (2026-12-27) | all but T15 |
 | 1 | T14 version record and operator text | devops | nothing | all |
 | 1 | 11A-T5 event cursor (`WB-011-tasks-2.md`) | backend (server) | nothing | all |
 | 1 | T16 text of ADR-0033 (docs only): written; the reading is open | architect, then security-reviewer | nothing | all |
+| 1 | T17 test databases are dropped | backend (server) | nothing | all |
 | 2 | T9 ceiling, then submitter at Validating | backend (server) | T9a: nothing. T9b: T6 merged, the lock order in `docs/p0/05` §10, and the security-reviewer has read 3.3 | T7, T8, T10 |
 | 1 | T11, harness only (new `support/hello.rs`, `harness_selftest.rs`, `s_service.rs`) | qa | nothing | all |
 | 2 | T12a `d_ignored.rs` | qa | T8 | all |
@@ -80,6 +81,7 @@ Lanes with disjoint files:
 | Daemon proxy | T7 | `crates/wb-daemon/src/egress.rs`, new `crates/wb-daemon/src/egress/hello.rs` |
 | Daemon supervisor | T8 | `crates/wb-daemon/src/supervisor/{attempt,journal}.rs` |
 | Server | T9, 11A-T5 | `crates/wb-server/src/policy.rs`, `policy/freeze.rs`, `api/{state,runs,runs_tests}.rs`; `crates/wb-workflow/src/{freeze.rs,native/mod.rs}`; `crates/wb-store/src/workflow.rs` |
+| Test database | T17 | `crates/wb-server/src/node_gateway/mod.rs` (module `testing` only) |
 | Fake agent | T10 | `crates/wb-fake-agent/src/{main,probe}.rs` |
 | Tests | T11, T12 | `crates/wb-acceptance/tests/{d_sandbox,s_service,d_container,d_ignored,r_submit,harness_selftest}.rs`, `support/{hello,mod}.rs` (see section 7) |
 | Docs | T16 | `docs/adr/0033-break-glass-for-stored-evidence.md`, `docs/p0/05` §10, `docs/p0/07` §3 and §8, `docs/p0/08` §12a |
@@ -158,9 +160,11 @@ pub(super) fn first(bytes: &[u8], plain_http: bool) -> First;
 | `More` at 16 KiB | refused (12E-06) | refused |
 | `More` at 10 s, or the client closes: no byte came, or the first byte is `0x16` | closes, counts nothing (12E-06, time case) | closes, counts nothing |
 | `More` at 10 s, or the client closes: at least one byte came and the first is not `0x16` | cannot occur | refused and counted (12E-22) |
+| `More` when `stop()` is called, whatever bytes came | closes, counts nothing | closes, counts nothing |
 
+- **`stop()` during the wait** closes both sockets and counts nothing, also when undecided bytes came that are not TLS. The proxy ends the connection here, not the client and not the time limit, so the client broke no rule. Otherwise every normal stop could record a false `policy.denied`. The code must tell a stop from a client that closes: both can look like an end of the stream. A connection that was already refused before the stop stays counted.
 - **16 KiB** is 16,384 bytes read from the client after the head of the `CONNECT`, with record headers and with the bytes that came behind the head. A hello that is complete within them passes; one that needs byte 16,385 is refused. At most 16,384 bytes are read before the verdict.
-- The last row exists because 12E-22 asks for `policy.denied` for every kind of bytes that is not HTTP, also for text without an end of line, which stays undecided until the time is over. A ClientHello that stops in the middle may still be an honest slow client: 12E-06 asks only that the tunnel closes in time.
+- The row "refused and counted" at 10 s exists because 12E-22 asks for `policy.denied` for every kind of bytes that is not HTTP, also for text without an end of line, which stays undecided until the time is over. A ClientHello that stops in the middle may still be an honest slow client: 12E-06 asks only that the tunnel closes in time.
 
 A client that sends nothing or stops inside a ClientHello broke no rule, and nothing of it reached the server. Existing tests rely on it: the fake agent of `t10c04` and of `s_service.rs` closes after the `200` and expects no denial.
 
@@ -218,14 +222,24 @@ if { [ "${WB_SERVICE_TESTS:-}" != 1 ] || [ "${RUNNER_ENVIRONMENT:-}" != github-h
 ```
 
 - The guards of the tests use one pure function with the same rule. It takes the lookup of variables, the user name, the name of the system and the user id, so its unit test runs on every system: the right value on macOS is refused, the right value as root is refused, a wrong value on Linux is refused, the right value on Linux as a normal user passes. `wb-daemon` cannot use the helpers of `wb-acceptance`, so its four test files take the function from one shared file below `crates/wb-daemon/tests/`, with the same unit test.
-- With the option, the scripts then refuse, before the build and the first change, if `sudo -n` does not work, if the service `wb-daemon` is active (system or user), or if any process named `wb-daemon` runs.
+- With the option, the scripts then refuse, before the build and the first change, in this order: if `sudo -n true` does not work; if the unit `wb-daemon` is enabled or in a wrong state; if any process named `wb-daemon` runs.
+  - The unit is asked for in the system manager and in the manager of the user, with `systemctl show -p LoadState,ActiveState,UnitFileState`, and `systemctl --global is-enabled` is asked too. "Not active" is not enough: the units have `Restart=on-failure` and `RestartSec=10`, so a daemon that fails is `activating` between two starts; and an enabled unit would start the `failpoints` daemon at the next boot.
+  - The script goes on only if the unit is not found, or if its state is `inactive` or `failed` **and** it is `disabled` or `masked`. Every other answer refuses, also a query that fails. The text tells the operator to stop and disable the unit; the script does not do it.
 - Then they print what they change and leave behind:
-  - `sandbox-check.sh`: replaces `wb-daemon` and `wb-worker` in `/usr/local/bin`, and an AppArmor file; it can tighten the owner and mode of the folders above them.
+  - `sandbox-check.sh`: replaces `wb-daemon` and `wb-worker` in `/usr/local/bin`, and an AppArmor file; it can tighten the owner and mode of the folders above them. **A failed run, an interrupted run and the run of one named test leave neither program installed, also when a release build was there before.** The operator installs it again.
+  - Both, while the tests run: settings that make the machine weaker or different. The list names each one:
+    - `kernel.yama.ptrace_scope=0`, `net.ipv4.ip_unprivileged_port_start=80` and `user.max_user_namespaces=0`;
+    - the address `169.254.169.254` on `lo`, and the address of a documentation range that T11 adds;
+    - mounts, and the AppArmor profile of the daemon, which one test unloads;
+    - lines in `/etc/hosts`.
+
+    Each script prints only those that its own tests make; `container-check.sh` has at least the lines in `/etc/hosts`.
+  - **Only the test process puts these back.** If it is killed, or stopped by the limit of 900 s for each test, they stay and the machine is weaker than before. The text says what to do then: restart the machine, **and** look into `/etc/hosts` and delete the lines that the tests added, because a restart does not clean that file. The lines have a name of the form `h<32 hex digits>.test`. The same holds when the permission of `sudo` expires during a run: the test then prints `NOT RESTORED` with the command.
   - `container-check.sh`: turns on lingering and writes a drop-in for the user manager, then **restarts the session manager of the user**, which ends the user's running services; **restarts Docker**, which can stop running containers; leaves images in both stores; and **leaves Docker with a proxy setting that points nowhere**, so image pulls fail until `/etc/systemd/system/docker.service.d/wb-marker.conf` is removed and Docker is restarted. The text gives these commands.
-- **No test build stays installed.** `sandbox-check.sh` installs the `failpoints` daemon early and replaces it only in its last step; a failed run, an interrupted one and the run of one named test leave it there. So the script sets an EXIT trap before the first install, and turns INT, TERM and HUP into an exit. The trap removes both programs from `/usr/local/bin`, unless the last step has installed both normal builds. It is joined with the trap that deletes the work folder, because a second `trap ... EXIT` replaces the first. It runs in the hosted job too. A `kill -9` or a power cut runs no trap: the operator text says to delete both programs then. In every case part G of WB-011 installs the release build again before the key is typed.
+- **No test build stays installed.** `sandbox-check.sh` installs the `failpoints` daemon early and replaces it only in its last step; a failed run, an interrupted one and the run of one named test leave it there. So the script sets an EXIT trap before the first install, and turns INT, TERM and HUP into an exit. The trap removes both programs from `/usr/local/bin`, unless the last step has installed both normal builds. It is joined with the trap that deletes the work folder, because a second `trap ... EXIT` replaces the first. **The programs go first, the work folder second**, so that a fault in the second cannot keep a test build installed. The trap uses `sudo -n`, whose permission may have expired by then: if the removal fails, it prints the exact command, `sudo rm -f /usr/local/bin/wb-daemon /usr/local/bin/wb-worker`, still deletes the work folder, and exits with a code other than 0, also when all tests passed. It runs in the hosted job too. A `kill -9` or a power cut runs no trap: the operator text says to delete both programs then. In every case part G of WB-011 installs the release build again before the key is typed.
 - **`service-check.sh` and `s_service.rs` do not get it here.** 12F-01 needs them on another machine (12E-08 to 12E-10 and the keys of WB-010 with the daemon as a system unit), so the task of 12F designs it, after 12-PM-8. Three facts it starts from: `Installed` empties the data folder of the installed service at the start and at the end, so a real node on that machine would lose its identity; its helpers name the user `runner`; and the tests on macOS use the same guard function. For the last one T13 gives the new condition its own function, and `guard()` as `s_service.rs` calls it stays exactly as it is.
 - The first statement of each script stays the guard. It stays inline: a sourced file would run before the refusal.
-- The hosted jobs never set the variable. `pipeline-check.sh` fails if `ci.yml` names it, except in the one step of the proof below.
+- The hosted jobs never set the variable. `pipeline-check.sh` fails if any file below `.github/` names it, not only `ci.yml`, except in the one step of `ci.yml` for the proof below. A mutation case puts the name into a second workflow file and expects the failure.
 - Proof of 12E-20, in one step of `sandbox-linux`, because no job of CI runs `pipeline-check.sh`. With `RUNNER_ENVIRONMENT` removed: both scripts without the option, and with a wrong value of it, exit 1 with the refusal and install nothing; then `sandbox-check.sh proc_visibility` with the option passes. `container-check.sh` with the option gets no hosted run: it would double the job. Its guard is the same text, and `pipeline-check.sh` compares both with it. The step also proves the trap: after the measurement neither program is in `/usr/local/bin`. It runs after the full run of the job.
 - `pipeline-check.sh`: `chk_guard` looks for parts of the line today and forbids `&&`, so it cannot check the new line. For `sandbox-check.sh` and `container-check.sh` a new check compares the **whole** guard line with the one exact text above, and still asks that it is the first statement and ends in `exit 1`. `chk_guard` stays as it is for `service-check.sh`. `chk_sandbox_job` allows one call without argument today; it must allow exactly this one more step, by its whole text.
 
@@ -249,8 +263,14 @@ if { [ "${WB_SERVICE_TESTS:-}" != 1 ] || [ "${RUNNER_ENVIRONMENT:-}" != github-h
   - `t10c04` and `t10d05` must stay green without a change: the fake agent closes after the `200`.
 - Names of the unit tests: `t12e01_` to `t12e06_`, `t12e22_`.
 - Unit tests: one per row of the verdict table, with the listener asserting that a refused connection delivered 0 bytes; each prefix of a ClientHello gives `More`; a hello split over two records and over single bytes; two `server_name` extensions; two names; other case and a dot at the end; a wildcard entry with another name of the same domain; exactly 16 KiB and one byte more; the time limit with a short `Net.limit`; bytes that came with the head of the `CONNECT`; one refusal counts one.
-  Also: left-over bytes behind the extensions, behind the list of names and behind the ClientHello; `stop()` while a connection waits for its verdict.
-- **The security-reviewer reads in the diff:** no byte passes in either direction before the verdict; one deadline of 10 s for the whole read, not 10 s for each read; the read timeout of that phase is cleared before the tunnel starts; `stop()` ends a connection that waits; one refusal counts once.
+  Also: left-over bytes behind the extensions, behind the list of names and behind the ClientHello; `stop()` while a connection waits for its verdict, three cases (no byte, a part of a hello, and with `allowPlainHttp` undecided text): it closes at once and no refusal is counted or reported.
+- **The security-reviewer reads in the diff:**
+  - no byte passes in either direction before the verdict;
+  - the bytes that came behind the head of the `CONNECT` count toward the 16 KiB and are not written to the server before the verdict (today `tunnel` writes them right after the `200`);
+  - the 10 s is one total deadline for the whole read, not 10 s for each read; the read timeout of that phase is cleared before the tunnel starts;
+  - `stop()` ends a connection that waits and counts nothing, also for undecided bytes that are not TLS;
+  - one refusal counts once;
+  - `t10c04` and `t10d05` are unchanged and green.
 - Covers: 12E-01 to 12E-06, 12E-22 (code).
 
 ### T8. `ignoredEntries`
@@ -325,8 +345,10 @@ if { [ "${WB_SERVICE_TESTS:-}" != 1 ] || [ "${RUNNER_ENVIRONMENT:-}" != github-h
   - **T13b:** the calls in `d_sandbox.rs` and `d_container.rs` change to the new function. It is a mechanical merge and the **last** one of these files, after T11 and T12c. Until then their tests refuse on a machine that is not hosted, also with the option.
   The shared helpers `sysctl` and `Restore` call `guard()` too and must accept what their caller accepted. `pipeline-check.sh` as in 3.4; its mutation test gets these cases, each refused: any value accepted, Linux missing, "not root" missing, `&&` and `||` exchanged, `!=` turned into `=`, a match of the beginning of the value only.
 - **Tests to rewrite, never weaken:** the four copies above keep the hosted condition word for word and get the second one beside it.
-- `t12e20_` in `g_records.rs` (after T14) runs in `check.sh`, so on every machine, and changes nothing: it starts both scripts with an empty environment and a `PATH` that begins with stand-ins for `id` (a normal user), `uname` (Linux) and `sudo` (writes its arguments to a file and fails). Without the option, and with `1`, an empty value, a space at the end and a beginning of the value, each script refuses and `sudo` was never called. With the right value it passes the guard and ends at the check of `sudo`, whose only call was `sudo -n true`. With a `uname` that says Darwin, and with user id 0, the right value is refused. `service-check.sh` refuses in every case.
-- **The security-reviewer reads in the diff:** every guard (both scripts, `support/sandbox.rs`, `d_sandbox.rs`, `d_container.rs`, the four files of `wb-daemon`); the new step of `ci.yml`; the trap; and that `guard()` and `allowed()` as `s_service.rs` uses them are unchanged.
+- `t12e20_` in `g_records.rs` (after T14) runs in `check.sh`, so on every machine, and changes nothing: it starts both scripts with an empty environment and a `PATH` that begins with stand-ins for `id` (a normal user), `uname` (Linux) and `sudo` (writes its arguments to a file and fails). Without the option, and with `1`, an empty value, a space at the end and a beginning of the value, each script refuses and `sudo` was never called. With the right value it passes the guard and ends at the check of `sudo`, whose only call was `sudo -n true`. With a `uname` that says Darwin, and with user id 0, the right value is refused. `service-check.sh` refuses in every case. A second group has a `sudo` that succeeds and a stand-in for `systemctl`: a unit that is `activating`, one that is `inactive` but enabled, and a query that fails are each refused, and the only call of `sudo` is still `sudo -n true`.
+- **Operator text** in `deploy/README.md`, the one section of this task: the printed list of 3.4, with the settings that stay after a killed or timed-out test; restart the machine and clean `/etc/hosts` by hand; delete both programs after a `kill -9` or when the trap could not; install the release build again after a failed run or a run of one named test. `t12e20_` checks that the section names each setting and `/etc/hosts`.
+- **Test of the trap:** the step of `ci.yml` proves the normal case. The case of a failed removal is read in the review.
+- **The security-reviewer reads in the diff:** every guard (both scripts, `support/sandbox.rs`, `d_sandbox.rs`, `d_container.rs`, the four files of `wb-daemon`); the new step of `ci.yml`; the trap (programs first, a failed removal prints the command and exits with a code other than 0); the check of the unit (enabled, `activating`, failed query); the printed list against what the tests really change; and that `guard()` and `allowed()` as `s_service.rs` uses them are unchanged.
 - Covers: 12E-20.
 
 ### T14. Version record and operator text
@@ -379,6 +401,28 @@ if { [ "${WB_SERVICE_TESTS:-}" != 1 ] || [ "${RUNNER_ENVIRONMENT:-}" != github-h
 - **Second question of 12-PM-9, `--orphans` after a restore of the folder.** The text and the letters are those of `WB-012.md`: "12-PM-9, restore: (a)" **allows** it, with the guard of the value read from stdin; "12-PM-9, restore: (b)" **keeps** the prohibition of 12C-17. Opinion of the architect: (b) until a design of the guard exists, because a wrong removal cannot be undone. The security-reviewer recommends (a) with the guard. The EM settles the recommendation before the PM answers. Until the answer the prohibition holds and the guard is not built.
 - Covers: no criterion. It is a condition for part C.
 
+### T17. Test databases are dropped
+- Owner: backend (server). Tier: standard. securityReview: no. Test code only; no product code changes.
+- Files: `crates/wb-server/src/node_gateway/mod.rs`, module `testing` only.
+- Problem, read from the code: `drop_database` runs `DROP DATABASE` once and throws the error away. A gateway or a task of the test can still hold a clone of `app`, so a session stays open and the database stays too. A test that fails never reaches the call, so it leaks as well. The names repeat when a process id repeats; then `CREATE DATABASE` fails with "already exists".
+- Do:
+  - `TestDb` gets a `Drop`, like the one of `crates/wb-store/tests/common/mod.rs`: a thread with its own runtime, because `Drop` cannot wait. It runs `DROP DATABASE IF EXISTS <name> WITH (FORCE)` as the superuser of the throwaway cluster. The URL is `WB_TEST_SUPER_DATABASE_URL`, which `pg-test-cluster.sh env` prints already; it passes `check_local_url`, and no message prints it.
+  - `create` asserts, before it creates the database, that the superuser URL has the same host and port as the owner URL. Otherwise `IF EXISTS` on another cluster would succeed and hide the leak.
+  - The superuser session is opened inside `Drop`, runs only this one statement and ends there. It is no field of `TestDb`, no method returns it or its URL, and the code under test never gets it.
+  - The superuser is needed: `wb_owner` may not end a session of `wb_app` (42501). With it the drop does not depend on who still holds the pool. Closing the pool first is not enough, because a connection in use stays open, and it would add a function to `Db` for tests only.
+  - An error of the drop fails the test, and is only printed when the test is already failing.
+  - `drop_database(self)` stays, so its callers do not change; its body becomes `drop(self)`. The gate is held until the database is gone.
+  - The name does not change.
+- **Not touched:** the helpers of `wb-store` (`tests/common/mod.rs`, which `wb-acceptance` reuses, and the one in `src/migrate.rs`). Both use `WITH (FORCE)`, try again for 10 s and fail the test on a leak.
+- Tests, in the same module:
+  - `fifty_test_databases_leave_none_behind`: creates and drops 50 databases, one after the other. For each one a spawned task still holds a clone of `app` and a connection in use at the drop. Then `pg_database` holds none of the 50 names. It asks for its own names only, because other tests run beside it.
+  - `a_failed_test_leaves_no_database`: a spawned task creates a database and panics; the name is gone afterwards.
+  - The comparison of host and port is a small pure function with its own unit test: same, other port, other host.
+  - The two database tests are seen to fail on the code before the change (the first with fewer rounds, because each old drop waits before it fails).
+- Checks: `cargo fmt`, `cargo clippy -D warnings`, `cargo test -p wb-server` twice against the same cluster. Afterwards `SELECT count(*) FROM pg_database WHERE datname LIKE 'wb\_t\_srv\_%'` gives 0, and the cluster log has no new line "is being accessed by other users" for a `wb_t_srv_` name.
+- Databases that leaked before the change stay and can still collide. Destroy and start the throwaway cluster once after the merge.
+- Covers: no criterion.
+
 ## 5. Criteria
 
 | Criteria | Product | Test | Where it runs |
@@ -413,7 +457,7 @@ The [L] and [K] tests use the feed of WB-010 and the fake agent, as in the first
 | The option reaches the service tests, which empty the data folder of a real node | security-reviewer, T13: `guard()` of `s_service.rs` is unchanged |
 | A definition with a timeout above 3600 s worked before and now fails at submit | wanted (12B-23); `deploy/README.md`, section "Upgrade", gets one line (T14) |
 
-**The security-reviewer reads before the build:** 3.2 (T7), 3.3 (T9b), 3.4 (T13). Before later waves: the text of T16 (part C of WB-012), and the relay criteria against `egress.rs` after T7 (11D-T0).
+**The security-reviewer reads before the build:** 3.2 (T7), 3.3 (T9b), 3.4 (T13, read; the diff is still to be read). Before later waves: the text of T16 (part C of WB-012), and the relay criteria against `egress.rs` after T7 (11D-T0).
 
 **Gates of each task:** `cargo fmt`, `cargo clippy -D warnings`, the tests of the crate.
 

@@ -1,6 +1,6 @@
 # 0035: `wb-server::policy` computes the snapshot through a pure function that `wb-workflow` receives; `wb-workflow::executions` writes the row
 
-Status: proposed (2026-12-26). The security-reviewer reads it before task 11A-T2 is built. Changes the writer in one row of `docs/p0/07` §4, so it needs acceptance, not only a reading. The crate matrix of `docs/p0/02` §3 does not change. Builds on ADR-0004 (native backend, one step is one transaction).
+Status: accepted (2026-12-27, advisor decision 14). The security-reviewer reads it before task 11A-T2 is built. Changes the writer in one row of `docs/p0/07` §4, so it needs acceptance, not only a reading. The crate matrix of `docs/p0/02` §3 does not change. Builds on ADR-0004 (native backend, one step is one transaction).
 Ticket: WB-011 (part A: 11A-09, 11A-10, 11A-11)
 
 ## Context
