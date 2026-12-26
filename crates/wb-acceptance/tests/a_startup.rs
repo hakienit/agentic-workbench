@@ -62,8 +62,8 @@ async fn t3a01_serve_refuses_when_migration_url_is_set() {
 /// `serve` starts, then it exits non-zero before it binds a listener and its error names the
 /// versions or the migration.
 ///
-/// The binary embeds versions 1 and 2. A database with nothing applied is refused with "the schema
-/// is missing", which can name no version; a database at version 1 is refused with both numbers.
+/// The binary embeds versions 1 to 3. A database with nothing applied is refused with "the schema
+/// is missing", which can name no version; a database at version 2 is refused with both numbers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t3a02_serve_refuses_a_schema_that_is_not_current() {
     // Case 1: lower. Nothing applied.
@@ -103,8 +103,8 @@ async fn t3a02_serve_refuses_a_schema_that_is_not_current() {
     let text = output_text(&out);
     assert!(!out.status.success(), "higher: serve must exit non-zero");
     assert!(
-        text.contains("at migration 9999") && text.contains("knows up to 2"),
-        "higher: the error must name the database version 9999 and the binary version 2, got: {text}"
+        text.contains("at migration 9999") && text.contains("knows up to 3"),
+        "higher: the error must name the database version 9999 and the binary version 3, got: {text}"
     );
     assert!(
         !has_startup_line(&text),
@@ -115,11 +115,11 @@ async fn t3a02_serve_refuses_a_schema_that_is_not_current() {
         .await
         .unwrap();
 
-    // Case 2b: lower, one version behind. The row of version 2 goes and comes back.
+    // Case 2b: lower, one version behind. The row of version 3 goes and comes back.
     owner
         .batch_execute(
-            "CREATE TEMP TABLE kept AS SELECT * FROM schema_migration WHERE version = 2; \
-             DELETE FROM schema_migration WHERE version = 2",
+            "CREATE TEMP TABLE kept AS SELECT * FROM schema_migration WHERE version = 3; \
+             DELETE FROM schema_migration WHERE version = 3",
         )
         .await
         .unwrap();
@@ -127,8 +127,8 @@ async fn t3a02_serve_refuses_a_schema_that_is_not_current() {
     let text = output_text(&out);
     assert!(!out.status.success(), "behind: serve must exit non-zero");
     assert!(
-        text.contains("at migration 1") && text.contains("needs 2"),
-        "behind: the error must name the database version 1 and the binary version 2, got: {text}"
+        text.contains("at migration 2") && text.contains("needs 3"),
+        "behind: the error must name the database version 2 and the binary version 3, got: {text}"
     );
     assert!(
         !has_startup_line(&text),
@@ -227,7 +227,7 @@ async fn t3a03_public_url_must_be_https_or_loopback() {
 // ---------------------------------------------------------------------------------------------
 
 /// 3A-04: Given an empty database and the owner role in `WB_MIGRATION_DATABASE_URL`, when
-/// `wb-server migrate` runs, then it exits 0 and `schema_migration` holds versions 1 and 2 with the
+/// `wb-server migrate` runs, then it exits 0 and `schema_migration` holds versions 1 to 3 with the
 /// checksums of `0001_baseline.sql` and `0002_break_glass_redaction.sql`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t3a04_migrate_applies_the_baseline() {
@@ -265,6 +265,7 @@ async fn t3a04_migrate_applies_the_baseline() {
         [
             (1, file("0001_baseline.sql")),
             (2, file("0002_break_glass_redaction.sql")),
+            (3, file("0003_node_rootful_acceptance.sql")),
         ],
         "each checksum is the lowercase hex SHA-256 of its file"
     );

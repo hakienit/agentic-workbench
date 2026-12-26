@@ -161,7 +161,7 @@ fn guard_refuses_port_5432_no_port_remote_hosts_and_odd_forms() {
 async fn a30_baseline_creates_the_28_tables_and_records_its_checksum() {
     let db = TestDb::create().await;
     let report = migrate(&db.owner_url).await.unwrap();
-    assert_eq!(report.applied, [1, 2]);
+    assert_eq!(report.applied, [1, 2, 3]);
     assert!(report.already_applied.is_empty());
 
     let c = db.owner().await;
@@ -231,7 +231,7 @@ async fn a30_rerun_is_a_no_op_and_the_lock_is_released() {
     let before = snapshot(&c, "schema_migration").await;
     let again = migrate(&db.owner_url).await.unwrap();
     assert!(again.applied.is_empty());
-    assert_eq!(again.already_applied, [1, 2]);
+    assert_eq!(again.already_applied, [1, 2, 3]);
     assert_eq!(snapshot(&c, "schema_migration").await, before);
     assert_eq!(public_tables(&c).await.len(), 29);
     let free: bool = c
@@ -312,7 +312,7 @@ async fn a31_checksum_is_checked_before_any_pending_version_is_applied() {
             "SELECT version::text FROM schema_migration ORDER BY version"
         )
         .await,
-        ["1", "2"]
+        ["1", "2", "3"]
     );
 }
 
@@ -330,10 +330,10 @@ async fn a31_version_unknown_to_the_binary_is_refused_and_an_added_version_appli
     });
     let report = migrate_with(&db.owner_url, &list).await.unwrap();
     assert_eq!(report.applied, [9999]);
-    assert_eq!(report.already_applied, [1, 2]);
+    assert_eq!(report.already_applied, [1, 2, 3]);
     let again = migrate_with(&db.owner_url, &list).await.unwrap();
     assert!(again.applied.is_empty());
-    assert_eq!(again.already_applied, [1, 2, 9999]);
+    assert_eq!(again.already_applied, [1, 2, 3, 9999]);
 }
 
 #[tokio::test]
@@ -450,11 +450,11 @@ async fn concurrent_runs(n: usize) {
         reports.push(run.await.unwrap().expect("a concurrent run must succeed"));
     }
 
-    let appliers = reports.iter().filter(|r| r.applied == [1, 2]).count();
+    let appliers = reports.iter().filter(|r| r.applied == [1, 2, 3]).count();
     assert_eq!(appliers, 1, "exactly one run applies them: {reports:?}");
-    for r in reports.iter().filter(|r| r.applied != [1, 2]) {
+    for r in reports.iter().filter(|r| r.applied != [1, 2, 3]) {
         assert!(r.applied.is_empty(), "{r:?}");
-        assert_eq!(r.already_applied, [1, 2], "{r:?}");
+        assert_eq!(r.already_applied, [1, 2, 3], "{r:?}");
     }
     assert_eq!(
         text_rows(
@@ -462,7 +462,7 @@ async fn concurrent_runs(n: usize) {
             "SELECT version::text FROM schema_migration ORDER BY version"
         )
         .await,
-        ["1", "2"],
+        ["1", "2", "3"],
         "one tracking row per version"
     );
     assert_eq!(public_tables(&probe).await.len(), 29);
@@ -1879,7 +1879,7 @@ async fn refuse_on(db: TestDb, as_super: bool, grant: &str, undo: &str, needle: 
     let report = migrate(&db.owner_url)
         .await
         .expect("the same database migrates once the grant is gone");
-    assert_eq!(report.applied, [1, 2]);
+    assert_eq!(report.applied, [1, 2, 3]);
     assert_eq!(public_tables(&c).await.len(), 29);
 }
 
@@ -2093,7 +2093,7 @@ async fn d39_migrate_gives_up_with_55p03_when_the_app_role_holds_the_lock() {
     // Control: the failed run leaked nothing; once the holder is gone the same call succeeds.
     drop(holder);
     let report = migrate(&url).await.expect("migrate after the lock is free");
-    assert_eq!(report.applied, [1, 2]);
+    assert_eq!(report.applied, [1, 2, 3]);
 }
 
 // =============================================================================================
@@ -2969,7 +2969,7 @@ async fn m2_an_open_write_transaction_fails_the_migration_and_a_retry_succeeds()
         ["1"]
     );
     writer.batch_execute("COMMIT").await.unwrap();
-    assert_eq!(migrate(&db.owner_url).await.unwrap().applied, [2]);
+    assert_eq!(migrate(&db.owner_url).await.unwrap().applied, [2, 3]);
 }
 
 /// Ingest locks the node row and the stream, writes an event and only then the stream. With the
@@ -3019,7 +3019,7 @@ async fn m2_a_migration_next_to_an_ingest_waits_for_it_without_a_deadlock() {
         .expect("the ingest goes on");
     insert_audit(&ingest, 1).await.expect("the ingest goes on");
     ingest.batch_execute("COMMIT").await.unwrap();
-    assert_eq!(run.await.unwrap().expect("then 0002 runs").applied, [2]);
+    assert_eq!(run.await.unwrap().expect("then 0002 runs").applied, [2, 3]);
 }
 
 /// `wb_app` only reads and adds CA rows now, and that is all the server needs.
@@ -3084,7 +3084,7 @@ async fn m2_a_database_at_version_1_with_rows_is_upgraded_and_its_rows_can_be_re
     }
     let before = all_rows(&c).await;
     let report = migrate(&db.owner_url).await.unwrap();
-    assert_eq!(report.applied, [2]);
+    assert_eq!(report.applied, [2, 3]);
     assert_eq!(report.already_applied, [1]);
     assert_eq!(all_rows(&c).await, before, "the upgrade changes no row");
     for (table, column, row) in REDACTABLE {
@@ -3135,7 +3135,7 @@ async fn m2_migrate_waits_longer_than_a_statement_timeout_of_the_url() {
         .await
         .unwrap();
     let report = run.await.unwrap().expect("no statement limit");
-    assert_eq!(report.applied, [1, 2, 9999]);
+    assert_eq!(report.applied, [1, 2, 3, 9999]);
 }
 
 async fn at_version_1() -> TestDb {
@@ -3220,7 +3220,7 @@ async fn m2_the_closing_check_refuses_a_missing_disabled_or_changed_trigger() {
     // Control: `ENABLE ALWAYS` is enabled, and the injection itself breaks nothing.
     let list = sabotaged("ALTER TABLE audit_record ENABLE ALWAYS TRIGGER audit_record_immutable");
     let report = migrate_with(&db.owner_url, &list).await.unwrap();
-    assert_eq!(report.applied, [2]);
+    assert_eq!(report.applied, [2, 3]);
 }
 
 #[tokio::test]
@@ -3238,7 +3238,7 @@ async fn m2_the_closing_check_refuses_update_or_delete_left_to_the_app_role() {
     ] {
         refused_at_version_2(&db, &db.owner_url, sabotage, needle).await;
     }
-    assert_eq!(migrate(&db.owner_url).await.unwrap().applied, [2]);
+    assert_eq!(migrate(&db.owner_url).await.unwrap().applied, [2, 3]);
 }
 
 /// The owner test of the trigger rests on `wb_app` being a member of no role. The superuser runs
@@ -3255,5 +3255,5 @@ async fn m2_the_closing_check_refuses_an_app_role_that_is_a_member_of_a_role() {
         "member of a role",
     )
     .await;
-    assert_eq!(migrate(&db.owner_url).await.unwrap().applied, [2]);
+    assert_eq!(migrate(&db.owner_url).await.unwrap().applied, [2, 3]);
 }

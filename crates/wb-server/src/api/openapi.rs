@@ -66,6 +66,7 @@ const JSON: &str = "application/json";
     NodeDto,
     NodePage,
     ActivateNodeRequest,
+    SetNodeRootfulRuntimeRequest,
     AgentFrameworkDto,
     AgentFrameworkPage,
     CreateAgentDefinitionRequest,
@@ -242,6 +243,10 @@ fn responses(r: &RouteSpec) -> utoipa::openapi::Responses {
                     "State conflict: `conflict.concurrent_change` (the node is not disabled) or \
                      `conflict.reenroll_required` (the system disabled the node and it has not been \
                      enrolled again since; its key may have been copied)"
+                }
+                "setNodeRootfulRuntime" => {
+                    "State conflict: `conflict.concurrent_change` (`accepted` is true and the node \
+                     does not report `isolation/container` with `rootless = false`; nothing is stored)"
                 }
                 _ => {
                     "State conflict: duplicate, last organization admin, invalid state transition, \
@@ -423,13 +428,13 @@ mod tests {
     }
 
     #[test]
-    fn document_is_openapi_3_1_with_67_operations_and_one_permission_each() {
+    fn document_is_openapi_3_1_with_68_operations_and_one_permission_each() {
         let doc = document();
         assert_eq!(doc["openapi"], "3.1.0");
         let ops = operations(&doc);
-        assert_eq!(ops.len(), 67);
+        assert_eq!(ops.len(), 68);
         let keys: HashSet<_> = ops.iter().map(|(m, p, _)| (m.clone(), p.clone())).collect();
-        assert_eq!(keys.len(), 67);
+        assert_eq!(keys.len(), 68);
         let expected: HashSet<_> = ROUTES
             .iter()
             .map(|r| (r.method.as_str().to_owned(), r.path.to_owned()))
@@ -722,9 +727,39 @@ mod tests {
         );
         assert_eq!(
             operations(&doc).len(),
-            67,
-            "no route is added by this change"
+            68,
+            "the route of WB-012 is the one added since the definitions"
         );
+    }
+
+    /// WB-012 3.4: one PUT, a boolean body, no condition, 204, and the 409 says when.
+    #[test]
+    fn the_rootful_route_is_a_put_with_a_boolean_body_and_a_204() {
+        let doc = document();
+        let op = &doc["paths"]["/api/v1/nodes/{nodeId}/rootful-runtime"]["put"];
+        assert_eq!(op["operationId"], "setNodeRootfulRuntime");
+        assert_eq!(op["x-permission"], "node.enroll_shared");
+        assert!(op.get("x-permission-condition").is_none());
+        let responses = op["responses"].as_object().unwrap();
+        assert!(responses["204"].get("content").is_none());
+        assert!(!responses.contains_key("200"));
+        for code in ["400", "401", "403", "404", "409"] {
+            assert!(responses.contains_key(code), "{code}");
+        }
+        assert!(
+            responses["409"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("rootless = false")
+        );
+        assert_eq!(
+            op["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/SetNodeRootfulRuntimeRequest"
+        );
+        let body = &doc["components"]["schemas"]["SetNodeRootfulRuntimeRequest"];
+        assert_eq!(body["additionalProperties"], false);
+        assert_eq!(body["required"], serde_json::json!(["accepted"]));
+        assert_eq!(body["properties"]["accepted"]["type"], "boolean");
     }
 
     #[test]
@@ -1082,8 +1117,9 @@ mod tests {
         };
         assert!(conflict("/api/v1/nodes/{nodeId}/enable").contains("conflict.reenroll_required"),);
         assert!(!conflict("/api/v1/nodes/{nodeId}/disable").contains("reenroll_required"));
-        // Unchanged: operation count and every permission label of the node routes.
-        assert_eq!(operations(&doc).len(), 67);
+        // The operation count (the 68th is `setNodeRootfulRuntime`) and every permission label of the
+        // node routes.
+        assert_eq!(operations(&doc).len(), 68);
         let perm = |path: &str, method: &str| {
             doc["paths"][path][method]["x-permission"]
                 .as_str()

@@ -220,6 +220,50 @@ pub async fn activate(
     Ok(ActivateOutcome::Activated(Box::new(node)))
 }
 
+#[derive(Debug)]
+pub enum RootfulOutcome {
+    /// Stored, and the record written.
+    Changed,
+    /// The node already was as asked: no write, no record.
+    Unchanged,
+    /// `accepted: true` for a node that does not report `rootless = false`: 409.
+    Conflict,
+    /// The caller may not any more: 403.
+    NotPermitted,
+}
+
+/// Sets or clears the acceptance of the rootful runtime of a node (docs/specs/WB-012-tasks.md 3.4).
+/// The permission is decided again on the locked row, as in `activate`; the capability is read in
+/// the same transaction by the store. One audit record per change, the last statement.
+pub async fn set_rootful(
+    gw: &Gateway,
+    caller: &Caller,
+    node_id: Uuid,
+    accepted: bool,
+) -> Result<RootfulOutcome, StoreError> {
+    let mut conn = gw.db.client().await?;
+    let tx = wb_store::db::begin(&mut conn).await?;
+    if lock_and_decide(&tx, caller, node_id, Permission::NodeEnrollShared).await? != Some(true) {
+        return Ok(RootfulOutcome::NotPermitted);
+    }
+    let action = if accepted {
+        "node.rootful_runtime_accepted"
+    } else {
+        "node.rootful_runtime_revoked"
+    };
+    match wb_store::nodes::update_node_rootful_accepted(&tx, node_id, caller.user_id, accepted)
+        .await?
+    {
+        wb_store::nodes::RootfulOutcome::NoCapability => Ok(RootfulOutcome::Conflict),
+        wb_store::nodes::RootfulOutcome::Unchanged => Ok(RootfulOutcome::Unchanged),
+        wb_store::nodes::RootfulOutcome::Changed(node) => {
+            append_node_audit(&tx, caller, &node, action).await?;
+            wb_store::db::commit(tx).await?;
+            Ok(RootfulOutcome::Changed)
+        }
+    }
+}
+
 /// Disables a node; `None`: it already is. In a task of its own, so a client that hangs up cannot
 /// cut it, and within the limit of the tasks. Past it the answer is an error: the transaction rolls
 /// back, unless its `COMMIT` was already sent.
@@ -530,6 +574,144 @@ mod tests {
         assert_eq!(db.count(DISABLED).await, 0);
         assert_eq!(db.count(RECORDS).await, 0);
         drop(gw);
+        db.drop_database().await;
+    }
+
+    /// A shared node that reports a rootful runtime, with its stream, and an installation admin.
+    async fn rootful_node(db: &TestDb) -> (Caller, Uuid) {
+        let (org, caller) = db.org_and_user("viewer", true).await;
+        let node = Uuid::now_v7();
+        db.run(&format!(
+            "INSERT INTO execution_node (id, organization_id, name, kind, status)
+             VALUES ('{node}', '{org}', 'lab', 'shared', 'online')"
+        ))
+        .await;
+        db.run(&format!(
+            "INSERT INTO event_stream (stream_id, kind, organization_id, node_id)
+             VALUES ('{node}', 'node', '{org}', '{node}')"
+        ))
+        .await;
+        db.run(&format!(
+            "INSERT INTO node_capability (node_id, key, value)
+             VALUES ('{node}', 'isolation/container', '{{\"rootless\": false}}')"
+        ))
+        .await;
+        (caller, node)
+    }
+
+    const FLAGGED: &str =
+        "SELECT count(*) FROM execution_node WHERE rootful_accepted_at IS NOT NULL";
+    const ROOTFUL_RECORDS: &str =
+        "SELECT count(*) FROM audit_record WHERE action LIKE 'node.rootful_runtime_%'";
+
+    /// The permission and the capability are read again once the row is locked: a right that goes,
+    /// or a capability that goes, while the request waits for the row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rootful_acceptance_decides_again_on_the_locked_row() {
+        let db = TestDb::create().await;
+        let gw = gateway(&db).await;
+        let (caller, node) = rootful_node(&db).await;
+        let user = caller.user_id;
+        let call = |accepted: bool| {
+            let (gw, caller) = (gw.clone(), caller.clone());
+            async move { set_rootful(&gw, &caller, node, accepted).await }
+        };
+
+        // The administrator flag goes while the call waits: 403, nothing stored.
+        let demote =
+            format!("UPDATE app_user SET is_installation_admin = false WHERE id = '{user}'");
+        let answer = behind_the_row_lock(&db, &demote, call(true)).await;
+        assert!(
+            matches!(answer, Ok(RootfulOutcome::NotPermitted)),
+            "{answer:?}"
+        );
+        assert_eq!(db.count(FLAGGED).await, 0);
+        assert_eq!(db.count(ROOTFUL_RECORDS).await, 0);
+        // A removal needs the right as well: the right is back, and goes again.
+        let promote =
+            format!("UPDATE app_user SET is_installation_admin = true WHERE id = '{user}'");
+        db.run(&promote).await;
+        let answer = behind_the_row_lock(&db, &demote, call(false)).await;
+        assert!(
+            matches!(answer, Ok(RootfulOutcome::NotPermitted)),
+            "{answer:?}"
+        );
+        db.run(&promote).await;
+
+        // The capability goes while the call waits: 409, nothing stored.
+        let gone = format!("DELETE FROM node_capability WHERE node_id = '{node}'");
+        let answer = behind_the_row_lock(&db, &gone, call(true)).await;
+        assert!(matches!(answer, Ok(RootfulOutcome::Conflict)), "{answer:?}");
+        assert_eq!(db.count(FLAGGED).await, 0);
+        assert_eq!(db.count(ROOTFUL_RECORDS).await, 0);
+
+        // The same call with the capability back: stored, one record. Then a removal behind the
+        // row lock where the capability goes meanwhile: allowed, and one more record.
+        db.run(&format!(
+            "INSERT INTO node_capability (node_id, key, value)
+             VALUES ('{node}', 'isolation/container', '{{\"rootless\": false}}')"
+        ))
+        .await;
+        let answer = call(true).await;
+        assert!(matches!(answer, Ok(RootfulOutcome::Changed)), "{answer:?}");
+        assert_eq!(db.count(FLAGGED).await, 1);
+        let answer = behind_the_row_lock(&db, &gone, call(false)).await;
+        assert!(matches!(answer, Ok(RootfulOutcome::Changed)), "{answer:?}");
+        assert_eq!(db.count(FLAGGED).await, 0);
+        assert_eq!(db.count(ROOTFUL_RECORDS).await, 2);
+        drop(gw);
+        db.drop_database().await;
+    }
+
+    /// 12B-21a: one `UPDATE` of the re-enrollment clears the two columns with the activation, and
+    /// the table refuses a row with one of the two.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_re_enrollment_clears_both_rootful_columns_with_the_activation() {
+        let db = TestDb::create().await;
+        let gw = gateway(&db).await;
+        let (caller, node) = rootful_node(&db).await;
+        let user = caller.user_id;
+
+        let one = db.sql().await;
+        for half in [
+            "rootful_accepted_at = now()",
+            &format!("rootful_accepted_by = '{user}'"),
+        ] {
+            let err = one
+                .execute(&format!("UPDATE execution_node SET {half}"), &[])
+                .await
+                .expect_err("only one of the two");
+            let state = err.as_db_error().map(|e| e.code().code().to_owned());
+            assert_eq!(state.as_deref(), Some("23514"), "{half}");
+        }
+        db.run(&format!(
+            "UPDATE execution_node SET status = 'online', activated_at = now(), activated_by = '{user}',
+               enrolled_at = now() - interval '1 hour', rootful_accepted_at = now(),
+               rootful_accepted_by = '{user}', cert_serial = '{}'",
+            "ab".repeat(16)
+        ))
+        .await;
+        assert_eq!(db.count(FLAGGED).await, 1);
+
+        let mut conn = gw.db.client().await.expect("connection");
+        let tx = wb_store::db::begin(&mut conn).await.expect("begin");
+        let row = wb_store::nodes::update_node_reenrolled(
+            &tx,
+            node,
+            &"cd".repeat(16),
+            OffsetDateTime::now_utc() + time::Duration::days(1),
+            &"ef".repeat(32),
+        )
+        .await
+        .expect("update")
+        .expect("the node");
+        wb_store::db::commit(tx).await.expect("commit");
+        assert_eq!(row.status, wb_domain::entity::NodeStatus::Pending);
+        let cleared = "SELECT count(*) FROM execution_node
+            WHERE rootful_accepted_at IS NULL AND rootful_accepted_by IS NULL
+              AND activated_at IS NULL AND activated_by IS NULL";
+        assert_eq!(db.count(cleared).await, 1);
+        drop((conn, gw));
         db.drop_database().await;
     }
 }

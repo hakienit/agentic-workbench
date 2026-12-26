@@ -31,6 +31,7 @@ use crate::container::{self, Leftover, Name, Socket};
 use crate::evidence::{self, Evidence, Refused};
 use crate::failpoint::{self, Feed};
 use crate::grants::{self, Source};
+use crate::identity::Kind;
 use crate::limits::Cgroups;
 use crate::profile;
 use crate::sandbox::{self, Launch};
@@ -69,6 +70,8 @@ const RETRY_FULL: Duration = Duration::from_secs(1);
 pub struct Setup {
     pub data: PathBuf,
     pub node_id: Uuid,
+    /// Who may give work to this node. Read from `node.toml`; `Unknown` refuses everything.
+    pub kind: Kind,
     pub boot_id: Uuid,
     pub max_workers: u32,
     /// Absolute.
@@ -424,6 +427,7 @@ struct Slots {
 struct Shared {
     data: PathBuf,
     node_id: Uuid,
+    kind: Kind,
     boot_id: Uuid,
     max_workers: u32,
     worker: PathBuf,
@@ -497,6 +501,7 @@ impl Supervisor {
             journal: Mutex::new(Journal::open(&setup.data).map_err(failed)?),
             data: setup.data,
             node_id: setup.node_id,
+            kind: setup.kind,
             boot_id: setup.boot_id,
             max_workers: setup.max_workers,
             worker: setup.worker,
@@ -635,6 +640,7 @@ impl Shared {
                 command,
                 &admit::Context {
                     node_id: self.node_id,
+                    kind: self.kind,
                     now,
                     seen: &seen,
                     full: used >= self.max_workers as usize
@@ -662,7 +668,7 @@ impl Shared {
             admit::Verdict::Seen => log!("a command that was handled before is ignored"),
             admit::Verdict::Reject(mut entry, reason, field) => {
                 entry.event = Uuid::now_v7();
-                let field = field.map(|f| format!(": field {f}")).unwrap_or_default();
+                let field = admit::log_field(field);
                 self.refuse(&entry, reason, &field);
             }
             admit::Verdict::Accept(mut entry, accepted) => {

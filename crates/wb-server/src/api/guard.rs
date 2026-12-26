@@ -454,6 +454,7 @@ mod tests {
             ("membership.removed", "membership"),
             ("audit.read", "audit_record"),
             ("node.disabled", "execution_node"),
+            ("node.rootful_runtime_accepted", "execution_node"),
             ("install.config_changed", "installation"),
             ("something.else", "unknown"),
         ] {

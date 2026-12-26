@@ -259,13 +259,18 @@ Decided by the advisor (decision 12, 2026-12-26). The EM tells the PM:
 5. **A reused `Idempotency-Key` with another body answers 409** `conflict.duplicate`, field `Idempotency-Key`, and makes no second run, as `docs/p0/02` §6.1 says. Criterion 11A-07 was corrected; `docs/p0/02` stays as it is.
 6. **R3 and R5 run in one transaction** (`WB-011-tasks.md` 2.6).
 
-Security review of 2026-12-26: T0, T0-q, T0-w, T1-q, T1, T2 and T3 may start. Its findings are written into T1, T2 (test in T4), T3, `WB-011-tasks.md` 2.4 and 2.6, and ADR-0035. 11A-T2 waits until the security-reviewer accepts the new text of 2.4. The ADR stays "proposed".
+Security review of 2026-12-26: T0, T0-q, T0-w, T1-q, T1, T2 and T3 may start. Its findings are written into T1, T2 (test in T4), T3, `WB-011-tasks.md` 2.4 and 2.6, and ADR-0035. The security-reviewer then accepted the new text of 2.4, so 11A-T2 may start, and accepted that numeric limits have no organization ceiling when none is set, with the condition in section 9. The ADR stays "proposed".
 
 ## 9. Later
+
+**Condition before the first dispatch to a shared node** (security review, 2026-12-26, medium). A maximum for `memoryMb` and `wallClockSeconds` must exist, for the installation or for the node. A request above it is refused, not cut. Reason: `docs/p0/08` §3 sets no ceiling for numbers when the organization sets none, and the daemon caps the CPU cores and the number of processes but not memory and time, so one agent could starve the others on the node.
+
+The architect recommends a maximum for the installation: it is one setting, always has a value, and the user learns of the refusal at submit. The runs of this wave are frozen before the maximum exists, so the dispatcher checks it as well. Proposed criteria, 12B-23 to 12B-25; they count when the product-analyst has added them to `WB-012.md`.
 
 | Part | Waits for |
 |---|---|
 | 12A-13 to 12A-15; 12B-08 to 12B-12; 12B-21b | WB-011 part B; runs need 12-R-1 |
+| 12B-23 to 12B-25 (proposed: maximum of memory and time) | the product-analyst; built with the dispatcher of WB-011 part B, before any dispatch to a shared node |
 | 12A-11 | 11-PM-2 |
 | 12B-06, 12B-07 | WB-011 part D |
 | 12B-13, 12B-14, 12B-16, 12B-17, 12B-19 | WB-011 part C |

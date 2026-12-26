@@ -1054,7 +1054,7 @@ mod tests {
         db.run("ALTER TABLE execution_policy_snapshot ENABLE TRIGGER execution_policy_snapshot_no_truncate")
             .await;
 
-        db.run("DELETE FROM schema_migration WHERE version = 2")
+        db.run("DELETE FROM schema_migration WHERE version >= 2")
             .await;
         refused(owner, &event_words, "schema is not the one of this binary").await;
         db.drop_database().await;

@@ -788,6 +788,15 @@ pub struct ActivateNodeRequest {
     pub pubkey_sha256: String,
 }
 
+/// Body of `setNodeRootfulRuntime`: `true` accepts the rootful container runtime of the node
+/// (08 section 6.4), `false` removes the acceptance. A request for the state the node is in
+/// changes nothing and answers 204 as well.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetNodeRootfulRuntimeRequest {
+    pub accepted: bool,
+}
+
 // ---- agents and workflows (routes 31 to 34, 47, 48; docs/specs/WB-011-tasks.md 2.1) ----
 
 /// A struct whose every field is optional and left out when empty, for the policy and the retry

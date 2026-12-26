@@ -48,7 +48,7 @@ Generic bodies of routes that were never served become schemas. Requests refuse 
 
 The nested names of `docs/p0/08` §3, every key optional, unknown keys refused: `filesystem` (`readOnly`, `deny`, `repoAgentConfig`), `network` (`allow`, `allowIpLiterals`, `allowPrivateRanges`, `allowPlainHttp`), `shell` (`mode`, `allow`, `approvalTimeoutSeconds`), `tools` (`allow`, `deny`, `mcpServers`), `subagents` (`allowed`, `maxDepth`), `limits` (the ten names).
 
-- `PolicyLayer` has no `Deserialize`. The parser is a type of `wb-server::policy` that converts to `PolicyLayer`, so C4 and its hash do not change.
+- `PolicyLayer` has no `Deserialize`. The one parser is the strict type `DefaultPolicy` of `crates/wb-server/src/api/dto.rs` (built by T0), for the request and for the stored JSON of every tier. `policy/layer.rs` only converts `DefaultPolicy` to `PolicyLayer`; there is no second parser. C4 and its hash do not change.
 - In an agent definition `tools.allow` inside `defaultPolicy` is refused with 422: the list is the field `tools`, one source only.
 - A stored policy of a tier that does not parse ends the run with `validation.policy_ceiling`. It is never skipped.
 - No route writes the policy of a tier in M4 (11-PM-9 (a)). Tests set it with SQL.
@@ -61,6 +61,7 @@ The nested names of `docs/p0/08` §3, every key optional, unknown keys refused: 
 |---|---|
 | Every value that the request (agent and task) sets is inside every ceiling, with the organization tier filled as below | `validation.policy_ceiling` |
 | No tool of the agent is in `tools.deny` of any tier, and `agent.delegate` is not asked for while a tier sets `subagents.allowed = false`. The projection would drop such a tool without a word | `validation.policy_ceiling` |
+| `shell.exec` is not asked for while the final `shell.mode` (after step 4 below) is `deny`, also when that is only the baseline because nobody set the mode. The projection would drop it too | `validation.policy_ceiling` |
 | The **finished** snapshot is inside every ceiling | `validation.policy_ceiling` |
 | `isolation` is `container` in this wave | |
 | `repoAgentConfig = allow` needs `process`, so it fails | `validation.policy_ceiling` |
@@ -131,7 +132,7 @@ The trait `WorkflowBackend` (`docs/p0/05` §9) gets only the operations used now
 - Owner: backend-engineer. Tier: critical. securityReview: true (authorisation, data of other organizations).
 - Files: `crates/wb-store/src/agents.rs` (new), `crates/wb-store/src/lib.rs`, `crates/wb-server/src/agent_registry.rs` (new), `crates/wb-server/src/api/agents.rs` (new), `api/mod.rs`, `api/mounts.rs`, `api/planned-routes.txt`, `api/error.rs` (the 422), `api/validate.rs`, `crates/wb-server/src/main.rs`.
 - Do 2.2 for agents and the last point of 2.7. Mount four routes; `MAX_PLANNED` goes from 32 to 28.
-- The parser of `defaultPolicy` comes from 11A-T2. If it is not there yet, wait for it; do not write a second one.
+- `defaultPolicy` is parsed by `DefaultPolicy` of `api/dto.rs`, which exists. The conversion to `PolicyLayer` comes from 11A-T2; if this task needs it earlier, wait for it.
 - Covers (product side): 11A-01, 11A-15, the agent cases of 11A-02 and 11A-03.
 
 **11A-T2 Freeze and projection**
@@ -143,7 +144,7 @@ The trait `WorkflowBackend` (`docs/p0/05` §9) gets only the operations used now
   - **no organization policy, a project that opens a field, an agent that sets nothing** (per case: `allowPrivateRanges`, `allowIpLiterals`, `allowPlainHttp`, an extra `network.allow` host, `repoAgentConfig`, `shell.mode`, `readOnly`): the snapshot holds the baseline. The same with the workspace as the tier that opens;
   - the same projects with an agent that asks for the field: `validation.policy_ceiling`;
   - the organization opens a field and the agent sets nothing: the baseline; the agent asks for it: open (control);
-  - a tool of the agent in `tools.deny` of each tier; `agent.delegate` with `subagents.allowed = false` in a tier;
+  - a tool of the agent in `tools.deny` of each tier; `agent.delegate` with `subagents.allowed = false` in a tier; `shell.exec` with a final `shell.mode` of `deny` (per case: nobody set the mode, a tier set `deny`), and with `allowlist` opened by the organization and asked for by the agent (control);
   - the check of the finished snapshot on its own: a snapshot made wider by hand in each field is refused; every row of the projection table; the hash of the result matches.
 - Covers (product side): rules of 11A-10, 11A-11, 11A-12.
 
@@ -162,6 +163,7 @@ The trait `WorkflowBackend` (`docs/p0/05` §9) gets only the operations used now
 - 11A-11 has two cases: an organization policy whose `tools.allow` lacks a tool of the agent (`validation.policy_ceiling`), and the relay switch off with an **operator** as submitter (`validation.credential_mode`). The operator lacks `secret.write`, so no answer to 11-PM-2 changes this case. Each case has the valid submit as control.
 - 11A-10 recomputes the hash from the stored content, then creates version 2 of the agent and compares the bytes. 11A-08 sends both requests at the same moment and repeats that 20 times.
 - 11A-07 has two cases, other `inputs` and another definition. Each expects 409 `conflict.duplicate` with the field, one run, and the stored first run unchanged. 11A-06 also sends the same JSON with its keys in another order and with `1.0` for `1`, which is the same body.
+- The agent of the valid submits asks for no `shell.exec`, except where the test opens the shell mode (11A-12): with the baseline `deny` the run would fail (2.4).
 - 11A-12 needs `shell.mode = allowlist` in the organization policy **and** in the agent, and the argv in `shell.allow` of the agent: the baseline is `deny`, and a ceiling grants nothing (2.4).
 - 11A-15 inserts the capability of a node with SQL. An extra case: a node of an organization that the caller cannot see changes nothing.
 - 11A-13: the refusal window of `guard.rs` can suppress a repeated record, so each case uses a new user.

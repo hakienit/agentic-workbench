@@ -29,10 +29,10 @@ use serde_json::{Value, json};
 use support::db::TestDb;
 use support::{Client, Response, Server, ServerOpts};
 
-/// 67 rows of the table, 35 mounted: 13 of WB-003 part A, 16 of part B and the 6 node routes of
-/// WB-008 (docs/specs/WB-008-tasks.md 2.8).
+/// 68 rows of the table, 36 mounted: 13 of WB-003 part A, 16 of part B, the 6 node routes of
+/// WB-008 (docs/specs/WB-008-tasks.md 2.8) and `setNodeRootfulRuntime` (WB-012 3.4).
 const MAX_PLANNED: usize = 32;
-const ROWS: usize = 67;
+const ROWS: usize = 68;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Row {
@@ -226,7 +226,7 @@ async fn t3b24_the_served_table_and_the_mounted_set_match_the_committed_files() 
         probed_planned, planned,
         "the rows that answer 404 without a session differ from planned-routes.txt"
     );
-    assert_eq!(rows.len() - planned.len(), 35, "mounted rows");
+    assert_eq!(rows.len() - planned.len(), 36, "mounted rows");
     w.server.finish().await;
 }
 
@@ -296,7 +296,7 @@ async fn t3b26_every_mounted_route_that_needs_a_session_answers_401_without_one(
 // 3B-27
 // ---------------------------------------------------------------------------------------------
 
-/// 3B-27: Given the 66 routes of C5 (67 with `POST /me/password`), when the not-yet-implemented ones
+/// 3B-27: Given the 66 routes of C5 (68 with `POST /me/password` and `setNodeRootfulRuntime`), when the not-yet-implemented ones
 /// are called (T-4), then they answer 404, and the set of rows without a mounted route equals the
 /// committed list `planned-routes.txt`, which can only shrink. Each planned row is called with and
 /// without a session: a signed-in caller gets the 404 as well, so the session layer does not turn a
@@ -313,9 +313,9 @@ async fn t3b27_planned_routes_answer_404_and_the_planned_list_is_the_unmounted_s
     );
     assert_eq!(
         planned.len(),
-        rows.len() - 35,
+        rows.len() - 36,
         "after part B the planned list holds the {} rows that are not mounted",
-        rows.len() - 35
+        rows.len() - 36
     );
     let nobody = w.server.client();
 

@@ -3,7 +3,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use uuid::Uuid;
-use wb_domain::command::CommandError;
+use wb_domain::command::{CommandError, CredentialInjection};
 use wb_domain::event::TaskRejectedReason as Reason;
 use wb_domain::policy::{Filesystem, PolicySnapshot, RepoAgentConfig};
 use wb_domain::values::{AgentFrameworkId, IsolationProfile};
@@ -14,6 +14,7 @@ use super::deny;
 use super::journal::{self, Entry};
 use crate::adapters::Adapter;
 use crate::grants::{self, Source};
+use crate::identity::Kind;
 use crate::sandbox::{self, Launch, Places};
 
 /// The smallest `killGraceMs` the daemon can keep.
@@ -21,8 +22,17 @@ const MIN_KILL_GRACE_MS: u64 = 3000;
 /// Below this the launcher itself would be refused memory (WB-010 part C, section 6).
 const MIN_MEMORY_MB: u64 = 64;
 
+/// What the log says of a node whose `node.toml` holds no kind. It stands in the place of a field.
+pub const UNKNOWN_KIND: &str = "node.toml";
+/// The field of the snapshot that names who submitted the execution.
+const SUBMITTER: &str = "submitterUserId";
+/// The field of the command that says how the model credential reaches the worker.
+const INJECTION: &str = "credentialInjection";
+
 pub struct Context<'a> {
     pub node_id: Uuid,
+    /// Who may give work to this node: kind and owner as one value (docs/p0/04 section 8.2, 7).
+    pub kind: Kind,
     /// Unix seconds and nanoseconds of the local clock.
     pub now: (i64, i32),
     /// (`commandId`, `executionId`, fence) is in `commands.log`.
@@ -98,7 +108,7 @@ pub fn admit(command: pb::Command, ctx: &Context) -> Verdict {
         return Verdict::Ignore("payload");
     };
     if let Err(error) = command_from_proto(command) {
-        return match error {
+        let (reason, field) = match error {
             ConvertError::Command(
                 CommandError::Policy(_)
                 | CommandError::PolicyHashMismatch
@@ -106,20 +116,30 @@ pub fn admit(command: pb::Command, ctx: &Context) -> Verdict {
                 | CommandError::SnapshotIdMismatch,
             )
             | ConvertError::Mismatch("input.policySnapshotId" | "input.credentialMode") => {
-                reject(Reason::SnapshotInvalid, None)
+                (Reason::SnapshotInvalid, None)
             }
             // `Command::new` checks this one before step 7 can.
             ConvertError::Command(CommandError::Invalid("leaseMs")) => {
-                reject(Reason::PolicyUnsatisfiable, Some("leaseMs"))
+                (Reason::PolicyUnsatisfiable, Some("leaseMs"))
             }
+            // An empty or unknown word is a refusal, never a guess (12A-12). Every other field of
+            // this branch stays `Ignore`.
+            ConvertError::Unknown(INJECTION) => (Reason::AdapterUnavailable, Some(INJECTION)),
             ConvertError::Command(CommandError::Invalid(field))
             | ConvertError::Missing(field)
             | ConvertError::Unspecified(field)
             | ConvertError::Unknown(field)
             | ConvertError::Invalid(field)
-            | ConvertError::Mismatch(field) => Verdict::Ignore(field),
-            _ => Verdict::Ignore("command"),
+            | ConvertError::Mismatch(field) => return Verdict::Ignore(field),
+            _ => return Verdict::Ignore("command"),
         };
+        // The owner comes before every other refusal: a snapshot that does not parse still names
+        // its submitter, and this reads the text itself, so no hash check stands in the way.
+        let submitter = || raw_submitter(&raw.policy_snapshot);
+        if let Some(field) = refused_by_owner(ctx.kind, submitter) {
+            return reject(Reason::ConsentMissing, Some(field));
+        }
+        return reject(reason, field);
     }
     // `command_from_proto` has parsed the same bytes.
     let (Ok(snapshot), Some(input)) = (
@@ -128,6 +148,15 @@ pub fn admit(command: pb::Command, ctx: &Context) -> Verdict {
     ) else {
         return Verdict::Ignore("policySnapshot");
     };
+    let submitter = || Submitter::Is(snapshot.submitter_user_id.as_uuid());
+    if let Some(field) = refused_by_owner(ctx.kind, submitter) {
+        return reject(Reason::ConsentMissing, Some(field));
+    }
+    // Only `relay`: the credential never reaches the worker or a container as an environment
+    // variable. The field is named, never the value.
+    if raw.credential_injection != CredentialInjection::Relay.as_str() {
+        return reject(Reason::AdapterUnavailable, Some(INJECTION));
+    }
     if !(ctx.isolation)(snapshot.isolation) {
         return reject(Reason::IsolationUnavailable, None);
     }
@@ -231,6 +260,59 @@ pub fn admit(command: pb::Command, ctx: &Context) -> Verdict {
         kill_grace_ms: raw.kill_grace_ms,
     };
     Verdict::Accept(entry, Box::new((request, adapter)))
+}
+
+/// What the log line of a refusal says after the reason: the field, never its value. A node with
+/// no kind says which file to look at and what to do.
+pub fn log_field(field: Option<&str>) -> String {
+    match field {
+        Some(UNKNOWN_KIND) => ": node.toml holds no kind of node; enroll the node again".to_owned(),
+        Some(field) => format!(": field {field}"),
+        None => String::new(),
+    }
+}
+
+/// Who submitted an execution, as far as the text of the command says.
+enum Submitter {
+    Is(Uuid),
+    /// The snapshot is JSON, and `submitterUserId` is missing, `null`, empty, not a UUID or nil.
+    Missing,
+    /// The text is no JSON object: there is no field to read, and the other reason stands.
+    Unreadable,
+}
+
+/// The first half of step 7 (docs/p0/04 section 8.2): may this submitter give work to this node?
+/// `Some(field)`: no, and the field for the log (`UNKNOWN_KIND` for a node without a kind). Only
+/// the text of a personal node is read.
+fn refused_by_owner(kind: Kind, submitter: impl FnOnce() -> Submitter) -> Option<&'static str> {
+    match kind {
+        Kind::Unknown => Some(UNKNOWN_KIND),
+        Kind::Shared => None,
+        Kind::Personal(owner) => match submitter() {
+            Submitter::Is(id) if id == owner && !id.is_nil() => None,
+            // Used on the error branch only, where a reason for the refusal stands anyway.
+            Submitter::Unreadable => None,
+            _ => Some(SUBMITTER),
+        },
+    }
+}
+
+/// `submitterUserId` of snapshot text that `command_from_proto` did not take. Nothing but the text
+/// is looked at: a hash that does not match changes nothing here.
+fn raw_submitter(bytes: &[u8]) -> Submitter {
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return Submitter::Unreadable;
+    };
+    if !json.is_object() {
+        return Submitter::Unreadable;
+    }
+    match json[SUBMITTER]
+        .as_str()
+        .and_then(|text| Uuid::parse_str(text).ok())
+    {
+        Some(id) if !id.is_nil() => Submitter::Is(id),
+        _ => Submitter::Missing,
+    }
 }
 
 fn rejected(entry: Entry) -> Entry {
@@ -382,7 +464,7 @@ pub(super) mod tests {
 
     use super::*;
     use crate::identity::testing::TempDir;
-    use crate::supervisor::testing::{self, NODE};
+    use crate::supervisor::testing::{self, NODE, OWNER};
 
     fn adapter() -> Adapter {
         Adapter {
@@ -430,6 +512,7 @@ pub(super) mod tests {
             takes: &takes,
             consent: &consent,
             node_id: NODE,
+            kind: w.kind,
             now: (w.now, 0),
             seen: &seen,
             full: w.full,
@@ -452,6 +535,7 @@ pub(super) mod tests {
     }
 
     struct World {
+        kind: Kind,
         now: i64,
         seen: bool,
         full: bool,
@@ -470,6 +554,8 @@ pub(super) mod tests {
     impl Default for World {
         fn default() -> World {
             World {
+                // The owner of every command of `testing`.
+                kind: Kind::Personal(OWNER),
                 now: testing::NOW,
                 seen: false,
                 full: false,
@@ -789,6 +875,257 @@ pub(super) mod tests {
         );
     }
 
+    /// The snapshot text of a command with one field changed. The hash stays as it was.
+    fn edit_snapshot(c: &mut pb::Command, edit: impl FnOnce(&mut serde_json::Value)) {
+        let payload = dispatch(c);
+        let mut json: serde_json::Value = serde_json::from_slice(&payload.policy_snapshot).unwrap();
+        edit(&mut json);
+        payload.policy_snapshot = serde_json::to_vec(&json).unwrap();
+    }
+
+    fn other_user() -> Uuid {
+        Uuid::from_u128(99)
+    }
+
+    /// 12A-04: a node whose `node.toml` has no kind refuses every execution, for every profile and
+    /// every credential word, and the log names the file. Never read as `shared`.
+    #[test]
+    fn a_node_without_a_kind_refuses_every_execution() {
+        let tmp = TempDir::new();
+        let unknown = |change: fn(&mut pb::Command), world: fn(&mut World)| {
+            answer(tmp.path(), change, |w| {
+                w.kind = Kind::Unknown;
+                world(w);
+            })
+        };
+        let refused = "ConsentMissing node.toml";
+        assert_eq!(unknown(|_| {}, |_| {}), refused);
+        // The control: the same command is taken by a node with a kind.
+        assert_eq!(answer(tmp.path(), |_| {}, |_| {}), "accept");
+        assert_eq!(
+            answer(tmp.path(), |_| {}, |w| w.kind = Kind::Shared),
+            "accept"
+        );
+        // Before the profile, the adapter and the credential word.
+        assert_eq!(unknown(|_| {}, |w| w.isolation = false), refused);
+        assert_eq!(unknown(|_| {}, |w| w.adapter = false), refused);
+        assert_eq!(
+            unknown(|c| dispatch(c).credential_injection = "env".into(), |_| {}),
+            refused
+        );
+        // Also where the command does not parse as a snapshot: the kind says no first.
+        assert_eq!(
+            unknown(|c| dispatch(c).policy_snapshot = b"{".to_vec(), |_| {}),
+            refused
+        );
+        assert_eq!(
+            unknown(|c| dispatch(c).credential_injection.clear(), |_| {}),
+            refused
+        );
+        // What comes before the owner stays before it.
+        assert_eq!(unknown(|_| {}, |w| w.seen = true), "seen");
+        assert_eq!(unknown(|_| {}, |w| w.now = i64::MAX), "DeadlineExceeded -");
+        assert_eq!(unknown(|_| {}, |w| w.full = true), "Capacity -");
+        // An envelope that does not parse has no event, with a kind or without.
+        assert_eq!(
+            unknown(|c| c.authorization = None, |_| {}),
+            "ignore authorization"
+        );
+    }
+
+    /// 12A-01 to 12A-03, 12A-05: a personal node takes the work of its owner only. A snapshot
+    /// that does not parse names its submitter, and a hash that does not match changes nothing.
+    #[test]
+    fn a_personal_node_takes_the_work_of_its_owner_only() {
+        let tmp = TempDir::new();
+        let on = |kind: Kind, change: &dyn Fn(&mut pb::Command)| {
+            answer(tmp.path(), change, |w| w.kind = kind)
+        };
+        let owned = Kind::Personal(OWNER);
+        let refused = "ConsentMissing submitterUserId";
+        assert_eq!(on(owned, &|_| {}), "accept");
+        // Another user, through the parsed snapshot.
+        assert_eq!(on(Kind::Personal(other_user()), &|_| {}), refused);
+        // The nil UUID is no owner, whoever submits.
+        assert_eq!(on(Kind::Personal(Uuid::nil()), &|_| {}), refused);
+        // `None`: the field is left out.
+        let values: [(&str, Option<serde_json::Value>); 7] = [
+            ("missing", None),
+            ("null", Some(serde_json::Value::Null)),
+            ("empty", Some("".into())),
+            ("nil", Some(Uuid::nil().to_string().into())),
+            ("not a UUID", Some("zz9".into())),
+            ("a number", Some(7.into())),
+            ("another user", Some(other_user().to_string().into())),
+        ];
+        for (what, value) in values {
+            let edit = |c: &mut pb::Command| {
+                edit_snapshot(c, |j| match &value {
+                    Some(value) => j["submitterUserId"] = value.clone(),
+                    None => drop(j.as_object_mut().unwrap().remove("submitterUserId")),
+                })
+            };
+            // The hash is that of the old text: the refusal does not wait for a hash check.
+            assert_eq!(on(owned, &edit), refused, "{what}");
+            // On a node with no owner, the owner check does not apply: the text is only bad.
+            assert_eq!(on(Kind::Shared, &edit), "SnapshotInvalid -", "{what}");
+        }
+        // The right owner, and a text that its hash does not cover any more: only a bad snapshot.
+        let changed =
+            |c: &mut pb::Command| edit_snapshot(c, |j| j["limits"]["memoryMb"] = 1.into());
+        assert_eq!(on(owned, &changed), "SnapshotInvalid -");
+        assert_eq!(on(Kind::Shared, &changed), "SnapshotInvalid -");
+        // Text that is no JSON object has no field to read: the old reason stands.
+        for text in [&b"{"[..], b"[]", b"null", b""] {
+            let got = on(owned, &|c| dispatch(c).policy_snapshot = text.to_vec());
+            assert_eq!(got, "SnapshotInvalid -", "{text:?}");
+        }
+        // A node with an owner who is the submitter takes work in every credential check below.
+        assert_eq!(
+            on(owned, &|c| dispatch(c).credential_injection =
+                "relay".into()),
+            "accept"
+        );
+    }
+
+    /// 12A-08, 12A-09, 12A-12: only `relay` passes, in both profiles. The refusal names the field
+    /// and never the value.
+    #[test]
+    fn only_relay_passes_the_credential_check_in_both_profiles() {
+        let tmp = TempDir::new();
+        let injected = |isolation: &'static str, word: &str| {
+            let order = testing::Order {
+                isolation,
+                ..Default::default()
+            };
+            answer(
+                tmp.path(),
+                |c| {
+                    *c = testing::order(1, &order);
+                    dispatch(c).credential_injection = word.to_owned();
+                },
+                |w| w.image = isolation == "container",
+            )
+        };
+        for isolation in ["process", "container"] {
+            assert_eq!(injected(isolation, "relay"), "accept", "{isolation}");
+            for word in ["env", "", "file", "RELAY", "relay ", "Relay", "relay\0"] {
+                let got = injected(isolation, word);
+                assert_eq!(
+                    got, "AdapterUnavailable credentialInjection",
+                    "{isolation} {word:?}"
+                );
+            }
+        }
+        // The same on a shared node: the owner check does not apply, the word check does.
+        let shared = answer(
+            tmp.path(),
+            |c| dispatch(c).credential_injection = "env".into(),
+            |w| w.kind = Kind::Shared,
+        );
+        assert_eq!(shared, "AdapterUnavailable credentialInjection");
+        // Another unknown word of the same branch is still no refusal: nothing can be told.
+        let got = answer(
+            tmp.path(),
+            |c| {
+                c.authorization
+                    .as_mut()
+                    .unwrap()
+                    .actor
+                    .as_mut()
+                    .unwrap()
+                    .r#type = "robot".into()
+            },
+            |_| {},
+        );
+        assert_eq!(got, "ignore authorization.actor.type");
+        // An empty word with a missing field before it in the conversion stays an `Ignore`.
+        let got = answer(
+            tmp.path(),
+            |c| {
+                dispatch(c).workspace = None;
+                dispatch(c).credential_injection.clear();
+            },
+            |_| {},
+        );
+        assert_eq!(got, "ignore workspace");
+    }
+
+    /// The owner is checked before the credential word, and that before the profile.
+    #[test]
+    fn the_owner_comes_before_the_credential_word_and_that_before_the_profile() {
+        let tmp = TempDir::new();
+        let env: fn(&mut pb::Command) = |c| dispatch(c).credential_injection = "env".into();
+        let empty: fn(&mut pb::Command) = |c| dispatch(c).credential_injection.clear();
+        let no_profile = |w: &mut World| w.isolation = false;
+        let stranger = |w: &mut World| w.kind = Kind::Personal(other_user());
+        let wrong = "ConsentMissing submitterUserId";
+        for change in [env, empty] {
+            // Wrong owner, bad word, no profile: the owner.
+            let got = answer(tmp.path(), change, |w| {
+                stranger(w);
+                no_profile(w);
+            });
+            assert_eq!(got, wrong);
+            // Right owner: the word, before the profile.
+            let got = answer(tmp.path(), change, no_profile);
+            assert_eq!(got, "AdapterUnavailable credentialInjection");
+        }
+        // Control: with `relay` the profile is the next refusal.
+        let got = answer(tmp.path(), |_| {}, no_profile);
+        assert_eq!(got, "IsolationUnavailable -");
+        let got = answer(
+            tmp.path(),
+            |_| {},
+            |w| {
+                stranger(w);
+                no_profile(w);
+            },
+        );
+        assert_eq!(got, wrong);
+    }
+
+    #[test]
+    fn the_log_names_the_file_and_the_remedy_for_a_node_without_a_kind() {
+        let line = log_field(Some(UNKNOWN_KIND));
+        assert!(
+            line.contains("node.toml") && line.contains("enroll the node again"),
+            "{line}"
+        );
+        assert_eq!(
+            log_field(Some("submitterUserId")),
+            ": field submitterUserId"
+        );
+        assert_eq!(
+            log_field(Some("credentialInjection")),
+            ": field credentialInjection"
+        );
+        assert_eq!(log_field(None), "");
+    }
+
+    /// Through the daemon: an unknown kind ends in `TASK_REJECTED (consent_missing)`, and nothing
+    /// is made on disk.
+    #[test]
+    fn a_node_without_a_kind_answers_with_an_event_and_starts_nothing() {
+        use testing::{Node, Options};
+        for (kind, told) in [
+            (Kind::Unknown, ["rejected consent_missing"]),
+            (Kind::Personal(other_user()), ["rejected consent_missing"]),
+        ] {
+            let node = Node::with(Options {
+                kind,
+                ..Options::default()
+            });
+            node.worker("spit(\"$dir/started\", '');");
+            node.dispatch(testing::command(1));
+            node.wait();
+            assert_eq!(node.told(), told);
+            assert_eq!(node.states(), ["rejected"]);
+            assert!(!node.tmp.path().join("started").exists());
+            assert!(!node.tmp.path().join("work").exists());
+        }
+    }
+
     #[test]
     fn step_8_compares_whole_segments_as_written_and_resolved() {
         let tmp = TempDir::new();
@@ -826,6 +1163,7 @@ pub(super) mod tests {
             variables: &[],
             takes: &|_| Ok(()),
             node_id: NODE,
+            kind: Kind::Shared,
             now: (testing::NOW, 0),
             seen: &|_, _, _| false,
             full: false,

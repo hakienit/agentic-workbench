@@ -241,8 +241,12 @@ async fn t3a33_metrics_need_the_bearer_token() {
         body.lines()
             .filter(|l| l.starts_with("wb_authz_denied_total{action=\""))
             .count(),
-        12,
-        "twelve wb_authz_denied_total series"
+        13,
+        "thirteen wb_authz_denied_total series"
+    );
+    assert!(
+        body.contains("wb_authz_denied_total{action=\"node.rootful_runtime_accepted\"}"),
+        "the series of WB-012 3.4 is missing"
     );
     assert!(
         body.lines()

@@ -6,6 +6,30 @@ use uuid::Uuid;
 use wb_domain::entity::MemberRole;
 use wb_domain::values::NodeKind;
 
+// Policy freeze and projection (ADR-0035, docs/specs/WB-011-tasks.md 2.3 to 2.5). Nothing calls
+// them until the submit step of 11A-T3 (and the agent route of 11A-T1 for `layer`).
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "called by 11A-T3 (submit step E2); 11A-T3 removes this"
+    )
+)]
+mod freeze;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "called by 11A-T1 and 11A-T3; they remove this")
+)]
+mod layer;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "called by 11A-T3 (submit step E2); 11A-T3 removes this"
+    )
+)]
+mod projection;
+
 /// Role of the caller at each level of the scope chain of an object. A level is `None` when the
 /// caller has no membership row there, or when the object has no such level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

@@ -348,8 +348,9 @@ use Permission as P;
 
 const IN_ORG: &str = "organization scope admin only";
 
-/// The 67 operations of contract 2.16 plus `changeMyPassword`, in the order of its table. `{scope}` rows are expanded to
-/// `organizations`, `workspaces` and `projects`, keeping `{id}`.
+/// The 66 operations of contract 2.16, `changeMyPassword` and `setNodeRootfulRuntime` (WB-012), in the
+/// order of its table. `{scope}` rows are expanded to `organizations`, `workspaces` and `projects`,
+/// keeping `{id}`.
 pub const ROUTES: &[RouteSpec] = &[
     // 1 to 3: session
     post("/api/v1/auth/login", "login", "auth", P::Public)
@@ -568,6 +569,15 @@ pub const ROUTES: &[RouteSpec] = &[
     .cond("or the node owner when disabled_by is the owner")
     .req(Body::None)
     .res(Schema("NodeDto")),
+    put(
+        "/api/v1/nodes/{nodeId}/rootful-runtime",
+        "setNodeRootfulRuntime",
+        "nodes",
+        P::NodeEnrollShared,
+    )
+    .req(Schema("SetNodeRootfulRuntimeRequest"))
+    .res(Body::None)
+    .status(204),
     get(
         "/api/v1/nodes/{nodeId}/trust-grants",
         "listNodeTrustGrants",
@@ -824,12 +834,12 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn there_are_67_routes_with_unique_method_and_path() {
-        assert_eq!(ROUTES.len(), 67);
+    fn there_are_68_routes_with_unique_method_and_path() {
+        assert_eq!(ROUTES.len(), 68);
         let keys: HashSet<_> = ROUTES.iter().map(|r| (r.method, r.path)).collect();
-        assert_eq!(keys.len(), 67);
+        assert_eq!(keys.len(), 68);
         let ops: HashSet<_> = ROUTES.iter().map(|r| r.operation_id).collect();
-        assert_eq!(ops.len(), 67, "operation ids are unique");
+        assert_eq!(ops.len(), 68, "operation ids are unique");
     }
 
     #[test]

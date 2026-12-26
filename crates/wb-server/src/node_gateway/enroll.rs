@@ -125,8 +125,15 @@ pub async fn enroll(
         let _place = place;
         // Past the limit the transaction is dropped, so it rolls back, unless its `COMMIT` was
         // already sent: then the caller gets `unavailable` for an enrollment that may hold.
-        let work = use_token(&task, peer, req);
+        let mut reenrolled = None;
+        let work = use_token(&task, peer, req, &mut reenrolled);
         let done = task.live.within_limit(work).await;
+        // The connection is given back. Sent also past the limit, because the `COMMIT` may have been
+        // sent; a needless signal does no harm (the pattern of `admin::disable`). The sessions of
+        // the old certificate end; one on the new certificate passes the accept check and stays.
+        if let Some(node_id) = reenrolled {
+            task.recheck(node_id);
+        }
         done.unwrap_or_else(|| Err(unavailable("time limit")))
     })
     .await
@@ -137,6 +144,7 @@ async fn use_token(
     gw: &Gateway,
     peer: Option<IpAddr>,
     req: pb::EnrollRequest,
+    reenrolled: &mut Option<Uuid>,
 ) -> Result<pb::EnrollResponse, Status> {
     let db = |e: StoreError| unavailable(e);
     let mut conn = gw.db.client().await.map_err(db)?;
@@ -215,6 +223,9 @@ async fn use_token(
     )
     .await
     .map_err(db)?;
+    // Set before the `COMMIT` is sent: the caller signals the sessions of the node after it, also
+    // when the limit cut the work. A first enrollment has no session to end.
+    *reenrolled = token.reenroll_node_id;
     wb_store::db::commit(tx).await.map_err(db)?;
 
     let mut response = pb::EnrollResponse {

@@ -102,6 +102,11 @@ pub fn embedded() -> Vec<Migration> {
             name: "break_glass_redaction".into(),
             sql: include_str!("../migrations/0002_break_glass_redaction.sql").into(),
         },
+        Migration {
+            version: 3,
+            name: "node_rootful_acceptance".into(),
+            sql: include_str!("../migrations/0003_node_rootful_acceptance.sql").into(),
+        },
     ]
 }
 
@@ -685,13 +690,13 @@ mod tests {
     async fn applies_once_and_reapplying_is_a_no_op() {
         let db = TestDb::create().await;
         let first = migrate(&db.owner_url).await.unwrap();
-        assert_eq!(first.applied, [1, 2]);
+        assert_eq!(first.applied, [1, 2, 3]);
         assert!(first.already_applied.is_empty());
         assert_eq!(table_count(&db.owner_url).await, 28);
         let second = migrate(&db.owner_url).await.unwrap();
         assert!(second.applied.is_empty());
-        assert_eq!(second.already_applied, [1, 2]);
-        assert_eq!(migration_versions(&db.owner_url).await, [1, 2]);
+        assert_eq!(second.already_applied, [1, 2, 3]);
+        assert_eq!(migration_versions(&db.owner_url).await, [1, 2, 3]);
     }
 
     #[tokio::test]
@@ -705,7 +710,7 @@ mod tests {
             matches!(err, MigrateError::ChecksumMismatch { version: 1, .. }),
             "{err:?}"
         );
-        assert_eq!(migration_versions(&db.owner_url).await, [1, 2]);
+        assert_eq!(migration_versions(&db.owner_url).await, [1, 2, 3]);
         assert_eq!(table_count(&db.owner_url).await, 28);
     }
 
@@ -747,8 +752,8 @@ mod tests {
         let (a, b) = (a.unwrap(), b.unwrap());
         let mut applied: Vec<_> = [a.applied, b.applied].concat();
         applied.sort();
-        assert_eq!(applied, [1, 2], "exactly one run applied them");
-        assert_eq!(migration_versions(&db.owner_url).await, [1, 2]);
+        assert_eq!(applied, [1, 2, 3], "exactly one run applied them");
+        assert_eq!(migration_versions(&db.owner_url).await, [1, 2, 3]);
     }
 
     /// SQLSTATE of the database error that `sql` raises, as the owner of `url`.
@@ -843,7 +848,7 @@ mod tests {
         );
         drop(app);
         // The lock is free again: the same runner now applies 0001.
-        assert_eq!(migrate(&db.owner_url).await.unwrap().applied, [1, 2]);
+        assert_eq!(migrate(&db.owner_url).await.unwrap().applied, [1, 2, 3]);
     }
 
     /// D23 and D24: copied tenancy keys, snapshot binding and the set-once trigger (psql proof in the F-01 report).

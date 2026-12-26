@@ -1296,3 +1296,154 @@ async fn t8a35_a_bad_data_directory_or_root_stops_before_any_connection() {
     );
     d.assert_clean_logs();
 }
+
+// ---- WB-012: a re-enrollment ends the sessions of the old certificate ----
+
+fn heartbeat(max_workers: u32) -> wb_proto::pb::daemon_message::Body {
+    wb_proto::pb::daemon_message::Body::Heartbeat(wb_proto::pb::Heartbeat {
+        capacity: Some(wb_proto::pb::Capacity {
+            max_workers,
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+}
+
+/// A session of the node, after `Welcome`. It sends nothing on its own.
+async fn session(w: &World, identity: &nc::ClientId) -> nc::Session {
+    use wb_proto::pb;
+    let channel = nc::channel(w.server.node_port(), &ca_pem(w).await, Some(identity))
+        .await
+        .expect("an issued certificate");
+    let hello = pb::daemon_message::Body::Hello(pb::Hello {
+        protocol_version: 1,
+        binary_version: env!("CARGO_PKG_VERSION").to_string(),
+        boot_id: uuid::Uuid::now_v7().to_string(),
+        capacity: Some(pb::Capacity {
+            max_workers: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let mut session = nc::Session::open(&channel, vec![hello])
+        .await
+        .unwrap_or_else(|s| panic!("Connect refused: {:?} {}", s.code(), s.message()));
+    match session.next().await {
+        Ok(Some(pb::ControlMessage {
+            body: Some(pb::control_message::Body::Welcome(_)),
+        })) => session,
+        other => panic!("a Welcome expected, got {other:?}"),
+    }
+}
+
+/// Enrolls the node again. Returns the new identity and the moment the answer arrived, which is
+/// just after the commit.
+async fn enroll_again(w: &World, org: &str, node: &str) -> (nc::ClientId, std::time::Instant) {
+    let r = ask_token(&w.admin, "personal", org, None, Some(node)).await;
+    let token = token_of(w, &r);
+    let (key, der) = nc::csr();
+    let answer = enroll_call(w, request(&token, der, "machine"))
+        .await
+        .unwrap_or_else(|s| panic!("Enroll refused: {:?} {}", s.code(), s.message()));
+    let at = std::time::Instant::now();
+    assert_eq!(answer.node_id, node, "a re-enrollment keeps the node");
+    let identity = nc::ClientId {
+        cert_pem: answer.client_certificate_pem,
+        key_pem: key.serialize_pem(),
+    };
+    (identity, at)
+}
+
+/// Waits for the end of `old`, at most `within` after `since`, without a message from the node:
+/// the heartbeat interval of this world is 60 s.
+async fn superseded_within(
+    old: &mut nc::Session,
+    since: std::time::Instant,
+    within: std::time::Duration,
+) -> std::time::Duration {
+    let limit = within.saturating_sub(since.elapsed());
+    let end = tokio::time::timeout(limit, old.next())
+        .await
+        .expect("the session of the old certificate was not closed in time");
+    let took = since.elapsed();
+    let status = end.expect_err("a refusal that ends the stream");
+    assert_eq!(
+        (status.code(), status.message()),
+        (tonic::Code::Unauthenticated, "certificate_superseded")
+    );
+    took
+}
+
+/// Sends a heartbeat of this capacity and waits until the server has stored it.
+async fn answers(w: &World, session: &nc::Session, node: &str, max_workers: u32) {
+    assert!(
+        session.send(heartbeat(max_workers)).await,
+        "the stream ended"
+    );
+    let sql = format!("SELECT capacity_total::text FROM execution_node WHERE id = '{node}'");
+    let want = [max_workers.to_string()];
+    let limit = std::time::Duration::from_secs(20);
+    a_common::poll("the heartbeat stored", limit, || async {
+        a_common::texts(&w.owner, &sql).await == want
+    })
+    .await;
+}
+
+async fn not_disabled(w: &World, node: &str) {
+    let sql = format!("SELECT status FROM execution_node WHERE id = '{node}'");
+    assert_eq!(a_common::texts(&w.owner, &sql).await, ["online"]);
+}
+
+/// 12B-01: a re-enrollment closes the open, idle session of the old certificate within 2 s.
+///
+/// Its second case, a session of the current certificate that is open while the server checks
+/// again, cannot be forced from outside (certificate 2 exists only after `Enroll` answered, and the
+/// check has started by then). It is the unit test `node_gateway::session::tests::
+/// a_recheck_signals_past_a_held_node_lock_and_a_failed_check_ends_the_session` ("an accepted
+/// check"). Here: a session of certificate 2 works and the node is not disabled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t12b01_a_re_enrollment_closes_the_session_of_the_old_certificate_within_2_s() {
+    let w = world().await;
+    let org = org(&w, "b01").await;
+    let token = mint(&w, &w.admin, "personal", &org).await;
+    let (id, first) = enroll_raw(&w, &token, "machine").await;
+    let mut old = session(&w, &first).await;
+
+    let (second, committed) = enroll_again(&w, &org, &id).await;
+    let two_seconds = std::time::Duration::from_secs(2);
+    let took = superseded_within(&mut old, committed, two_seconds).await;
+    // Past the capture of the test harness: the time is shown also when the test passes.
+    writeln!(
+        std::io::stderr(),
+        "12B-01: the old session ended {took:?} after the answer of Enroll"
+    )
+    .expect("stderr");
+
+    let new = session(&w, &second).await;
+    answers(&w, &new, &id, 7).await;
+    not_disabled(&w, &id).await;
+    w.server.finish().await;
+}
+
+/// 12B-02: the re-enrollment of node Y leaves the session of node X open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t12b02_a_re_enrollment_of_one_node_leaves_the_session_of_another_open() {
+    let w = world().await;
+    let org = org(&w, "b02").await;
+    let token = mint(&w, &w.admin, "personal", &org).await;
+    let (x, x_identity) = enroll_raw(&w, &token, "machine-x").await;
+    let token = mint(&w, &w.admin, "personal", &org).await;
+    let (y, y_identity) = enroll_raw(&w, &token, "machine-y").await;
+    let mut of_x = session(&w, &x_identity).await;
+    let mut of_y = session(&w, &y_identity).await;
+
+    let (_, committed) = enroll_again(&w, &org, &y).await;
+    // Control: the sessions of the enrolled node were told. The 2 s bound is 12B-01's.
+    superseded_within(&mut of_y, committed, std::time::Duration::from_secs(20)).await;
+    tokio::time::sleep_until((committed + std::time::Duration::from_secs(2)).into()).await;
+    let quiet = tokio::time::timeout(std::time::Duration::from_millis(100), of_x.next()).await;
+    assert!(quiet.is_err(), "the session of X got {quiet:?}");
+    answers(&w, &of_x, &x, 5).await;
+    not_disabled(&w, &x).await;
+    w.server.finish().await;
+}

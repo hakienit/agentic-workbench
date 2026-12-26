@@ -42,6 +42,7 @@ use crate::config::ImageId;
 use crate::container::{Launch as Launched, Leftover, Name, Socket, State};
 use crate::evidence::Refused;
 use crate::grants::Source;
+use crate::identity::Kind;
 use crate::identity::testing::TempDir;
 use crate::limits::Cgroups;
 use crate::sandbox::Launch;
@@ -49,6 +50,8 @@ use crate::spool::{Spool, WorkerStream};
 use crate::workspace::Deny;
 
 pub const NODE: Uuid = Uuid::from_u128(1);
+/// The submitter of every command here, and the owner of the node of `Options::default()`.
+pub const OWNER: Uuid = Uuid::from_u128(7);
 pub const FRAMEWORK: &str = "test-agent";
 /// The clock of the pure tests; `handle` uses the real one, which is far before it.
 pub const NOW: i64 = 3_000_000_000;
@@ -191,7 +194,7 @@ pub fn snapshot(execution: Uuid, o: &Order) -> PolicySnapshot {
         "createdAt": "2026-12-24T00:00:00.000000Z",
         "hash": format!("sha256:{}", "0".repeat(64)),
         "sources": [{"scope": "org", "id": id(2), "version": 1}],
-        "submitterUserId": id(7),
+        "submitterUserId": OWNER,
         "isolation": o.isolation,
         "credential": {"mode": "cli-login", "provider": "anthropic"},
         "filesystem": {"workspace": "rw", "readOnly": o.read_only, "deny": o.deny,
@@ -1006,6 +1009,7 @@ pub struct Options {
     pub timing: attempt::Timing,
     /// A data directory with a short path, for a worker that uses the proxy's socket.
     pub short: bool,
+    pub kind: Kind,
 }
 
 impl Default for Options {
@@ -1016,6 +1020,7 @@ impl Default for Options {
             max_workers: 1,
             timing: attempt::Timing::default(),
             short: false,
+            kind: Kind::Personal(OWNER),
         }
     }
 }
@@ -1155,6 +1160,7 @@ pub fn shared(
     Arc::new(Shared {
         data: data.to_owned(),
         node_id: NODE,
+        kind: options.kind,
         boot_id: id(0xb007),
         max_workers: options.max_workers,
         worker: data.join("worker"),

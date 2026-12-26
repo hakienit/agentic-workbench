@@ -450,8 +450,9 @@ pub async fn insert_node(tx: &Tx<'_>, new: &NewNode<'_>) -> Result<NodeRow, Stor
 }
 
 /// Re-enroll: new serial, no previous serial, new key hash, `enrolled_at = now()`, activation
-/// cleared; `pending` for a shared node, `online` for a personal one, and never out of `disabled`.
-/// `None`: no such node.
+/// cleared, and so is the acceptance of a rootful runtime (a new identity must be accepted again,
+/// 08 section 6.4); `pending` for a shared node, `online` for a personal one, and never out of
+/// `disabled`. `None`: no such node.
 pub async fn update_node_reenrolled(
     tx: &Tx<'_>,
     node_id: Uuid,
@@ -462,7 +463,7 @@ pub async fn update_node_reenrolled(
     let sql = format!(
         "UPDATE execution_node SET cert_serial = $2, prev_cert_serial = NULL, cert_first_used_at = NULL,
            cert_expires_at = $3, pubkey_sha256 = $4, enrolled_at = now(), activated_at = NULL,
-           activated_by = NULL,
+           activated_by = NULL, rootful_accepted_at = NULL, rootful_accepted_by = NULL,
            status = CASE WHEN status = 'disabled' THEN 'disabled'
                          WHEN kind = 'shared' THEN 'pending' ELSE 'online' END
          WHERE id = $1 RETURNING {NODE_COLUMNS_RETURNED}"
@@ -474,6 +475,82 @@ pub async fn update_node_reenrolled(
     .await?
     .map(|r| node_from(&r))
     .transpose()
+}
+
+// ---- rootful acceptance (WB-012 3.4) ----
+
+/// What the acceptance of a rootful runtime asks of the stored row, decided without a database.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RootfulStep {
+    /// `accepted = true` and the node does not report `isolation/container` with `rootless = false`.
+    NoCapability,
+    /// The row already says what was asked: nothing is written.
+    Unchanged,
+    Write,
+}
+
+/// `held`: the node is accepted now. `rootful`: the node reports `rootless = false`. Revoking is
+/// always allowed, also when the capability is gone; accepting needs it, also on a repeat.
+fn rootful_step(asked: bool, held: bool, rootful: bool) -> RootfulStep {
+    if asked && !rootful {
+        RootfulStep::NoCapability
+    } else if asked == held {
+        RootfulStep::Unchanged
+    } else {
+        RootfulStep::Write
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RootfulOutcome {
+    /// Stored. The caller writes the audit record.
+    Changed(Box<NodeRow>),
+    /// The row already said that: no write, no record.
+    Unchanged,
+    /// Accept without the capability: 409.
+    NoCapability,
+}
+
+/// Sets (`accepted`) or clears the acceptance of the rootful runtime of a node, for `actor`. In the
+/// transaction that holds the lock of the node row (`lock_node`), so that the capability and the
+/// flag read here are the ones that the write goes with: the only writer of the capabilities
+/// (`update_node_capabilities`, called by `apply` for a `Hello` and for a report) runs in a
+/// transaction whose first statement locks the same row (`get_node_accept(.., true)`). The
+/// capability is the stored one, never the request.
+pub async fn update_node_rootful_accepted(
+    tx: &Tx<'_>,
+    node_id: Uuid,
+    actor: Uuid,
+    accepted: bool,
+) -> Result<RootfulOutcome, StoreError> {
+    let Some(row) = tx
+        .query_opt(
+            "SELECT n.rootful_accepted_at IS NOT NULL,
+                    EXISTS (SELECT 1 FROM node_capability c
+                             WHERE c.node_id = n.id AND c.key = 'isolation/container'
+                               AND c.value -> 'rootless' = 'false'::jsonb)
+               FROM execution_node n WHERE n.id = $1",
+            &[&node_id],
+        )
+        .await?
+    else {
+        return Ok(RootfulOutcome::NoCapability);
+    };
+    match rootful_step(accepted, row.try_get(0)?, row.try_get(1)?) {
+        RootfulStep::NoCapability => return Ok(RootfulOutcome::NoCapability),
+        RootfulStep::Unchanged => return Ok(RootfulOutcome::Unchanged),
+        RootfulStep::Write => {}
+    }
+    let sql = format!(
+        "UPDATE execution_node
+            SET rootful_accepted_at = CASE WHEN $2 THEN now() END,
+                rootful_accepted_by = CASE WHEN $2 THEN $3::uuid END
+          WHERE id = $1 RETURNING {NODE_COLUMNS_RETURNED}"
+    );
+    let row = tx
+        .query_one(sql.as_str(), &[&node_id, &accepted, &actor])
+        .await?;
+    Ok(RootfulOutcome::Changed(Box::new(node_from(&row)?)))
 }
 
 // ---- sessions (WB-008 2.10, part B) ----
@@ -1062,5 +1139,36 @@ pub async fn insert_ca_if_absent(
     match get_active_ca(tx).await? {
         Some(row) => Ok((row, inserted == 1)),
         None => Err(StoreError::Other("no active CA after insert".into())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WB-012 3.4: every case of (asked, held, capability), no database.
+    #[test]
+    fn the_rootful_step_follows_the_capability_for_accepting_and_never_for_revoking() {
+        use RootfulStep::{NoCapability, Unchanged, Write};
+        // (asked, held, rootful) -> step
+        let table = [
+            // Accept: the capability decides first, also on a repeat.
+            ((true, false, false), NoCapability),
+            ((true, true, false), NoCapability),
+            ((true, false, true), Write),
+            ((true, true, true), Unchanged),
+            // Revoke: always allowed; a repeat writes nothing.
+            ((false, true, false), Write),
+            ((false, true, true), Write),
+            ((false, false, false), Unchanged),
+            ((false, false, true), Unchanged),
+        ];
+        for ((asked, held, rootful), want) in table {
+            assert_eq!(
+                rootful_step(asked, held, rootful),
+                want,
+                "asked {asked}, held {held}, rootful {rootful}"
+            );
+        }
     }
 }

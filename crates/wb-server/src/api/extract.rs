@@ -106,6 +106,14 @@ impl ApiBody {
     // ponytail: the field name is taken from serde's message text (`unknown field `x``); a
     // structured error path needs `serde_path_to_error`, add it if the message format changes.
     pub fn parse<T: DeserializeOwned>(&self) -> Result<T, ApiError> {
+        // Every body type is an object. serde would also read a JSON array as a struct
+        // (`[true]` for `{"accepted": true}`), so the first byte decides before it does.
+        if self.0.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+            return Err(ApiError::invalid(
+                None,
+                "body is not valid JSON for this route",
+            ));
+        }
         serde_json::from_slice::<T>(&self.0).map_err(|e| {
             let msg = e.to_string();
             if let Some(f) = quoted_after(&msg, "unknown field `") {
@@ -375,6 +383,40 @@ mod tests {
             );
             assert_eq!(field(e), None);
         }
+    }
+
+    /// A struct body is a JSON object: serde alone would read `[true]` or `["a"]` as a struct too.
+    #[test]
+    fn parse_refuses_every_body_that_is_not_an_object() {
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct One {
+            accepted: bool,
+        }
+        for b in [
+            "[true]",
+            " [true]",
+            "[]",
+            "true",
+            "false",
+            "null",
+            "1",
+            "-1.5",
+            "\"a\"",
+            "\"{}\"",
+            "[{\"accepted\":true}]",
+        ] {
+            let e = body(b).parse::<One>().unwrap_err();
+            assert_eq!(e.message, "body is not valid JSON for this route", "{b}");
+            assert_eq!(field(e), None, "{b}");
+        }
+        // The same words are accepted as an object, also with white space before it.
+        assert!(
+            body(" \r\n\t{\"accepted\": true}")
+                .parse::<One>()
+                .unwrap()
+                .accepted
+        );
     }
 
     // ---- ApiBody extractor ----
