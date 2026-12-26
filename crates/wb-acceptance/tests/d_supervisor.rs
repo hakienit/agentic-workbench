@@ -1173,7 +1173,9 @@ async fn t10b16_a_disabled_node_cancels_every_worker_with_node_shutdown() {
     node.start(&[]);
     let mut running = Vec::new();
     for _ in 0..2 {
-        let d = node.command(hang());
+        let mut d = node.command(hang());
+        // A personal node takes work of its owner only: here the user who minted the token.
+        d.snapshot.submitter_user_id = w.admin_id.parse().expect("an id");
         node.dispatch(&d);
         let worker = node.worker_sent(&d, Kind::AgentStarted).await;
         running.push((d, worker));

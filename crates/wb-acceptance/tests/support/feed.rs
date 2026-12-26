@@ -17,6 +17,10 @@ use wb_proto::pb;
 
 const SNAPSHOT: &str = include_str!("../../../wb-domain/tests/fixtures/policy_snapshot.json");
 
+/// The owner of the personal node that `FakePlane` enrolls, and the submitter of every
+/// [`Dispatch`]. A node of a real server has the user who minted its token instead.
+pub const OWNER: &str = "0190a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a05";
+
 pub fn id() -> String {
     Uuid::now_v7().to_string()
 }
@@ -59,12 +63,17 @@ pub struct Dispatch {
     pub hash: Option<String>,
     pub snapshot: PolicySnapshot,
     pub project: String,
+    pub credential_injection: String,
+    /// Sent in place of the text of `snapshot`, for a text that does not parse (12A-03). The
+    /// hash stays that of `snapshot`.
+    pub raw_snapshot: Option<Vec<u8>>,
 }
 
 impl Dispatch {
     pub fn new(repo: &Path, prompt: String) -> Dispatch {
         let mut snapshot = PolicySnapshot::from_json(SNAPSHOT.as_bytes()).expect("the fixture");
         snapshot.id = id().parse().expect("an id");
+        snapshot.submitter_user_id = OWNER.parse().expect("an id");
         snapshot.credential.provider = Provider::Anthropic;
         snapshot.shell.mode = ShellMode::Allowlist;
         snapshot.shell.allow = vec![vec!["echo".into(), "approved".into()]];
@@ -92,6 +101,8 @@ impl Dispatch {
             hash: None,
             snapshot,
             project: id(),
+            credential_injection: "relay".to_owned(),
+            raw_snapshot: None,
         }
     }
 
@@ -152,7 +163,7 @@ impl Dispatch {
                     lease_ms: 3_000,
                     grace_ms: 3_000,
                     kill_grace_ms: 3_000,
-                    credential_injection: "env".to_owned(),
+                    credential_injection: "relay".to_owned(),
                     organization_id: id(),
                     workspace_id: id(),
                     project_id: self.project.clone(),
@@ -164,9 +175,18 @@ impl Dispatch {
         let now = i64::try_from(now).expect("a time");
         command.issued_at.get_or_insert_default().seconds = now - 700;
         command.deadline.get_or_insert_default().seconds = now + self.deadline_in;
-        // A broken fixture must not pass for a refusal of the daemon.
+        // A broken fixture must not pass for a refusal of the daemon. Checked before the two
+        // fields that a test may set to what no command can hold.
         if self.hash.is_none() {
             command_from_proto(command.clone()).expect("the harness builds a valid command");
+        }
+        if let Some(pb::command::Payload::DispatchTask(payload)) = &mut command.payload {
+            payload
+                .credential_injection
+                .clone_from(&self.credential_injection);
+            if let Some(raw) = &self.raw_snapshot {
+                payload.policy_snapshot.clone_from(raw);
+            }
         }
         command
     }

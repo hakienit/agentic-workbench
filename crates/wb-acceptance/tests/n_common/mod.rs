@@ -35,6 +35,7 @@ use x509_parser::prelude::FromDer as _;
 
 use crate::b_common::*;
 use crate::support::daemon::{Daemon, token_secret};
+use crate::support::feed::OWNER;
 use crate::support::node_client::{self as nc, ClientId, TestCa};
 use crate::support::relay::Relay;
 use crate::support::scan::{self, Seeds};
@@ -371,6 +372,9 @@ impl Drop for Sink {
 struct Fake {
     ca: Arc<TestCa>,
     node_id: String,
+    /// `node_kind` and `owner_user_id` of the answer to `Enroll`.
+    kind: String,
+    owner: Option<String>,
     enrolls: Arc<AtomicUsize>,
     received: Arc<Mutex<Vec<pb::DaemonMessage>>>,
     answer: Arc<watch::Sender<bool>>,
@@ -411,6 +415,8 @@ impl NodeGateway for Fake {
             node_id: self.node_id.clone(),
             client_certificate_pem: self.ca.certify(&CsrKey(point), &self.node_id),
             ca_certificate_pem: self.ca.pem.clone(),
+            node_kind: self.kind.clone(),
+            owner_user_id: self.owner.clone(),
             ..Default::default()
         }))
     }
@@ -504,12 +510,26 @@ pub struct FakePlane {
 }
 
 impl FakePlane {
-    /// Serves `chain_pem` with `key_pem`; `Enroll` answers `node_id` and a certificate of `ca`.
+    /// Serves `chain_pem` with `key_pem`; `Enroll` answers `node_id` and a certificate of `ca`,
+    /// for a personal node of [`OWNER`].
     pub async fn start(
         chain_pem: String,
         key_pem: String,
         ca: Arc<TestCa>,
         node_id: &str,
+    ) -> FakePlane {
+        let owner = Some(OWNER);
+        FakePlane::start_as(chain_pem, key_pem, ca, node_id, "personal", owner).await
+    }
+
+    /// As `start`, with the kind and owner that `Enroll` answers. Both empty: an older server.
+    pub async fn start_as(
+        chain_pem: String,
+        key_pem: String,
+        ca: Arc<TestCa>,
+        node_id: &str,
+        kind: &str,
+        owner: Option<&str>,
     ) -> FakePlane {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -521,6 +541,8 @@ impl FakePlane {
         let fake = Fake {
             ca,
             node_id: node_id.to_string(),
+            kind: kind.to_string(),
+            owner: owner.map(str::to_string),
             enrolls: enrolls.clone(),
             received: received.clone(),
             answer: answer.clone(),

@@ -242,6 +242,19 @@ impl Node {
 
     /// `repo` and `granted`: folders below the root of the test; `None`: no consent.
     pub async fn enrolled(head: &str, agent: &Path, repo: &str, granted: Option<&str>) -> Node {
+        let owner = Some(OWNER);
+        Node::enrolled_as("personal", owner, head, agent, repo, granted).await
+    }
+
+    /// As `enrolled`, on a node of this kind and owner.
+    pub async fn enrolled_as(
+        kind: &str,
+        owner: Option<&str>,
+        head: &str,
+        agent: &Path,
+        repo: &str,
+        granted: Option<&str>,
+    ) -> Node {
         let ca = Arc::new(TestCa::new());
         let listener = ca.sign(Leaf {
             sans: vec![SanType::IpAddress([127, 0, 0, 1].into())],
@@ -250,7 +263,8 @@ impl Node {
         });
         let chain = format!("{}{}", listener.cert_pem, ca.pem);
         let id = Uuid::now_v7().to_string();
-        let plane = FakePlane::start(chain, listener.key_pem, ca.clone(), &id).await;
+        let key = listener.key_pem;
+        let plane = FakePlane::start_as(chain, key, ca.clone(), &id, kind, owner).await;
         let d = lone_daemon();
         let token = forged_token(&plane.url, &fingerprint(&ca.pem), 9);
         let out = d.enroll(&token).await;
