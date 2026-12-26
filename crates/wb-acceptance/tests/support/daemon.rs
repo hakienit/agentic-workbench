@@ -138,6 +138,12 @@ impl Daemon {
             .create(root.join("home"))
             .unwrap_or_else(|e| panic!("cannot create {}: {e}", root.display()));
         std::fs::set_permissions(&root, PermissionsExt::from_mode(0o700)).expect("chmod");
+        // The root is below `target/`, which this checkout ignores, and the daemon refuses a source
+        // in an ignored folder. So the root is a repository: the search upwards ends here.
+        for folder in [".git/objects", ".git/refs"] {
+            std::fs::create_dir_all(root.join(folder)).expect("mkdir");
+        }
+        std::fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
         Daemon {
             data_dir: root.join("data"),
             root,

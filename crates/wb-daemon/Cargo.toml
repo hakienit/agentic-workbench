@@ -21,6 +21,8 @@ base64.workspace = true
 # `evidence.rs`: JSON is rewritten as it is parsed, without a tree.
 serde.workspace = true
 serde_json.workspace = true
+# `ignored.rs` only: what git ignores does not enter a workspace.
+gix-ignore.workspace = true
 uuid = { workspace = true, features = ["v7"] }
 time.workspace = true
 rpassword.workspace = true

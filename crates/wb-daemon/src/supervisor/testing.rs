@@ -854,8 +854,9 @@ impl Space for Folder {
         source: &Path,
         held: Option<OwnedFd>,
         _: &Deny,
+        _: &dyn Fn(&str),
         stopped: &dyn Fn() -> bool,
-    ) -> io::Result<()> {
+    ) -> io::Result<u64> {
         if held.is_some() {
             lock(&self.1.log).push(format!("copy held {}", source.display()));
         }
@@ -868,7 +869,7 @@ impl Space for Folder {
         if self.1.second_name.load(Ordering::SeqCst) {
             return Err(crate::workspace::second_name());
         }
-        Ok(())
+        Ok(0)
     }
 
     fn move_config(&self, names: &[String]) -> io::Result<()> {

@@ -40,8 +40,10 @@ mkdir -p /etc/postgresql-common/createcluster.d
 printf 'create_main_cluster = false\n' >/etc/postgresql-common/createcluster.d/wb.conf
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-# ca-certificates, curl and xz-utils are for the Node download of step 2 (Debian packages, no-op if present).
-apt-get install -y --no-install-recommends postgresql-17 postgresql-client-17 ca-certificates curl xz-utils
+# ca-certificates, curl and xz-utils are for the Node download of step 2 (Debian packages, no-op if present). git is for the
+# tests of the ignored files (tests/d_ignored.rs, a unit test of wb-daemon): Debian trixie has 2.47, and the reftable half of
+# t10i09 needs 2.45 or newer; scripts/check.sh refuses to go on with an older one.
+apt-get install -y --no-install-recommends postgresql-17 postgresql-client-17 ca-certificates curl xz-utils git
 rm -rf /var/lib/apt/lists/*
 for tool in postgres initdb pg_ctl psql; do
   [ -x "$pg_bin/$tool" ] || fail "$pg_bin/$tool not found after the install"

@@ -157,8 +157,8 @@ fn denied_files_up_to(hosts: &[PathBuf], max: u64) -> io::Result<(HashSet<Inode>
 // ponytail: the walk does not ask for a stop of the daemon; over 1,000,000 names it takes seconds,
 // and the wait for the workers is 60 s.
 /// The walk of the `readOnly` entries (3.1 and 3.3). It refuses a socket or a FIFO, another name of
-/// a denied file, the repository `repo` met at another path, too many names, and too many single
-/// mounts next to the denied places.
+/// a denied file, the repository `repo` met at any path, too many names, and too many single mounts
+/// next to the denied places.
 pub fn walk(
     read_only: &[PathBuf],
     repo: &Path,
@@ -210,8 +210,10 @@ fn walk_up_to(
             if files.contains(&inode(&meta)) {
                 return Err(second_name());
             }
-            if kind.is_dir() && inode(&meta) == repo_is && path != repo {
-                return Err(io::Error::other("the repository under another name"));
+            // Also at its own path: admission refuses that, and this stays behind it (WB-010
+            // tasks-ignored-files, rule 5).
+            if kind.is_dir() && inode(&meta) == repo_is {
+                return Err(io::Error::other("the repository below a readOnly entry"));
             }
             let beside = path != *entry
                 && path.parent().is_some_and(|parent| ours.contains(parent))
@@ -474,16 +476,20 @@ mod tests {
     }
 
     #[test]
-    fn the_walk_accepts_the_repository_only_under_its_own_path() {
+    fn the_walk_refuses_the_repository_at_any_path() {
         let (_tmp, root) = folder();
-        make(&root, &["all/repo/x", "all/other"]);
+        make(&root, &["all/repo/x", "all/other", "apart/x"]);
         let all = [root.join("all")];
         let none = (BTreeSet::new(), HashSet::new());
-        walk(&all, &root.join("all/repo"), &none.0, &none.1).unwrap();
-        // The same folder, named by a path that the walk does not take.
+        // Control: a repository that no entry holds.
+        walk(&all, &root.join("apart"), &none.0, &none.1).unwrap();
+        // Its own path, and a name that the walk does not take.
         symlink(root.join("all/repo"), root.join("repo")).unwrap();
-        let refused = walk(&all, &root.join("repo"), &none.0, &none.1);
-        assert!(refused.unwrap_err().to_string().contains("another name"));
+        for repo in ["all/repo", "repo"] {
+            let refused = walk(&all, &root.join(repo), &none.0, &none.1);
+            let why = refused.unwrap_err().to_string();
+            assert_eq!(why, "the repository below a readOnly entry", "{repo}");
+        }
     }
 
     #[test]

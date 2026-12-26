@@ -34,6 +34,23 @@ fi
 
 step() { echo "==> $*"; }
 
+# git: the ignored-files tests (tests/d_ignored.rs) and a unit test of wb-daemon (SHA-256 repositories) run git, and the
+# reftable half of t10i09 needs 2.45 or newer. A missing or older git is a failure here, named, and never a pass; on a
+# Linux container run ci-linux-setup.sh (it installs git), on a Mac `brew install git`.
+step "git for the ignored-files tests"
+git_line=$(git --version 2>&1 | head -n 1) || true
+echo "check.sh: $git_line"
+git_nums=$(printf '%s' "$git_line" | sed -nE 's/^git version ([0-9]+)\.([0-9]+).*/\1 \2/p')
+if [ -z "$git_nums" ]; then
+  echo "check.sh: NOT RUN: no git found; the tests t10i02, t10i04, t10i05, t10i07 and t10i09 need git 2.45 or newer" >&2
+  exit 1
+fi
+read -r git_major git_minor <<<"$git_nums"
+if [ "$git_major" -lt 2 ] || { [ "$git_major" -eq 2 ] && [ "$git_minor" -lt 45 ]; }; then
+  echo "check.sh: NOT RUN: git 2.45 or newer is needed (reftable in t10i09), this is: $git_line" >&2
+  exit 1
+fi
+
 step "cargo fmt --all --check"
 cargo fmt --all --check
 step "cargo clippy --workspace --all-targets -- -D warnings"
@@ -183,6 +200,11 @@ i=1; while [ "$i" -le 18 ]; do expected+=("10B=t10b$(printf %02d "$i")"); i=$((i
 # system (they use a pseudo terminal, no sandbox). The other 17 keys need the installed sandbox: the job sandbox-linux
 # counts them (scripts/sandbox-check.sh, 21 keys).
 i=12; while [ "$i" -le 15 ]; do expected+=("10C=t10c$(printf %02d "$i")"); i=$((i + 1)); done
+# The ignored-files task (docs/specs/WB-010-tasks-ignored-files.md, tests/d_ignored.rs): the keys that run on every system,
+# counted by the full name up to the underscore. The underscore matters: t10i04p_ and t10i09p_ (the sandbox halves, run by
+# scripts/sandbox-check.sh) and t10i03c_ and t10i01_ (the container job) are other keys and never satisfy these. Each half
+# is a key of its own.
+for k in t10i02_ t10i04_ t10i05_ t10i07_ t10i09_; do expected+=("10I=$k"); done
 expected+=("CI-01=ci01" "CI-02=ci02" "CI-03=ci03" "CI-06=ci06" "CI-07=ci07" "CI-11=ci11" "CI-05=ci05")
 expected+=("CI-08=t3b26" "CI-08=t3b27" "CI-10=t3c06")
 
@@ -197,6 +219,7 @@ awk -v expect="${expected[*]}" '
     else if (n ~ /^t8[a-d][0-9][0-9]/) seen[substr(n, 1, 5)]++
     else if (n ~ /^t9[bc][0-9][0-9]/) seen[substr(n, 1, 5)]++
     else if (n ~ /^t10[abc][0-9][0-9]/) seen[substr(n, 1, 6)]++
+    else if (n ~ /^t10i[0-9][0-9]_/) seen[substr(n, 1, 7)]++
     else if (match(n, /^ci[0-9][0-9]_t3c[0-9][0-9]_/)) seen[substr(n, 6, 5)]++
     if (n ~ /^ci[0-9][0-9]/)       seen[substr(n, 1, 4)]++
     else if (bin ~ /^ci[0-9][0-9]_/) seen[substr(bin, 1, 4)]++

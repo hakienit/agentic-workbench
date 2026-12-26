@@ -1,6 +1,6 @@
 # WB-010 tasks, part D: the `container` profile
 
-Split written 2026-12-25 by the architect. Status: revised the same day with the security review (no critical or high finding; its 13 points are in the text). The PM answered D-3, R-1 and R-2 on 2026-12-25 ("Duyệt lần 48" in `docs/p0/00-gaps.md`); D-1 and D-2 are open (section 8). Scope: criteria 10D-01 to 10D-08 of `WB-010.md` only, on Linux. Nothing here was built or run by the architect.
+Split written 2026-12-25 by the architect. Status: revised the same day with the security review (no critical or high finding; its 13 points are in the text). The PM answered D-3, R-1 and R-2 on 2026-12-25 ("Duyệt lần 48" in `docs/p0/00-gaps.md`); D-1 (a) and D-2 (a) were decided for the PM with the advisor the same day ("Quyết định thay PM (advisor) 8", section 8). Scope: criteria 10D-01 to 10D-08 of `WB-010.md` only, on Linux. Nothing here was built or run by the architect.
 
 "C 1.3" means section 1.3 of `WB-010-tasks-c.md`; "10.8" means `WB-010-tasks.md`. **Measured**, **believed** and **open** are used as in part C. Every statement about a runtime that is not marked "measured" is a question for D-01, not a fact.
 
@@ -452,7 +452,7 @@ How 10D-03 is read: "only the workspace and the proxy socket are mounted" means 
 
 ## 8. Decisions for the PM
 
-No point below is needed to start D-01, D-02, D-04, D-05 and D-07. D-2 is needed before D-06 is finished. D-3 is decided and built as section 1.4 says.
+All points are decided. D-1 (a) and D-2 (a): "Quyết định thay PM (advisor) 8" of 2026-12-25; the PM can reverse them. D-3 (a), R-1 and R-2: the PM, "Duyệt lần 48". One change still needs the PM's approval: the text of 10D-03, when the lock of D-2 is built.
 
 **Weaker than 08 or ADR-0029: none is planned.** The default profile of the runtime does not have to be replaced (2.1). No place stays writable that should be closed (2.2, a and h). ADR-0029 already accepted that no filter of ours holds before the first lines of the worker.
 
@@ -476,16 +476,16 @@ No point below is needed to start D-01, D-02, D-04, D-05 and D-07. D-2 is needed
 
 **Duties before M4** (not built; in the list of `WB-010-tasks.md` section 7 too):
 - Admission refuses `credentialInjection = env` for `container`. Due before a first key can reach a node (1.3).
-- The lock of `filesystem.deny` in the container, if the PM answers D-2 with (a). Due before M4 dispatches a task. It needs more mounts, so the text of 10D-03 must then name them, and that change needs the PM's approval.
+- The lock of `filesystem.deny` in the container (D-2 (a)). Due before M4 dispatches a task. It needs more mounts, so the text of 10D-03 must then name them, and that change needs the PM's approval.
 - The dispatcher sends an execution whose source is a folder of the machine to a personal node only if the project is in the node's capability `consent/projects`, in both profiles (D-3; 08 §4, 05 E3). Otherwise the server sends tasks that the node always refuses. Without such a node the execution waits, and the UI says that the consent of the machine's owner is missing. The check of the daemon stays; it is the one that protects the machine. Limit: the capability holds project ids and no path, so a consent for another folder of the same project still ends in `consent_missing`, and the only node that fits is asked again after each wait (05 E5). M4 must show that reason to the user. Due before M4 dispatches a task.
 
 **Functions that are missing, closed and not open:**
 
-- **D-1. Which runtimes count in M3?** 08 §6.4 names rootless Docker next to rootless podman. In rootless Docker a user that is not root is believed to have no right to the files of the workspace, and running as root inside is against 10D-03.
-  Still open: D-01 could not install it on the hosted machine. Until it is measured, a node with rootless Docker reports no `container`, with the reason in `status`. 10D-07 does not depend on it: rootless podman is its rootless case and rootful Docker its rootful one.
+- **D-1. Which runtimes count in M3? Decided: (a).** 08 §6.4 names rootless Docker next to rootless podman. In rootless Docker a user that is not root is believed to have no right to the files of the workspace, and running as root inside is against 10D-03.
+  Not measured: D-01 could not install it on the hosted machine. Until it is measured, a node with rootless Docker reports no `container`, with the reason in `status`. 10D-07 does not depend on it: rootless podman is its rootless case and rootful Docker its rootful one.
   (a) Recommended: rootless podman and, with a written acceptance, rootful Docker. Rootless Docker stays refused. If a later measurement shows that it works, it is added.
   (b) Support rootless Docker too: needs a way to change the owner of the files, more code and a new security review.
-- **D-2. What happens with blocked files (`filesystem.deny`) in the container?** The content is never copied, so the agent cannot read it from the working files in any case. But the lock on the path itself, as `process` has it, needs more mounts than 10D-03 allows. Shared machines will run only containers.
+- **D-2. What happens with blocked files (`filesystem.deny`) in the container? Decided: (a).** The content is never copied, so the agent cannot read it from the working files in any case. But the lock on the path itself, as `process` has it, needs more mounts than 10D-03 allows. Shared machines will run only containers.
   Ordinary executions are not touched: the default of `readOnly` and `deny` is empty (08 §3), the unset ceiling for `readOnly` is empty too, and nothing in the server builds a snapshot or fills `default_policy` before M4 (read in the code, 2026-12-25). Only an organization, project, agent or task that sets such an entry itself is refused. 10D-02 therefore runs with the default of both fields.
   (a) Recommended: such an execution is refused for now, never run with half a lock. The lock is built before M4 dispatches a task; 10D-03 then names these mounts too, which needs the PM's approval.
   (b) Build the lock in part D: the same change of 10D-03 now, and a longer critical path.

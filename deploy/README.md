@@ -186,6 +186,53 @@ security patches arrive only when you bump. The bump is manual:
   engine that holds anything else of yours.
 - One cargo build at a time on the machine, and one target directory with content at a time.
 
+## Files that git ignores: what a node still copies
+
+When an agent works on a folder of this machine, the node copies the folder into a workspace for the agent. It leaves out
+the files that git ignores, such as a `.env` or `node_modules`, as far as it can tell. The agent can read everything that is
+copied. So this is a help and no guarantee; `wb-daemon grant` points here for the gaps. A file that no ignore rule matches is
+copied, tracked or not, and so is the `.git` folder with its history and stashes. Keep a secret out of a folder that an
+agent works on. With the profile `process` you can also close the place with the policy (`filesystem.deny`); the profile
+`container` refuses such an entry for now.
+
+**The node copies more than git would, in these cases.** The node writes a line to its log for most of them, at most 20 lines
+for each copy. Read the log after the first run on a new folder.
+
+- **A worktree or a submodule** (its `.git` is a file), or a `.git` that is a link inside the folder (there it can be the same). Its own
+  list (`info/exclude`) is not read. What to do: write the rules into a `.gitignore` in the folder, or work on a normal checkout.
+- **Settings in `.git/config` that the node does not follow:** `include`, `core.excludesFile`, `core.ignorecase`,
+  `core.sparseCheckout` and a worktree configuration. The node looks for these words and logs the one it found. In a
+  `.git/config` above 256 KiB, or one that is no file, it cannot look, and the log says so. What to do: put the rules into a
+  `.gitignore` in the repository or into `/etc/gitconfig`, and do not rely on those settings for a folder that an agent gets.
+- **A sparse checkout, or a `.gitignore` that is in the index but not on the disk.** The node does not see it. A sparse
+  checkout gives the log line of the point above; a skip-worktree flag that somebody set by hand gives none. What to do:
+  let every `.gitignore` of the repository be on the disk, and do not set that flag by hand on a folder that an agent gets.
+- **A relative `XDG_CONFIG_HOME`** in the environment of the daemon. The node treats it as not set, and git may read a file
+  there. There is no log line. What to do: set it to an absolute path or leave it unset.
+
+**The service user.** A daemon that runs as a service user (`wb-daemon.system.service`, the user `wb-daemon`) reads the
+ignore file of that user, not the one of the person who owns the folder. Rules that you keep in your own global ignore file
+(`core.excludesFile` or `~/.config/git/ignore`) do not reach it. What to do: put such rules into the repository (`.gitignore`) or into
+`/etc/gitconfig`.
+
+**Folders that cannot be a source.** The node refuses to start the execution, and the log says which case it is, when the
+folder:
+
+- has a `.git` that is a link, at the folder itself or above it;
+- is a bare repository, lies in one, or is a `.git` folder or lies in one;
+- is ignored by git itself, or lies in a folder that git ignores;
+- is on another disk than the repository above it (a mount between them);
+- has an ignore rule with two or more stars directly after another character and directly before a slash (`a**/b`), or
+  at the end of a rule that has a slash elsewhere (`x/a**`). Git before 2.52 and later git read such a rule differently,
+  so the node does not guess. What to do: write `a*/**/b` for "at any depth", `a*/b` for "directly below", `x/a*` for
+  the names themselves. This also holds for your own global ignore file, where such a line stops every execution on the
+  node. A rule whose only slash is at its end, such as `cmake-build-**/`, is fine.
+
+What to do: choose a plain checkout as the source (a folder with a normal `.git` folder, on the same disk as the folders
+above it up to the repository).
+
+**A bare repository inside the folder** (a folder with `HEAD`, `objects` and `refs`, whatever its name) is copied like a `.git` folder: with its history, without its settings, remotes, logs and hooks. If it is committed as test data, it looks changed in the copy. A worktree inside it is not copied, and one that points into it by a relative path does not work there. What to do: use a plain checkout for such work.
+
 ## Upgrade
 
 Run these in order. Migrations only go forward, and an upgrade that applies one (migration 0002 of

@@ -380,7 +380,7 @@ Không có hồ sơ `process` cho agent trong P0 (ADR-0003). Node Windows chỉ 
   - `StdinOnce` luôn được yêu cầu, nhưng podman luôn hiện `false`. Đầu vào của worker vẫn đóng khi daemon chết, trên cả hai.
   - "Chỉ mount workspace và socket proxy" được đọc là không có chỗ nào khác của máy: các tmpfs rỗng, và file của workspace mount lên chính nó, không phải ngoại lệ. PM đã xác nhận cách đọc này (R-1, cùng lần duyệt).
   - Docker rootful cần `accept_rootful = true` trong `daemon.toml`. Phần của control plane (cờ, `AuditRecord`, không dispatch tới node thiếu cờ) chưa dựng, phải xong trước khi M4 giao việc.
-  - Podman rootful và Docker rootless bị từ chối, vì chưa đo; Docker rootless chờ PM (D-1).
+  - Podman rootful và Docker rootless bị từ chối, vì chưa đo; với Docker rootless đây là lựa chọn D-1 (a) ("Quyết định thay PM (advisor) 8").
   - Chi tiết: `docs/specs/WB-010-tasks-d.md`.
 
 ## 7. Spike Seatbelt (việc đầu tiên của P0, trước mọi việc khác trên macOS)
@@ -757,7 +757,13 @@ Thêm sau SP-01:
   - Cạnh một chỗ bị chặn dưới `readOnly`, agent không thấy file mà máy chủ thêm hoặc thay sau lúc bắt đầu.
   - Thư mục bị chặn mà daemon không liệt kê được: hard link tới file bên trong nó không được phát hiện.
   - Mục `deny` không có chỗ trong sandbox mà user của daemon không có quyền xem (ví dụ `/root/.ssh`) được coi như không tồn tại; log ghi số mục như vậy, một dòng mỗi execution. Còn hai khe hở: (a) file trong thư mục đóng có tên thứ hai ở một thư mục thấy được thì không bị phát hiện; tạo tên đó cần root hoặc chủ của file (với `protected_hardlinks=1` như thường lệ), và agent không làm được từ bên trong; (b) mục đi xuyên qua thư mục đóng, bằng link hoặc mount, rồi trở lại một chỗ thấy được thì không có hiệu lực ở chỗ đó.
-  - File mà git bỏ qua (như `.env`) vẫn nằm trong bản sao, ở cả hai hồ sơ. PM đã quyết là chúng không được vào ("Duyệt lần 48", 2026-12-25); chưa dựng, thiết kế và các giới hạn còn lại ở `docs/specs/WB-010-tasks-ignored-files.md`; hạn là trước phần E và trước khi M4 giao việc.
+- File mà git bỏ qua (như `.env`) không vào bản sao, ở cả hai hồ sơ (PM, "Duyệt lần 48"; ADR-0030; bổ sung 2026-12-25, trạng thái ở `docs/specs/WB-010.md`). Giới hạn còn lại, chi tiết ở `docs/specs/WB-010-tasks-ignored-files.md`:
+  - Một số luật của git không được đọc: `info/exclude` của worktree và submodule, `include` và `core.excludesFile` trong `.git/config`, thiết lập không phân biệt hoa thường, `.gitignore` không có trên đĩa. File chỉ bị các luật đó bỏ qua thì vẫn được chép. Log của node ghi những trường hợp nó thấy.
+  - Daemon chạy dưới user dịch vụ thì đọc file ignore của user đó, không phải của người dùng.
+  - `.env` mà không luật nào khớp thì được chép.
+  - `.git` trong bản sao vẫn có toàn bộ lịch sử và nội dung đã stash, nên secret nằm ở đó vẫn đọc được. Thiết lập, remote và log của git không được chép. Repo bare nằm bên trong nguồn, tên gì cũng vậy, được xử lý như `.git`.
+  - Thư mục mà policy thêm dạng `readOnly` hiện nguyên vẹn, gồm cả file bị bỏ qua.
+  - File đã track mà khớp luật bỏ qua trông như bị xoá. Trước khi M4 nhận commit hay bản vá của agent, việc xoá này phải được phát hiện và không tự áp dụng.
 - Xác nhận quyền local áp cho cả thư mục; shell và mạng thì theo policy, mà policy đến từ control plane (bổ sung 2026-12-25). Control plane bị chiếm vì vậy đọc được một thư mục đã xác nhận và gửi nội dung tới bất kỳ host công khai nào mà policy của nó cho phép. Nó không mở được thư mục chưa xác nhận hay danh sách luôn chặn, ở cả `process` lẫn `container` (PM, "Duyệt lần 48").
 - Trên x86_64, kernel có `uretprobe` (335) và `uprobe` (336) cho hai lời gọi này đi qua mọi bộ lọc seccomp (`seccomp_uprobe_exception`, đọc trong v6.18, v7.0 và master; bổ sung 2026-12-25). Gọi từ ngoài trampoline của kernel thì chúng chỉ báo lỗi hoặc kết thúc tiến trình gọi.
 - Hồ sơ `process` trên Linux: agent đọc được đường dẫn nguồn của `/work` trong `/proc/self/mountinfo`, nên thấy đường dẫn thư mục dữ liệu trên node (thường có tên người dùng); không tuỳ chọn mount nào che được và overlayfs cũng để lộ, nhưng người vận hành có thể đặt thư mục dữ liệu trên một hệ thống file riêng (bổ sung 2026-12-25).

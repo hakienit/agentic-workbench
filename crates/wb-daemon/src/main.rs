@@ -11,6 +11,7 @@ mod evidence;
 mod failpoint;
 mod grants;
 mod identity;
+mod ignored;
 mod inherited;
 mod limits;
 mod profile;

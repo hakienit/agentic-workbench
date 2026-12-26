@@ -203,8 +203,9 @@ trait Space: Send {
         source: &Path,
         held: Option<OwnedFd>,
         deny: &Deny,
+        log: &dyn Fn(&str),
         stopped: &dyn Fn() -> bool,
-    ) -> io::Result<()>;
+    ) -> io::Result<u64>;
     fn move_config(&self, names: &[String]) -> io::Result<()>;
     fn evidence(
         &self,
@@ -233,9 +234,11 @@ impl Space for Attempt {
         source: &Path,
         held: Option<OwnedFd>,
         deny: &Deny,
+        log: &dyn Fn(&str),
         stopped: &dyn Fn() -> bool,
-    ) -> io::Result<()> {
-        Attempt::copy_repo(self, source, held, deny, stopped)
+    ) -> io::Result<u64> {
+        let env = |name: &str| std::env::var_os(name);
+        Attempt::copy_repo(self, source, held, deny, &env, log, stopped)
     }
 
     fn move_config(&self, names: &[String]) -> io::Result<()> {

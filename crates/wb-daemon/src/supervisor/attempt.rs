@@ -171,12 +171,19 @@ fn start<'a>(
                 .map_err(|e| unsandboxed(&e))?,
             places: places.copy.clone(),
         };
-        let copied = space.copy_repo(repo, held, &deny, &stopped).and_then(|()| {
-            if filesystem.repo_agent_config == RepoAgentConfig::Ignore {
-                space.move_config(&adapter.health.repo_config_paths)?;
-            }
-            Ok(())
-        });
+        let execution = entry.execution;
+        let say = |line: &str| log!("execution={execution}: {line}");
+        // The copy says itself why it ended, and how many entries git ignores.
+        let copied = space
+            .copy_repo(repo, held, &deny, &say, &stopped)
+            .and_then(|_| {
+                if filesystem.repo_agent_config == RepoAgentConfig::Ignore {
+                    space
+                        .move_config(&adapter.health.repo_config_paths)
+                        .inspect_err(|e| say(&format!("cannot prepare a workspace: {e}")))?;
+                }
+                Ok(())
+            });
         if let Some(stop) = shutdown() {
             return Err(stop);
         }
@@ -184,7 +191,6 @@ fn start<'a>(
             if is_second_name(&e) {
                 return unsandboxed(&e);
             }
-            log!("cannot prepare a workspace: {e}");
             spawn_failed()
         })?;
         // Part D: the image and the runtime of a container. Its files of the home folder stand

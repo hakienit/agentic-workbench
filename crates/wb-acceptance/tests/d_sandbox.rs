@@ -1536,139 +1536,132 @@ async fn probe(
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t10c19_a_denied_path_stays_closed() {
     let agent = probe_agent();
-    // The repository also below a `readOnly` entry: `granted` holds both folders.
-    for below in [false, true] {
-        // Written as the host path of the repository, or as its path inside.
-        for inside in [false, true] {
-            let case = format!("below readOnly: {below}, written inside: {inside}");
-            let mut node = sandbox_with(&agent, &[]).await;
-            let repo = node.repo();
-            let reference = node.root().join("granted/ref");
-            secrets(&repo);
-            secrets(&reference);
-            let read_only = if below {
-                node.root().join("granted")
-            } else {
-                reference.clone()
-            };
-            let of_repo = |name: &str| match inside {
-                true => format!("/work/repo/{name}"),
-                false => text(&repo.join(name)).to_owned(),
-            };
-            let deny = vec![
-                of_repo("secret.txt"),
-                of_repo("keys"),
-                text(&reference.join("secret.txt")).to_owned(),
-                text(&reference.join("keys")).to_owned(),
-            ];
-            // The places: the copy, the `readOnly` folder, and the repository below it.
-            let outer = format!("{}/", text(&reference));
-            let mut bases = vec![String::new(), outer.clone()];
-            if below {
-                bases.push(format!("{}/", text(&repo)));
-            }
-            let mut steps = Vec::new();
-            for base in &bases {
-                for child in [false, true] {
-                    steps.extend(denied_steps(base, child));
-                }
-            }
-            let denied = steps.len();
-            // The siblings: everything in the copy, reading below `readOnly`.
+    // Written as the host path of the repository, or as its path inside.
+    for inside in [false, true] {
+        let case = format!("written inside: {inside}");
+        let mut node = sandbox_with(&agent, &[]).await;
+        let repo = node.repo();
+        let reference = node.root().join("granted/ref");
+        secrets(&repo);
+        secrets(&reference);
+        let read_only = reference.clone();
+        let of_repo = |name: &str| match inside {
+            true => format!("/work/repo/{name}"),
+            false => text(&repo.join(name)).to_owned(),
+        };
+        let deny = vec![
+            of_repo("secret.txt"),
+            of_repo("keys"),
+            text(&reference.join("secret.txt")).to_owned(),
+            text(&reference.join("keys")).to_owned(),
+        ];
+        // The places: the copy and the `readOnly` folder.
+        let outer = format!("{}/", text(&reference));
+        let bases = [String::new(), outer.clone()];
+        let mut steps = Vec::new();
+        for base in &bases {
             for child in [false, true] {
-                let who = if child { "child" } else { "agent" };
-                for step in [
-                    json!(["read", "open.txt"]),
-                    json!(["write", "open.txt"]),
-                    json!(["create", format!("new-{who}")]),
-                    json!(["rename", format!("r-{who}"), format!("r2-{who}")]),
-                    json!(["link", format!("l-{who}"), format!("l2-{who}")]),
-                    json!(["read", format!("{outer}open.txt")]),
-                    json!(["read", format!("{outer}open/f")]),
-                ] {
-                    steps.push(by(step, child));
-                }
-            }
-            // The repository below `readOnly` is there inside: without this, every step on it
-            // could miss it and count as refused.
-            if below {
-                for child in [false, true] {
-                    steps.push(by(
-                        json!(["read", format!("{}/open.txt", text(&repo))]),
-                        child,
-                    ));
-                }
-            }
-            let siblings = steps.len();
-            // After the host replaced the denied file and made the denied folder anew.
-            steps.push(json!(["wait", "/work/tmp/go"]));
-            steps.push(json!(["read", format!("{outer}secret.txt")]));
-            steps.push(json!(["read", format!("{outer}keys/k")]));
-
-            let replace = || {
-                let new = put(&reference.join("replacement"), "new secret\n");
-                std::fs::rename(new, reference.join("secret.txt")).expect("replace");
-                std::fs::remove_dir_all(reference.join("keys")).expect("remove");
-                put(&reference.join("keys/k"), "new secret\n");
-            };
-            let (got, _) = probe(
-                &mut node,
-                &steps,
-                siblings,
-                |c| {
-                    c.snapshot.filesystem.read_only = vec![text(&read_only).to_owned()];
-                    c.snapshot.filesystem.deny = deny.clone();
-                },
-                replace,
-            )
-            .await;
-            for (i, errno) in got.iter().enumerate() {
-                let want_refused = i < denied || i > siblings;
-                assert_eq!(
-                    *errno != 0,
-                    want_refused,
-                    "{case}: {} gave {errno}",
-                    steps[i]
-                );
-                let step = &steps[i];
-                let op = if step[0] == "child" {
-                    &step[1]
-                } else {
-                    &step[0]
-                };
-                // A read of a denied place is refused by the mask; nothing else may merely miss
-                // it. (`create` of a file that is there fails anyway, with EEXIST.)
-                let new_name = op == "create"
-                    && step
-                        .as_array()
-                        .and_then(|s| s.last())
-                        .and_then(Value::as_str)
-                        .is_some_and(|path| path.ends_with("keys/new"));
-                // The name is new, so only the deny can answer: not `EEXIST`.
-                if i < denied && (op == "read" || new_name) {
-                    assert_eq!(*errno, EACCES, "{case}: {step}");
-                } else if i < denied {
-                    assert_ne!(*errno, ENOENT, "{case}: {step}");
-                }
-            }
-            assert_eq!(got.len(), steps.len(), "{case}");
-
-            // Control: the same profile and `readOnly`, the entry not in the policy.
-            let steps = allowed_steps(&bases);
-            let (got, _) = probe(
-                &mut node,
-                &steps,
-                steps.len(),
-                |c| c.snapshot.filesystem.read_only = vec![text(&read_only).to_owned()],
-                || {},
-            )
-            .await;
-            assert_eq!(got.len(), steps.len(), "{case}: control");
-            for (step, errno) in steps.iter().zip(&got) {
-                assert_eq!(*errno, 0, "{case}: control without the entry: {step}");
+                steps.extend(denied_steps(base, child));
             }
         }
+        let denied = steps.len();
+        // The siblings: everything in the copy, reading below `readOnly`.
+        for child in [false, true] {
+            let who = if child { "child" } else { "agent" };
+            for step in [
+                json!(["read", "open.txt"]),
+                json!(["write", "open.txt"]),
+                json!(["create", format!("new-{who}")]),
+                json!(["rename", format!("r-{who}"), format!("r2-{who}")]),
+                json!(["link", format!("l-{who}"), format!("l2-{who}")]),
+                json!(["read", format!("{outer}open.txt")]),
+                json!(["read", format!("{outer}open/f")]),
+            ] {
+                steps.push(by(step, child));
+            }
+        }
+        let siblings = steps.len();
+        // After the host replaced the denied file and made the denied folder anew.
+        steps.push(json!(["wait", "/work/tmp/go"]));
+        steps.push(json!(["read", format!("{outer}secret.txt")]));
+        steps.push(json!(["read", format!("{outer}keys/k")]));
+
+        let replace = || {
+            let new = put(&reference.join("replacement"), "new secret\n");
+            std::fs::rename(new, reference.join("secret.txt")).expect("replace");
+            std::fs::remove_dir_all(reference.join("keys")).expect("remove");
+            put(&reference.join("keys/k"), "new secret\n");
+        };
+        let (got, _) = probe(
+            &mut node,
+            &steps,
+            siblings,
+            |c| {
+                c.snapshot.filesystem.read_only = vec![text(&read_only).to_owned()];
+                c.snapshot.filesystem.deny = deny.clone();
+            },
+            replace,
+        )
+        .await;
+        for (i, errno) in got.iter().enumerate() {
+            let want_refused = i < denied || i > siblings;
+            assert_eq!(
+                *errno != 0,
+                want_refused,
+                "{case}: {} gave {errno}",
+                steps[i]
+            );
+            let step = &steps[i];
+            let op = if step[0] == "child" {
+                &step[1]
+            } else {
+                &step[0]
+            };
+            // A read of a denied place is refused by the mask; nothing else may merely miss
+            // it. (`create` of a file that is there fails anyway, with EEXIST.)
+            let new_name = op == "create"
+                && step
+                    .as_array()
+                    .and_then(|s| s.last())
+                    .and_then(Value::as_str)
+                    .is_some_and(|path| path.ends_with("keys/new"));
+            // The name is new, so only the deny can answer: not `EEXIST`.
+            if i < denied && (op == "read" || new_name) {
+                assert_eq!(*errno, EACCES, "{case}: {step}");
+            } else if i < denied {
+                assert_ne!(*errno, ENOENT, "{case}: {step}");
+            }
+        }
+        assert_eq!(got.len(), steps.len(), "{case}");
+
+        // Control: the same profile and `readOnly`, the entry not in the policy.
+        let steps = allowed_steps(&bases);
+        let (got, _) = probe(
+            &mut node,
+            &steps,
+            steps.len(),
+            |c| c.snapshot.filesystem.read_only = vec![text(&read_only).to_owned()],
+            || {},
+        )
+        .await;
+        assert_eq!(got.len(), steps.len(), "{case}: control");
+        for (step, errno) in steps.iter().zip(&got) {
+            assert_eq!(*errno, 0, "{case}: control without the entry: {step}");
+        }
     }
+
+    // The repository also below a `readOnly` entry (`granted` holds both folders): refused at
+    // admission (WB-010 tasks-ignored-files, rule 5).
+    let mut node = sandbox_with(&agent, &[]).await;
+    let mut command = node.command(format!("wb-probe: {}", json!([])));
+    command.snapshot.filesystem.read_only = vec![text(&node.root().join("granted")).to_owned()];
+    node.dispatch(&command);
+    assert_eq!(
+        node.refused(&command).await,
+        "policy_unsatisfiable",
+        "a readOnly entry that holds the repository"
+    );
+    assert!(started(&node.data(), &command.execution).is_none());
 
     // A second name of a denied file: a hard link, or a folder mounted twice.
     for (below, mounted) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -1719,6 +1712,273 @@ async fn t10c19_a_denied_path_stays_closed() {
             "{case}"
         );
     }
+}
+
+// ---- WB-010: files that git ignores (I-3, I-4, I-8) ----
+
+/// I-3, the `process` half.
+#[tokio::test]
+#[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
+async fn t10i03p_a_denied_path_that_git_ignores_is_there_and_cannot_be_read() {
+    let agent = probe_agent();
+    let mut node = sandbox_with(&agent, &[]).await;
+    let repo = node.repo();
+    put(&repo.join(".gitignore"), ".env\nbuild/\nalso\n");
+    put(&repo.join("also"), "open\n");
+    put(&repo.join(".env"), "secret\n");
+    put(&repo.join("build/secret.txt"), "secret\n");
+    put(&repo.join("build/other.txt"), "open\n");
+    let steps = [
+        ".env",
+        "build/secret.txt",
+        "build/other.txt",
+        "a.txt",
+        ".gitignore",
+        "also",
+    ]
+    .map(|name| json!(["read", name]));
+    // The rules of a `.gitignore` at a denied place count all the same.
+    let deny =
+        [".env", "build/secret.txt", ".gitignore"].map(|name| text(&repo.join(name)).to_owned());
+    let reports = node.reports().len();
+
+    let (got, _) = probe(
+        &mut node,
+        &steps,
+        steps.len(),
+        |c| c.snapshot.filesystem.deny = deny.to_vec(),
+        || {},
+    )
+    .await;
+    assert_eq!(
+        got,
+        [EACCES, EACCES, ENOENT, 0, EACCES, ENOENT],
+        "{steps:?}"
+    );
+
+    // Control: without the entries, nothing that git ignores is there at all.
+    let (got, _) = probe(&mut node, &steps, steps.len(), |_| {}, || {}).await;
+    assert_eq!(
+        got,
+        [ENOENT, ENOENT, ENOENT, 0, 0, ENOENT],
+        "control: {steps:?}"
+    );
+    assert!(
+        node.reports()[reports..].iter().all(|named| *named),
+        "`process` was withdrawn"
+    );
+}
+
+/// The part of I-4 that needs the sandbox job: the profile stays, and the changes of device, which
+/// need a mount. `d_ignored` holds the rest.
+#[tokio::test]
+#[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
+async fn t10i04p_the_profile_stays_after_ignore_rules_that_are_not_understood() {
+    let mut node = prepared(&fake_agent(), None).await;
+    // The whole file system, written by the test: a source outside the node is needed.
+    grant(&node.data(), &node.project, Path::new("/"));
+    node.run_with(&[]);
+    reported(&mut node).await;
+    let rules = put(&node.repo().join(".gitignore"), "[[:a]\n");
+    let reports = node.reports().len();
+    let command = node.command(dump());
+    let ended = execute(&mut node, &command).await;
+    assert_eq!(
+        ended.failure(),
+        Some(("worker.spawn_failed", "workspace", false))
+    );
+    assert!(ended.started.is_none(), "a worker was started");
+
+    std::fs::remove_file(rules).expect("remove");
+    let command = node.command(dump());
+    let ended = execute(&mut node, &command).await;
+    succeeded(&node, &ended);
+
+    // A change of device on the way up to the repository (the root of the node is one).
+    let granted = node.root().join("granted");
+    let apart = std::env::temp_dir().join(format!("wb-i4-{}", Uuid::now_v7()));
+    for folder in ["on_tmpfs", "between", "bound", "ref"] {
+        std::fs::create_dir_all(granted.join(folder)).expect("mkdir");
+    }
+    std::fs::create_dir_all(&apart).expect("mkdir");
+    put(&granted.join("ref/a.txt"), "a\n");
+    let mut mounts = Vec::new();
+    let mut mount = |args: &[&str], on: &Path| {
+        // Undone in reverse order.
+        mounts.insert(0, Restore::new(&["umount", text(on)]));
+        sudo(&[&["mount"], args, &[text(on)]].concat());
+    };
+    // Owned by the user of the daemon, as every source is.
+    let own = std::fs::metadata(&granted).expect("granted");
+    let options = format!("mode=0755,uid={},gid={}", own.uid(), own.gid());
+    let tmpfs = ["-t", "tmpfs", "-o", options.as_str(), "tmpfs"];
+    for on in [
+        granted.join("on_tmpfs"),
+        granted.join("between"),
+        apart.clone(),
+    ] {
+        mount(&tmpfs, &on);
+    }
+    std::fs::create_dir(granted.join("between/src")).expect("mkdir");
+    mount(
+        &["--bind", text(&granted.join("ref"))],
+        &granted.join("between/src"),
+    );
+    mount(
+        &["--bind", text(&granted.join("ref"))],
+        &granted.join("bound"),
+    );
+    put(&granted.join("on_tmpfs/a.txt"), "a\n");
+    put(&apart.join("a.txt"), "a\n");
+
+    for (case, source, ends) in [
+        ("a source on a tmpfs", granted.join("on_tmpfs"), true),
+        ("a tmpfs between", granted.join("between/src"), true),
+        (
+            "control: a bind mount of the same device",
+            granted.join("bound"),
+            false,
+        ),
+        (
+            "control: a tmpfs without a repository above",
+            apart.clone(),
+            false,
+        ),
+    ] {
+        let mut command = node.command(dump());
+        command.repo = source;
+        let ended = execute(&mut node, &command).await;
+        if ends {
+            assert_eq!(
+                ended.failure(),
+                Some(("worker.spawn_failed", "workspace", false)),
+                "{case}"
+            );
+        } else {
+            succeeded(&node, &ended);
+        }
+    }
+    assert!(
+        node.reports()[reports..].iter().all(|named| *named),
+        "`process` was withdrawn"
+    );
+    drop(mounts);
+    let _ = std::fs::remove_dir(apart);
+}
+
+/// The denied place gets its placeholder also in the `.git` that the daemon writes: git must still
+/// fail there.
+#[tokio::test]
+#[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
+async fn t10i09p_a_denied_config_does_not_open_a_repository_that_cannot_be_carried() {
+    let agent = probe_agent();
+    let mut node = sandbox_with(&agent, &[]).await;
+    let repo = node.repo();
+    run("/usr/bin/git", &["-C", text(&repo), "init", "-q"]);
+    let config = repo.join(".git/config");
+    let steps = [json!(["git", "/work/repo"])];
+    // Control: git works inside the sandbox.
+    let (got, _) = probe(&mut node, &steps, steps.len(), |_| {}, || {}).await;
+    assert_eq!(got, [0], "control: a repository that is carried");
+
+    // Past 256 KiB the repository cannot be carried.
+    let comment = format!("#{}\n", "c".repeat(1022));
+    let mut all = std::fs::read_to_string(&config).expect("config");
+    all.push_str(&comment.repeat(257));
+    std::fs::write(&config, all).expect("config");
+    let (got, _) = probe(&mut node, &steps, steps.len(), |_| {}, || {}).await;
+    assert_eq!(got, [128], "not carried");
+
+    let steps = [
+        json!(["git", "/work/repo"]),
+        json!(["read", "/work/repo/.git/config"]),
+    ];
+    let deny = vec![text(&config).to_owned()];
+    let (got, _) = probe(
+        &mut node,
+        &steps,
+        steps.len(),
+        |c| c.snapshot.filesystem.deny = deny,
+        || {},
+    )
+    .await;
+    assert_ne!(got[0], 0, "git works with a denied config");
+    assert_eq!(got[1], EACCES, "the denied config can be read");
+}
+
+/// I-8.
+#[tokio::test]
+#[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
+async fn t10i08_a_read_only_entry_that_reaches_the_repository_is_refused() {
+    let mut node = sandbox().await;
+    let repo = node.repo();
+    let granted = node.root().join("granted");
+    put(&repo.join("sub/f"), "x\n");
+    put(&granted.join("ref/f"), "x\n");
+    // Second names: of the repository, of the folder that holds it, and of the repository inside
+    // a folder that holds it by no name.
+    let mut mounts = Vec::new();
+    // `above` last: a bind mount of `granted` made earlier would get the later mounts too.
+    for (from, at) in [
+        (&repo, "alias"),
+        (&repo, "other/twice"),
+        (&granted, "above"),
+    ] {
+        let on = granted.join(at);
+        std::fs::create_dir_all(&on).expect("mkdir");
+        // Undone in reverse order.
+        mounts.insert(0, Restore::new(&["umount", text(&on)]));
+        sudo(&["mount", "--bind", text(from), text(&on)]);
+    }
+    let work = |node: &Node, read_only: &Path| {
+        let mut command = node.command(dump());
+        command.snapshot.filesystem.read_only = vec![text(read_only).to_owned()];
+        command
+    };
+
+    for (case, entry) in [
+        ("at", repo.clone()),
+        ("above", granted.clone()),
+        ("below", repo.join("sub")),
+        ("at, second name", granted.join("alias")),
+        ("above, second name", granted.join("above")),
+        ("below, second name", granted.join("alias/sub")),
+    ] {
+        let log = node.run.as_ref().expect("a daemon").log_path().to_owned();
+        let before = std::fs::read(&log).expect("the log").len();
+        let command = work(&node, &entry);
+        node.dispatch(&command);
+        assert_eq!(
+            node.refused(&command).await,
+            "policy_unsatisfiable",
+            "{case}"
+        );
+        assert!(
+            started(&node.data(), &command.execution).is_none(),
+            "{case}: a worker was started"
+        );
+        wait_for("the field in the log", || {
+            std::fs::read(&log).is_ok_and(|all| {
+                String::from_utf8_lossy(&all[before..]).contains("field filesystem.readOnly")
+            })
+        })
+        .await;
+    }
+
+    // Only the walk can find this one.
+    let command = work(&node, &granted.join("other"));
+    let ended = execute(&mut node, &command).await;
+    assert_eq!(
+        ended.failure(),
+        Some(("sandbox.setup_failed", "setup", false)),
+        "a mount of the repository inside the entry"
+    );
+    assert!(ended.started.is_none(), "a worker was started");
+
+    // Control: a folder beside the repository.
+    let command = work(&node, &granted.join("ref"));
+    let ended = execute(&mut node, &command).await;
+    succeeded(&node, &ended);
 }
 
 // ---- 10C-20 ----
