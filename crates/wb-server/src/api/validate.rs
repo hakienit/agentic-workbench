@@ -13,6 +13,7 @@ const SLUG_MAX_BYTES: usize = 63; // 1 first letter + up to 62 more
 const EMAIL_MIN_BYTES: usize = 3;
 const EMAIL_MAX_BYTES: usize = 254;
 const URL_MAX_BYTES: usize = 2048;
+const PROMPT_MAX_BYTES: usize = 32 * 1024;
 
 /// Directional and bidi marks of `docs/p0/08` section 3 (`abs-path`): U+200E, U+200F,
 /// U+202A to U+202E, U+2066 to U+2069.
@@ -107,6 +108,25 @@ pub fn repo_url(field: &'static str, s: &str) -> Result<(), ApiError> {
         Err(ApiError::invalid(
             Some(field),
             "must be an https URL with a host, without user info, query or fragment",
+        ))
+    }
+}
+
+/// At most 32 KiB; the text is stored as given. A prompt template is multi-line, so line feed,
+/// carriage return and tab pass; every other control character, a NUL (a column of type `text`
+/// cannot hold it) and the bidi marks of `docs/p0/08` section 3 are refused.
+pub fn prompt_template(field: &'static str, s: &str) -> Result<(), ApiError> {
+    let ok = !s.trim().is_empty()
+        && s.len() <= PROMPT_MAX_BYTES
+        && !s
+            .chars()
+            .any(|c| (c.is_control() && !matches!(c, '\n' | '\r' | '\t')) || is_bidi(c));
+    if ok {
+        Ok(())
+    } else {
+        Err(ApiError::invalid(
+            Some(field),
+            "must hold 1 to 32768 bytes of text, without control or direction characters",
         ))
     }
 }
@@ -279,6 +299,30 @@ mod tests {
     #[test]
     fn repo_url_user_info_after_the_path_is_not_user_info() {
         assert!(repo_url("repoUrl", "https://h/a@b").is_ok());
+    }
+
+    #[test]
+    fn prompt_template_takes_lines_and_refuses_control_nul_bidi_empty_and_long() {
+        let max = "a".repeat(PROMPT_MAX_BYTES);
+        for ok in ["Review {{repo}}.\n\tStep 1\r\n", "x", max.as_str()] {
+            assert!(prompt_template("promptTemplate", ok).is_ok(), "{ok:?}");
+        }
+        let long = "a".repeat(PROMPT_MAX_BYTES + 1);
+        for bad in [
+            "",
+            " \n\t ",
+            "a\0b",
+            "a\u{1b}[31m",
+            "a\u{202E}b",
+            "a\u{2066}b",
+            long.as_str(),
+        ] {
+            assert_eq!(
+                field_of(prompt_template("promptTemplate", bad).unwrap_err()).as_deref(),
+                Some("promptTemplate"),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

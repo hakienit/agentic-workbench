@@ -1173,7 +1173,9 @@ async fn t10b16_a_disabled_node_cancels_every_worker_with_node_shutdown() {
     node.start(&[]);
     let mut running = Vec::new();
     for _ in 0..2 {
-        let d = node.command(hang());
+        let mut d = node.command(hang());
+        // A personal node takes work of its owner only: here the user who minted the token.
+        d.snapshot.submitter_user_id = w.admin_id.parse().expect("an id");
         node.dispatch(&d);
         let worker = node.worker_sent(&d, Kind::AgentStarted).await;
         running.push((d, worker));
@@ -1351,4 +1353,19 @@ async fn t10b18_the_stored_capability_names_the_adapter_and_its_health() {
     assert_eq!(stored, expected);
     node.run.take().unwrap().kill().await;
     w.server.finish().await;
+}
+
+// ---- WB-012: a clean stop deletes what the agent left ----
+
+/// 12A-10 (WB-012 part A) with the isolation switch only, so it runs on every system and is the case
+/// `scripts/check.sh` counts. The sandbox and container cases are `t12a10p_` (`d_sandbox.rs`) and
+/// `t12a10c_` (`d_container.rs`), which their own jobs run.
+#[tokio::test]
+async fn t12a10_a_clean_stop_deletes_out_home_and_tmp_without_isolation() {
+    let mut node = Node::new("").await;
+    node.start(&[]);
+    let prompt = node.leaving();
+    let command = node.command(prompt);
+    let worker = node.stopped_cleanly_deletes(&command).await;
+    assert_eq!(worker.isolation, "none");
 }

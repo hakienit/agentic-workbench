@@ -1,7 +1,8 @@
 //! Request and response bodies of the full-body routes of contract 2.16 (C5): the AT-01 routes
 //! (1, 4 to 10), the AT-16 routes (49, 51, 53, 59 to 61) and, since WB-003, the user, password,
-//! member and audit routes (`docs/specs/WB-003-tasks.md` 2.15). Every other route declares a
-//! generic object body.
+//! member and audit routes (`docs/specs/WB-003-tasks.md` 2.15), and since entry 9 of the change
+//! procedure the agent definition, workflow definition and agent framework routes
+//! (`docs/specs/WB-011-tasks.md` 2.1). Every other route declares a generic object body.
 //!
 //! Rules:
 //! - JSON field names are camelCase.
@@ -18,11 +19,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use utoipa::ToSchema;
 use utoipa::openapi::schema::{Object, ObjectBuilder, SchemaFormat, SchemaType, Type};
+use wb_domain::adapter::HealthStatus;
 use wb_domain::entity::{
     ActorType, AuditOutcome, EventDisposition, EvidenceStatus, MemberRole, NodeStatus, UserStatus,
 };
 use wb_domain::event::{EventType, SourceType};
 use wb_domain::ids::*;
+use wb_domain::policy::{RepoAgentConfig, ShellMode};
 use wb_domain::state::{AgentExecutionState, RunSubState, WorkflowRunState, WorkflowTaskState};
 use wb_domain::values::{AgentFrameworkId, CredentialMode, NodeKind};
 
@@ -56,6 +59,18 @@ enum_schema!(actor_type_schema, ActorType);
 enum_schema!(audit_outcome_schema, AuditOutcome);
 enum_schema!(node_kind_schema, NodeKind);
 enum_schema!(node_status_schema, NodeStatus);
+enum_schema!(repo_agent_config_schema, RepoAgentConfig);
+enum_schema!(shell_mode_schema, ShellMode);
+
+/// The words of `HealthStatus`, and `unknown` for a framework that no visible node reports.
+fn framework_health_schema() -> Object {
+    string_enum(
+        HealthStatus::ALL
+            .iter()
+            .map(|h| h.as_str())
+            .chain(["unknown"]),
+    )
+}
 
 /// Lowercase hyphenated UUID text. `utoipa`'s `uuid` feature is off, so the format is named by hand.
 fn uuid_schema() -> Object {
@@ -531,14 +546,15 @@ pub struct AgentExecutionDto {
     #[schema(nullable = false)]
     #[schema(format = DateTime)]
     pub ended_at: Option<String>,
+    /// Each argv of `shell.allow` that the projection for the worker left out because a word of it
+    /// has a space (`docs/p0/08` section 3). Computed from the stored snapshot; absent when none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub left_out_shell_commands: Option<Vec<Vec<String>>>,
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[expect(
-    dead_code,
-    reason = "route submitWorkflowRun, M4 (no handler reads it yet)"
-)]
 pub struct SubmitRunRequest {
     #[schema(schema_with = uuid_schema)]
     pub workflow_definition_id: WorkflowDefinitionId,
@@ -768,6 +784,292 @@ pub struct ActivateNodeRequest {
     pub pubkey_sha256: String,
 }
 
+/// Body of `setNodeRootfulRuntime`: `true` accepts the rootful container runtime of the node
+/// (08 section 6.4), `false` removes the acceptance. A request for the state the node is in
+/// changes nothing and answers 204 as well.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetNodeRootfulRuntimeRequest {
+    pub accepted: bool,
+}
+
+// ---- agents and workflows (routes 31 to 34, 47, 48; docs/specs/WB-011-tasks.md 2.1) ----
+
+/// A struct whose every field is optional and left out when empty, for the policy and the retry
+/// fields (every key optional, unknown keys refused).
+macro_rules! optional_struct {
+    ($(#[$meta:meta])* $name:ident { $($(#[$fmeta:meta])* $field:ident: $ty:ty),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        pub struct $name {
+            $(
+                $(#[$fmeta])*
+                #[serde(default, skip_serializing_if = "Option::is_none")]
+                #[schema(nullable = false)]
+                pub $field: Option<$ty>,
+            )+
+        }
+    };
+}
+
+optional_struct!(
+    /// `default_policy` of a tier or an agent (`docs/p0/08` section 3): the nested names of the
+    /// snapshot, every key optional. In an agent definition `tools.allow` is refused.
+    DefaultPolicy {
+        filesystem: PolicyFilesystem,
+        network: PolicyNetwork,
+        shell: PolicyShell,
+        tools: PolicyTools,
+        subagents: PolicySubagents,
+        limits: PolicyLimits,
+    }
+);
+
+optional_struct!(
+    PolicyFilesystem {
+        read_only: Vec<String>,
+        deny: Vec<String>,
+        #[schema(schema_with = repo_agent_config_schema)]
+        repo_agent_config: RepoAgentConfig,
+    }
+);
+
+/// An exact host name or `*.` plus a domain, with the allowed ports.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PolicyNetworkHost {
+    pub host: String,
+    pub ports: Vec<u16>,
+}
+
+optional_struct!(
+    PolicyNetwork {
+        allow: Vec<PolicyNetworkHost>,
+        allow_ip_literals: bool,
+        allow_private_ranges: bool,
+        allow_plain_http: bool,
+    }
+);
+
+optional_struct!(
+    PolicyShell {
+        #[schema(schema_with = shell_mode_schema)]
+        mode: ShellMode,
+        /// Exact argv lists.
+        allow: Vec<Vec<String>>,
+        approval_timeout_seconds: u64,
+    }
+);
+
+optional_struct!(
+    PolicyTools {
+        allow: Vec<String>,
+        deny: Vec<String>,
+        mcp_servers: Vec<String>,
+    }
+);
+
+optional_struct!(PolicySubagents {
+    allowed: bool,
+    max_depth: u32,
+});
+
+optional_struct!(
+    /// The ten numeric limits of `docs/p0/08` section 3.
+    PolicyLimits {
+        wall_clock_seconds: u64,
+        tool_call_timeout_seconds: u64,
+        memory_mb: u64,
+        max_processes: u64,
+        cpu_cores: u64,
+        max_file_bytes: u64,
+        max_event_bytes: u64,
+        max_events: u64,
+        max_artifact_bytes: u64,
+        max_policy_denials: u64,
+    }
+);
+
+/// Body of `createAgentDefinition`. `frameworkId` is a `String`, checked by the handler, so an
+/// unknown or disabled framework answers 422 and not 400; the schema names the pattern.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateAgentDefinitionRequest {
+    pub name: String,
+    #[schema(schema_with = framework_id_schema)]
+    pub framework_id: String,
+    pub prompt_template: String,
+    /// Platform tool names. The one source of the tools of the agent.
+    pub tools: Vec<String>,
+    /// A JSON Schema for the result of the agent.
+    #[serde(default)]
+    #[schema(nullable = false)]
+    #[schema(value_type = Option<Object>)]
+    pub output_schema: Option<Value>,
+    #[serde(default)]
+    #[schema(nullable = false)]
+    pub default_policy: Option<DefaultPolicy>,
+    #[serde(default)]
+    #[schema(nullable = false)]
+    pub model: Option<String>,
+}
+
+/// A stored version of an agent. Immutable: a change is a new version.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentDefinitionDto {
+    #[schema(schema_with = uuid_schema)]
+    pub id: AgentDefinitionId,
+    #[schema(schema_with = uuid_schema)]
+    pub organization_id: OrganizationId,
+    #[schema(schema_with = nullable_uuid_schema, required = true)]
+    pub workspace_id: Option<WorkspaceId>,
+    #[schema(schema_with = nullable_uuid_schema, required = true)]
+    pub project_id: Option<ProjectId>,
+    pub name: String,
+    pub version: u32,
+    #[schema(schema_with = framework_id_schema)]
+    pub framework_id: AgentFrameworkId,
+    pub prompt_template: String,
+    pub tools: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    #[schema(value_type = Option<Object>)]
+    pub output_schema: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub default_policy: Option<DefaultPolicy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub model: Option<String>,
+    #[schema(schema_with = uuid_schema)]
+    pub created_by: UserId,
+    #[schema(format = DateTime)]
+    pub created_at: String,
+}
+
+/// The `spec` of a workflow definition (`docs/p0/05` section 6.1, in camelCase).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkflowSpec {
+    #[schema(min_items = 1)]
+    pub tasks: Vec<WorkflowTaskSpec>,
+}
+
+/// A task of the spec. The defaults named here are those of `docs/p0/05` section 6.1; the value
+/// that applies is copied into the task at step R5, so a run never changes with its definition.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkflowTaskSpec {
+    pub task_key: String,
+    #[schema(schema_with = uuid_schema)]
+    pub agent_definition_id: AgentDefinitionId,
+    /// `taskKey`s of the tasks this one waits for. Default: none.
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    /// Default `false`.
+    #[serde(default)]
+    pub idempotent: bool,
+    /// Logical paths that must exist as evidence. Default: none.
+    #[serde(default)]
+    pub required_evidence: Vec<String>,
+    /// Timeout of one attempt, with the wait for an approval. Default 3600000.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub retry: Option<RetrySpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub cancel: Option<CancelSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub approval: Option<ApprovalSpec>,
+}
+
+optional_struct!(
+    /// Retry fields per class (`docs/p0/05` section 6.1).
+    RetrySpec {
+        infrastructure: RetryClassSpec,
+        framework: RetryClassSpec,
+        agent_reasoning: RetryClassSpec,
+        testing: RetryClassSpec,
+        /// Error codes (`docs/p0/09`) that are retried. Default: none.
+        retryable_errors: Vec<String>,
+        /// Error codes that are never retried; wins over `retryableErrors`. Default: none.
+        non_retryable_errors: Vec<String>,
+    }
+);
+
+optional_struct!(
+    /// Defaults: `maxRetries` 2 (infrastructure), 1 for an idempotent task and 0 otherwise
+    /// (framework), 0 (agentReasoning, testing); backoff `{5000, 2.0, 60000}`.
+    RetryClassSpec {
+        max_retries: u64,
+        backoff: BackoffSpec,
+    }
+);
+
+optional_struct!(BackoffSpec {
+    initial_ms: u64,
+    multiplier: f64,
+    max_ms: u64,
+});
+
+optional_struct!(
+    /// Default `graceMs` 30000.
+    CancelSpec { grace_ms: u64 }
+);
+
+optional_struct!(
+    /// Default `timeoutMs` 900000; it must be below the `timeoutMs` of the task.
+    ApprovalSpec { timeout_ms: u64 }
+);
+
+/// Body of `createWorkflowDefinition`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateWorkflowDefinitionRequest {
+    pub name: String,
+    pub spec: WorkflowSpec,
+}
+
+/// A stored version of a workflow. Immutable: a change is a new version.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowDefinitionDto {
+    #[schema(schema_with = uuid_schema)]
+    pub id: WorkflowDefinitionId,
+    #[schema(schema_with = uuid_schema)]
+    pub organization_id: OrganizationId,
+    #[schema(schema_with = uuid_schema)]
+    pub workspace_id: WorkspaceId,
+    #[schema(schema_with = uuid_schema)]
+    pub project_id: ProjectId,
+    pub name: String,
+    pub version: u32,
+    pub spec: WorkflowSpec,
+    #[schema(schema_with = uuid_schema)]
+    pub created_by: UserId,
+    #[schema(format = DateTime)]
+    pub created_at: String,
+}
+
+/// A framework of the installation and how its adapter does on the nodes the caller can see.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentFrameworkDto {
+    #[schema(schema_with = framework_id_schema)]
+    pub id: AgentFrameworkId,
+    pub display_name: String,
+    pub enabled: bool,
+    /// The best value of the capability `adapter/<id>` over the online nodes the caller can see.
+    #[schema(schema_with = framework_health_schema)]
+    pub health: String,
+}
+
 // ---- pages (02 section 6.1: `?cursor=&limit=`, response `nextCursor`) ----
 
 macro_rules! page {
@@ -806,6 +1108,9 @@ page!(
     NodePage,
     NodeDto
 );
+page!(AgentDefinitionPage, AgentDefinitionDto);
+page!(WorkflowDefinitionPage, WorkflowDefinitionDto);
+page!(AgentFrameworkPage, AgentFrameworkDto);
 
 #[cfg(test)]
 mod tests {
@@ -870,6 +1175,82 @@ mod tests {
             .is_err()
         );
     }
+    #[test]
+    fn definition_requests_reject_unknown_fields_at_every_level() {
+        let agent = |extra: &str| {
+            format!(
+                r#"{{"name":"a","frameworkId":"example-framework","promptTemplate":"p","tools":["fs.read"]{extra}}}"#
+            )
+        };
+        assert!(serde_json::from_str::<CreateAgentDefinitionRequest>(&agent("")).is_ok());
+        for extra in [
+            r#","version":2"#,
+            r#","createdBy":"x""#,
+            r#","defaultPolicy":{"secrets":[]}"#,
+            r#","defaultPolicy":{"network":{"allowAll":true}}"#,
+            r#","defaultPolicy":{"limits":{"cpu":1}}"#,
+            r#","defaultPolicy":{"shell":{"mode":"anything"}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<CreateAgentDefinitionRequest>(&agent(extra)).is_err(),
+                "{extra}"
+            );
+        }
+        let ok = serde_json::from_str::<CreateAgentDefinitionRequest>(&agent(
+            r#","defaultPolicy":{"shell":{"mode":"allowlist","allow":[["git","status"]]},"limits":{"memoryMb":512}},"outputSchema":{"type":"object"},"model":"m""#,
+        ))
+        .unwrap();
+        assert!(ok.default_policy.unwrap().shell.is_some());
+        // required fields
+        assert!(serde_json::from_str::<CreateAgentDefinitionRequest>(r#"{"name":"a"}"#).is_err());
+
+        let task = |extra: &str| {
+            let id = AgentDefinitionId::from_uuid(uuid::Uuid::now_v7());
+            format!(
+                r#"{{"name":"w","spec":{{"tasks":[{{"taskKey":"t","agentDefinitionId":"{id}"{extra}}}]}}}}"#
+            )
+        };
+        let req: CreateWorkflowDefinitionRequest = serde_json::from_str(&task("")).unwrap();
+        let t = &req.spec.tasks[0];
+        // the defaults of 05 section 6.1 for the three fields that have one without a value
+        assert!(t.depends_on.is_empty() && !t.idempotent && t.required_evidence.is_empty());
+        assert!(t.timeout_ms.is_none() && t.retry.is_none());
+        assert!(
+            serde_json::from_str::<CreateWorkflowDefinitionRequest>(&task(
+                r#","retry":{"infrastructure":{"maxRetries":1,"backoff":{"initialMs":10,"multiplier":2.0,"maxMs":100}},"nonRetryableErrors":["x"]},"cancel":{"graceMs":1},"approval":{"timeoutMs":5}"#
+            ))
+            .is_ok()
+        );
+        for extra in [
+            r#","retry":{"network":{}}"#,
+            r#","retry":{"infrastructure":{"maxRetry":1}}"#,
+            r#","cancel":{"grace":1}"#,
+            r#","approval":{"timeout":1}"#,
+            r#","unknown":1"#,
+        ] {
+            assert!(
+                serde_json::from_str::<CreateWorkflowDefinitionRequest>(&task(extra)).is_err(),
+                "{extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_policy_that_sets_nothing_serialises_to_an_empty_object() {
+        let policy: DefaultPolicy = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            serde_json::to_value(&policy).unwrap(),
+            serde_json::json!({})
+        );
+        let text = r#"{"filesystem":{"repoAgentConfig":"ignore"},"subagents":{"allowed":false}}"#;
+        let policy: DefaultPolicy = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            serde_json::to_string(&policy).unwrap(),
+            text,
+            "keys that were not set stay out"
+        );
+    }
+
     #[test]
     fn node_enrollment_debug_hides_the_token() {
         let dto = NodeEnrollmentDto {

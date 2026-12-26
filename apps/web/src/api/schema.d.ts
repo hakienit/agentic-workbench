@@ -287,6 +287,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/nodes/{nodeId}/rootful-runtime": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["setNodeRootfulRuntime"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/nodes/{nodeId}/trust-grants": {
         parameters: {
             query?: never;
@@ -823,6 +839,35 @@ export interface components {
         ActivateNodeRequest: {
             pubkeySha256: string;
         };
+        /** @description A stored version of an agent. Immutable: a change is a new version. */
+        AgentDefinitionDto: {
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: uuid */
+            createdBy: string;
+            defaultPolicy?: components["schemas"]["DefaultPolicy"];
+            frameworkId: string;
+            /** Format: uuid */
+            id: string;
+            model?: string;
+            name: string;
+            /** Format: uuid */
+            organizationId: string;
+            outputSchema?: Record<string, never>;
+            /** Format: uuid */
+            projectId: string | null;
+            promptTemplate: string;
+            tools: string[];
+            /** Format: int32 */
+            version: number;
+            /** Format: uuid */
+            workspaceId: string | null;
+        };
+        AgentDefinitionPage: {
+            items: components["schemas"]["AgentDefinitionDto"][];
+            /** @description Absent on the last page. */
+            nextCursor?: string;
+        };
         /** @description An execution row without its prompt `input`, its policy snapshot and its lease bookkeeping. */
         AgentExecutionDto: {
             /** Format: int64 */
@@ -840,6 +885,11 @@ export interface components {
             frameworkId: string;
             /** Format: uuid */
             id: string;
+            /**
+             * @description Each argv of `shell.allow` that the projection for the worker left out because a word of it
+             *     has a space (`docs/p0/08` section 3). Computed from the stored snapshot; absent when none.
+             */
+            leftOutShellCommands?: string[][];
             /** Format: uuid */
             nodeId?: string;
             output?: Record<string, never>;
@@ -852,6 +902,24 @@ export interface components {
             usage?: Record<string, never>;
             /** Format: uuid */
             workerId?: string;
+        };
+        /** @description A framework of the installation and how its adapter does on the nodes the caller can see. */
+        AgentFrameworkDto: {
+            displayName: string;
+            enabled: boolean;
+            /** @enum {string} */
+            health: "healthy" | "degraded" | "unavailable" | "unknown";
+            id: string;
+        };
+        AgentFrameworkPage: {
+            items: components["schemas"]["AgentFrameworkDto"][];
+            /** @description Absent on the last page. */
+            nextCursor?: string;
+        };
+        /** @description Default `timeoutMs` 900000; it must be below the `timeoutMs` of the task. */
+        ApprovalSpec: {
+            /** Format: int64 */
+            timeoutMs?: number;
         };
         /** @description A stored audit record. The hashes are not exposed at M1. */
         AuditRecordDto: {
@@ -884,11 +952,39 @@ export interface components {
             /** @description Absent on the last page. */
             nextCursor?: string;
         };
+        BackoffSpec: {
+            /** Format: int64 */
+            initialMs?: number;
+            /** Format: int64 */
+            maxMs?: number;
+            /** Format: double */
+            multiplier?: number;
+        };
+        /** @description Default `graceMs` 30000. */
+        CancelSpec: {
+            /** Format: int64 */
+            graceMs?: number;
+        };
         ChangePasswordRequest: {
             /** Format: password */
             currentPassword: string;
             /** Format: password */
             newPassword: string;
+        };
+        /**
+         * @description Body of `createAgentDefinition`. `frameworkId` is a `String`, checked by the handler, so an
+         *     unknown or disabled framework answers 422 and not 400; the schema names the pattern.
+         */
+        CreateAgentDefinitionRequest: {
+            defaultPolicy?: components["schemas"]["DefaultPolicy"];
+            frameworkId: string;
+            model?: string;
+            name: string;
+            /** @description A JSON Schema for the result of the agent. */
+            outputSchema?: Record<string, never>;
+            promptTemplate: string;
+            /** @description Platform tool names. The one source of the tools of the agent. */
+            tools: string[];
         };
         /**
          * @description Body of `createNodeEnrollment`. `kind` is a `String`, checked by the handler, so a wrong value
@@ -921,9 +1017,26 @@ export interface components {
             /** Format: password */
             password: string;
         };
+        /** @description Body of `createWorkflowDefinition`. */
+        CreateWorkflowDefinitionRequest: {
+            name: string;
+            spec: components["schemas"]["WorkflowSpec"];
+        };
         CreateWorkspaceRequest: {
             name: string;
             slug: string;
+        };
+        /**
+         * @description `default_policy` of a tier or an agent (`docs/p0/08` section 3): the nested names of the
+         *     snapshot, every key optional. In an agent definition `tools.allow` is refused.
+         */
+        DefaultPolicy: {
+            filesystem?: components["schemas"]["PolicyFilesystem"];
+            limits?: components["schemas"]["PolicyLimits"];
+            network?: components["schemas"]["PolicyNetwork"];
+            shell?: components["schemas"]["PolicyShell"];
+            subagents?: components["schemas"]["PolicySubagents"];
+            tools?: components["schemas"]["PolicyTools"];
         };
         ErrorBody: {
             /** @description Stable code from the error catalogue (09 section 1). */
@@ -1142,6 +1255,64 @@ export interface components {
             /** @description Absent on the last page. */
             nextCursor?: string;
         };
+        PolicyFilesystem: {
+            deny?: string[];
+            readOnly?: string[];
+            /** @enum {string} */
+            repoAgentConfig?: "ignore" | "allow";
+        };
+        /** @description The ten numeric limits of `docs/p0/08` section 3. */
+        PolicyLimits: {
+            /** Format: int64 */
+            cpuCores?: number;
+            /** Format: int64 */
+            maxArtifactBytes?: number;
+            /** Format: int64 */
+            maxEventBytes?: number;
+            /** Format: int64 */
+            maxEvents?: number;
+            /** Format: int64 */
+            maxFileBytes?: number;
+            /** Format: int64 */
+            maxPolicyDenials?: number;
+            /** Format: int64 */
+            maxProcesses?: number;
+            /** Format: int64 */
+            memoryMb?: number;
+            /** Format: int64 */
+            toolCallTimeoutSeconds?: number;
+            /** Format: int64 */
+            wallClockSeconds?: number;
+        };
+        PolicyNetwork: {
+            allow?: components["schemas"]["PolicyNetworkHost"][];
+            allowIpLiterals?: boolean;
+            allowPlainHttp?: boolean;
+            allowPrivateRanges?: boolean;
+        };
+        /** @description An exact host name or `*.` plus a domain, with the allowed ports. */
+        PolicyNetworkHost: {
+            host: string;
+            ports: number[];
+        };
+        PolicyShell: {
+            /** @description Exact argv lists. */
+            allow?: string[][];
+            /** Format: int64 */
+            approvalTimeoutSeconds?: number;
+            /** @enum {string} */
+            mode?: "deny" | "allowlist" | "approval";
+        };
+        PolicySubagents: {
+            allowed?: boolean;
+            /** Format: int32 */
+            maxDepth?: number;
+        };
+        PolicyTools: {
+            allow?: string[];
+            deny?: string[];
+            mcpServers?: string[];
+        };
         ProjectDto: {
             /** Format: date-time */
             archivedAt?: string;
@@ -1178,6 +1349,34 @@ export interface components {
             /** Format: password */
             password: string;
         };
+        /**
+         * @description Defaults: `maxRetries` 2 (infrastructure), 1 for an idempotent task and 0 otherwise
+         *     (framework), 0 (agentReasoning, testing); backoff `{5000, 2.0, 60000}`.
+         */
+        RetryClassSpec: {
+            backoff?: components["schemas"]["BackoffSpec"];
+            /** Format: int64 */
+            maxRetries?: number;
+        };
+        /** @description Retry fields per class (`docs/p0/05` section 6.1). */
+        RetrySpec: {
+            agentReasoning?: components["schemas"]["RetryClassSpec"];
+            framework?: components["schemas"]["RetryClassSpec"];
+            infrastructure?: components["schemas"]["RetryClassSpec"];
+            /** @description Error codes that are never retried; wins over `retryableErrors`. Default: none. */
+            nonRetryableErrors?: string[];
+            /** @description Error codes (`docs/p0/09`) that are retried. Default: none. */
+            retryableErrors?: string[];
+            testing?: components["schemas"]["RetryClassSpec"];
+        };
+        /**
+         * @description Body of `setNodeRootfulRuntime`: `true` accepts the rootful container runtime of the node
+         *     (08 section 6.4), `false` removes the acceptance. A request for the state the node is in
+         *     changes nothing and answers 204 as well.
+         */
+        SetNodeRootfulRuntimeRequest: {
+            accepted: boolean;
+        };
         SubmitRunRequest: {
             inputs: Record<string, never>;
             /** Format: uuid */
@@ -1196,6 +1395,30 @@ export interface components {
         };
         UserPage: {
             items: components["schemas"]["UserDto"][];
+            /** @description Absent on the last page. */
+            nextCursor?: string;
+        };
+        /** @description A stored version of a workflow. Immutable: a change is a new version. */
+        WorkflowDefinitionDto: {
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: uuid */
+            createdBy: string;
+            /** Format: uuid */
+            id: string;
+            name: string;
+            /** Format: uuid */
+            organizationId: string;
+            /** Format: uuid */
+            projectId: string;
+            spec: components["schemas"]["WorkflowSpec"];
+            /** Format: int32 */
+            version: number;
+            /** Format: uuid */
+            workspaceId: string;
+        };
+        WorkflowDefinitionPage: {
+            items: components["schemas"]["WorkflowDefinitionDto"][];
             /** @description Absent on the last page. */
             nextCursor?: string;
         };
@@ -1242,6 +1465,10 @@ export interface components {
             /** Format: uuid */
             workspaceId: string;
         };
+        /** @description The `spec` of a workflow definition (`docs/p0/05` section 6.1, in camelCase). */
+        WorkflowSpec: {
+            tasks: components["schemas"]["WorkflowTaskSpec"][];
+        };
         WorkflowTaskDto: {
             /** Format: uuid */
             agentDefinitionId: string;
@@ -1264,6 +1491,29 @@ export interface components {
             /** @enum {string} */
             state: "pending" | "running" | "waiting_for_approval" | "retrying" | "suspended" | "completed" | "failed" | "skipped" | "cancelled";
             taskKey: string;
+        };
+        /**
+         * @description A task of the spec. The defaults named here are those of `docs/p0/05` section 6.1; the value
+         *     that applies is copied into the task at step R5, so a run never changes with its definition.
+         */
+        WorkflowTaskSpec: {
+            /** Format: uuid */
+            agentDefinitionId: string;
+            approval?: components["schemas"]["ApprovalSpec"];
+            cancel?: components["schemas"]["CancelSpec"];
+            /** @description `taskKey`s of the tasks this one waits for. Default: none. */
+            dependsOn?: string[];
+            /** @description Default `false`. */
+            idempotent?: boolean;
+            /** @description Logical paths that must exist as evidence. Default: none. */
+            requiredEvidence?: string[];
+            retry?: components["schemas"]["RetrySpec"];
+            taskKey: string;
+            /**
+             * Format: int64
+             * @description Timeout of one attempt, with the wait for an approval. Default 3600000.
+             */
+            timeoutMs?: number;
         };
         WorkspaceDto: {
             /** Format: date-time */
@@ -1308,7 +1558,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["AgentDefinitionDto"];
                 };
             };
             /** @description Not signed in, or the credentials were refused */
@@ -1378,7 +1628,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["AgentFrameworkPage"];
                 };
             };
             /** @description Invalid request */
@@ -2735,6 +2985,111 @@ export interface operations {
                 };
             };
             /** @description State conflict: `conflict.concurrent_change` (the node is not disabled) or `conflict.reenroll_required` (the system disabled the node and it has not been enrolled again since; its key may have been copied) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Request body too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Content type is not application/json */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Host not served */
+            421: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Internal error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    setNodeRootfulRuntime: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                nodeId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetNodeRootfulRuntimeRequest"];
+            };
+        };
+        responses: {
+            /** @description No Content */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not signed in, or the credentials were refused */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The caller lacks the permission, or the Origin of the request is not allowed */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not found, or not visible to the caller */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description State conflict: `conflict.concurrent_change` (`accepted` is true and the node does not report `isolation/container` with `rootless = false`; nothing is stored) */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -4255,7 +4610,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["AgentDefinitionPage"];
                 };
             };
             /** @description Invalid request */
@@ -4325,7 +4680,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": Record<string, never>;
+                "application/json": components["schemas"]["CreateAgentDefinitionRequest"];
             };
         };
         responses: {
@@ -4335,7 +4690,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["AgentDefinitionDto"];
                 };
             };
             /** @description Invalid request */
@@ -4403,6 +4758,15 @@ export interface operations {
             };
             /** @description Host not served */
             421: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The body has the declared shape, but a value breaks a rule of the definition: `input.unprocessable`, and `field` names the path of the bad field, for example `spec.tasks` */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -4709,7 +5073,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["WorkflowDefinitionPage"];
                 };
             };
             /** @description Invalid request */
@@ -4779,7 +5143,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": Record<string, never>;
+                "application/json": components["schemas"]["CreateWorkflowDefinitionRequest"];
             };
         };
         responses: {
@@ -4789,7 +5153,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": components["schemas"]["WorkflowDefinitionDto"];
                 };
             };
             /** @description Invalid request */
@@ -4857,6 +5221,15 @@ export interface operations {
             };
             /** @description Host not served */
             421: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description The body has the declared shape, but a value breaks a rule of the definition: `input.unprocessable`, and `field` names the path of the bad field, for example `spec.tasks` */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

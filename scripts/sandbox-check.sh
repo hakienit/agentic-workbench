@@ -5,7 +5,8 @@
 #
 #   scripts/sandbox-check.sh              every key 10C-01 .. 10C-21, then the four keys of the ignored-files task that need the
 #                                         sandbox (t10i03p_, t10i04p_, t10i08_, t10i09p_ of d_sandbox.rs, found by their prefix
-#                                         and run by their full name); a missing or failed key fails the run. The keys that run
+#                                         and run by their full name) and t12a10p_ (12A-10 `process`, WB-012 part A, the
+#                                         same way); a missing or failed key fails the run. The keys that run
 #                                         everywhere (t10i02, 04, 05, 07, 09 of d_ignored.rs) are counted by scripts/check.sh
 #                                         After the 21 keys it also runs the two tests of wb-daemon on the installed
 #                                         programs, launcher_starts_worker and probe_passes, and a last step (EXTRA normal_build) with the
@@ -245,11 +246,12 @@ done
 
 restore_worker "after the last key"
 
-# 4c. The keys of the ignored-files task that need the installed sandbox (docs/specs/WB-010-tasks-ignored-files.md, I-02). Each
+# 4c. The keys of the ignored-files task that need the installed sandbox (docs/specs/WB-010-tasks-ignored-files.md, I-02), and
+# t12a10p_ of WB-012 part A (12A-10 `process`: a clean stop deletes out/, home/ and tmp/ of the attempt). Each
 # is found in d_sandbox.rs by the prefix of its name (exactly one test), run by its full name, and must pass once. The prefix
 # ends in an underscore, so t10i04p_ is never taken for t10i04_ of d_ignored.rs. These tests need git 2.45 or newer: without
 # it each key is MISSING with that reason (counted, and it fails the run).
-step "the 4 keys of the ignored-files task (I-02)"
+step "the 5 keys of the ignored-files task (I-02) and of 12A-10 process"
 git_ok=0
 git_line=$(git --version 2>&1 | head -n 1)
 git_nums=$(printf '%s' "$git_line" | sed -nE 's/^git version ([0-9]+)\.([0-9]+).*/\1 \2/p')
@@ -257,7 +259,7 @@ if [ -n "$git_nums" ]; then
   read -r git_major git_minor <<<"$git_nums"
   if [ "$git_major" -gt 2 ] || { [ "$git_major" -eq 2 ] && [ "$git_minor" -ge 45 ]; }; then git_ok=1; fi
 fi
-i_prefixes=(t10i03p_ t10i04p_ t10i08_ t10i09p_)
+i_prefixes=(t10i03p_ t10i04p_ t10i08_ t10i09p_ t12a10p_)
 i_pass=0
 i_fail=0
 i_missing=0
@@ -284,7 +286,7 @@ for prefix in "${i_prefixes[@]}"; do
   echo "sandbox-check: KEY $prefix $verdict"
   summary="$summary$prefix $verdict"$'\n'
 done
-restore_worker "after the keys of the ignored-files task"
+restore_worker "after the keys of the ignored-files task and 12A-10"
 
 # The two Linux tests of wb-daemon that run on the installed programs. They are no criteria and count no key, but a
 # failure is a failure of the run, and so is a test that does not run (exactly one test must pass, found by its exact name).
@@ -339,8 +341,8 @@ fi
 step "summary"
 printf '%s' "$summary"
 echo "sandbox-check: KEYS pass=$n_pass fail=$n_fail missing=$n_missing of 21; extra tests failed: $n_extra_fail of 3"
-echo "sandbox-check: IGNORED-FILES KEYS pass=$i_pass fail=$i_fail missing=$i_missing of 4"
+echo "sandbox-check: IGNORED-FILES AND 12A-10 KEYS pass=$i_pass fail=$i_fail missing=$i_missing of 5"
 if [ "$n_pass" -ne 21 ] || [ "$n_fail" -ne 0 ] || [ "$n_missing" -ne 0 ]; then die "not all 21 keys passed"; fi
-if [ "$i_pass" -ne 4 ] || [ "$i_fail" -ne 0 ] || [ "$i_missing" -ne 0 ]; then die "not all 4 keys of the ignored-files task passed"; fi
+if [ "$i_pass" -ne 5 ] || [ "$i_fail" -ne 0 ] || [ "$i_missing" -ne 0 ]; then die "not all 5 keys of the ignored-files task and 12A-10 passed"; fi
 if [ "$n_extra_fail" -ne 0 ]; then die "$n_extra_fail of the 3 extra steps (launcher_starts_worker, probe_passes, normal_build) failed"; fi
 echo "sandbox-check: passed"

@@ -143,7 +143,7 @@ Hai trường tuỳ chọn của `AGENT_DELEGATED` (R2; PM duyệt 2026-12-15, c
 - Domain (C3, `PlatformEvent::new`): mỗi trường tuỳ chọn, vắng khi không biết; khi có, phải là chuỗi khác rỗng, tối đa 256 byte UTF-8, không chứa ký tự điều khiển (Unicode `Cc`). Sai thì hàm dựng từ chối; control plane coi là sai schema ở bước ingest 3 (mục 5).
 - Không tăng `schemaVersion` (mục 9). Event đã lưu không có hai trường này vẫn hợp lệ và không bị viết lại.
 
-Bổ sung 2026-12-26 (WB-012 và ADR-0032; thay đổi cộng thêm của C1 và C3, mục 9 của `docs/p0/contracts/change-procedure.md`; chưa dựng):
+Bổ sung 2026-12-26 (WB-012 và ADR-0032; thay đổi cộng thêm của C1 và C3, mục 9 của `docs/p0/contracts/change-procedure.md`). Hợp đồng và phần chuyển đổi đã dựng; bên gửi chưa dựng:
 - `ignoredEntries` của `WORKER_STARTED`: số mục mà bản sao bỏ ra vì git bỏ qua (một thư mục tính là một). Chỉ là số, không bao giờ có tên hay đường dẫn. Vắng nghĩa là "không báo", không phải 0. Hợp đồng có trường trước; daemon điền ở WB-012 phần E.
 - `damaged` của `EVENTS_DISCARDED`: phần cuối của stream worker hỏng trong spool và không gửi được. Luật đóng stream ở ADR-0032. Hợp đồng có giá trị trước; daemon gửi và control plane xử lý ở WB-011 phần C.
 
@@ -389,7 +389,7 @@ SSE chỉ để cập nhật UI; nguồn sự thật là `platform_event` (goal 
 Package `workbench.node.v1`, file trong `proto/` (ADR-0006). Một service trên listener node (01 mục 5.3).
 
 Service `NodeGateway`:
-- `Enroll(EnrollRequest) returns (EnrollResponse)`: RPC duy nhất không cần chứng chỉ client; enrollment token và CSR (04, 08). Từ WB-012 (2026-12-26, chưa dựng) response có thêm `nodeKind` và `ownerUserId` (tuỳ chọn, chỉ với node `personal`), lấy từ hàng của token (04 §6).
+- `Enroll(EnrollRequest) returns (EnrollResponse)`: RPC duy nhất không cần chứng chỉ client; enrollment token và CSR (04, 08). Từ WB-012 (2026-12-26, đã dựng, chưa nghiệm thu) response có thêm `nodeKind` và `ownerUserId` (tuỳ chọn, chỉ với node `personal`), lấy từ hàng của token (04 §6).
 - `RenewCertificate(RenewCertificateRequest) returns (RenewCertificateResponse)`: mTLS (08).
 - `Connect(stream DaemonMessage) returns (stream ControlMessage)`: đường chính (ADR-0002 điểm 3). Tên RPC này va chạm với hàm `connect(dst)` mà `tonic-build` sinh cho client khi bật transport (`error[E0592]: duplicate definitions with name connect`, SP-03). `build.rs` của `wb-proto` đặt `build_transport(false)`; daemon dựng channel bằng `Endpoint` rồi gọi `NodeGatewayClient::new(channel)`. Không đổi tên RPC (giữ hợp đồng).
 - Không có RPC `Poll`/`Report` trong P0 (ADR-0019, proposed, ĐX-63; thay ADR-0002 điểm 6). Hai tên này được ghi là dành riêng trong chú thích của service; thêm lại về sau là thay đổi cộng thêm (mục 9).

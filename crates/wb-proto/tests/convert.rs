@@ -10,7 +10,7 @@
 //!
 //! The policy snapshot inside `DISPATCH_TASK` is the fixture of `wb-domain` (read only).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use prost::Message;
 use serde_json::{Value, json};
@@ -504,6 +504,7 @@ fn base_samples() -> Vec<(StreamKind, EventPayload)> {
                 worker_id: worker(),
                 isolation: IsolationProfile::Container,
                 pid: 4_242,
+                ignored_entries: Some(3),
             }),
         ),
         (
@@ -778,6 +779,15 @@ fn variant_samples() -> Vec<(StreamKind, EventPayload)> {
             }),
         ),
     ];
+    v.push((
+        Daemon,
+        P::EventsDiscarded(EventsDiscardedPayload {
+            stream_id: StreamId::from_uuid(u(21)),
+            from_seq: 1,
+            to_seq: 2,
+            reason: DiscardReason::Damaged,
+        }),
+    ));
     for r in TaskRejectedReason::ALL {
         v.push((
             Daemon,
@@ -816,6 +826,7 @@ fn variant_samples() -> Vec<(StreamKind, EventPayload)> {
             worker_id: worker(),
             isolation: IsolationProfile::Process,
             pid: 0,
+            ignored_entries: None,
         }),
     ));
     v
@@ -1352,7 +1363,27 @@ fn a20_the_stored_json_is_the_protobuf_json_mapping() {
         ),
         (
             sample(EventType::WorkerStarted, StreamKind::Daemon),
-            json!({"workerId": id(WORKER), "isolation": "container", "pid": 4242}),
+            json!({"workerId": id(WORKER), "isolation": "container", "pid": 4242,
+                   "ignoredEntries": "3"}),
+        ),
+        (
+            EventPayload::WorkerStarted(WorkerStartedPayload {
+                worker_id: worker(),
+                isolation: IsolationProfile::Process,
+                pid: 1,
+                ignored_entries: None,
+            }),
+            json!({"workerId": id(WORKER), "isolation": "process", "pid": 1}),
+        ),
+        (
+            EventPayload::WorkerStarted(WorkerStartedPayload {
+                worker_id: worker(),
+                isolation: IsolationProfile::Process,
+                pid: 1,
+                ignored_entries: Some(0),
+            }),
+            json!({"workerId": id(WORKER), "isolation": "process", "pid": 1,
+                   "ignoredEntries": "0"}),
         ),
         (
             EventPayload::WorkerExited(WorkerExitedPayload {
@@ -4598,5 +4629,130 @@ fn the_new_refusals_never_echo_the_input() {
     assert_eq!(messages.len(), 8);
     for m in &messages {
         assert!(!m.contains(CANARY), "a refusal echoes the input: {m}");
+    }
+}
+
+// =============================================================================================
+// WB-012 task T0 (entry 9 of the change procedure): `ignoredEntries` and the reason `damaged`
+// =============================================================================================
+
+#[test]
+fn a19_ignored_entries_is_on_the_wire_only_when_reported_and_zero_is_a_report() {
+    for n in [None, Some(0), Some(3)] {
+        let p = EventPayload::WorkerStarted(WorkerStartedPayload {
+            worker_id: worker(),
+            isolation: IsolationProfile::Process,
+            pid: 1,
+            ignored_entries: n,
+        });
+        let original = event(StreamKind::Daemon, p, 7);
+        let bytes = event_to_proto(&original).encode_to_vec();
+        let wire = pb::PlatformEvent::decode(bytes.as_slice()).expect("decodes");
+        let Some(PbPayload::WorkerStarted(started)) = &wire.payload else {
+            panic!("another payload: {:?}", wire.payload);
+        };
+        assert_eq!(started.ignored_entries, n, "on the wire");
+        let back = event_from_proto(wire, StreamKind::Daemon);
+        assert_eq!(back, Ok(without_recorded_at(&original)), "{n:?}");
+    }
+}
+
+#[test]
+fn a21_events_discarded_takes_its_three_reasons_and_no_other_word() {
+    let p = sample(EventType::EventsDiscarded, StreamKind::Daemon);
+    for (word, want) in [
+        ("fenced", DiscardReason::Fenced),
+        ("rejected", DiscardReason::Rejected),
+        ("damaged", DiscardReason::Damaged),
+    ] {
+        let got = broken(
+            StreamKind::Daemon,
+            p.clone(),
+            |e| setp!(e, EventsDiscarded, m => m.reason = word.into()),
+        );
+        let got = got.unwrap_or_else(|e| panic!("{word}: {e:?}"));
+        let EventPayload::EventsDiscarded(d) = got.payload() else {
+            panic!("{word}: another payload");
+        };
+        assert_eq!(d.reason, want, "{word}");
+    }
+    for word in ["Damaged", "DAMAGED", "damaged ", "damage", "corrupted"] {
+        let got = broken(
+            StreamKind::Daemon,
+            p.clone(),
+            |e| setp!(e, EventsDiscarded, m => m.reason = word.into()),
+        );
+        assert!(
+            matches!(got, Err(ConvertError::Unknown(_))),
+            "{word:?}: {got:?}"
+        );
+    }
+}
+
+/// 12A-07: the fields of entry 9 have their numbers, and no earlier field moved. The two messages
+/// that grew have their earlier fields written out, because the baseline is re-blessed with them.
+#[test]
+fn t12a07_the_new_fields_have_the_agreed_numbers() {
+    use prost_types::FileDescriptorSet;
+    use prost_types::field_descriptor_proto::Type;
+
+    // (message, field) -> (number, type, proto3 optional)
+    fn fields(bytes: &[u8]) -> BTreeMap<(String, String), (i32, Type, bool)> {
+        FileDescriptorSet::decode(bytes)
+            .expect("descriptor decodes")
+            .file
+            .iter()
+            .filter(|f| f.package() == "workbench.node.v1")
+            .flat_map(|f| &f.message_type)
+            .flat_map(|m| {
+                m.field.iter().map(|f| {
+                    let key = (m.name().to_owned(), f.name().to_owned());
+                    (key, (f.number(), f.r#type(), f.proto3_optional()))
+                })
+            })
+            .collect()
+    }
+
+    let live = fields(wb_proto::FILE_DESCRIPTOR_SET);
+    let get = |m: &str, f: &str| live.get(&(m.to_owned(), f.to_owned())).copied();
+    for (message, field, number, ty, optional) in [
+        ("EnrollResponse", "node_id", 1, Type::String, false),
+        (
+            "EnrollResponse",
+            "client_certificate_pem",
+            2,
+            Type::String,
+            false,
+        ),
+        (
+            "EnrollResponse",
+            "ca_certificate_pem",
+            3,
+            Type::String,
+            false,
+        ),
+        ("EnrollResponse", "cert_serial", 4, Type::String, false),
+        ("EnrollResponse", "not_after", 5, Type::Message, false),
+        ("EnrollResponse", "node_kind", 6, Type::String, false),
+        ("EnrollResponse", "owner_user_id", 7, Type::String, true),
+        ("WorkerStartedPayload", "worker_id", 1, Type::String, false),
+        ("WorkerStartedPayload", "isolation", 2, Type::String, false),
+        ("WorkerStartedPayload", "pid", 3, Type::Uint32, false),
+        (
+            "WorkerStartedPayload",
+            "ignored_entries",
+            4,
+            Type::Uint64,
+            true,
+        ),
+    ] {
+        let want = Some((number, ty, optional));
+        assert_eq!(get(message, field), want, "{message}.{field}");
+    }
+
+    let baseline = fields(include_bytes!("baseline/workbench.node.v1.binpb"));
+    assert!(!baseline.is_empty(), "the baseline has no field");
+    for (key, was) in &baseline {
+        assert_eq!(live.get(key), Some(was), "{key:?}");
     }
 }

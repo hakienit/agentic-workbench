@@ -205,6 +205,16 @@ i=12; while [ "$i" -le 15 ]; do expected+=("10C=t10c$(printf %02d "$i")"); i=$((
 # scripts/sandbox-check.sh) and t10i03c_ and t10i01_ (the container job) are other keys and never satisfy these. Each half
 # is a key of its own.
 for k in t10i02_ t10i04_ t10i05_ t10i07_ t10i09_; do expected+=("10I=$k"); done
+# WB-012 part A (12A, d_owner.rs, convert.rs of wb-proto, d_supervisor.rs), part B (12B, n_enroll.rs, n_rootful.rs) and
+# WB-011 part A (11A, r_definitions.rs, r_submit.rs). Each key is a full name up to the underscore and has exactly one test
+# ("key:1:1": none is a failure, and two are a failure too, so a renamed or copied test cannot hide). The letters after the
+# number are other keys that other jobs run: t12a02k_ and t12a10c_ (scripts/container-check.sh), t12a10p_
+# (scripts/sandbox-check.sh); they are ignored tests and never count here. t12a10_ is the case with the isolation switch only.
+# Not here, printed as NOT RUN below: 12A-11, 12A-13 to 12A-15, 12B-21b (t12b21b_).
+for i in 01 02 03 04 05 06 07 08 09 10 12; do expected+=("12A=t12a${i}_:1:1"); done
+for i in 01 02 03 04 05 20 22; do expected+=("12B=t12b${i}_:1:1"); done
+expected+=("12B=t12b21a_:1:1")
+i=1; while [ "$i" -le 15 ]; do expected+=("11A=t11a$(printf %02d "$i")_:1:1"); i=$((i + 1)); done
 expected+=("CI-01=ci01" "CI-02=ci02" "CI-03=ci03" "CI-06=ci06" "CI-07=ci07" "CI-11=ci11" "CI-05=ci05")
 expected+=("CI-08=t3b26" "CI-08=t3b27" "CI-10=t3c06")
 
@@ -220,6 +230,7 @@ awk -v expect="${expected[*]}" '
     else if (n ~ /^t9[bc][0-9][0-9]/) seen[substr(n, 1, 5)]++
     else if (n ~ /^t10[abc][0-9][0-9]/) seen[substr(n, 1, 6)]++
     else if (n ~ /^t10i[0-9][0-9]_/) seen[substr(n, 1, 7)]++
+    else if (match(n, /^t1[12][ab][0-9][0-9][a-z]?_/)) seen[substr(n, 1, RLENGTH)]++
     else if (match(n, /^ci[0-9][0-9]_t3c[0-9][0-9]_/)) seen[substr(n, 6, 5)]++
     if (n ~ /^ci[0-9][0-9]/)       seen[substr(n, 1, 4)]++
     else if (bin ~ /^ci[0-9][0-9]_/) seen[substr(bin, 1, 4)]++
@@ -230,11 +241,12 @@ awk -v expect="${expected[*]}" '
     for (j = 1; j <= ne; j++) {
       split(e[j], kv, "=")
       split(kv[2], km, ":")
-      key = km[1]; min = (km[2] == "") ? 1 : km[2] + 0
+      key = km[1]; min = (km[2] == "") ? 1 : km[2] + 0; max = (km[3] == "") ? 0 : km[3] + 0
       if (!(kv[1] in total)) order[++ng] = kv[1]
       total[kv[1]]++
       if (seen[key] >= min) { hit[kv[1]]++; tests[kv[1]] += seen[key] }
       else miss[kv[1]] = miss[kv[1]] " " key "(" seen[key] + 0 "/" min " tests)"
+      if (max > 0 && seen[key] > max) miss[kv[1]] = miss[kv[1]] " " key "(" seen[key] " tests, at most " max ")"
     }
     bad = 0
     for (g = 1; g <= ng; g++) {
@@ -242,6 +254,10 @@ awk -v expect="${expected[*]}" '
       printf "    %-6s %d/%d criteria with a passing test, %d passing tests\n", k, hit[k] + 0, total[k], tests[k] + 0
       if (miss[k] != "") { printf "check.sh: %s: no passing test for:%s\n", k, miss[k] > "/dev/stderr"; bad = 1 }
     }
+    print "    12A-11: NOT RUN: not in this wave, waits for the answer 11-PM-2 (credentialInjection = env for process)"
+    print "    12A-13, 12A-14, 12A-15: NOT RUN: moved out of this wave, they come with WB-011 part B (the receipt path and the dispatcher)"
+    print "    12B-21b: NOT RUN: needs the dispatcher of WB-011 part B (12B-21 is accepted only when 12B-21a and 12B-21b pass)"
+    print "    12A-02/12A-08 (no container starts, t12a02k_) and 12A-10 (t12a10p_, t12a10c_): run by the jobs sandbox-container and sandbox-linux"
     print "    CI-12 (Rust part): shown by the fmt and clippy ==> lines above"
     print "    CI-04 (TS), CI-12 (JS), CI-15, licence check: shown by the web ==> lines below"
     exit bad

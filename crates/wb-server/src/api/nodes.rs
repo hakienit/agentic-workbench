@@ -1,5 +1,5 @@
 //! Node routes of WB-008 (docs/specs/WB-008-tasks.md 2.8): `createNodeEnrollment`, `listNodes`,
-//! `getNode`, `activateNode`, `disableNode`, `enableNode`. No SQL and no `tonic`: reads go to
+//! `getNode`, `activateNode`, `disableNode`, `enableNode`, `setNodeRootfulRuntime`. No SQL and no `tonic`: reads go to
 //! `wb-store`, the writes to `node_gateway::admin`.
 //!
 //! The order of the checks is: visible (else 404), permitted (else 403), then the rest. The scope of
@@ -9,14 +9,15 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use axum::http::{StatusCode, Uri};
-use axum::response::Response;
-use axum::routing::{get, post};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post, put};
 use uuid::Uuid;
 use wb_domain::ids::{NodeId, OrganizationId, UserId, WorkspaceId};
 use wb_domain::values::NodeKind;
 
 use crate::api::dto::{
     ActivateNodeRequest, CreateNodeEnrollmentRequest, NodeDto, NodeEnrollmentDto, NodePage,
+    SetNodeRootfulRuntimeRequest,
 };
 use crate::api::error::ApiError;
 use crate::api::extract::{ApiBody, IdPath, PageQuery, encode_uuid_cursor, json_response, rfc3339};
@@ -61,6 +62,11 @@ pub fn mounts() -> Vec<Mount> {
             method: Method::Post,
             path: "/api/v1/nodes/{nodeId}/enable",
             handler: post(enable_node),
+        },
+        Mount {
+            method: Method::Put,
+            path: "/api/v1/nodes/{nodeId}/rootful-runtime",
+            handler: put(set_rootful_runtime),
         },
     ]
 }
@@ -303,6 +309,40 @@ async fn enable_node(
     }
 }
 
+/// The audit action of every refusal of `setNodeRootfulRuntime`. The permission is decided before the
+/// body is read, so the server does not know yet which of the two names was asked (08 section 12).
+const ROOTFUL_REFUSED: &str = "node.rootful_runtime_accepted";
+
+/// `node.enroll_shared` (an installation permission), for a `shared` or a `personal` node. Order:
+/// not visible 404, not permitted 403 with its `denied` record, then the body. Setting needs the
+/// stored capability `isolation/container` with `rootless = false` (else 409); removing never does.
+async fn set_rootful_runtime(
+    State(state): State<AppState>,
+    caller: Caller,
+    IdPath([node_id]): IdPath<1>,
+    body: ApiBody,
+) -> Result<Response, ApiError> {
+    let seen = seen_node(&state, &caller, node_id).await?;
+    let may = decide(
+        Permission::NodeEnrollShared,
+        caller.is_installation_admin,
+        None,
+    );
+    if may != Decision::Allow {
+        return Err(denied(&state, &caller, &seen, ROOTFUL_REFUSED).await);
+    }
+    let req: SetNodeRootfulRuntimeRequest = body.parse()?;
+    match admin::set_rootful(gateway(&state)?, &caller, node_id, req.accepted).await? {
+        admin::RootfulOutcome::Changed | admin::RootfulOutcome::Unchanged => {
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        admin::RootfulOutcome::Conflict => Err(ApiError::node_conflict()),
+        admin::RootfulOutcome::NotPermitted => {
+            Err(denied(&state, &caller, &seen, ROOTFUL_REFUSED).await)
+        }
+    }
+}
+
 fn node_dto(r: &wb_store::nodes::NodeRow) -> Result<NodeDto, ApiError> {
     let count = |n: i32| u32::try_from(n).map_err(|_| ApiError::internal_logged("negative count"));
     Ok(NodeDto {
@@ -400,7 +440,12 @@ mod tests {
             .body(Body::from(body.to_string()))
             .unwrap();
         let res = app.oneshot(req).await.unwrap();
-        (res.status().as_u16(), body_json(res).await)
+        let status = res.status().as_u16();
+        // A 204 has no body.
+        if status == 204 {
+            return (status, Value::Null);
+        }
+        (status, body_json(res).await)
     }
 
     async fn token(state: &AppState, caller: &Caller, body: Value) -> (u16, Value) {
@@ -787,6 +832,289 @@ mod tests {
         let (events, records) = history(&db, node).await;
         assert_eq!(events, "NODE_UNAVAILABLE disabled");
         assert_eq!(records, "node.disabled success");
+        drop(state);
+        db.drop_database().await;
+    }
+
+    const ACCEPTED: &str = "node.rootful_runtime_accepted";
+    const REVOKED: &str = "node.rootful_runtime_revoked";
+
+    async fn put_rootful(state: &AppState, who: &Caller, node: Uuid, body: Value) -> (u16, Value) {
+        let uri = format!("/api/v1/nodes/{node}/rootful-runtime");
+        send(state, who, "PUT", &uri, body).await
+    }
+
+    /// Whether `rootful_accepted_at` and `rootful_accepted_by` are set, and the second one.
+    async fn rootful_columns(db: &TestDb, node: Uuid) -> (bool, Option<Uuid>) {
+        let row = db
+            .sql()
+            .await
+            .query_one(
+                "SELECT rootful_accepted_at IS NOT NULL, rootful_accepted_by
+                 FROM execution_node WHERE id = $1",
+                &[&node],
+            )
+            .await
+            .unwrap();
+        (row.get(0), row.get(1))
+    }
+
+    async fn capability(db: &TestDb, node: Uuid, key: &str, value: Value) {
+        db.sql()
+            .await
+            .execute(
+                "INSERT INTO node_capability (node_id, key, value) VALUES ($1, $2, $3)
+                 ON CONFLICT (node_id, key) DO UPDATE SET value = EXCLUDED.value",
+                &[&node, &key, &value],
+            )
+            .await
+            .unwrap();
+    }
+
+    /// 12B-04, 12B-05, 12B-22: not visible 404, not permitted 403 with a `denied` record, and only
+    /// then the body. Every refusal carries the name of the accept action, whatever was asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rootful_runtime_is_404_when_not_visible_403_when_not_permitted_and_only_then_the_body()
+    {
+        let db = TestDb::create().await;
+        let state = app_state(&db).await;
+        let (org, _) = db.org_and_user("viewer", false).await;
+        let (_, admin) = db.org_and_user("viewer", true).await;
+        join(&db, &admin, org, "viewer").await;
+        let (_, stranger) = db.org_and_user("admin", false).await;
+        // An installation admin who is no member of the organization does not see the node either.
+        let (_, outsider_admin) = db.org_and_user("viewer", true).await;
+
+        for (kind, personal) in [("shared", false), ("personal", true)] {
+            // A 403 is audited once per (caller, action) window (08 section 2, D-2), so each kind gets callers of its own: one record each.
+            let (_, viewer) = db.org_and_user("viewer", false).await;
+            join(&db, &viewer, org, "viewer").await;
+            let (_, org_admin) = db.org_and_user("admin", false).await;
+            join(&db, &org_admin, org, "admin").await;
+            let (_, owner) = db.org_and_user("viewer", false).await;
+            join(&db, &owner, org, "viewer").await;
+            let node = node_row(&db, org, kind, personal.then_some(owner.user_id)).await;
+            capability(
+                &db,
+                node,
+                "isolation/container",
+                json!({ "rootless": false }),
+            )
+            .await;
+            let on = json!({ "accepted": true });
+            for who in [&stranger, &outsider_admin] {
+                for body in [on.clone(), json!({}), json!("not an object")] {
+                    let got = put_rootful(&state, who, node, body).await;
+                    assert_eq!(got.0, 404, "{kind}: not visible");
+                }
+            }
+            assert_eq!(
+                history(&db, node).await.1,
+                "",
+                "{kind}: a 404 leaves no record"
+            );
+            // Visible, without the installation right: 403 before the body is read. Also the owner
+            // of a personal node, and an organization admin.
+            for (i, caller) in [&viewer, &org_admin, &owner].into_iter().enumerate() {
+                for body in [on.clone(), json!({}), json!({ "accepted": false })] {
+                    let got = put_rootful(&state, caller, node, body).await;
+                    assert_eq!(code(&got), (403, "auth.forbidden"), "{kind} caller {i}");
+                }
+            }
+            let denied = format!("{ACCEPTED} denied");
+            assert_eq!(
+                history(&db, node).await.1,
+                [denied.as_str(); 3].join(","),
+                "{kind}: one record per caller, named for the accept action whatever was asked"
+            );
+            assert_eq!(rootful_columns(&db, node).await, (false, None), "{kind}");
+
+            // The administrator gets to the body: 400 for each bad one, nothing stored.
+            for bad in [
+                json!({}),
+                json!({ "accepted": "yes" }),
+                json!({ "accepted": null }),
+                json!({ "accepted": true, "extra": 1 }),
+                // Not an object: serde alone would read `[true]` as the struct.
+                json!([true]),
+                json!(true),
+                json!(1),
+                json!("accepted"),
+                json!(null),
+            ] {
+                let got = put_rootful(&state, &admin, node, bad.clone()).await;
+                assert_eq!(got.0, 400, "{kind}: {bad}");
+            }
+            assert_eq!(rootful_columns(&db, node).await, (false, None), "{kind}");
+            assert_eq!(
+                history(&db, node).await.1.matches("denied").count(),
+                3,
+                "{kind}: no new record for a bad body"
+            );
+        }
+        // Every 403 counts, also the ones inside the window of the record: 3 callers, 3 bodies,
+        // 2 nodes.
+        assert!(state.metrics.render().contains(&format!(
+            "wb_authz_denied_total{{action=\"{ACCEPTED}\"}} 18\n"
+        )));
+        drop(state);
+        db.drop_database().await;
+    }
+
+    /// 12B-03, 12B-20: accepting needs the stored capability with `rootless = false`; removing never
+    /// does; a repeat is a 204 that writes nothing; each change has one record that names the node
+    /// and the administrator.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rootful_runtime_is_accepted_only_with_the_capability_and_a_repeat_writes_nothing() {
+        let db = TestDb::create().await;
+        let state = app_state(&db).await;
+        let (org, admin) = db.org_and_user("viewer", true).await;
+        let (_, other_admin) = db.org_and_user("viewer", true).await;
+        // `admin` is a member of `org` already; the second one joins it, so both see the node.
+        join(&db, &other_admin, org, "viewer").await;
+        let (_, owner) = db.org_and_user("viewer", false).await;
+        let on = json!({ "accepted": true });
+        let off = json!({ "accepted": false });
+
+        for (kind, owner_id) in [("shared", None), ("personal", Some(owner.user_id))] {
+            let node = node_row(&db, org, kind, owner_id).await;
+            let who = &admin;
+            let records = async || history(&db, node).await.1;
+
+            // No capability at all, another key, another value, no `rootless` key: 409 each time.
+            assert_eq!(
+                code(&put_rootful(&state, who, node, on.clone()).await),
+                (409, "conflict.concurrent_change"),
+                "{kind}"
+            );
+            for (key, value) in [
+                ("isolation/process", json!({ "rootless": false })),
+                ("isolation/container", json!({ "rootless": true })),
+                ("isolation/container", json!({ "runtime": "docker" })),
+                ("isolation/container", json!({ "rootless": "false" })),
+            ] {
+                capability(&db, node, key, value.clone()).await;
+                let got = put_rootful(&state, who, node, on.clone()).await;
+                assert_eq!(got.0, 409, "{kind}: {key} {value}");
+                assert_eq!(rootful_columns(&db, node).await, (false, None), "{kind}");
+            }
+            assert_eq!(records().await, "", "{kind}: a 409 stores nothing");
+            // Removing what is not set: allowed, nothing written.
+            assert_eq!(
+                put_rootful(&state, who, node, off.clone()).await.0,
+                204,
+                "{kind}"
+            );
+            assert_eq!(records().await, "", "{kind}");
+
+            capability(
+                &db,
+                node,
+                "isolation/container",
+                json!({ "rootless": false, "runtime": "docker" }),
+            )
+            .await;
+            assert_eq!(
+                put_rootful(&state, who, node, on.clone()).await.0,
+                204,
+                "{kind}"
+            );
+            assert_eq!(
+                rootful_columns(&db, node).await,
+                (true, Some(who.user_id)),
+                "{kind}"
+            );
+            assert_eq!(records().await, format!("{ACCEPTED} success"), "{kind}");
+            let record = db
+                .sql()
+                .await
+                .query_one(
+                    "SELECT actor_type, actor_id, target_type, target_id, details->>'kind'
+                     FROM audit_record WHERE action = $1 AND target_id = $2",
+                    &[&ACCEPTED, &node.to_string()],
+                )
+                .await
+                .unwrap();
+            assert_eq!(record.get::<_, String>(0), "user");
+            assert_eq!(record.get::<_, Uuid>(1), who.user_id);
+            assert_eq!(
+                (record.get::<_, String>(2), record.get::<_, String>(3)),
+                ("execution_node".to_owned(), node.to_string())
+            );
+            assert_eq!(record.get::<_, String>(4), kind);
+
+            // The same request again, also from another administrator: nothing is written, the
+            // first acceptance stays as it was.
+            let before = db
+                .sql()
+                .await
+                .query_one(
+                    "SELECT rootful_accepted_at FROM execution_node WHERE id = $1",
+                    &[&node],
+                )
+                .await
+                .unwrap()
+                .get::<_, time::OffsetDateTime>(0);
+            for caller in [who, &other_admin] {
+                assert_eq!(
+                    put_rootful(&state, caller, node, on.clone()).await.0,
+                    204,
+                    "{kind}"
+                );
+            }
+            let after = db
+                .sql()
+                .await
+                .query_one(
+                    "SELECT rootful_accepted_at FROM execution_node WHERE id = $1",
+                    &[&node],
+                )
+                .await
+                .unwrap()
+                .get::<_, time::OffsetDateTime>(0);
+            assert_eq!(before, after, "{kind}");
+            assert_eq!(
+                rootful_columns(&db, node).await,
+                (true, Some(who.user_id)),
+                "{kind}"
+            );
+            assert_eq!(
+                records().await,
+                format!("{ACCEPTED} success"),
+                "{kind}: no second record"
+            );
+
+            // The capability is gone (or says rootless): a new accept is a 409, a removal is allowed.
+            db.run(&format!(
+                "DELETE FROM node_capability WHERE node_id = '{node}'"
+            ))
+            .await;
+            assert_eq!(
+                put_rootful(&state, who, node, on.clone()).await.0,
+                409,
+                "{kind}"
+            );
+            assert_eq!(
+                rootful_columns(&db, node).await,
+                (true, Some(who.user_id)),
+                "{kind}"
+            );
+            assert_eq!(
+                put_rootful(&state, &other_admin, node, off.clone()).await.0,
+                204,
+                "{kind}"
+            );
+            assert_eq!(rootful_columns(&db, node).await, (false, None), "{kind}");
+            let revoked = format!("{ACCEPTED} success,{REVOKED} success");
+            assert_eq!(records().await, revoked, "{kind}");
+            assert_eq!(
+                put_rootful(&state, who, node, off.clone()).await.0,
+                204,
+                "{kind}"
+            );
+            assert_eq!(records().await, revoked, "{kind}: no second record");
+            assert_eq!(history(&db, node).await.0, "", "{kind}: no event");
+        }
         drop(state);
         db.drop_database().await;
     }

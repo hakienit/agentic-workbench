@@ -15,6 +15,103 @@
         ],
         "type": "object"
       },
+      "AgentDefinitionDto": {
+        "description": "A stored version of an agent. Immutable: a change is a new version.",
+        "properties": {
+          "createdAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "createdBy": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "defaultPolicy": {
+            "$ref": "#/components/schemas/DefaultPolicy"
+          },
+          "frameworkId": {
+            "pattern": "^[a-z][a-z0-9-]{0,62}$",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "organizationId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "outputSchema": {
+            "type": "object"
+          },
+          "projectId": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "promptTemplate": {
+            "type": "string"
+          },
+          "tools": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "version": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "workspaceId": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "organizationId",
+          "workspaceId",
+          "projectId",
+          "name",
+          "version",
+          "frameworkId",
+          "promptTemplate",
+          "tools",
+          "createdBy",
+          "createdAt"
+        ],
+        "type": "object"
+      },
+      "AgentDefinitionPage": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/AgentDefinitionDto"
+            },
+            "type": "array"
+          },
+          "nextCursor": {
+            "description": "Absent on the last page.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "AgentExecutionDto": {
         "description": "An execution row without its prompt `input`, its policy snapshot and its lease bookkeeping.",
         "properties": {
@@ -54,6 +151,16 @@
           "id": {
             "format": "uuid",
             "type": "string"
+          },
+          "leftOutShellCommands": {
+            "description": "Each argv of `shell.allow` that the projection for the worker left out because a word of it\nhas a space (`docs/p0/08` section 3). Computed from the stored snapshot; absent when none.",
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": "array"
           },
           "nodeId": {
             "format": "uuid",
@@ -99,6 +206,67 @@
           "attempt",
           "createdAt"
         ],
+        "type": "object"
+      },
+      "AgentFrameworkDto": {
+        "description": "A framework of the installation and how its adapter does on the nodes the caller can see.",
+        "properties": {
+          "displayName": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "health": {
+            "enum": [
+              "healthy",
+              "degraded",
+              "unavailable",
+              "unknown"
+            ],
+            "type": "string"
+          },
+          "id": {
+            "pattern": "^[a-z][a-z0-9-]{0,62}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "displayName",
+          "enabled",
+          "health"
+        ],
+        "type": "object"
+      },
+      "AgentFrameworkPage": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/AgentFrameworkDto"
+            },
+            "type": "array"
+          },
+          "nextCursor": {
+            "description": "Absent on the last page.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "ApprovalSpec": {
+        "additionalProperties": false,
+        "description": "Default `timeoutMs` 900000; it must be below the `timeoutMs` of the task.",
+        "properties": {
+          "timeoutMs": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
         "type": "object"
       },
       "AuditRecordDto": {
@@ -193,6 +361,38 @@
         ],
         "type": "object"
       },
+      "BackoffSpec": {
+        "additionalProperties": false,
+        "properties": {
+          "initialMs": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxMs": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "multiplier": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "type": "object"
+      },
+      "CancelSpec": {
+        "additionalProperties": false,
+        "description": "Default `graceMs` 30000.",
+        "properties": {
+          "graceMs": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
       "ChangePasswordRequest": {
         "additionalProperties": false,
         "properties": {
@@ -208,6 +408,46 @@
         "required": [
           "currentPassword",
           "newPassword"
+        ],
+        "type": "object"
+      },
+      "CreateAgentDefinitionRequest": {
+        "additionalProperties": false,
+        "description": "Body of `createAgentDefinition`. `frameworkId` is a `String`, checked by the handler, so an\nunknown or disabled framework answers 422 and not 400; the schema names the pattern.",
+        "properties": {
+          "defaultPolicy": {
+            "$ref": "#/components/schemas/DefaultPolicy"
+          },
+          "frameworkId": {
+            "pattern": "^[a-z][a-z0-9-]{0,62}$",
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "outputSchema": {
+            "description": "A JSON Schema for the result of the agent.",
+            "type": "object"
+          },
+          "promptTemplate": {
+            "type": "string"
+          },
+          "tools": {
+            "description": "Platform tool names. The one source of the tools of the agent.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "frameworkId",
+          "promptTemplate",
+          "tools"
         ],
         "type": "object"
       },
@@ -310,6 +550,23 @@
         ],
         "type": "object"
       },
+      "CreateWorkflowDefinitionRequest": {
+        "additionalProperties": false,
+        "description": "Body of `createWorkflowDefinition`.",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "spec": {
+            "$ref": "#/components/schemas/WorkflowSpec"
+          }
+        },
+        "required": [
+          "name",
+          "spec"
+        ],
+        "type": "object"
+      },
       "CreateWorkspaceRequest": {
         "additionalProperties": false,
         "properties": {
@@ -324,6 +581,31 @@
           "slug",
           "name"
         ],
+        "type": "object"
+      },
+      "DefaultPolicy": {
+        "additionalProperties": false,
+        "description": "`default_policy` of a tier or an agent (`docs/p0/08` section 3): the nested names of the\nsnapshot, every key optional. In an agent definition `tools.allow` is refused.",
+        "properties": {
+          "filesystem": {
+            "$ref": "#/components/schemas/PolicyFilesystem"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/PolicyLimits"
+          },
+          "network": {
+            "$ref": "#/components/schemas/PolicyNetwork"
+          },
+          "shell": {
+            "$ref": "#/components/schemas/PolicyShell"
+          },
+          "subagents": {
+            "$ref": "#/components/schemas/PolicySubagents"
+          },
+          "tools": {
+            "$ref": "#/components/schemas/PolicyTools"
+          }
+        },
         "type": "object"
       },
       "ErrorBody": {
@@ -965,6 +1247,198 @@
         ],
         "type": "object"
       },
+      "PolicyFilesystem": {
+        "additionalProperties": false,
+        "properties": {
+          "deny": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "readOnly": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "repoAgentConfig": {
+            "enum": [
+              "ignore",
+              "allow"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "PolicyLimits": {
+        "additionalProperties": false,
+        "description": "The ten numeric limits of `docs/p0/08` section 3.",
+        "properties": {
+          "cpuCores": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxArtifactBytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxEventBytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxEvents": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxFileBytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxPolicyDenials": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxProcesses": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "memoryMb": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "toolCallTimeoutSeconds": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "wallClockSeconds": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "PolicyNetwork": {
+        "additionalProperties": false,
+        "properties": {
+          "allow": {
+            "items": {
+              "$ref": "#/components/schemas/PolicyNetworkHost"
+            },
+            "type": "array"
+          },
+          "allowIpLiterals": {
+            "type": "boolean"
+          },
+          "allowPlainHttp": {
+            "type": "boolean"
+          },
+          "allowPrivateRanges": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "PolicyNetworkHost": {
+        "additionalProperties": false,
+        "description": "An exact host name or `*.` plus a domain, with the allowed ports.",
+        "properties": {
+          "host": {
+            "type": "string"
+          },
+          "ports": {
+            "items": {
+              "format": "int32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "host",
+          "ports"
+        ],
+        "type": "object"
+      },
+      "PolicyShell": {
+        "additionalProperties": false,
+        "properties": {
+          "allow": {
+            "description": "Exact argv lists.",
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "approvalTimeoutSeconds": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mode": {
+            "enum": [
+              "deny",
+              "allowlist",
+              "approval"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "PolicySubagents": {
+        "additionalProperties": false,
+        "properties": {
+          "allowed": {
+            "type": "boolean"
+          },
+          "maxDepth": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "PolicyTools": {
+        "additionalProperties": false,
+        "properties": {
+          "allow": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "deny": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "mcpServers": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
       "ProjectDto": {
         "properties": {
           "archivedAt": {
@@ -1066,6 +1540,67 @@
         ],
         "type": "object"
       },
+      "RetryClassSpec": {
+        "additionalProperties": false,
+        "description": "Defaults: `maxRetries` 2 (infrastructure), 1 for an idempotent task and 0 otherwise\n(framework), 0 (agentReasoning, testing); backoff `{5000, 2.0, 60000}`.",
+        "properties": {
+          "backoff": {
+            "$ref": "#/components/schemas/BackoffSpec"
+          },
+          "maxRetries": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "RetrySpec": {
+        "additionalProperties": false,
+        "description": "Retry fields per class (`docs/p0/05` section 6.1).",
+        "properties": {
+          "agentReasoning": {
+            "$ref": "#/components/schemas/RetryClassSpec"
+          },
+          "framework": {
+            "$ref": "#/components/schemas/RetryClassSpec"
+          },
+          "infrastructure": {
+            "$ref": "#/components/schemas/RetryClassSpec"
+          },
+          "nonRetryableErrors": {
+            "description": "Error codes that are never retried; wins over `retryableErrors`. Default: none.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "retryableErrors": {
+            "description": "Error codes (`docs/p0/09`) that are retried. Default: none.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "testing": {
+            "$ref": "#/components/schemas/RetryClassSpec"
+          }
+        },
+        "type": "object"
+      },
+      "SetNodeRootfulRuntimeRequest": {
+        "additionalProperties": false,
+        "description": "Body of `setNodeRootfulRuntime`: `true` accepts the rootful container runtime of the node\n(08 section 6.4), `false` removes the acceptance. A request for the state the node is in\nchanges nothing and answers 204 as well.",
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "accepted"
+        ],
+        "type": "object"
+      },
       "SubmitRunRequest": {
         "additionalProperties": false,
         "properties": {
@@ -1122,6 +1657,76 @@
           "items": {
             "items": {
               "$ref": "#/components/schemas/UserDto"
+            },
+            "type": "array"
+          },
+          "nextCursor": {
+            "description": "Absent on the last page.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "WorkflowDefinitionDto": {
+        "description": "A stored version of a workflow. Immutable: a change is a new version.",
+        "properties": {
+          "createdAt": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "createdBy": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "organizationId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "projectId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "spec": {
+            "$ref": "#/components/schemas/WorkflowSpec"
+          },
+          "version": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "workspaceId": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "organizationId",
+          "workspaceId",
+          "projectId",
+          "name",
+          "version",
+          "spec",
+          "createdBy",
+          "createdAt"
+        ],
+        "type": "object"
+      },
+      "WorkflowDefinitionPage": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/WorkflowDefinitionDto"
             },
             "type": "array"
           },
@@ -1248,6 +1853,23 @@
         ],
         "type": "object"
       },
+      "WorkflowSpec": {
+        "additionalProperties": false,
+        "description": "The `spec` of a workflow definition (`docs/p0/05` section 6.1, in camelCase).",
+        "properties": {
+          "tasks": {
+            "items": {
+              "$ref": "#/components/schemas/WorkflowTaskSpec"
+            },
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "tasks"
+        ],
+        "type": "object"
+      },
       "WorkflowTaskDto": {
         "properties": {
           "agentDefinitionId": {
@@ -1323,6 +1945,57 @@
           "idempotent",
           "createdAt",
           "executions"
+        ],
+        "type": "object"
+      },
+      "WorkflowTaskSpec": {
+        "additionalProperties": false,
+        "description": "A task of the spec. The defaults named here are those of `docs/p0/05` section 6.1; the value\nthat applies is copied into the task at step R5, so a run never changes with its definition.",
+        "properties": {
+          "agentDefinitionId": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "approval": {
+            "$ref": "#/components/schemas/ApprovalSpec"
+          },
+          "cancel": {
+            "$ref": "#/components/schemas/CancelSpec"
+          },
+          "dependsOn": {
+            "description": "`taskKey`s of the tasks this one waits for. Default: none.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "idempotent": {
+            "description": "Default `false`.",
+            "type": "boolean"
+          },
+          "requiredEvidence": {
+            "description": "Logical paths that must exist as evidence. Default: none.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "retry": {
+            "$ref": "#/components/schemas/RetrySpec"
+          },
+          "taskKey": {
+            "type": "string"
+          },
+          "timeoutMs": {
+            "description": "Timeout of one attempt, with the wait for an approval. Default 3600000.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "taskKey",
+          "agentDefinitionId"
         ],
         "type": "object"
       },
@@ -1417,7 +2090,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/AgentDefinitionDto"
                 }
               }
             },
@@ -1515,7 +2188,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/AgentFrameworkPage"
                 }
               }
             },
@@ -3320,6 +3993,136 @@
         ],
         "x-permission": "node.revoke",
         "x-permission-condition": "or the node owner when disabled_by is the owner"
+      }
+    },
+    "/api/v1/nodes/{nodeId}/rootful-runtime": {
+      "put": {
+        "operationId": "setNodeRootfulRuntime",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "nodeId",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetNodeRootfulRuntimeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "No Content"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not signed in, or the credentials were refused"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The caller lacks the permission, or the Origin of the request is not allowed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not found, or not visible to the caller"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "State conflict: `conflict.concurrent_change` (`accepted` is true and the node does not report `isolation/container` with `rootless = false`; nothing is stored)"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Request body too large"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Content type is not application/json"
+          },
+          "421": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Host not served"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal error"
+          }
+        },
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ],
+        "tags": [
+          "nodes"
+        ],
+        "x-permission": "node.enroll_shared"
       }
     },
     "/api/v1/nodes/{nodeId}/trust-grants": {
@@ -5283,7 +6086,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/AgentDefinitionPage"
                 }
               }
             },
@@ -5377,7 +6180,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "$ref": "#/components/schemas/CreateAgentDefinitionRequest"
               }
             }
           },
@@ -5388,7 +6191,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/AgentDefinitionDto"
                 }
               }
             },
@@ -5473,6 +6276,16 @@
               }
             },
             "description": "Host not served"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The body has the declared shape, but a value breaks a rule of the definition: `input.unprocessable`, and `field` names the path of the bad field, for example `spec.tasks`"
           },
           "500": {
             "content": {
@@ -5865,7 +6678,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/WorkflowDefinitionPage"
                 }
               }
             },
@@ -5959,7 +6772,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "type": "object"
+                "$ref": "#/components/schemas/CreateWorkflowDefinitionRequest"
               }
             }
           },
@@ -5970,7 +6783,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "type": "object"
+                  "$ref": "#/components/schemas/WorkflowDefinitionDto"
                 }
               }
             },
@@ -6055,6 +6868,16 @@
               }
             },
             "description": "Host not served"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The body has the declared shape, but a value breaks a rule of the definition: `input.unprocessable`, and `field` names the path of the bad field, for example `spec.tasks`"
           },
           "500": {
             "content": {

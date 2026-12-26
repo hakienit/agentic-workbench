@@ -203,6 +203,9 @@ fn target_type(action: &str) -> &'static str {
         Some("audit") => "audit_record",
         Some("install") => "installation",
         Some("node") => "execution_node",
+        Some("agent_definition") => "agent_definition",
+        Some("workflow_definition") => "workflow_definition",
+        Some("run") => "workflow_run",
         _ => "unknown",
     }
 }
@@ -454,6 +457,10 @@ mod tests {
             ("membership.removed", "membership"),
             ("audit.read", "audit_record"),
             ("node.disabled", "execution_node"),
+            ("node.rootful_runtime_accepted", "execution_node"),
+            ("agent_definition.created", "agent_definition"),
+            ("workflow_definition.created", "workflow_definition"),
+            ("run.submitted", "workflow_run"),
             ("install.config_changed", "installation"),
             ("something.else", "unknown"),
         ] {

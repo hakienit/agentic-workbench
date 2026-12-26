@@ -35,6 +35,27 @@ pub mod sandbox;
 pub mod scan;
 pub mod server;
 
+/// The action labels of `wb_authz_denied_total`, in label order: the one place to change when a
+/// write action is added. Written out here, never read from the product.
+pub const DENIED_ACTIONS: [&str; 16] = [
+    "agent_definition.created",
+    "membership.removed",
+    "membership.set",
+    "node.activated",
+    "node.disabled",
+    "node.enabled",
+    "node.rootful_runtime_accepted",
+    "node.token_created",
+    "organization.created",
+    "project.created",
+    "run.submitted",
+    "user.created",
+    "user.disabled",
+    "user.password_reset",
+    "workflow_definition.created",
+    "workspace.created",
+];
+
 pub use client::{Client, Req, Response};
 pub use scan::Seeds;
 pub use server::{

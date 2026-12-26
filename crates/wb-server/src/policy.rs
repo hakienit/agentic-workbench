@@ -6,6 +6,24 @@ use uuid::Uuid;
 use wb_domain::entity::MemberRole;
 use wb_domain::values::NodeKind;
 
+// Policy freeze and projection (ADR-0035, docs/specs/WB-011-tasks.md 2.3 to 2.5). The submit step E2
+// calls them through the functions that `AppState::new` gives to the workflow backend.
+pub(crate) mod freeze;
+pub(crate) mod layer;
+pub(crate) mod projection;
+
+/// `tools` and `permissions` of the execution input: the third function that `wb-workflow` takes
+/// at construction, next to `freeze` and the event encoder.
+pub(crate) fn project_for_execution(
+    snapshot: &wb_domain::policy::PolicySnapshot,
+) -> (
+    Vec<wb_domain::adapter::ToolDefinition>,
+    Vec<wb_domain::adapter::Permission>,
+) {
+    let p = projection::project(snapshot);
+    (p.tools, p.permissions)
+}
+
 /// Role of the caller at each level of the scope chain of an object. A level is `None` when the
 /// caller has no membership row there, or when the object has no such level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

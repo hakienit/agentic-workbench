@@ -24,18 +24,22 @@ const LOGIN_OUTCOMES: [&str; 5] = [
 /// The attempted actions of the write routes (the table of 2.11): the only values `deny_action`
 /// takes, and the label set of `wb_authz_denied_total`. A handler that passes another action is a
 /// programming error: its 403 is still recorded, but no series counts it.
-pub(crate) const WRITE_ACTIONS: [&str; 12] = [
+pub(crate) const WRITE_ACTIONS: [&str; 16] = [
+    "agent_definition.created",
     "membership.removed",
     "membership.set",
     "node.activated",
     "node.disabled",
     "node.enabled",
+    "node.rootful_runtime_accepted",
     "node.token_created",
     "organization.created",
     "project.created",
+    "run.submitted",
     "user.created",
     "user.disabled",
     "user.password_reset",
+    "workflow_definition.created",
     "workspace.created",
 ];
 
@@ -221,17 +225,21 @@ wb_auth_logins_total{outcome=\"unknown_email\"} 0
     const EMPTY_DENIED: &str = "\
 # HELP wb_authz_denied_total Refused (403) write requests by attempted action.
 # TYPE wb_authz_denied_total counter
+wb_authz_denied_total{action=\"agent_definition.created\"} 0
 wb_authz_denied_total{action=\"membership.removed\"} 0
 wb_authz_denied_total{action=\"membership.set\"} 0
 wb_authz_denied_total{action=\"node.activated\"} 0
 wb_authz_denied_total{action=\"node.disabled\"} 0
 wb_authz_denied_total{action=\"node.enabled\"} 0
+wb_authz_denied_total{action=\"node.rootful_runtime_accepted\"} 0
 wb_authz_denied_total{action=\"node.token_created\"} 0
 wb_authz_denied_total{action=\"organization.created\"} 0
 wb_authz_denied_total{action=\"project.created\"} 0
+wb_authz_denied_total{action=\"run.submitted\"} 0
 wb_authz_denied_total{action=\"user.created\"} 0
 wb_authz_denied_total{action=\"user.disabled\"} 0
 wb_authz_denied_total{action=\"user.password_reset\"} 0
+wb_authz_denied_total{action=\"workflow_definition.created\"} 0
 wb_authz_denied_total{action=\"workspace.created\"} 0
 # HELP wb_node_enroll_throttled_total Enroll calls refused by the per-address limit.
 # TYPE wb_node_enroll_throttled_total counter
@@ -371,11 +379,24 @@ wb_auth_logins_total{outcome=\"unknown_email\"} 1
         assert!(text.contains("wb_authz_denied_total{action=\"project.created\"} 2\n"));
         assert!(text.contains("wb_authz_denied_total{action=\"membership.set\"} 1\n"));
         assert!(text.contains("wb_authz_denied_total{action=\"user.created\"} 0\n"));
+        // Every 403 of `setNodeRootfulRuntime` carries this name, whatever was asked (WB-012 3.4).
+        m.authz_denied("node.rootful_runtime_accepted");
+        assert!(
+            m.render()
+                .contains("wb_authz_denied_total{action=\"node.rootful_runtime_accepted\"} 1\n")
+        );
+        // The 403 of `createAgentDefinition` is counted under the action the guard receives.
+        m.authz_denied("agent_definition.created");
+        assert!(
+            m.render()
+                .contains("wb_authz_denied_total{action=\"agent_definition.created\"} 1\n")
+        );
+        let text = m.render();
         let series = text
             .lines()
             .filter(|l| l.starts_with("wb_authz_denied_total{"))
             .count();
-        assert_eq!(series, 12, "the label set is fixed:\n{text}");
+        assert_eq!(series, 16, "the label set is fixed:\n{text}");
         assert!(!text.contains("made.up"));
     }
 

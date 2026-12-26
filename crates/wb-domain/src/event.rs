@@ -184,10 +184,12 @@ str_enum! {
 }
 
 str_enum! {
-    /// `EVENTS_DISCARDED.reason`.
+    /// `EVENTS_DISCARDED.reason`. `Damaged` (ADR-0032): no sender exists before WB-011 part C; a reader
+    /// older than this value refuses it.
     pub enum DiscardReason {
         Fenced => "fenced",
         Rejected => "rejected",
+        Damaged => "damaged",
     }
 }
 
@@ -469,6 +471,8 @@ pub struct WorkerStartedPayload {
     /// The isolation profile actually built.
     pub isolation: IsolationProfile,
     pub pid: u32,
+    /// How many entries the copy of the repository left out (ADR-0032). `None` means "not reported", never 0.
+    pub ignored_entries: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1409,6 +1413,7 @@ mod tests {
                 worker_id: WorkerId::from_uuid(id(9)),
                 isolation: IsolationProfile::Process,
                 pid: 42,
+                ignored_entries: Some(3),
             }),
             T::WorkerExited => P::WorkerExited(WorkerExitedPayload {
                 worker_id: WorkerId::from_uuid(id(9)),

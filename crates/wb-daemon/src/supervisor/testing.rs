@@ -42,6 +42,7 @@ use crate::config::ImageId;
 use crate::container::{Launch as Launched, Leftover, Name, Socket, State};
 use crate::evidence::Refused;
 use crate::grants::Source;
+use crate::identity::Kind;
 use crate::identity::testing::TempDir;
 use crate::limits::Cgroups;
 use crate::sandbox::Launch;
@@ -49,6 +50,8 @@ use crate::spool::{Spool, WorkerStream};
 use crate::workspace::Deny;
 
 pub const NODE: Uuid = Uuid::from_u128(1);
+/// The submitter of every command here, and the owner of the node of `Options::default()`.
+pub const OWNER: Uuid = Uuid::from_u128(7);
 pub const FRAMEWORK: &str = "test-agent";
 /// The clock of the pure tests; `handle` uses the real one, which is far before it.
 pub const NOW: i64 = 3_000_000_000;
@@ -191,7 +194,7 @@ pub fn snapshot(execution: Uuid, o: &Order) -> PolicySnapshot {
         "createdAt": "2026-12-24T00:00:00.000000Z",
         "hash": format!("sha256:{}", "0".repeat(64)),
         "sources": [{"scope": "org", "id": id(2), "version": 1}],
-        "submitterUserId": id(7),
+        "submitterUserId": OWNER,
         "isolation": o.isolation,
         "credential": {"mode": "cli-login", "provider": "anthropic"},
         "filesystem": {"workspace": "rw", "readOnly": o.read_only, "deny": o.deny,
@@ -459,6 +462,8 @@ pub struct Stand {
     pub worker_kills: AtomicU32,
     /// The limit of each deletion of a `run/` or of a leftover.
     pub runs: Mutex<Vec<Instant>>,
+    /// The limit of each deletion of the folders of a stopped attempt.
+    pub ends: Mutex<Vec<Instant>>,
 }
 
 impl Default for Stand {
@@ -494,6 +499,7 @@ impl Default for Stand {
             engine: Mutex::default(),
             worker_kills: 0.into(),
             runs: Mutex::default(),
+            ends: Mutex::default(),
         }
     }
 }
@@ -886,9 +892,17 @@ impl Space for Folder {
         Ok(())
     }
 
-    fn delete_run(&self) -> io::Result<()> {
+    fn delete_run(&self, until: Instant) -> io::Result<()> {
         lock(&self.1.log).push("delete run".into());
-        fs::remove_dir_all(self.0.join("run"))
+        lock(&self.1.ends).push(until);
+        // As the real one: all four are tried, and the first error comes last.
+        let mut first = None;
+        for folder in ["run", "home", "tmp", "out"] {
+            if let Err(e) = fs::remove_dir_all(self.0.join(folder)) {
+                first.get_or_insert(e);
+            }
+        }
+        first.map_or(Ok(()), Err)
     }
 
     fn delete(self: Box<Self>) -> io::Result<()> {
@@ -1006,6 +1020,7 @@ pub struct Options {
     pub timing: attempt::Timing,
     /// A data directory with a short path, for a worker that uses the proxy's socket.
     pub short: bool,
+    pub kind: Kind,
 }
 
 impl Default for Options {
@@ -1016,6 +1031,7 @@ impl Default for Options {
             max_workers: 1,
             timing: attempt::Timing::default(),
             short: false,
+            kind: Kind::Personal(OWNER),
         }
     }
 }
@@ -1155,6 +1171,7 @@ pub fn shared(
     Arc::new(Shared {
         data: data.to_owned(),
         node_id: NODE,
+        kind: options.kind,
         boot_id: id(0xb007),
         max_workers: options.max_workers,
         worker: data.join("worker"),

@@ -20,7 +20,8 @@ fn row(method: &str, path: &str, permission: &'static str, condition: bool) -> R
     (method.to_owned(), path.to_owned(), permission, condition)
 }
 
-/// The 67 rows of 2.16 (66) plus `POST /me/password` of WB-003 (PM-4 (a)), in row order.
+/// The 66 rows of 2.16, `POST /me/password` of WB-003 (PM-4 (a)) and the rootful acceptance of
+/// WB-012 3.4: 68 rows.
 fn expected() -> Vec<Row> {
     let mut rows: Vec<Row> = Vec::new();
     let mut add = |method: &str, path: &str, permission: &'static str, condition: bool| {
@@ -109,6 +110,13 @@ fn expected() -> Vec<Row> {
     add("get", "/nodes/{nodeId}", "node.read", true);
     add("post", "/nodes/{nodeId}/disable", "node.revoke", true);
     add("post", "/nodes/{nodeId}/enable", "node.revoke", true);
+    // WB-012 3.4: `setNodeRootfulRuntime`.
+    add(
+        "put",
+        "/nodes/{nodeId}/rootful-runtime",
+        "node.enroll_shared",
+        false,
+    );
     add("get", "/nodes/{nodeId}/trust-grants", "node.owner", false);
     // 31 to 34: agents.
     add("get", "/agent-frameworks", "authenticated", false);
@@ -308,7 +316,7 @@ fn shape(path: &str) -> String {
 
 /// Operations whose request has a JSON body, transcribed from 02 §6.2 and WB-003 2.15 (not read
 /// from `routes.rs`).
-const WITH_BODY: [(&str, &str); 19] = [
+const WITH_BODY: [(&str, &str); 20] = [
     ("post", "/auth/login"),
     ("post", "/me/password"),
     ("post", "/organizations"),
@@ -319,6 +327,7 @@ const WITH_BODY: [(&str, &str); 19] = [
     ("put", "/{scope}/{id}/members/{userId}"),
     ("post", "/node-enrollments"),
     ("post", "/nodes/{nodeId}/activate"),
+    ("put", "/nodes/{nodeId}/rootful-runtime"),
     ("post", "/projects/{projectId}/agent-definitions"),
     ("put", "/{scope}/{id}/execution-policy"),
     ("put", "/provider-keys/{provider}"),
@@ -382,6 +391,14 @@ fn expected_statuses(method: &str, path: &str, permission: &str) -> BTreeSet<&'s
     let node_enrollment = method == "post" && path == format!("{API}/node-enrollments");
     add_if(path.contains('{') || metrics || node_enrollment, "404");
     add_if(not_get, "409");
+    // 02 §6.1 (2026-12-26): 422 `input.unprocessable` on the two routes that create a definition.
+    let creates_a_definition = method == "post"
+        && [
+            "/projects/{projectId}/agent-definitions",
+            "/projects/{projectId}/workflow-definitions",
+        ]
+        .contains(&shape(path).as_str());
+    add_if(creates_a_definition, "422");
     add_if(not_get, "413");
     add_if(not_get, "415");
     add_if(login, "429");
@@ -510,11 +527,15 @@ fn t3b29_row_67_change_my_password_shape() {
 }
 
 #[test]
-fn a27_transcribed_table_has_67_distinct_rows() {
+fn a27_transcribed_table_has_68_distinct_rows() {
     let rows = expected();
-    assert_eq!(rows.len(), 67, "2.16 lists 66 routes, WB-003 adds one");
+    assert_eq!(
+        rows.len(),
+        68,
+        "2.16 lists 66 routes, WB-003 and WB-012 add one each"
+    );
     let keys: BTreeSet<_> = rows.iter().map(|(m, p, ..)| (m, p)).collect();
-    assert_eq!(keys.len(), 67, "no duplicate (method, path) in the table");
+    assert_eq!(keys.len(), 68, "no duplicate (method, path) in the table");
     for (_, _, permission, _) in &rows {
         assert!(LABELS.contains(permission), "unknown label {permission}");
     }
@@ -539,7 +560,7 @@ fn a27_method_path_set_equals_the_route_table() {
         missing.is_empty() && extra.is_empty(),
         "missing from document: {missing:?}\nnot in the route table: {extra:?}"
     );
-    assert_eq!(actual.len(), 67);
+    assert_eq!(actual.len(), 68);
 }
 
 #[test]

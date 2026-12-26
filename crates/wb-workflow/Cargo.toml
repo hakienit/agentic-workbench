@@ -8,3 +8,7 @@ publish.workspace = true
 [dependencies]
 wb-domain.workspace = true
 wb-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+time.workspace = true

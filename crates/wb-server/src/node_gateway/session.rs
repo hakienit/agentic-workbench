@@ -3070,7 +3070,7 @@ mod tests {
         let pem = (again.client_certificate_pem, key.serialize_pem());
         let new = session(&node.channel(Some((&pem.0, &pem.1))).await).await;
         tokio::time::sleep(INTERVAL + Duration::from_millis(500)).await;
-        old.send(heartbeat(None)).await;
+        // `Enroll` called `recheck`: the old stream ends without a message of its own.
         is(
             old.refused().await,
             Code::Unauthenticated,

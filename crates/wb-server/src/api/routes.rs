@@ -218,6 +218,12 @@ impl RouteSpec {
         true
     }
 
+    /// 422: the body has the declared shape but a value breaks a rule of the definition
+    /// (`input.unprocessable`; WB-011-tasks 2.1). The two `create` routes of definitions only.
+    pub fn answers_422(&self) -> bool {
+        self.is("createAgentDefinition") || self.is("createWorkflowDefinition")
+    }
+
     /// 429 with a `Retry-After` header: the login throttle, `login` only.
     pub fn answers_429(&self) -> bool {
         self.is("login")
@@ -342,8 +348,9 @@ use Permission as P;
 
 const IN_ORG: &str = "organization scope admin only";
 
-/// The 67 operations of contract 2.16 plus `changeMyPassword`, in the order of its table. `{scope}` rows are expanded to
-/// `organizations`, `workspaces` and `projects`, keeping `{id}`.
+/// The 66 operations of contract 2.16, `changeMyPassword` and `setNodeRootfulRuntime` (WB-012), in the
+/// order of its table. `{scope}` rows are expanded to `organizations`, `workspaces` and `projects`,
+/// keeping `{id}`.
 pub const ROUTES: &[RouteSpec] = &[
     // 1 to 3: session
     post("/api/v1/auth/login", "login", "auth", P::Public)
@@ -562,6 +569,15 @@ pub const ROUTES: &[RouteSpec] = &[
     .cond("or the node owner when disabled_by is the owner")
     .req(Body::None)
     .res(Schema("NodeDto")),
+    put(
+        "/api/v1/nodes/{nodeId}/rootful-runtime",
+        "setNodeRootfulRuntime",
+        "nodes",
+        P::NodeEnrollShared,
+    )
+    .req(Schema("SetNodeRootfulRuntimeRequest"))
+    .res(Body::None)
+    .status(204),
     get(
         "/api/v1/nodes/{nodeId}/trust-grants",
         "listNodeTrustGrants",
@@ -576,6 +592,7 @@ pub const ROUTES: &[RouteSpec] = &[
         "agents",
         P::Authenticated,
     )
+    .res(Schema("AgentFrameworkPage"))
     .list(),
     get(
         "/api/v1/projects/{projectId}/agent-definitions",
@@ -583,19 +600,23 @@ pub const ROUTES: &[RouteSpec] = &[
         "agents",
         P::ScopeRead,
     )
+    .res(Schema("AgentDefinitionPage"))
     .list(),
     get(
         "/api/v1/agent-definitions/{id}",
         "getAgentDefinition",
         "agents",
         P::ScopeRead,
-    ),
+    )
+    .res(Schema("AgentDefinitionDto")),
     post(
         "/api/v1/projects/{projectId}/agent-definitions",
         "createAgentDefinition",
         "agents",
         P::AgentEdit,
     )
+    .req(Schema("CreateAgentDefinitionRequest"))
+    .res(Schema("AgentDefinitionDto"))
     .status(201),
     // 35 to 40: execution policy, per scope
     get(
@@ -680,6 +701,7 @@ pub const ROUTES: &[RouteSpec] = &[
         "workflows",
         P::ScopeRead,
     )
+    .res(Schema("WorkflowDefinitionPage"))
     .list(),
     post(
         "/api/v1/projects/{projectId}/workflow-definitions",
@@ -687,6 +709,8 @@ pub const ROUTES: &[RouteSpec] = &[
         "workflows",
         P::AgentEdit,
     )
+    .req(Schema("CreateWorkflowDefinitionRequest"))
+    .res(Schema("WorkflowDefinitionDto"))
     .status(201),
     // 49 to 55: runs
     post(
@@ -810,12 +834,12 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn there_are_67_routes_with_unique_method_and_path() {
-        assert_eq!(ROUTES.len(), 67);
+    fn there_are_68_routes_with_unique_method_and_path() {
+        assert_eq!(ROUTES.len(), 68);
         let keys: HashSet<_> = ROUTES.iter().map(|r| (r.method, r.path)).collect();
-        assert_eq!(keys.len(), 67);
+        assert_eq!(keys.len(), 68);
         let ops: HashSet<_> = ROUTES.iter().map(|r| r.operation_id).collect();
-        assert_eq!(ops.len(), 67, "operation ids are unique");
+        assert_eq!(ops.len(), 68, "operation ids are unique");
     }
 
     #[test]
@@ -954,6 +978,18 @@ mod tests {
             .map(|r| r.operation_id)
             .collect();
         assert_eq!(without, ["getHealthz", "getReadyz"]);
+    }
+
+    #[test]
+    fn only_the_two_create_definition_routes_answer_422() {
+        let with: Vec<_> = ROUTES
+            .iter()
+            .filter(|r| r.answers_422())
+            .map(|r| r.operation_id)
+            .collect();
+        assert_eq!(with, ["createAgentDefinition", "createWorkflowDefinition"]);
+        // The shape of the body is checked first: a body that is not the declared one is a 400.
+        assert!(with.iter().all(|op| find(op).answers_400()));
     }
 
     #[test]

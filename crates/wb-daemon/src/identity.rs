@@ -384,26 +384,66 @@ pub fn parse_url(value: &str) -> Option<Url> {
     Some(Url { text, host, port })
 }
 
-/// Exactly two lines. The values are a UUID and a validated URL, so nothing needs escaping.
-pub fn node_toml(node_id: Uuid, url: &Url) -> String {
+/// Who may give work to this node, as `node.toml` says (docs/p0/04 section 6 and 8.2). One value:
+/// an owner never stands without its kind, and "not known" is a value of its own that no check
+/// reads as `Shared`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// The two old lines: the node was enrolled before the kind was stored. It refuses all work
+    /// until it is enrolled again.
+    Unknown,
+    Shared,
+    /// Only the owner may submit. The nil UUID is no owner: no submitter is accepted for it.
+    Personal(Uuid),
+}
+
+/// An owner id as the control plane writes it: canonical form, and not the nil UUID.
+pub fn owner_id(text: &str) -> Option<Uuid> {
+    Uuid::parse_str(text)
+        .ok()
+        .filter(|id| !id.is_nil() && id.to_string() == text)
+}
+
+/// Two, three or four lines. The values are UUIDs, a validated URL and two fixed words, so nothing
+/// needs escaping.
+pub fn node_toml(node_id: Uuid, url: &Url, kind: Kind) -> String {
+    let tail = match kind {
+        Kind::Unknown => String::new(),
+        Kind::Shared => "node_kind = \"shared\"\n".to_owned(),
+        Kind::Personal(owner) => {
+            format!("node_kind = \"personal\"\nowner_user_id = \"{owner}\"\n")
+        }
+    };
     format!(
-        "node_id = \"{node_id}\"\ncontrol_plane_url = \"{}\"\n",
+        "node_id = \"{node_id}\"\ncontrol_plane_url = \"{}\"\n{tail}",
         url.text
     )
 }
 
-pub fn parse_node_toml(text: &str) -> Option<(Uuid, Url)> {
+/// The value of the line `key = "value"`.
+fn field<'a>(line: Option<&'a str>, key: &str) -> Option<&'a str> {
+    line?
+        .strip_prefix(key)?
+        .strip_prefix(" = \"")?
+        .strip_suffix('"')
+}
+
+/// Exactly the shapes of [`node_toml`]: the two old lines (kind unknown), three lines with
+/// `shared`, four with `personal` and a valid owner. Everything else is `None`.
+pub fn parse_node_toml(text: &str) -> Option<(Uuid, Url, Kind)> {
     let mut lines = text.strip_suffix('\n')?.split('\n');
-    let mut value = |key: &str| {
-        lines
-            .next()?
-            .strip_prefix(key)?
-            .strip_prefix(" = \"")?
-            .strip_suffix('"')
+    let node_id = Uuid::parse_str(field(lines.next(), "node_id")?).ok()?;
+    let url = parse_url(field(lines.next(), "control_plane_url")?)?;
+    let rest: Vec<&str> = lines.collect();
+    let kind = match rest.as_slice() {
+        [] => Kind::Unknown,
+        [kind] if field(Some(kind), "node_kind") == Some("shared") => Kind::Shared,
+        [kind, owner] if field(Some(kind), "node_kind") == Some("personal") => {
+            Kind::Personal(owner_id(field(Some(owner), "owner_user_id")?)?)
+        }
+        _ => return None,
     };
-    let node_id = Uuid::parse_str(value("node_id")?).ok()?;
-    let url = parse_url(value("control_plane_url")?)?;
-    lines.next().is_none().then_some((node_id, url))
+    Some((node_id, url, kind))
 }
 
 #[cfg(test)]
@@ -768,20 +808,89 @@ mod tests {
     #[test]
     fn node_toml_round_trips_and_refuses_other_shapes() {
         let id = Uuid::from_u128(7);
+        let owner = Uuid::from_u128(0x0195_c3a0_0000_7000_8000_0000_0000_0042);
         let url = parse_url("https://wb.example.com:8443").unwrap();
-        let text = node_toml(id, &url);
-        let (got, url) = parse_node_toml(&text).unwrap();
-        assert_eq!(
-            (got, url.text.as_str()),
-            (id, "https://wb.example.com:8443")
-        );
-        for bad in [
-            text.trim_end().to_owned(),
-            format!("{text}x = \"1\"\n"),
-            text.replace(&id.to_string(), "../x"),
-            text.replace("https://", "http://"),
-        ] {
-            assert!(parse_node_toml(&bad).is_none(), "{bad:?}");
+        for kind in [Kind::Unknown, Kind::Shared, Kind::Personal(owner)] {
+            let text = node_toml(id, &url, kind);
+            let (got, got_url, got_kind) = parse_node_toml(&text).unwrap();
+            assert_eq!(
+                (got, got_url.text.as_str(), got_kind),
+                (id, "https://wb.example.com:8443", kind)
+            );
+            let lines = match kind {
+                Kind::Unknown => 2,
+                Kind::Shared => 3,
+                Kind::Personal(_) => 4,
+            };
+            assert_eq!(text.lines().count(), lines, "{kind:?}");
+            for bad in [
+                text.trim_end().to_owned(),
+                format!("{text}x = \"1\"\n"),
+                text.replace(&id.to_string(), "../x"),
+                text.replace("https://", "http://"),
+            ] {
+                assert!(parse_node_toml(&bad).is_none(), "{bad:?}");
+            }
         }
+    }
+
+    /// The old file has two lines and reads as "kind unknown", never as `shared`.
+    #[test]
+    fn the_old_file_has_an_unknown_kind() {
+        let old = "node_id = \"00000000-0000-0000-0000-000000000007\"\n\
+                   control_plane_url = \"https://wb.example.com\"\n";
+        let (_, _, kind) = parse_node_toml(old).unwrap();
+        assert_eq!(kind, Kind::Unknown);
+        assert_ne!(kind, Kind::Shared);
+    }
+
+    #[test]
+    fn a_kind_line_that_is_not_one_of_the_three_shapes_is_refused() {
+        let head = "node_id = \"00000000-0000-0000-0000-000000000007\"\n\
+                    control_plane_url = \"https://wb.example.com\"\n";
+        let owner = "0195c3a0-0000-7000-8000-000000000042";
+        let personal = "node_kind = \"personal\"\n";
+        let owned = |owner: &str| format!("owner_user_id = \"{owner}\"\n");
+        let mut bad = vec![
+            // A kind that is no word of the closed list, or a word in another case.
+            "node_kind = \"admin\"\n".to_owned(),
+            "node_kind = \"Shared\"\n".to_owned(),
+            "node_kind = \"\"\n".to_owned(),
+            // `personal` without an owner, `shared` with one.
+            personal.to_owned(),
+            format!("node_kind = \"shared\"\n{}", owned(owner)),
+            // An owner without a kind, and the lines in another order.
+            owned(owner),
+            format!("{}{personal}", owned(owner)),
+            // Five lines, and a fourth line that is no owner.
+            format!("{personal}{}extra = \"1\"\n", owned(owner)),
+            format!("{personal}other_user_id = \"{owner}\"\n"),
+        ];
+        // An owner that is no valid one: nil, empty, not a UUID, not in the canonical form.
+        for owner in [
+            "00000000-0000-0000-0000-000000000000",
+            "",
+            "not-a-uuid",
+            "0195C3A0-0000-7000-8000-000000000042",
+            "0195c3a0000070008000000000000042",
+            "{0195c3a0-0000-7000-8000-000000000042}",
+        ] {
+            bad.push(format!("{personal}{}", owned(owner)));
+        }
+        for tail in bad {
+            assert!(
+                parse_node_toml(&format!("{head}{tail}")).is_none(),
+                "{tail:?}"
+            );
+        }
+        // Control: the same lines with a good owner pass.
+        let good = parse_node_toml(&format!("{head}{personal}{}", owned(owner)));
+        assert!(matches!(good, Some((_, _, Kind::Personal(o))) if o.to_string() == owner));
+    }
+
+    #[test]
+    fn the_nil_owner_is_no_owner() {
+        assert_eq!(owner_id("00000000-0000-0000-0000-000000000000"), None);
+        assert!(owner_id("00000000-0000-0000-0000-000000000001").is_some());
     }
 }

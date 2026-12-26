@@ -9,6 +9,7 @@ use axum::http::request::Parts;
 use uuid::Uuid;
 use wb_store::audit::NewAudit;
 use wb_store::{Db, StoreError};
+use wb_workflow::native::NativeBackend;
 
 use crate::api::auth::password::Hasher;
 use crate::api::auth::throttle::Throttle;
@@ -35,6 +36,9 @@ pub struct AppState {
     pub web: Option<Arc<WebRoot>>,
     /// The node gateway of `serve`; `None` only in unit tests without one.
     pub node: Option<Arc<Gateway>>,
+    /// The workflow backend (ADR-0004): submit and the read of a run. Built here from the three
+    /// functions of `wb-server` that ADR-0035 names.
+    pub workflow: Arc<NativeBackend>,
 }
 
 impl AppState {
@@ -47,8 +51,16 @@ impl AppState {
             limit(config.login_fail_limit),
             limit(config.login_addr_per_minute),
         );
+        let db = Arc::new(db);
+        let workflow = Arc::new(NativeBackend::new(
+            Arc::clone(&db),
+            crate::policy::freeze::freeze,
+            crate::policy::project_for_execution,
+            crate::node_gateway::encode_payload,
+            config.api_key_relay_verified,
+        ));
         AppState {
-            db: Arc::new(db),
+            db,
             config: Arc::new(config),
             hasher: Arc::new(Hasher::new()),
             throttle: Arc::new(throttle),
@@ -57,6 +69,7 @@ impl AppState {
             listen_port,
             web: None,
             node: None,
+            workflow,
         }
     }
 

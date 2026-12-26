@@ -66,6 +66,15 @@ const JSON: &str = "application/json";
     NodeDto,
     NodePage,
     ActivateNodeRequest,
+    SetNodeRootfulRuntimeRequest,
+    AgentFrameworkDto,
+    AgentFrameworkPage,
+    CreateAgentDefinitionRequest,
+    AgentDefinitionDto,
+    AgentDefinitionPage,
+    CreateWorkflowDefinitionRequest,
+    WorkflowDefinitionDto,
+    WorkflowDefinitionPage,
 )))]
 struct ApiDoc;
 
@@ -235,11 +244,21 @@ fn responses(r: &RouteSpec) -> utoipa::openapi::Responses {
                      `conflict.reenroll_required` (the system disabled the node and it has not been \
                      enrolled again since; its key may have been copied)"
                 }
+                "setNodeRootfulRuntime" => {
+                    "State conflict: `conflict.concurrent_change` (`accepted` is true and the node \
+                     does not report `isolation/container` with `rootless = false`; nothing is stored)"
+                }
                 _ => {
                     "State conflict: duplicate, last organization admin, invalid state transition, \
                      or Idempotency-Key reused with another body"
                 }
             },
+        ),
+        (
+            r.answers_422(),
+            "422",
+            "The body has the declared shape, but a value breaks a rule of the definition: \
+             `input.unprocessable`, and `field` names the path of the bad field, for example `spec.tasks`",
         ),
         (r.answers_413(), "413", "Request body too large"),
         (
@@ -409,13 +428,13 @@ mod tests {
     }
 
     #[test]
-    fn document_is_openapi_3_1_with_67_operations_and_one_permission_each() {
+    fn document_is_openapi_3_1_with_68_operations_and_one_permission_each() {
         let doc = document();
         assert_eq!(doc["openapi"], "3.1.0");
         let ops = operations(&doc);
-        assert_eq!(ops.len(), 67);
+        assert_eq!(ops.len(), 68);
         let keys: HashSet<_> = ops.iter().map(|(m, p, _)| (m.clone(), p.clone())).collect();
-        assert_eq!(keys.len(), 67);
+        assert_eq!(keys.len(), 68);
         let expected: HashSet<_> = ROUTES
             .iter()
             .map(|r| (r.method.as_str().to_owned(), r.path.to_owned()))
@@ -467,6 +486,7 @@ mod tests {
                 ("409", r.answers_409()),
                 ("413", r.answers_413()),
                 ("415", r.answers_415()),
+                ("422", r.answers_422()),
                 ("421", r.answers_421()),
                 ("429", r.answers_429()),
                 ("500", r.answers_500()),
@@ -620,6 +640,234 @@ mod tests {
         assert_eq!(
             audit["outcome"]["enum"],
             serde_json::json!(["success", "denied", "error"])
+        );
+    }
+
+    /// Entry 9 of the change procedure (WB-011-tasks 2.1): the six definition and framework routes
+    /// carry named schemas, 422 stands on the two `create` routes alone, and the texts about a reused
+    /// `Idempotency-Key` are those of before.
+    #[test]
+    fn definition_routes_have_named_schemas_and_the_422_stands_on_two_of_them() {
+        let doc = document();
+        let ref_of = |name: &str| format!("#/components/schemas/{name}");
+        let req = |path: &str| {
+            doc["paths"][path]["post"]["requestBody"]["content"][JSON]["schema"]["$ref"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let res = |path: &str, method: &str, status: &str| {
+            doc["paths"][path][method]["responses"][status]["content"][JSON]["schema"]["$ref"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let agents = "/api/v1/projects/{projectId}/agent-definitions";
+        let flows = "/api/v1/projects/{projectId}/workflow-definitions";
+        assert_eq!(req(agents), ref_of("CreateAgentDefinitionRequest"));
+        assert_eq!(res(agents, "post", "201"), ref_of("AgentDefinitionDto"));
+        assert_eq!(res(agents, "get", "200"), ref_of("AgentDefinitionPage"));
+        assert_eq!(
+            res("/api/v1/agent-definitions/{id}", "get", "200"),
+            ref_of("AgentDefinitionDto")
+        );
+        assert_eq!(req(flows), ref_of("CreateWorkflowDefinitionRequest"));
+        assert_eq!(res(flows, "post", "201"), ref_of("WorkflowDefinitionDto"));
+        assert_eq!(res(flows, "get", "200"), ref_of("WorkflowDefinitionPage"));
+        assert_eq!(
+            res("/api/v1/agent-frameworks", "get", "200"),
+            ref_of("AgentFrameworkPage")
+        );
+        // 422 with the error body, on the two create routes and on no other operation.
+        for path in [agents, flows] {
+            assert_eq!(res(path, "post", "422"), ref_of("ErrorResponse"), "{path}");
+            let text = doc["paths"][path]["post"]["responses"]["422"]["description"]
+                .as_str()
+                .unwrap();
+            assert!(text.contains("input.unprocessable"), "{text}");
+            // a body that is not the declared shape stays a 400
+            assert!(doc["paths"][path]["post"]["responses"].get("400").is_some());
+        }
+        let with_422: Vec<_> = ROUTES
+            .iter()
+            .filter(|r| {
+                doc["paths"][r.path][r.method.as_str().to_lowercase()]["responses"]
+                    .get("422")
+                    .is_some()
+            })
+            .map(|r| r.operation_id)
+            .collect();
+        assert_eq!(
+            with_422,
+            ["createAgentDefinition", "createWorkflowDefinition"]
+        );
+        // No route of these six keeps the generic body.
+        for r in ROUTES {
+            if r.tag == "agents" || r.tag == "workflows" {
+                assert_ne!(r.response, Body::Generic, "{}", r.operation_id);
+                assert_ne!(r.request, Body::Generic, "{}", r.operation_id);
+            }
+        }
+        // The two texts about a reused key are right and stay.
+        let submit = &doc["paths"]["/api/v1/projects/{projectId}/workflow-runs"]["post"];
+        assert_eq!(
+            submit["responses"]["409"]["description"],
+            "State conflict: duplicate, last organization admin, invalid state transition, \
+             or Idempotency-Key reused with another body"
+        );
+        let header = submit["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "Idempotency-Key")
+            .unwrap();
+        assert_eq!(
+            header["description"],
+            "A repeat with the same key and body returns the same run; a different body is a 409."
+        );
+        assert_eq!(
+            operations(&doc).len(),
+            68,
+            "the route of WB-012 is the one added since the definitions"
+        );
+    }
+
+    /// WB-012 3.4: one PUT, a boolean body, no condition, 204, and the 409 says when.
+    #[test]
+    fn the_rootful_route_is_a_put_with_a_boolean_body_and_a_204() {
+        let doc = document();
+        let op = &doc["paths"]["/api/v1/nodes/{nodeId}/rootful-runtime"]["put"];
+        assert_eq!(op["operationId"], "setNodeRootfulRuntime");
+        assert_eq!(op["x-permission"], "node.enroll_shared");
+        assert!(op.get("x-permission-condition").is_none());
+        let responses = op["responses"].as_object().unwrap();
+        assert!(responses["204"].get("content").is_none());
+        assert!(!responses.contains_key("200"));
+        for code in ["400", "401", "403", "404", "409"] {
+            assert!(responses.contains_key(code), "{code}");
+        }
+        assert!(
+            responses["409"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("rootless = false")
+        );
+        assert_eq!(
+            op["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/SetNodeRootfulRuntimeRequest"
+        );
+        let body = &doc["components"]["schemas"]["SetNodeRootfulRuntimeRequest"];
+        assert_eq!(body["additionalProperties"], false);
+        assert_eq!(body["required"], serde_json::json!(["accepted"]));
+        assert_eq!(body["properties"]["accepted"]["type"], "boolean");
+    }
+
+    #[test]
+    fn definition_schemas_have_the_fields_of_wb_011_2_1() {
+        let doc = document();
+        let schemas = &doc["components"]["schemas"];
+        for name in [
+            "CreateAgentDefinitionRequest",
+            "CreateWorkflowDefinitionRequest",
+            "WorkflowSpec",
+            "WorkflowTaskSpec",
+            "RetrySpec",
+            "RetryClassSpec",
+            "BackoffSpec",
+            "CancelSpec",
+            "ApprovalSpec",
+            "DefaultPolicy",
+            "PolicyFilesystem",
+            "PolicyNetwork",
+            "PolicyNetworkHost",
+            "PolicyShell",
+            "PolicyTools",
+            "PolicySubagents",
+            "PolicyLimits",
+        ] {
+            assert_eq!(schemas[name]["additionalProperties"], false, "{name}");
+        }
+        assert_eq!(
+            property_names(&schemas["CreateAgentDefinitionRequest"]),
+            [
+                "name",
+                "frameworkId",
+                "promptTemplate",
+                "tools",
+                "outputSchema",
+                "defaultPolicy",
+                "model"
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+        );
+        assert_eq!(
+            schemas["CreateAgentDefinitionRequest"]["required"],
+            serde_json::json!(["name", "frameworkId", "promptTemplate", "tools"])
+        );
+        let agent = &schemas["AgentDefinitionDto"];
+        for f in [
+            "id",
+            "organizationId",
+            "workspaceId",
+            "projectId",
+            "version",
+            "createdBy",
+            "createdAt",
+        ] {
+            assert!(
+                agent["required"].as_array().unwrap().iter().any(|x| x == f),
+                "{f}"
+            );
+        }
+        assert_eq!(
+            schemas["CreateWorkflowDefinitionRequest"]["required"],
+            serde_json::json!(["name", "spec"])
+        );
+        let spec = &schemas["WorkflowSpec"]["properties"]["tasks"];
+        assert_eq!(spec["minItems"], 1, "at least one task");
+        let task = &schemas["WorkflowTaskSpec"];
+        assert_eq!(
+            task["required"],
+            serde_json::json!(["taskKey", "agentDefinitionId"]),
+            "dependsOn, idempotent and requiredEvidence have defaults"
+        );
+        assert_eq!(
+            property_names(task),
+            [
+                "taskKey",
+                "agentDefinitionId",
+                "dependsOn",
+                "idempotent",
+                "requiredEvidence",
+                "timeoutMs",
+                "retry",
+                "cancel",
+                "approval"
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+        );
+        assert_eq!(property_names(&schemas["PolicyLimits"]).len(), 10);
+        assert_eq!(
+            schemas["AgentFrameworkDto"]["properties"]["health"]["enum"],
+            serde_json::json!(["healthy", "degraded", "unavailable", "unknown"])
+        );
+        // `AgentExecutionDto` gains one optional field.
+        let execution = &schemas["AgentExecutionDto"];
+        assert!(
+            execution["properties"]
+                .get("leftOutShellCommands")
+                .is_some()
+        );
+        assert!(
+            !execution["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f == "leftOutShellCommands")
         );
     }
 
@@ -869,8 +1117,9 @@ mod tests {
         };
         assert!(conflict("/api/v1/nodes/{nodeId}/enable").contains("conflict.reenroll_required"),);
         assert!(!conflict("/api/v1/nodes/{nodeId}/disable").contains("reenroll_required"));
-        // Unchanged: operation count and every permission label of the node routes.
-        assert_eq!(operations(&doc).len(), 67);
+        // The operation count (the 68th is `setNodeRootfulRuntime`) and every permission label of the
+        // node routes.
+        assert_eq!(operations(&doc).len(), 68);
         let perm = |path: &str, method: &str| {
             doc["paths"][path][method]["x-permission"]
                 .as_str()

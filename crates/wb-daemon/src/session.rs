@@ -947,6 +947,7 @@ async fn serve_locked(
     let setup = Setup {
         data: data.to_path_buf(),
         node_id: identity.node_id,
+        kind: identity.kind,
         boot_id,
         max_workers: config.max_workers,
         worker,
@@ -1384,7 +1385,7 @@ mod tests {
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         let cert = params.signed_by(&key, &ca.issuer).unwrap();
         let url = identity::parse_url(&format!("https://127.0.0.1:{port}")).unwrap();
-        let toml = identity::node_toml(Uuid::from_u128(1), &url);
+        let toml = identity::node_toml(Uuid::from_u128(1), &url, identity::Kind::Unknown);
         identity::store(data, [&key.serialize_pem(), &cert.pem(), &ca.pem, &toml]).unwrap();
         cert.der().to_vec()
     }

@@ -131,6 +131,8 @@ fn rfc3339(time: ASN1Time) -> String {
 pub struct Loaded {
     pub node_id: Uuid,
     pub url: identity::Url,
+    /// Who may give work to this node; `Unknown` for a file of the old shape.
+    pub kind: identity::Kind,
     pub key_pem: String,
     pub cert_pem: String,
     /// The time of issue; renewal is due at two thirds of the life.
@@ -155,7 +157,7 @@ pub fn load(data: &Path, dir: &Path) -> Result<Loaded, Failure> {
         identity::read_small(&dir.join(name), FILE_LIMIT as u64)
             .map_err(|e| failed(&format!("cannot read {name}: {e}")))
     };
-    let (node_id, url) = identity::parse_node_toml(&file("node.toml")?)
+    let (node_id, url, kind) = identity::parse_node_toml(&file("node.toml")?)
         .ok_or_else(|| failed("node.toml is not valid"))?;
     let key_pem = file("key.pem")?;
     let key = KeyPair::from_pem(&key_pem).map_err(|_| failed("key.pem is not a valid key"))?;
@@ -166,6 +168,7 @@ pub fn load(data: &Path, dir: &Path) -> Result<Loaded, Failure> {
     Ok(Loaded {
         node_id,
         url,
+        kind,
         key_pem,
         cert_pem,
         not_before: validity.not_before,
@@ -232,9 +235,29 @@ mod tests {
         params.not_after = rcgen::date_time_ymd(not_after_year, 3, 4);
         let cert = params.self_signed(&key).unwrap().pem();
         let url = identity::parse_url("https://wb.example.com").unwrap();
-        let toml = identity::node_toml(uuid::Uuid::from_u128(1), &url);
+        let toml = identity::node_toml(uuid::Uuid::from_u128(1), &url, identity::Kind::Unknown);
         identity::store(data, [&key.serialize_pem(), &cert, &cert, &toml]).unwrap();
         key
+    }
+
+    /// The kind that `run` hands to the supervisor is the one that `node.toml` holds.
+    #[test]
+    fn load_returns_the_kind_of_the_file() {
+        let owner = uuid::Uuid::from_u128(0x42);
+        let url = identity::parse_url("https://wb.example.com").unwrap();
+        for kind in [
+            identity::Kind::Unknown,
+            identity::Kind::Shared,
+            identity::Kind::Personal(owner),
+        ] {
+            let tmp = TempDir::new();
+            enrolled(tmp.path(), 2999);
+            let dir = tmp.path().join("identity");
+            let toml = identity::node_toml(uuid::Uuid::from_u128(1), &url, kind);
+            identity::write_file(&dir, "node.toml", toml.as_bytes()).unwrap();
+            let loaded = load(tmp.path(), &dir).unwrap_or_else(|_| panic!("load"));
+            assert_eq!(loaded.kind, kind);
+        }
     }
 
     #[test]

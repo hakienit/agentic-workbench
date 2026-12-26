@@ -13,6 +13,8 @@
 //! - `["die-after", file, n]`: n lines, then exit 1.
 //! - `["exit", code]`: nothing. `["garbage"]`: one line that is not JSON, exit 0.
 //! - `["hang", file, n]`: n lines, then waits. On SIGINT a `result` with `aborted_tools`, exit 0.
+//!   `["hang", file, n, text]` writes `text` to `marker` in `out/`, `../home/` and `../tmp/` first,
+//!   before the first line (also `stubborn`).
 //! - `["stubborn", file, n]`: as `hang`, but it and a child ignore SIGINT; their two pids, one per
 //!   line, are in `out/pids` before the first line is printed.
 //! - `["dump"]`: `out/dump.json` with `args` and `env`, then a success.
@@ -116,6 +118,9 @@ async fn run(fds: Option<&[Value]>) -> Result<u8, String> {
             let mut sigint = signal(SignalKind::interrupt()).map_err(|e| format!("signal: {e}"))?;
             let recording = file(1)?;
             let lines = first_lines(&recording, number(2)?);
+            if mode.len() > 3 {
+                leave_marker(&out_dir()?, text(3)?)?;
+            }
             if name == "stubborn" {
                 let _child = start_stubborn_child()?;
                 print(lines);
@@ -310,6 +315,14 @@ fn out_dir() -> Result<PathBuf, String> {
     Ok(dir.into())
 }
 
+/// `text` in `marker` of `out/`, of `home/` and of `tmp/`, which lie beside it.
+fn leave_marker(out: &Path, text: &str) -> Result<(), String> {
+    for place in ["marker", "../home/marker", "../tmp/marker"] {
+        put(out.join(place), text)?;
+    }
+    Ok(())
+}
+
 fn put(path: PathBuf, content: &str) -> Result<(), String> {
     path.parent()
         .map_or(Ok(()), fs::create_dir_all)
@@ -368,5 +381,19 @@ mod tests {
             "{head}"
         );
         assert!(tail.contains("0123456789"), "{tail}");
+    }
+
+    #[test]
+    fn a_marker_is_left_in_out_home_and_tmp() {
+        let root = std::env::temp_dir().join(format!("wbfa-marker-{}", std::process::id()));
+        for folder in ["out", "home", "tmp"] {
+            fs::create_dir_all(root.join(folder)).expect("folder");
+        }
+        leave_marker(&root.join("out"), "secret").expect("marker");
+        for folder in ["out", "home", "tmp"] {
+            let found = fs::read_to_string(root.join(folder).join("marker"));
+            assert_eq!(found.as_deref().ok(), Some("secret"), "{folder}");
+        }
+        fs::remove_dir_all(root).expect("removed");
     }
 }

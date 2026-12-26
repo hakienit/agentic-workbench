@@ -538,6 +538,8 @@ pub fn worker_started(e: &Entry, pid: u32, isolation: IsolationProfile) -> pb::P
         worker_id: WorkerId::from_uuid(e.worker),
         isolation,
         pid,
+        // Not reported in this wave (12E-12 is part E).
+        ignored_entries: None,
     });
     daemon_event(e, Uuid::now_v7(), now(), None, payload)
 }

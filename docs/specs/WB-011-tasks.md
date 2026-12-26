@@ -42,13 +42,14 @@ Generic bodies of routes that were never served become schemas. Requests refuse 
 - The version is `max(version) + 1` for the same name: per organization for an agent, per project for a workflow (the keys of migration 0001). Two creations at once: one gets 409 `conflict.concurrent_change` and can be repeated.
 - The version of an agent name can therefore start above 1 when another project of the organization uses the name. This shows that the name exists, nothing else. The security-reviewer confirms that this is acceptable.
 - 422 for an agent: unknown or disabled framework, invalid tool name, invalid `defaultPolicy`. 422 for a workflow: empty list, duplicate `taskKey`, unknown name in `dependsOn`, a cycle, an agent that is not in this project, a retry field against `docs/p0/05` §6.3, `approval.timeoutMs` not below `timeoutMs`. An agent of another project gets the same answer as one that does not exist.
+- Limits (advisor decision 13): at most 50 tasks in a definition, `maxRetries` at most 10 per class, `subagents.maxDepth` of an agent at most 1: else 422. A prompt template has at most 32 KiB: else 400. Every body is a JSON object: else 400. An array where `defaultPolicy` or `spec` needs an object: 422.
 - Audit in the same transaction: `agent_definition.created`, `workflow_definition.created`.
 
 ### 2.3 JSON of `default_policy` (organization, workspace, project, agent)
 
 The nested names of `docs/p0/08` §3, every key optional, unknown keys refused: `filesystem` (`readOnly`, `deny`, `repoAgentConfig`), `network` (`allow`, `allowIpLiterals`, `allowPrivateRanges`, `allowPlainHttp`), `shell` (`mode`, `allow`, `approvalTimeoutSeconds`), `tools` (`allow`, `deny`, `mcpServers`), `subagents` (`allowed`, `maxDepth`), `limits` (the ten names).
 
-- `PolicyLayer` has no `Deserialize`. The parser is a type of `wb-server::policy` that converts to `PolicyLayer`, so C4 and its hash do not change.
+- `PolicyLayer` has no `Deserialize`. The one parser is the strict type `DefaultPolicy` of `crates/wb-server/src/api/dto.rs` (built by T0), for the request and for the stored JSON of every tier. `policy/layer.rs` only converts `DefaultPolicy` to `PolicyLayer`; there is no second parser. C4 and its hash do not change.
 - In an agent definition `tools.allow` inside `defaultPolicy` is refused with 422: the list is the field `tools`, one source only.
 - A stored policy of a tier that does not parse ends the run with `validation.policy_ceiling`. It is never skipped.
 - No route writes the policy of a tier in M4 (11-PM-9 (a)). Tests set it with SQL.
@@ -61,6 +62,7 @@ The nested names of `docs/p0/08` §3, every key optional, unknown keys refused: 
 |---|---|
 | Every value that the request (agent and task) sets is inside every ceiling, with the organization tier filled as below | `validation.policy_ceiling` |
 | No tool of the agent is in `tools.deny` of any tier, and `agent.delegate` is not asked for while a tier sets `subagents.allowed = false`. The projection would drop such a tool without a word | `validation.policy_ceiling` |
+| `shell.exec` is not asked for while the final `shell.mode` (after step 4 below) is `deny`, also when that is only the baseline because nobody set the mode. The projection would drop it too | `validation.policy_ceiling` |
 | The **finished** snapshot is inside every ceiling | `validation.policy_ceiling` |
 | `isolation` is `container` in this wave | |
 | `repoAgentConfig = allow` needs `process`, so it fails | `validation.policy_ceiling` |
@@ -74,7 +76,7 @@ The nested names of `docs/p0/08` §3, every key optional, unknown keys refused: 
 1. **Fill the organization tier** where it is unset, before anything is compared or merged (`docs/p0/08` §3): `network.allow` = the host of the model provider, port 443; `allowIpLiterals`, `allowPrivateRanges`, `allowPlainHttp` = false; `repoAgentConfig` = `ignore`; `shell.mode` = `deny`; `readOnly` = empty. Not filled, because `docs/p0/08` §3 sets no limit there: `tools.allow`, `shell.allow`, `mcpServers`, and the numeric limits.
 2. **Compare** each value that the request sets with the filled organization tier, the workspace and the project. A wider request fails; it is never narrowed silently.
 3. **Fill the request** where it is unset with the baseline of `docs/p0/08` §3, for every field, the numeric limits too. **A ceiling permits, it does not grant:** when the organization opens a field and the agent and the task do not ask for it, the snapshot gets the baseline, so the field stays closed. An agent that wants it must set it. A baseline value that is wider than a ceiling is narrowed by `merge` and is no failure, because nobody asked for it.
-4. **Merge** the filled organization tier, the workspace, the project and the filled request.
+4. **Merge** the filled organization tier, the workspace, the project and the filled request. Then lower `shell.approvalTimeoutSeconds` to at most `max(limits.wallClockSeconds - 1, 1)`. It is only cut down, never raised: a value of 0 that was set stays 0. This is the one approval timeout that counts at run time (`docs/p0/05` §6.1). `approval.timeoutMs` in `workflow_task.retry_policy` is only a copy from the definition, and no timer may read it.
 5. **Check the finished snapshot** against each tier on its own, with the filled organization tier: allow lists are subsets (ports normalised), deny lists contain those of the tier, numbers are not higher, no loosening value is open where the tier closes it. This check is a function of its own and does not call `merge`. It can only fail through a fault in steps 1 to 4, and then nothing is stored.
 
 - `process` (`docs/p0/08` §4: a personal node of the submitter with the capability and the consent) comes with part B and 11B-01. No criterion of part A needs it, and `container` is the closed default.
@@ -89,7 +91,7 @@ The nested names of `docs/p0/08` §3, every key optional, unknown keys refused: 
 
 ### 2.6 Submit and its steps (11A-T3)
 
-The trait `WorkflowBackend` (`docs/p0/05` §9) gets only the operations used now, `submit_run` and `query_run`. The two functions of ADR-0035 are given at construction.
+The trait `WorkflowBackend` (`docs/p0/05` §9) gets only the operations used now, `submit_run` and `query_run`. The three functions of ADR-0035 are given at construction.
 
 | Transaction | Steps | Events on the run stream, in this order |
 |---|---|---|
@@ -131,7 +133,7 @@ The trait `WorkflowBackend` (`docs/p0/05` §9) gets only the operations used now
 - Owner: backend-engineer. Tier: critical. securityReview: true (authorisation, data of other organizations).
 - Files: `crates/wb-store/src/agents.rs` (new), `crates/wb-store/src/lib.rs`, `crates/wb-server/src/agent_registry.rs` (new), `crates/wb-server/src/api/agents.rs` (new), `api/mod.rs`, `api/mounts.rs`, `api/planned-routes.txt`, `api/error.rs` (the 422), `api/validate.rs`, `crates/wb-server/src/main.rs`.
 - Do 2.2 for agents and the last point of 2.7. Mount four routes; `MAX_PLANNED` goes from 32 to 28.
-- The parser of `defaultPolicy` comes from 11A-T2. If it is not there yet, wait for it; do not write a second one.
+- `defaultPolicy` is parsed by `DefaultPolicy` of `api/dto.rs`, which exists. The conversion to `PolicyLayer` comes from 11A-T2; if this task needs it earlier, wait for it.
 - Covers (product side): 11A-01, 11A-15, the agent cases of 11A-02 and 11A-03.
 
 **11A-T2 Freeze and projection**
@@ -143,7 +145,7 @@ The trait `WorkflowBackend` (`docs/p0/05` §9) gets only the operations used now
   - **no organization policy, a project that opens a field, an agent that sets nothing** (per case: `allowPrivateRanges`, `allowIpLiterals`, `allowPlainHttp`, an extra `network.allow` host, `repoAgentConfig`, `shell.mode`, `readOnly`): the snapshot holds the baseline. The same with the workspace as the tier that opens;
   - the same projects with an agent that asks for the field: `validation.policy_ceiling`;
   - the organization opens a field and the agent sets nothing: the baseline; the agent asks for it: open (control);
-  - a tool of the agent in `tools.deny` of each tier; `agent.delegate` with `subagents.allowed = false` in a tier;
+  - a tool of the agent in `tools.deny` of each tier; `agent.delegate` with `subagents.allowed = false` in a tier; `shell.exec` with a final `shell.mode` of `deny` (per case: nobody set the mode, a tier set `deny`), and with `allowlist` opened by the organization and asked for by the agent (control);
   - the check of the finished snapshot on its own: a snapshot made wider by hand in each field is refused; every row of the projection table; the hash of the result matches.
 - Covers (product side): rules of 11A-10, 11A-11, 11A-12.
 
@@ -162,6 +164,7 @@ The trait `WorkflowBackend` (`docs/p0/05` §9) gets only the operations used now
 - 11A-11 has two cases: an organization policy whose `tools.allow` lacks a tool of the agent (`validation.policy_ceiling`), and the relay switch off with an **operator** as submitter (`validation.credential_mode`). The operator lacks `secret.write`, so no answer to 11-PM-2 changes this case. Each case has the valid submit as control.
 - 11A-10 recomputes the hash from the stored content, then creates version 2 of the agent and compares the bytes. 11A-08 sends both requests at the same moment and repeats that 20 times.
 - 11A-07 has two cases, other `inputs` and another definition. Each expects 409 `conflict.duplicate` with the field, one run, and the stored first run unchanged. 11A-06 also sends the same JSON with its keys in another order and with `1.0` for `1`, which is the same body.
+- The agent of the valid submits asks for no `shell.exec`, except where the test opens the shell mode (11A-12): with the baseline `deny` the run would fail (2.4).
 - 11A-12 needs `shell.mode = allowlist` in the organization policy **and** in the agent, and the argv in `shell.allow` of the agent: the baseline is `deny`, and a ceiling grants nothing (2.4).
 - 11A-15 inserts the capability of a node with SQL. An extra case: a node of an organization that the caller cannot see changes nothing.
 - 11A-13: the refusal window of `guard.rs` can suppress a repeated record, so each case uses a new user.
@@ -203,8 +206,18 @@ Gates: each task runs `cargo fmt`, `clippy -D warnings` and the tests of its cra
 2. **The error codes** are decided (`WB-012-tasks.md` section 8).
 3. **ADR-0035** stays "proposed". The security-reviewer reads it before 11A-T2. Its change of `docs/p0/07` §4 takes effect when it is accepted.
 4. For part B, not now: may an organization that set no policy use `process`? `docs/p0/08` names the ceiling but no default.
+5. **Not built: the second permission check of the submitter.** `docs/p0/05` §2.1 asks Validating to check that the submitter may run each agent on the project. Today the permission is checked only for the caller of the submit request. If the submitter loses the right between R1 and Validating, and another user with `run.submit` sends the request again, the run still goes on with the first submitter. The check needs the roles of the submitter, which `wb-workflow` cannot read: `wb-server` must hand it one more function. Nothing is dispatched in this wave. It is built before the first dispatch, at two points: Validating (12B-26) and E3 (12B-27).
+6. **Comes later: a maximum of the installation for memory and time** (12B-23 to 12B-25), before the first dispatch. Its value is the fixed baseline of `docs/p0/08` §3; no route changes it in M4. Until then these numbers have no ceiling when no tier sets one.
+7. **Told to the PM afterwards: the approval timeout.** When a task sets none, the default of 15 minutes is cut to just below the timeout of the task, so a short task does not fail on a value that nobody set. When the task sets a value that is not below its own timeout, the definition is refused with 422 on `approval.timeoutMs`. A value that is accepted is still lowered in the snapshot when a policy tier or the agent shortens the wall clock below it (2.4 step 4, `docs/p0/05` §6.1).
 
 ## 7. Later
+
+**Before the first dispatch**, work that this wave leaves to part B. The gate itself is in `WB-012.md`, "Gate before the first dispatch".
+
+- The submitter is checked again at Validating (12B-26) and at E3 (12B-27).
+- The maximum of the installation for memory and time (12B-23 to 12B-25).
+- The event cursor: `GET /workflow-runs/{runId}/events` refuses a cursor with more than 64 streams (`MAX_CURSOR_STREAMS` in `api/runs.rs`), but the server can itself give out such a cursor when a run has more streams. The client then gets 400 and cannot read the rest. This wave has one stream per run; part B adds more.
+- `maxRetries`: the limit of 10 holds for each retry class, not for the sum of the classes, and no code reads it yet. The task that builds retries decides whether a task needs a total.
 
 | Part | Waits for |
 |---|---|

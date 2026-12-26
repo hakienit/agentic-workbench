@@ -27,7 +27,7 @@ use x509_parser::certificate::X509Certificate;
 use x509_parser::extensions::GeneralName;
 use x509_parser::pem::parse_x509_pem;
 
-use crate::identity::Url;
+use crate::identity::{Kind, Url};
 use crate::state::{FILE_LIMIT, sha256_hex};
 use crate::{Failure, identity};
 
@@ -378,7 +378,7 @@ async fn send_and_store(
     ca: &[u8],
     url: &Url,
     limit: Duration,
-) -> Result<Uuid, String> {
+) -> Result<(Uuid, Kind), String> {
     let mut client = NodeGatewayClient::new(channel).max_decoding_message_size(MAX_MESSAGE);
     let answer = tokio::time::timeout(limit, client.enroll(request))
         .await
@@ -395,17 +395,45 @@ async fn send_and_store(
     let cert = cert_for(&answer.client_certificate_pem, key, node_id)
         .ok_or_else(|| bad("client certificate is not for the key of this node"))?;
 
+    let kind = kind_of(&answer.node_kind, answer.owner_user_id.as_deref())
+        .ok_or_else(|| bad("node kind and owner do not fit together"))?;
+
     identity::store(
         data,
         [
             &key.serialize_pem(),
             &pem(&cert),
             &pem(ca),
-            &identity::node_toml(node_id, url),
+            &identity::node_toml(node_id, url, kind),
         ],
     )
     .map_err(|e| format!("{}: cannot store the identity: {e}", data.display()))?;
-    Ok(node_id)
+    Ok((node_id, kind))
+}
+
+/// The kind and the owner of an answer (docs/p0/04 section 6). An empty kind is an old server: the
+/// node is stored with an unknown kind and refuses all work. A word outside the list, `personal`
+/// without a valid owner and `shared` with an owner are `None`: the answer is bad and nothing is
+/// stored. The owner of an old answer is not read: no kind is stored, so no owner is.
+fn kind_of(kind: &str, owner: Option<&str>) -> Option<Kind> {
+    match (kind, owner) {
+        ("", _) => Some(Kind::Unknown),
+        ("shared", None) => Some(Kind::Shared),
+        ("personal", Some(owner)) => identity::owner_id(owner).map(Kind::Personal),
+        _ => None,
+    }
+}
+
+/// What the person reads after a good `enroll`: whose work the node will take.
+fn who(kind: Kind) -> String {
+    match kind {
+        Kind::Personal(owner) => format!("node_kind: personal\nowner_user_id: {owner}\n"),
+        Kind::Shared => "node_kind: shared\n".to_owned(),
+        Kind::Unknown => "node_kind: unknown\nThis node will refuse all work: the control plane \
+             did not report the kind of the node. Update the control plane and enroll the node \
+             again (wb-daemon enroll --force).\n"
+            .to_owned(),
+    }
 }
 
 /// What the server accepts (A-04 security condition 4): at most 255 bytes and no control
@@ -527,7 +555,7 @@ async fn enroll_checked(
     let channel = connect(&token.url, &ca, None, connect_limit, |endpoint| endpoint)
         .await
         .map_err(unreachable_plane)?;
-    let node_id = send_and_store(data, channel, request, &key, &ca, &token.url, call_limit)
+    let (node_id, kind) = send_and_store(data, channel, request, &key, &ca, &token.url, call_limit)
         .await
         .map_err(|why| {
             Failure::Failed(match why.as_str() {
@@ -549,8 +577,9 @@ async fn enroll_checked(
         _ => {}
     }
     Ok(format!(
-        "node_id: {node_id}\npubkey_sha256: {}\n",
-        sha256_hex(&key.subject_public_key_info())
+        "node_id: {node_id}\npubkey_sha256: {}\n{}",
+        sha256_hex(&key.subject_public_key_info()),
+        who(kind)
     ))
 }
 
@@ -654,6 +683,11 @@ mod tests {
     use crate::identity::testing::TempDir;
 
     const NODE_ID: &str = "0195c3a0-0000-7000-8000-000000000001";
+    /// The full text for a node of an unknown kind, written out here and not taken from `who`.
+    const NO_KIND: &str = "node_kind: unknown\nThis node will refuse all work: the control plane \
+        did not report the kind of the node. Update the control plane and enroll the node \
+        again (wb-daemon enroll --force).\n";
+    const OWNER: &str = "0195c3a0-0000-7000-8000-000000000042";
 
     #[derive(Clone, Copy, PartialEq)]
     enum Answer {
@@ -668,6 +702,8 @@ mod tests {
         Huge,
         /// Takes the request and breaks the stream: no gRPC answer at all.
         Broken,
+        /// A good answer with this `node_kind` and `owner_user_id`.
+        Kinded(&'static str, Option<&'static str>),
     }
 
     /// What reached the `Enroll` handler: the token secret and the SHA-256 of the CSR key.
@@ -723,6 +759,14 @@ mod tests {
                 ca_certificate_pem: match self.answer {
                     Answer::OtherCa => Ca::new().pem,
                     _ => self.ca.pem.clone(),
+                },
+                node_kind: match self.answer {
+                    Answer::Kinded(kind, _) => kind.to_owned(),
+                    _ => String::new(),
+                },
+                owner_user_id: match self.answer {
+                    Answer::Kinded(_, owner) => owner.map(str::to_owned),
+                    _ => None,
                 },
                 ..Default::default()
             }))
@@ -847,7 +891,12 @@ mod tests {
         let out = run(&data, false, token(port, &ca)).await.unwrap();
         let (sent, hash) = seen.lock().unwrap()[0].clone();
         assert_eq!(sent, secret());
-        assert_eq!(out, format!("node_id: {NODE_ID}\npubkey_sha256: {hash}\n"));
+        // The fake plane sends no kind, as an old server: the node is stored with an unknown kind.
+        // The old two lines stay as they were; the new lines follow in full.
+        assert_eq!(
+            out,
+            format!("node_id: {NODE_ID}\npubkey_sha256: {hash}\n{NO_KIND}")
+        );
         let identity = data.join("identity");
         assert_eq!(mode(identity.clone()), 0o700);
         for file in ["key.pem", "cert.pem", "ca.pem", "node.toml"] {
@@ -878,6 +927,91 @@ mod tests {
         assert!(out.contains(&new_hash));
         assert!(crate::state::status(&data).unwrap().contains(&new_hash));
         assert!(!data.join("identity.new").exists() && !data.join("identity.old").exists());
+    }
+
+    fn stored_toml(data: &Path) -> String {
+        std::fs::read_to_string(data.join("identity/node.toml")).unwrap()
+    }
+
+    /// 12A-06: kind and owner come from the answer; the file and the printed text say them.
+    #[tokio::test]
+    async fn the_kind_and_the_owner_of_the_answer_are_stored_and_printed() {
+        let ca = Arc::new(Ca::new());
+        let toml = |port: u16| {
+            format!("node_id = \"{NODE_ID}\"\ncontrol_plane_url = \"https://127.0.0.1:{port}\"\n")
+        };
+        let cases = [
+            (
+                Answer::Kinded("personal", Some(OWNER)),
+                format!("node_kind: personal\nowner_user_id: {OWNER}\n"),
+                4,
+            ),
+            (
+                Answer::Kinded("shared", None),
+                "node_kind: shared\n".to_owned(),
+                3,
+            ),
+            (Answer::Kinded("", None), NO_KIND.to_owned(), 2),
+            (Answer::Good, NO_KIND.to_owned(), 2),
+        ];
+        for (answer, printed, lines) in cases {
+            let (port, _) = serve(&ca, ca.chain(), answer);
+            let tmp = TempDir::new();
+            let out = run(tmp.path(), false, token(port, &ca)).await.unwrap();
+            let (_, tail) = out.split_once("pubkey_sha256: ").unwrap();
+            let (_, tail) = tail.split_once('\n').unwrap();
+            assert_eq!(tail, printed, "{out}");
+            let stored = stored_toml(tmp.path());
+            assert_eq!(stored.lines().count(), lines, "{stored}");
+            let own = match answer {
+                Answer::Kinded("personal", _) => {
+                    format!("node_kind = \"personal\"\nowner_user_id = \"{OWNER}\"\n")
+                }
+                Answer::Kinded("shared", _) => "node_kind = \"shared\"\n".to_owned(),
+                _ => String::new(),
+            };
+            assert_eq!(stored, format!("{}{own}", toml(port)));
+            assert_eq!(mode(tmp.path().join("identity/node.toml")), 0o600);
+            // `run` reads the same value back.
+            let dir = tmp.path().join("identity");
+            let loaded = crate::state::load(tmp.path(), &dir).unwrap_or_else(|_| panic!("load"));
+            let want = match answer {
+                Answer::Kinded("personal", _) => Kind::Personal(OWNER.parse().unwrap()),
+                Answer::Kinded("shared", _) => Kind::Shared,
+                _ => Kind::Unknown,
+            };
+            assert_eq!(loaded.kind, want);
+        }
+    }
+
+    /// A bad kind or owner in the answer: the command fails and stores nothing.
+    #[tokio::test]
+    async fn a_kind_or_owner_that_does_not_fit_stores_nothing() {
+        let ca = Arc::new(Ca::new());
+        for (kind, owner) in [
+            // The nil UUID is no owner.
+            ("personal", Some("00000000-0000-0000-0000-000000000000")),
+            ("personal", None),
+            ("personal", Some("")),
+            ("personal", Some("not-a-uuid")),
+            ("personal", Some("0195C3A0-0000-7000-8000-000000000042")),
+            ("shared", Some(OWNER)),
+            ("shared", Some("")),
+            ("admin", None),
+            ("Personal", Some(OWNER)),
+            ("unknown", None),
+        ] {
+            let (port, seen) = serve(&ca, ca.chain(), Answer::Kinded(kind, owner));
+            let tmp = TempDir::new();
+            let error = message(run(tmp.path(), false, token(port, &ca)).await);
+            let case = format!("{kind} {owner:?}: {error}");
+            assert!(error.contains("the answer of the control plane"), "{case}");
+            assert!(error.ends_with(TOKEN_SPENT), "{case}");
+            assert_eq!(seen.lock().unwrap().len(), 1, "{case}");
+            assert!(identity::current(tmp.path()).unwrap().is_none(), "{case}");
+            assert!(!tmp.path().join("identity.new").exists(), "{case}");
+            assert!(!tmp.path().join("identity").exists(), "{case}");
+        }
     }
 
     /// Fails, sends no `Enroll`, writes no identity.
