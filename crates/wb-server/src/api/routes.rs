@@ -218,6 +218,12 @@ impl RouteSpec {
         true
     }
 
+    /// 422: the body has the declared shape but a value breaks a rule of the definition
+    /// (`input.unprocessable`; WB-011-tasks 2.1). The two `create` routes of definitions only.
+    pub fn answers_422(&self) -> bool {
+        self.is("createAgentDefinition") || self.is("createWorkflowDefinition")
+    }
+
     /// 429 with a `Retry-After` header: the login throttle, `login` only.
     pub fn answers_429(&self) -> bool {
         self.is("login")
@@ -576,6 +582,7 @@ pub const ROUTES: &[RouteSpec] = &[
         "agents",
         P::Authenticated,
     )
+    .res(Schema("AgentFrameworkPage"))
     .list(),
     get(
         "/api/v1/projects/{projectId}/agent-definitions",
@@ -583,19 +590,23 @@ pub const ROUTES: &[RouteSpec] = &[
         "agents",
         P::ScopeRead,
     )
+    .res(Schema("AgentDefinitionPage"))
     .list(),
     get(
         "/api/v1/agent-definitions/{id}",
         "getAgentDefinition",
         "agents",
         P::ScopeRead,
-    ),
+    )
+    .res(Schema("AgentDefinitionDto")),
     post(
         "/api/v1/projects/{projectId}/agent-definitions",
         "createAgentDefinition",
         "agents",
         P::AgentEdit,
     )
+    .req(Schema("CreateAgentDefinitionRequest"))
+    .res(Schema("AgentDefinitionDto"))
     .status(201),
     // 35 to 40: execution policy, per scope
     get(
@@ -680,6 +691,7 @@ pub const ROUTES: &[RouteSpec] = &[
         "workflows",
         P::ScopeRead,
     )
+    .res(Schema("WorkflowDefinitionPage"))
     .list(),
     post(
         "/api/v1/projects/{projectId}/workflow-definitions",
@@ -687,6 +699,8 @@ pub const ROUTES: &[RouteSpec] = &[
         "workflows",
         P::AgentEdit,
     )
+    .req(Schema("CreateWorkflowDefinitionRequest"))
+    .res(Schema("WorkflowDefinitionDto"))
     .status(201),
     // 49 to 55: runs
     post(
@@ -954,6 +968,18 @@ mod tests {
             .map(|r| r.operation_id)
             .collect();
         assert_eq!(without, ["getHealthz", "getReadyz"]);
+    }
+
+    #[test]
+    fn only_the_two_create_definition_routes_answer_422() {
+        let with: Vec<_> = ROUTES
+            .iter()
+            .filter(|r| r.answers_422())
+            .map(|r| r.operation_id)
+            .collect();
+        assert_eq!(with, ["createAgentDefinition", "createWorkflowDefinition"]);
+        // The shape of the body is checked first: a body that is not the declared one is a 400.
+        assert!(with.iter().all(|op| find(op).answers_400()));
     }
 
     #[test]

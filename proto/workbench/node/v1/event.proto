@@ -335,6 +335,8 @@ message WorkerStartedPayload {
   // process or container: the profile actually built.
   string isolation = 2;
   uint32 pid = 3;
+  // How many entries the copy of the repository left out (ADR-0032). Absent means "not reported", never 0.
+  optional uint64 ignored_entries = 4;
 }
 
 message WorkerExitedPayload {
@@ -353,6 +355,6 @@ message EventsDiscardedPayload {
   string stream_id = 1;
   uint64 from_seq = 2;
   uint64 to_seq = 3;
-  // fenced or rejected.
+  // fenced, rejected or damaged (ADR-0032). The field stays a string.
   string reason = 4;
 }

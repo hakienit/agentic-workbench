@@ -223,11 +223,21 @@ async fn use_token(
         ca_certificate_pem: gw.ca.pem().to_owned(),
         cert_serial: cert.serial,
         not_after: Some(Default::default()),
+        node_kind: token.node_kind.as_str().to_owned(),
+        owner_user_id: answered_owner(token.node_kind, token.owner_user_id),
     };
     if let Some(t) = response.not_after.as_mut() {
         t.seconds = cert.not_after.unix_timestamp();
     }
     Ok(response)
+}
+
+/// The owner that `EnrollResponse` carries: only a personal node has one. It comes from the token row,
+/// never from the request (docs/p0/04 section 8.2).
+fn answered_owner(kind: NodeKind, owner: Option<Uuid>) -> Option<String> {
+    owner
+        .filter(|_| kind == NodeKind::Personal)
+        .map(|o| o.to_string())
 }
 
 /// `false`: no such node. An `unreachable` node that comes back `online` (a personal one) gets
@@ -308,6 +318,19 @@ async fn register(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_personal_node_answers_with_an_owner() {
+        let owner = Uuid::from_u128(7);
+        assert_eq!(
+            answered_owner(NodeKind::Personal, Some(owner)),
+            Some(owner.to_string())
+        );
+        assert_eq!(answered_owner(NodeKind::Personal, None), None);
+        // a stray owner on a shared token is never sent
+        assert_eq!(answered_owner(NodeKind::Shared, Some(owner)), None);
+        assert_eq!(answered_owner(NodeKind::Shared, None), None);
+    }
 
     #[test]
     fn node_info_is_bounded_and_without_control_characters() {

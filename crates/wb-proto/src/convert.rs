@@ -497,6 +497,7 @@ fn payload_from_proto(p: PbPayload) -> Res<EventPayload> {
             worker_id: id(&p.worker_id, "workerId")?,
             isolation: word(&p.isolation, "isolation")?,
             pid: p.pid,
+            ignored_entries: p.ignored_entries,
         }),
         PbPayload::WorkerExited(p) => EventPayload::WorkerExited(WorkerExitedPayload {
             worker_id: id(&p.worker_id, "workerId")?,
@@ -685,6 +686,7 @@ fn payload_to_proto(p: &EventPayload) -> Option<PbPayload> {
             worker_id: p.worker_id.to_string(),
             isolation: p.isolation.as_str().into(),
             pid: p.pid,
+            ignored_entries: p.ignored_entries,
         }),
         EventPayload::WorkerExited(p) => PbPayload::WorkerExited(pb::WorkerExitedPayload {
             worker_id: p.worker_id.to_string(),
@@ -1569,6 +1571,7 @@ mod tests {
                 worker_id: WorkerId::from_uuid(u(21)),
                 isolation: IsolationProfile::Container,
                 pid: 4242,
+                ignored_entries: Some(7),
             }),
             EventPayload::WorkerExited(WorkerExitedPayload {
                 worker_id: WorkerId::from_uuid(u(21)),
@@ -1604,6 +1607,72 @@ mod tests {
             assert!(json.is_object(), "{t}");
             assert_eq!(payload_from_json(t, json).unwrap(), p, "json {t}");
         }
+    }
+
+    #[test]
+    fn ignored_entries_absent_is_not_reported_and_never_zero() {
+        let started = |n: Option<u64>| {
+            EventPayload::WorkerStarted(WorkerStartedPayload {
+                worker_id: WorkerId::from_uuid(u(21)),
+                isolation: IsolationProfile::Process,
+                pid: 1,
+                ignored_entries: n,
+            })
+        };
+        for n in [None, Some(0), Some(5)] {
+            let p = started(n);
+            assert_eq!(
+                payload_from_proto(payload_to_proto(&p).unwrap()).unwrap(),
+                p
+            );
+            let json = payload_to_json(&p);
+            assert_eq!(
+                payload_from_json(EventType::WorkerStarted, json).unwrap(),
+                p
+            );
+        }
+        // the stored JSON of a payload without the field has no key; an older row reads as `None`
+        let none = payload_to_json(&started(None));
+        assert!(none.get("ignoredEntries").is_none(), "{none}");
+        assert_eq!(
+            payload_from_json(EventType::WorkerStarted, none).unwrap(),
+            started(None)
+        );
+        // 0 is a reported value and stays 0
+        assert_eq!(
+            payload_to_json(&started(Some(0)))["ignoredEntries"],
+            json!("0")
+        );
+    }
+
+    #[test]
+    fn events_discarded_reason_takes_damaged_and_refuses_an_unknown_word() {
+        let discarded = |reason: &str| {
+            PbPayload::EventsDiscarded(pb::EventsDiscardedPayload {
+                stream_id: u(22).to_string(),
+                from_seq: 1,
+                to_seq: 2,
+                reason: reason.into(),
+            })
+        };
+        for (word, want) in [
+            ("fenced", DiscardReason::Fenced),
+            ("rejected", DiscardReason::Rejected),
+            ("damaged", DiscardReason::Damaged),
+        ] {
+            match payload_from_proto(discarded(word)).unwrap() {
+                EventPayload::EventsDiscarded(p) => assert_eq!(p.reason, want),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(
+            payload_from_proto(discarded("corrupt")),
+            Err(ConvertError::Unknown("reason"))
+        );
+        assert_eq!(
+            payload_from_proto(discarded("")),
+            Err(ConvertError::Unknown("reason"))
+        );
     }
 
     #[test]

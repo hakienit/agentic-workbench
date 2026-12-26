@@ -1,13 +1,15 @@
 //! Error code catalogue of `docs/p0/09` section 1 and its mapping to retry classes. Frozen as part of C2.
 //!
 //! The control plane looks a wire `code` up here (05 section 6.2). A worker never picks the class.
-//! `validation.*` codes (05 R4) are not listed in 09 section 1, so they are not in this catalogue.
+//! The three `validation.*` codes (05 R4) are in 09 section 1 since entry 9 of the change procedure; they
+//! stand in `workflow_run.failure`, never in an execution.
 
 use crate::values::str_enum;
 
 str_enum! {
     /// Retry classes of 09 section 1. `Testing` has no code in P0. `NotApplicable` is the 09 "khong ap dung"
-    /// class (audit and metric codes that never attach to an execution).
+    /// class (audit and metric codes that never attach to an execution). `Validation`: a run refused before any
+    /// execution exists (05 R4); never retried.
     pub enum RetryClass {
         Infrastructure => "infrastructure",
         Framework => "framework",
@@ -15,11 +17,12 @@ str_enum! {
         Testing => "testing",
         Policy => "policy",
         NotApplicable => "not_applicable",
+        Validation => "validation",
     }
 }
 
 str_enum! {
-    /// Every code of the 09 section 1 table: 30 codes, each with exactly one class.
+    /// Every code of the 09 section 1 table: 33 codes, each with exactly one class.
     pub enum ErrorCode {
         PlatformUnavailable => "platform.unavailable",
         NodeUnreachable => "node.unreachable",
@@ -51,6 +54,9 @@ str_enum! {
         AgentNoResult => "agent.no_result",
         AgentOutputInvalid => "agent.output_invalid",
         EvidenceMissing => "evidence.missing",
+        ValidationDefinition => "validation.definition",
+        ValidationPolicyCeiling => "validation.policy_ceiling",
+        ValidationCredentialMode => "validation.credential_mode",
     }
 }
 
@@ -75,6 +81,9 @@ impl ErrorCode {
             PolicyRevoked | PolicyViolation | PolicyUnsupported | LimitMemory | LimitProcesses
             | LimitOutput => RetryClass::Policy,
             AgentNoResult | AgentOutputInvalid | EvidenceMissing => RetryClass::AgentReasoning,
+            ValidationDefinition | ValidationPolicyCeiling | ValidationCredentialMode => {
+                RetryClass::Validation
+            }
         }
     }
 
@@ -105,7 +114,10 @@ impl ErrorCode {
             | PolicyUnsupported
             | LimitMemory
             | LimitProcesses
-            | LimitOutput => false,
+            | LimitOutput
+            | ValidationDefinition
+            | ValidationPolicyCeiling
+            | ValidationCredentialMode => false,
         }
     }
 }
@@ -115,8 +127,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalogue_has_30_unique_dotted_codes() {
-        assert_eq!(ErrorCode::ALL.len(), 30);
+    fn catalogue_has_33_unique_dotted_codes() {
+        assert_eq!(ErrorCode::ALL.len(), 33);
         let mut seen = std::collections::HashSet::new();
         for c in ErrorCode::ALL {
             let s = c.as_str();
@@ -145,7 +157,12 @@ mod tests {
         assert_eq!(class("limit.output"), Policy);
         assert_eq!(class("agent.no_result"), AgentReasoning);
         assert_eq!(class("evidence.missing"), AgentReasoning);
+        assert_eq!(class("validation.definition"), Validation);
+        assert_eq!(class("validation.policy_ceiling"), Validation);
+        assert_eq!(class("validation.credential_mode"), Validation);
+        // only the three names of the 09 table; any other `validation.` word is refused
         assert!("validation.cycle".parse::<ErrorCode>().is_err());
+        assert!("validation.".parse::<ErrorCode>().is_err());
         assert!("Policy.Revoked".parse::<ErrorCode>().is_err());
     }
 
@@ -180,6 +197,31 @@ mod tests {
         }
         assert!(!ErrorCode::ArtifactLost.retryable_by_default());
         assert!(!ErrorCode::PlatformUnavailable.retryable_by_default());
+    }
+
+    #[test]
+    fn validation_codes_are_three_and_never_retried() {
+        let v: Vec<_> = ErrorCode::ALL
+            .iter()
+            .filter(|c| c.retry_class() == RetryClass::Validation)
+            .collect();
+        assert_eq!(v.len(), 3);
+        for c in v {
+            assert!(c.as_str().starts_with("validation."), "{c:?}");
+            assert!(!c.retryable_by_default(), "{c:?}");
+        }
+        // the group name and the class name are the same word, and only the codes above carry it
+        assert_eq!(RetryClass::Validation.as_str(), "validation");
+        assert_eq!(
+            "validation".parse::<RetryClass>().unwrap(),
+            RetryClass::Validation
+        );
+        assert!(
+            ErrorCode::ALL
+                .iter()
+                .all(|c| c.as_str().starts_with("validation.")
+                    == (c.retry_class() == RetryClass::Validation))
+        );
     }
 
     #[test]

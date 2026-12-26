@@ -49,6 +49,11 @@ message EnrollResponse {
   string ca_certificate_pem = 3;
   string cert_serial = 4;
   google.protobuf.Timestamp not_after = 5;
+  // personal or shared, from the token row, never from the request (docs/p0/04 section 8.2). Empty: an
+  // older server; the daemon reads that as "kind unknown" and refuses work, never as shared.
+  string node_kind = 6;
+  // The owner of a personal node, from the token row. Set only when node_kind is personal.
+  optional string owner_user_id = 7;
 }
 
 message RenewCertificateRequest {
