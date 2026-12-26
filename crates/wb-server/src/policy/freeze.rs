@@ -401,6 +401,16 @@ pub(super) fn check_values(layer: &PolicyLayer) -> Result<(), PolicyParseError> 
     const SHAPE: PolicyParseError = PolicyParseError {
         field: "defaultPolicy",
     };
+    // The cap of 1 (docs/p0/08 section 3, docs/p0/03 section 7): an agent that asks for more could
+    // be created and then fail every run, so the creation refuses it, naming the field.
+    if layer
+        .subagents_max_depth
+        .is_some_and(|d| d > MAX_SUBAGENT_DEPTH)
+    {
+        return Err(PolicyParseError {
+            field: "subagents.maxDepth",
+        });
+    }
     let created_at = Timestamp::new(time::OffsetDateTime::UNIX_EPOCH).map_err(|_| SHAPE)?;
     let nil = Uuid::nil();
     let header = Header {
@@ -596,6 +606,15 @@ pub fn freeze(input: &FreezeInput) -> Result<PolicySnapshot, ValidationFailure> 
         },
     };
     let mut snapshot = assemble(header, &rules, &base);
+    // The approval wait counts inside the wall clock (docs/p0/05 section 6.1: approval below
+    // timeout), and this is the value that the run enforces. Rounding up the seconds of the task
+    // could leave it equal to the wall clock, so it is cut to one second below, and to 1 at least.
+    // Only ever lowered: the result stays inside every ceiling.
+    snapshot.shell.approval_timeout_seconds = snapshot
+        .shell
+        .approval_timeout_seconds
+        .min(snapshot.limits.wall_clock_seconds.saturating_sub(1))
+        .max(1);
 
     // The projection drops these tools without a word, so the run fails instead.
     for tool in &agent.tools {
@@ -818,7 +837,33 @@ mod tests {
         };
         let s = freeze(&i).unwrap();
         assert_eq!(s.limits.wall_clock_seconds, 2);
-        assert_eq!(s.shell.approval_timeout_seconds, 2);
+        // Rounded up to 2, then cut to one second below the wall clock.
+        assert_eq!(s.shell.approval_timeout_seconds, 1);
+    }
+
+    #[test]
+    fn the_approval_timeout_is_below_the_wall_clock_whatever_the_rounding() {
+        let run = |timeout_ms, approval_ms| {
+            let mut i = input();
+            i.task = TaskInput {
+                timeout_ms,
+                approval_timeout_ms: approval_ms,
+            };
+            let s = freeze(&i).unwrap();
+            (
+                s.limits.wall_clock_seconds,
+                s.shell.approval_timeout_seconds,
+            )
+        };
+        // A task of 5 s with no approval: the baseline of 900 s is cut to 4.
+        assert_eq!(run(Some(5000), None), (5, 4));
+        // 4500 ms rounds up to 5 s, equal to the wall clock: cut to 4.
+        assert_eq!(run(Some(5000), Some(4500)), (5, 4));
+        // Below: kept. A wall clock of 1 s: at least 1.
+        assert_eq!(run(Some(5000), Some(2000)), (5, 2));
+        assert_eq!(run(Some(1000), None), (1, 1));
+        // No task timeout: the baseline wall clock of 3600 s and approval of 900 s are untouched.
+        assert_eq!(run(None, None), (3600, 900));
     }
 
     #[test]
@@ -1187,7 +1232,8 @@ mod tests {
             );
             let s = freeze(&i).unwrap_or_else(|e| panic!("{}: {e}", t.name()));
             assert_eq!(s.limits.wall_clock_seconds, 600);
-            assert_eq!(s.shell.approval_timeout_seconds, 600);
+            // Equal to the wall clock in the tier: cut to one second below it.
+            assert_eq!(s.shell.approval_timeout_seconds, 599);
             // With no tier at all the baseline holds.
             let mut none = input();
             none.task = i.task;

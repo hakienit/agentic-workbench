@@ -1357,10 +1357,11 @@ async fn t10b18_the_stored_capability_names_the_adapter_and_its_health() {
 
 // ---- WB-012: a clean stop deletes what the agent left ----
 
-/// The switch-only case of the criterion on a clean stop (WB-012 part A): no isolation, so it runs
-/// on every system. It carries no id: the profiles are `d_sandbox.rs` and `d_container.rs`.
+/// 12A-10 (WB-012 part A) with the isolation switch only, so it runs on every system and is the case
+/// `scripts/check.sh` counts. The sandbox and container cases are `t12a10p_` (`d_sandbox.rs`) and
+/// `t12a10c_` (`d_container.rs`), which their own jobs run.
 #[tokio::test]
-async fn a_clean_stop_deletes_out_home_and_tmp_without_isolation() {
+async fn t12a10_a_clean_stop_deletes_out_home_and_tmp_without_isolation() {
     let mut node = Node::new("").await;
     node.start(&[]);
     let prompt = node.leaving();

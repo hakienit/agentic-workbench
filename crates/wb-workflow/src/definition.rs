@@ -20,6 +20,11 @@ pub const DEFAULT_CANCEL_GRACE_MS: u64 = 30_000;
 const DEFAULT_BACKOFF: (u64, f64, u64) = (5_000, 2.0, 60_000);
 /// The largest number that a JSON reader in JavaScript keeps exactly (`docs/p0/08` section 3).
 const MAX_SAFE_INT: u64 = (1 << 53) - 1;
+/// No document names a limit on the tasks of a definition or on `maxRetries`; these are chosen here
+/// (reported to the EM). 50 tasks keep the copy of the run `inputs` that each started task holds
+/// small next to the 64 KiB body, and 10 retries are far above the defaults (0 to 2) of 05 section 6.1.
+pub const MAX_TASKS: usize = 50;
+pub const MAX_RETRIES: u64 = 10;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -196,6 +201,10 @@ fn count_ok(n: Option<u64>) -> bool {
     n.is_none_or(|n| n <= MAX_SAFE_INT)
 }
 
+fn retries_ok(n: Option<u64>) -> bool {
+    n.is_none_or(|n| n <= MAX_RETRIES)
+}
+
 /// One task: its strings, numbers and retry fields. `i` is its place in the list.
 fn check_task(i: usize, task: &TaskSpec) -> Result<(), DefinitionError> {
     if !valid_task_key(&task.task_key) {
@@ -238,7 +247,7 @@ fn check_task(i: usize, task: &TaskSpec) -> Result<(), DefinitionError> {
         ("testing", &retry.testing),
     ] {
         let Some(class) = class else { continue };
-        if !count_ok(class.max_retries) {
+        if !retries_ok(class.max_retries) {
             return Err(error(
                 task_path(i, &format!("retry.{name}.maxRetries")),
                 "is out of range",
@@ -292,6 +301,12 @@ fn check_task(i: usize, task: &TaskSpec) -> Result<(), DefinitionError> {
 pub fn check(spec: &Spec) -> Result<(), DefinitionError> {
     if spec.tasks.is_empty() {
         return Err(error("spec.tasks", "needs at least one task"));
+    }
+    if spec.tasks.len() > MAX_TASKS {
+        return Err(error(
+            "spec.tasks",
+            "has more tasks than a definition may hold",
+        ));
     }
     for (i, task) in spec.tasks.iter().enumerate() {
         check_task(i, task)?;
@@ -565,6 +580,33 @@ mod tests {
         assert_eq!(failure(with(None, DEFAULT_TIMEOUT_MS)).0, field);
         assert!(check(&spec(with(None, DEFAULT_TIMEOUT_MS - 1))).is_ok());
         assert_eq!(failure(with(Some(5000), 0)).0, field);
+    }
+
+    #[test]
+    fn the_task_count_and_max_retries_have_a_boundary() {
+        let tasks = |n: usize| {
+            (0..n)
+                .map(|i| task(&format!("t{i}"), &[]))
+                .collect::<Vec<_>>()
+        };
+        assert!(check(&spec(tasks(MAX_TASKS))).is_ok());
+        assert_eq!(
+            failure(tasks(MAX_TASKS + 1)),
+            (
+                "spec.tasks".into(),
+                "has more tasks than a definition may hold"
+            )
+        );
+        let with = |n: u64| {
+            let mut t = task("a", &[]);
+            t["retry"] = json!({"infrastructure": {"maxRetries": n}});
+            vec![t]
+        };
+        assert!(check(&spec(with(MAX_RETRIES))).is_ok());
+        assert_eq!(
+            failure(with(MAX_RETRIES + 1)).0,
+            "spec.tasks[0].retry.infrastructure.maxRetries"
+        );
     }
 
     #[test]

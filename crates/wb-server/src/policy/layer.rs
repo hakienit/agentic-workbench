@@ -169,7 +169,7 @@ mod tests {
                         "allowIpLiterals": true, "allowPrivateRanges": false, "allowPlainHttp": true},
             "shell": {"mode": "approval", "allow": [["git", "status"]], "approvalTimeoutSeconds": 60},
             "tools": {"allow": ["fs.read"], "deny": ["fs.write"], "mcpServers": ["docs"]},
-            "subagents": {"allowed": false, "maxDepth": 2},
+            "subagents": {"allowed": false, "maxDepth": 0},
             "limits": {"wallClockSeconds": 1, "toolCallTimeoutSeconds": 2, "memoryMb": 3,
                        "maxProcesses": 4, "cpuCores": 5, "maxFileBytes": 6, "maxEventBytes": 7,
                        "maxEvents": 8, "maxArtifactBytes": 9, "maxPolicyDenials": 10}
@@ -198,7 +198,7 @@ mod tests {
         assert_eq!(l.tools_deny, Some(vec!["fs.write".to_owned()]));
         assert_eq!(l.mcp_servers, Some(vec!["docs".to_owned()]));
         assert_eq!(l.subagents_allowed, Some(false));
-        assert_eq!(l.subagents_max_depth, Some(2));
+        assert_eq!(l.subagents_max_depth, Some(0));
         let n = &l.limits;
         let got = [
             n.wall_clock_seconds,

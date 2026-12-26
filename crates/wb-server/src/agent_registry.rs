@@ -515,6 +515,10 @@ mod tests {
                 json!({"network": {"allow": [{"host": "Bad Host!", "ports": [443]}]}}),
                 "defaultPolicy.network.allow",
             ),
+            (
+                json!({"subagents": {"maxDepth": 2}}),
+                "defaultPolicy.subagents.maxDepth",
+            ),
             (json!({"unknown": {}}), "defaultPolicy"),
             (json!({"network": {"x": 1}}), "defaultPolicy"),
             (json!({"limits": {"memoryMb": "1"}}), "defaultPolicy"),
@@ -530,6 +534,9 @@ mod tests {
     #[test]
     fn a_policy_that_sets_agent_tools_in_the_list_of_the_field_is_the_one_source_rule() {
         // `tools.deny` is allowed in the policy of an agent; `tools.allow` is not (2.3).
+        for depth in [0, 1] {
+            run(json!({"defaultPolicy": {"subagents": {"maxDepth": depth}}})).unwrap();
+        }
         let ok = run(json!({"defaultPolicy": {"tools": {"deny": ["agent.delegate"]}}})).unwrap();
         assert_eq!(
             ok.default_policy.unwrap(),

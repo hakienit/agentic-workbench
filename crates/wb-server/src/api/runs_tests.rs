@@ -432,6 +432,27 @@ async fn the_relay_switch_off_and_a_missing_key_fail_the_run_with_the_credential
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_audit_record_of_a_submit_holds_the_request_id_and_no_input() {
+    let w = world().await;
+    let def = definition(&w, "wf", vec![task("a", w.agent, &[])]).await;
+    let mut req = request(&w, def, "k", &w.caller);
+    let rid = Uuid::now_v7();
+    req.request_id = Some(rid);
+    req.inputs = json!({"secret": "hunter2-value"});
+    w.state.workflow.submit_run(&req).await.unwrap();
+    let rows = text_rows(
+        &w,
+        "SELECT details ->> 'requestId', details::text FROM audit_record WHERE action = 'run.submitted'",
+        None,
+    )
+    .await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0], rid.to_string());
+    assert!(!rows[0][1].contains("hunter2"), "{}", rows[0][1]);
+    w.db.drop_database().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_oldest_enabled_key_is_named_by_the_snapshot_and_the_timeout_never_exceeds_the_wall_clock()
  {
     let w = world().await;
@@ -1325,5 +1346,30 @@ async fn a_short_timeout_runs_with_a_clamped_approval_and_an_explicit_one_above_
             .contains("spec.tasks[0].approval.timeoutMs"),
         "{failure}"
     );
+    w.db.drop_database().await;
+}
+
+/// An agent that asks for `subagents.maxDepth` 2 cannot run (the cap is 1), so its creation is
+/// refused at the route with the field, instead of accepted and failing every run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_with_a_subagent_depth_above_the_cap_is_refused_at_creation() {
+    let w = world().await;
+    let uri = format!("/api/v1/projects/{}/agent-definitions", w.project);
+    let body = |depth: u32| {
+        json!({"name": format!("d{depth}"), "frameworkId": "claude-code", "promptTemplate": "p",
+               "tools": ["fs.read"], "defaultPolicy": {"subagents": {"maxDepth": depth}}})
+    };
+    let (status, e) = send(&w, &w.caller, "POST", &uri, None, Some(body(2))).await;
+    assert_eq!(status, 422, "{e}");
+    assert_eq!(e["error"]["field"], "defaultPolicy.subagents.maxDepth");
+    assert_eq!(
+        w.db.count("SELECT count(*) FROM agent_definition WHERE name = 'd2'")
+            .await,
+        0
+    );
+    for depth in [0, 1] {
+        let (status, e) = send(&w, &w.caller, "POST", &uri, None, Some(body(depth))).await;
+        assert_eq!(status, 201, "{e}");
+    }
     w.db.drop_database().await;
 }

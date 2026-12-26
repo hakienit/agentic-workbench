@@ -254,6 +254,30 @@ After a migration, an older `wb-server` refuses to start: it reports "database s
 newer wb-server". There is no down-migration. To go back, restore the backup into an empty `wb-pg-data`
 volume and start the old image; changes made after the backup are lost.
 
+### Upgrade that adds the kind and owner of a node (migration 0003)
+
+After this upgrade every node that was enrolled before refuses all work until it is enrolled again, personal
+and shared. This is meant: the node does not know its kind and owner yet, and it does not guess. The log of
+the node says so. The migration 0003 is applied, so the old server image does not start again (see above).
+
+Order, and do not change it: upgrade the server first, then the daemon, then enroll. A server of the old
+version does not send the kind of the node, so an enrollment there changes nothing.
+
+For each node:
+
+1. Create a re-enrollment token for that same node. An ordinary token makes a new node.
+2. On the node, run `wb-daemon enroll --force` with that token. This keeps the node id, the spool and the
+   grants.
+3. For a shared node, an installation administrator then activates it again.
+
+Also note:
+
+- An older daemon cannot read the new `node.toml`. To go back to an older daemon, enroll the node again.
+- Every new enrollment clears the acceptance of a rootful runtime for that node. Accept it again if you
+  want it.
+- At a clean stop the daemon deletes the folders `home/`, `tmp/` and `out/` of an attempt. It copies the
+  evidence first.
+
 ## Break-glass: remove a leaked secret from stored data
 
 Use this only when a secret reached the event log or the audit log (both are append-only, and normal

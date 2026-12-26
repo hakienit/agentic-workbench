@@ -15,6 +15,7 @@ use n_common::world;
 use n_common::*;
 use r_common::*;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use support::Client;
 use support::node_client as nc;
 use wb_proto::pb;
@@ -183,6 +184,19 @@ async fn t11a04_a_workflow_definition_of_one_task_is_stored() {
     assert_eq!(task["agentDefinitionId"], agent.as_str());
     assert_eq!(task["idempotent"], true);
     assert_eq!(task["requiredEvidence"], json!(["report.md"]));
+    // The request left it out: what is stored is the typed spec, not the bytes of the request.
+    assert_eq!(task["dependsOn"], json!([]));
+
+    // ADR-0035 point 5: the hash is the SHA-256 of the JSON of that stored spec.
+    let column = |name: &str| format!("SELECT {name} FROM workflow_definition");
+    let spec = texts(&w.owner, &column("spec::text")).await.pop();
+    let spec: Value = serde_json::from_str(&spec.expect("the spec")).expect("JSON");
+    assert_eq!(spec, made["spec"]);
+    let want: String = Sha256::digest(serde_json::to_vec(&spec).expect("JSON"))
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(texts(&w.owner, &column("spec_sha256")).await, [want]);
 
     let list = body(&read(&maintainer, &workflows_of(&t.project)).await, 200);
     assert_eq!(list["items"], json!([made]));

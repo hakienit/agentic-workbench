@@ -12,6 +12,7 @@ use b_common::*;
 use r_common::*;
 use serde_json::{Value, json};
 use support::{Client, Response};
+use wb_domain::ids::SecretRefId;
 use wb_domain::policy::PolicySnapshot;
 
 const KEY: &str = "Idempotency-Key";
@@ -20,16 +21,24 @@ const KEY: &str = "Idempotency-Key";
 async fn relay_world(relay: bool) -> World {
     let switch = if relay { "true" } else { "false" };
     let w = world_with(|o| o.env("WB_API_KEY_RELAY_VERIFIED", switch)).await;
-    // The installation key of the provider; its bytes are a placeholder that nothing opens.
+    add_key(&w, "anthropic", "k", 0, false).await;
+    w
+}
+
+/// An installation key of the provider, created this many days ago. Its bytes are a placeholder
+/// that nothing opens.
+async fn add_key(w: &World, provider: &str, name: &str, days: u32, disabled: bool) -> uuid::Uuid {
+    let id = uuid::Uuid::now_v7();
+    let disabled_at = if disabled { "now()" } else { "NULL" };
     let sql = format!(
         "INSERT INTO secret_ref (id, purpose, provider, name, ciphertext, wrapped_dek, key_id,
-                                 created_by)
-         VALUES ('{}', 'model_api_key', 'anthropic', 'k', '\\x00', '\\x00', 'k', '{}')",
-        uuid::Uuid::now_v7(),
+                                 created_by, created_at, disabled_at)
+         VALUES ('{id}', 'model_api_key', '{provider}', '{name}', '\\x00', '\\x00', 'k', '{}',
+                 now() - interval '{days} days', {disabled_at})",
         w.admin_id
     );
     w.owner.batch_execute(&sql).await.expect("the key");
-    w
+    id
 }
 
 /// A tenancy with one agent that reads files, and a workflow of these task keys, each depending on
@@ -87,6 +96,31 @@ async fn submit_raw(c: &Client, project: &str, key: &str, bytes: &str) -> Respon
 async fn submit(c: &Client, r: &Ready, key: &str) -> Response {
     let request = json!({"workflowDefinitionId": r.definition, "inputs": {"repo": "r", "n": 1}});
     submit_raw(c, &r.t.project, key, &request.to_string()).await
+}
+
+/// Submits the definition with no inputs; the run must start. Returns its first execution.
+async fn start(w: &World, t: &Tenancy, key: &str, definition: &str) -> Value {
+    let request = json!({"workflowDefinitionId": definition, "inputs": {}});
+    let answer = submit_raw(&w.admin, &t.project, key, &request.to_string()).await;
+    let run = body(&answer, 202);
+    assert_eq!(run["state"], "running", "{key}: {run}");
+    let got = body(&read(&w.admin, &run_url(&id_of(&run))).await, 200);
+    got["tasks"][0]["executions"][0].clone()
+}
+
+/// The stored input of the execution, and the policy snapshot it holds.
+async fn stored_execution(w: &World, execution: &Value) -> (Value, PolicySnapshot) {
+    let sql = format!(
+        "SELECT ARRAY[e.input::text, s.content::text] FROM agent_execution e
+         JOIN execution_policy_snapshot s ON s.id = e.policy_snapshot_id WHERE e.id = '{}'",
+        id_of(execution)
+    );
+    let row = w.owner.query_one(&sql, &[]).await.expect("the execution");
+    let both: Vec<String> = row.get(0);
+    (
+        serde_json::from_str(&both[0]).expect("JSON"),
+        PolicySnapshot::from_json(both[1].as_bytes()).expect("a snapshot of C4"),
+    )
 }
 
 async fn runs(w: &World) -> i64 {
@@ -401,14 +435,82 @@ async fn t11a12_the_run_record_names_the_shell_entry_that_was_left_out() {
         agent["defaultPolicy"] = json!({"shell": {"mode": "allowlist", "allow": allow}});
         let agent = mk_agent(&w.admin, &t.project, agent).await;
         let definition = mk_workflow(&w, &t, name, &agent, &["analyze"]).await;
-        let request = json!({"workflowDefinitionId": definition, "inputs": {}});
-        let answer = submit_raw(&w.admin, &t.project, name, &request.to_string()).await;
-        let run = body(&answer, 202);
-        assert_eq!(run["state"], "running", "{name}: {run}");
-        let got = body(&read(&w.admin, &run_url(&id_of(&run))).await, 200);
-        let execution = &got["tasks"][0]["executions"][0];
-        assert_eq!(execution["leftOutShellCommands"], left_out, "{name}: {got}");
+        let execution = start(&w, &t, name, &definition).await;
+        assert_eq!(
+            execution["leftOutShellCommands"], left_out,
+            "{name}: {execution}"
+        );
+        // What the worker gets: an empty projection, or one that keeps the spaced entry, would
+        // still pass the check above.
+        let (input, _) = stored_execution(&w, &execution).await;
+        let tools = input["tools"].as_array().expect("tools");
+        assert!(
+            tools.iter().any(|tool| tool["name"] == "fs.read"),
+            "{name}: {input}"
+        );
+        let shell: Vec<&Value> = input["permissions"]
+            .as_array()
+            .expect("permissions")
+            .iter()
+            .filter(|p| p["resource"] == "shell")
+            .collect();
+        let want = json!(
+            {"resource": "shell", "target": "git status", "access": "execute", "effect": "allow"}
+        );
+        assert_eq!(shell, [&want], "{name}: {input}");
     }
+    w.server.finish().await;
+}
+
+/// The stored input holds the smaller of the timeout of the task and the wall clock of the snapshot,
+/// and the wall clock when the task sets none. No criterion id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_input_timeout_is_the_smaller_of_the_task_and_the_wall_clock() {
+    let w = relay_world(true).await;
+    let t = tenancy(&w, "timeout").await;
+    // The wall clock is in whole seconds, so 1500 ms under a wall clock of 2 s is the task's value.
+    for (name, agent_seconds, task_ms, clock_seconds, want_ms) in [
+        ("task-smaller", None, Some(1500), 2, 1500),
+        ("clock-smaller", Some(60), Some(90_000), 60, 60_000),
+        ("unset", Some(60), None, 60, 60_000),
+        ("unset-baseline", None, None, 3600, 3_600_000),
+    ] {
+        let mut agent = repo_analyst();
+        agent["name"] = json!(name);
+        if let Some(seconds) = agent_seconds {
+            agent["defaultPolicy"] = json!({"limits": {"wallClockSeconds": seconds}});
+        }
+        let agent = mk_agent(&w.admin, &t.project, agent).await;
+        let mut only = task("analyze", &agent, &[]);
+        if let Some(ms) = task_ms {
+            only["timeoutMs"] = json!(ms);
+        }
+        let request = workflow(name, vec![only]);
+        let made = post(&w.admin, &workflows_of(&t.project), request).await;
+        let definition = id_of(&body(&made, 201));
+        let execution = start(&w, &t, name, &definition).await;
+        let (input, snapshot) = stored_execution(&w, &execution).await;
+        assert_eq!(snapshot.limits.wall_clock_seconds, clock_seconds, "{name}");
+        assert_eq!(input["timeoutMs"], want_ms, "{name}: {input}");
+    }
+    w.server.finish().await;
+}
+
+/// The snapshot names the oldest enabled installation key of the provider. No criterion id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_snapshot_names_the_oldest_enabled_key_of_the_provider() {
+    let w = relay_world(true).await;
+    let r = ready(&w, "keys", &["analyze"]).await;
+    // Added after the key of `relay_world`, so its id is larger: only `created_at` can pick it.
+    let oldest = add_key(&w, "anthropic", "oldest", 2, false).await;
+    add_key(&w, "anthropic", "disabled", 3, true).await;
+    add_key(&w, "openai", "other-provider", 4, false).await;
+    let execution = start(&w, &r.t, "k1", &r.definition).await;
+    let (_, snapshot) = stored_execution(&w, &execution).await;
+    assert_eq!(
+        snapshot.credential.secret_ref,
+        Some(SecretRefId::from_uuid(oldest))
+    );
     w.server.finish().await;
 }
 

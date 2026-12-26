@@ -344,6 +344,7 @@ impl NativeBackend {
                 details: json!({
                     "workflowDefinitionId": req.workflow_definition_id.to_string(),
                     "projectId": req.project_id.to_string(),
+                    "requestId": req.request_id.map(|r| r.to_string()),
                 }),
                 client_ip: req.client_ip,
             },

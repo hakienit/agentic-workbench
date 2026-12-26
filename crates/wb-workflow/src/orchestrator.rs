@@ -108,30 +108,6 @@ pub fn fail_validation() -> Result<Step, PlanError> {
     )
 }
 
-/// The sub-state of a running run from its tasks (docs/p0/05 section 2, ĐX-05-2): what needs a
-/// person comes first. Each item is a task and the state of its current execution.
-pub fn derive_sub_state(
-    tasks: &[(WorkflowTaskState, Option<AgentExecutionState>)],
-) -> Option<RunSubState> {
-    use AgentExecutionState as E;
-    use WorkflowTaskState as T;
-    let any = |state: T| tasks.iter().any(|(t, _)| *t == state);
-    if any(T::Suspended) {
-        Some(RunSubState::Suspended)
-    } else if any(T::WaitingForApproval) {
-        Some(RunSubState::WaitingForApproval)
-    } else if any(T::Retrying) {
-        Some(RunSubState::Retrying)
-    } else if tasks
-        .iter()
-        .any(|(t, e)| *t == T::Running && matches!(e, Some(E::Created | E::Queued | E::Assigned)))
-    {
-        Some(RunSubState::WaitingForExecution)
-    } else {
-        None
-    }
-}
-
 /// R3, R5, T1, T2 with E1 and E2, and R6, in the order of the table of `docs/p0/05` section 12.1:
 /// the two run events, `TASK_CREATED` per task, `pending` per task, `running` per task without a
 /// dependency, then the sub-state. "Per task" is the order of `tasks`.
@@ -186,7 +162,6 @@ pub fn plan_start(tasks: &[TaskNode<'_>]) -> Result<StartPlan, PlanError> {
     )
     .map_err(|_| PlanError::Refused("E2"))?;
     let mut started = Vec::new();
-    let mut after = vec![(WorkflowTaskState::Pending, None); tasks.len()];
     for (task, node) in tasks.iter().enumerate() {
         if !node.depends_on.is_empty() {
             continue;
@@ -208,26 +183,25 @@ pub fn plan_start(tasks: &[TaskNode<'_>]) -> Result<StartPlan, PlanError> {
             execution: true,
             row: t2.row,
         });
-        after[task] = (t2.to, Some(e2.to));
         started.push(task);
     }
     if started.is_empty() {
         return Err(PlanError::NoRootTask);
     }
-    let sub_state = derive_sub_state(&after);
-    // R6 only when the sub-state is not the one it was (`None` after R5).
-    if sub_state.is_some() {
-        steps.push(run_step(
-            Some(WorkflowRunState::Running),
-            RunTrigger::SubStateRecomputed,
-            &RunGuard {
-                sub_state_changed: true,
-                ..RunGuard::default()
-            },
-            sub_state,
-            "R6",
-        )?);
-    }
+    // Every execution that this plan makes is `queued` and waits for a node: the one sub-state that
+    // this wave can reach. Part B names the condition that holds it; other sub-states come with
+    // the steps that make them (approval, retry, suspend).
+    let sub_state = Some(RunSubState::WaitingForExecution);
+    steps.push(run_step(
+        Some(WorkflowRunState::Running),
+        RunTrigger::SubStateRecomputed,
+        &RunGuard {
+            sub_state_changed: true,
+            ..RunGuard::default()
+        },
+        sub_state,
+        "R6",
+    )?);
     Ok(StartPlan {
         steps,
         started,
@@ -360,32 +334,6 @@ mod tests {
         assert_eq!(
             fail_validation(),
             Ok(run(Some(R::Validating), R::Failed, None, "R4"))
-        );
-    }
-
-    #[test]
-    fn the_sub_state_puts_what_needs_a_person_first() {
-        use AgentExecutionState as E;
-        let queued = (T::Running, Some(E::Queued));
-        let running = (T::Running, Some(E::Running));
-        assert_eq!(derive_sub_state(&[]), None);
-        assert_eq!(derive_sub_state(&[(T::Pending, None)]), None);
-        assert_eq!(derive_sub_state(&[running]), None);
-        assert_eq!(
-            derive_sub_state(&[queued]),
-            Some(RunSubState::WaitingForExecution)
-        );
-        assert_eq!(
-            derive_sub_state(&[queued, (T::Retrying, None)]),
-            Some(RunSubState::Retrying)
-        );
-        assert_eq!(
-            derive_sub_state(&[(T::Retrying, None), (T::WaitingForApproval, None), queued]),
-            Some(RunSubState::WaitingForApproval)
-        );
-        assert_eq!(
-            derive_sub_state(&[queued, (T::Suspended, None), (T::WaitingForApproval, None)]),
-            Some(RunSubState::Suspended)
         );
     }
 }

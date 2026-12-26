@@ -98,6 +98,6 @@ pub type EncodeFn = fn(&EventPayload) -> serde_json::Value;
 
 /// The `tools` and `permissions` of `AgentExecutionInput` as a pure function of the frozen
 /// snapshot (`docs/p0/08` section 3): `wb-server::policy::projection`, given at construction like
-/// `freeze`. ADR-0035 names two functions; `AgentExecutionInput` needs this third one at step E2
-/// (reported to the EM: the ADR needs one line).
+/// `freeze`. ADR-0035 names this one with `freeze` and the event encoder: three functions
+/// that `wb-server` gives at construction.
 pub type ProjectFn = fn(&PolicySnapshot) -> (Vec<ToolDefinition>, Vec<Permission>);
