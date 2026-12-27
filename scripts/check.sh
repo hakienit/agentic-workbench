@@ -214,6 +214,8 @@ for k in t10i02_ t10i04_ t10i05_ t10i07_ t10i09_; do expected+=("10I=$k"); done
 for i in 01 02 03 04 05 06 07 08 09 10 12; do expected+=("12A=t12a${i}_:1:1"); done
 for i in 01 02 03 04 05 20 22; do expected+=("12B=t12b${i}_:1:1"); done
 expected+=("12B=t12b21a_:1:1")
+# T9b: the 18 server tests of 12B-26 (runs_tests.rs, policy.rs); at least 18, so a removed test cannot hide.
+expected+=("12B=t12b26u_:18")
 i=1; while [ "$i" -le 15 ]; do expected+=("11A=t11a$(printf %02d "$i")_:1:1"); i=$((i + 1)); done
 expected+=("CI-01=ci01" "CI-02=ci02" "CI-03=ci03" "CI-06=ci06" "CI-07=ci07" "CI-11=ci11" "CI-05=ci05")
 expected+=("CI-08=t3b26" "CI-08=t3b27" "CI-10=t3c06")
