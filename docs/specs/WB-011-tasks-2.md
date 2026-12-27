@@ -11,6 +11,8 @@ Spec: `docs/specs/WB-011.md`, approved by "Quyết định thay PM (advisor) 11"
 
 Not in these two waves: parts C to G. Part D waits for part B, because `FetchSecret` needs an execution that E3 has assigned. They are ordered in `WB-012-tasks-2.md` 2.2.
 
+**Condition for part B, and for the split of part C: T19 of `WB-012-tasks-2.md` is merged before 11B-T5**, the first dispatch by a server. T19 takes the hash of `result.json` out of `EXECUTION_COMPLETED` (ADR-0033 point 13). From part B on a daemon keeps the worker streams of real dispatches in its spool and does not send them. A daemon of part C on the same data folder could send such a stream, and the server would store the hash for ever. If T19 was not merged before 11B-T5, the split of part C must say why such a spool is refused.
+
 What each open answer holds back in part B:
 
 | Answer | Holds back |
@@ -150,7 +152,7 @@ Ending an execution with `policy.revoked` stays inside the dispatcher; T3 never 
 | 3 | 11B-T2 dispatcher and `freeze` | backend (server) | T1 |
 | 3 | 11B-T3 outbox, receipts, leases, two events | backend (server, second engineer) | T1, and the four functions of 3.4 from T2 |
 | 2 | 11B-T4 daemon | backend (daemon) | nothing of the server; the fake plane of `n_common` is enough |
-| 2 | 11B-T5 tests | qa | harness at once; green after T2 to T4 |
+| 2 | 11B-T5 tests | qa | harness at once; no run with a dispatch before T19 of `WB-012-tasks-2.md` is merged; green after T2 to T4 |
 
 ### 11B-T0. Field and migration
 - Tier: standard. securityReview: no. Files: `crates/wb-server/src/api/dto.rs`, `openapi.json`, `apps/web/src/api/schema.d.ts`, the new migration, `freeze.json` (architect).

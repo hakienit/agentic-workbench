@@ -98,7 +98,7 @@ Lanes with disjoint files:
 3. Wave 5, two lanes: part D of WB-011 (key and relay, on the result of 11D-T0) with 12B-06 and 12B-07; part E of WB-011 with WB-012 part C. Both touch `node_gateway/service.rs`, so the RPC skeletons come first, in one task. The command half of WB-012 part C (`break_glass.rs` of server and store, one migration) shares no file with part B and may run beside Wave 3 once the conditions of T16 are met.
 4. WB-012 part D: any time after 12-PM-1, but not while a task of WB-011 changes `supervisor/attempt.rs`.
 5. Part F of WB-011, then the gate.
-6. **Drop the hash from the result reference** (ADR-0033 point 13; a task of its own). Merged before Wave 4, because WB-011 part C stores the first `EXECUTION_COMPLETED`. It does not wait for 12-PM-9. It removes `sha256` from the reference to a result above the event limit (`docs/p0/03` §3.2, `finish` in `crates/wb-worker/src/run.rs`, `Check::redacted` in `crates/wb-daemon/src/supervisor/frames.rs`, with their tests), and the SHA-256 of cut tool arguments and results from `docs/p0/03` §4 point 8, which is not built. A contract change with its own entry in `docs/p0/contracts/change-procedure.md`.
+6. **Drop the hash from the result reference** (ADR-0033 point 13; a task of its own). Merged before the first dispatch by a server in Wave 3 (11B-T5), because a daemon of part B keeps worker streams in its spool and a daemon of part C could send them (T19, "Order"). It does not wait for 12-PM-9. It removes `sha256` from the reference to a result above the event limit (`docs/p0/03` §3.2, `finish` in `crates/wb-worker/src/run.rs`, `Check::redacted` in `crates/wb-daemon/src/supervisor/frames.rs`, with their tests), and the SHA-256 of cut tool arguments and results from `docs/p0/03` §4 point 8, which is not built. A contract change with its own entry in `docs/p0/contracts/change-procedure.md` (entry 11). Task text: T19 in section 4.
 
 **Migration numbers have one owner, the solution-architect.** 0004 is the next free one. Two changes want it: the waiting reason (Wave 3) and the redaction columns of evidence (WB-012 part C). The one that merges first takes 0004; the number is given at the merge, never in a branch.
 
@@ -442,6 +442,61 @@ if { [ "${WB_SERVICE_TESTS:-}" != 1 ] || [ "${RUNNER_ENVIRONMENT:-}" != github-h
 - Fix: the cases that expect success use a long budget (for example 30 s: they return as soon as the state is reached, so they stay fast); the cases that expect a refusal by timeout keep `SOON`. No change to product code; no assertion is weakened.
 - Check: the test passes 200 times in a loop under load (run the daemon tests in parallel with a busy loop).
 
+### T19. Drop the hash from the result reference
+
+- Source: ADR-0033 point 13; item 6 of section 2.2; entry 11 of `docs/p0/contracts/change-procedure.md`, which holds the shape before and after, and the compatibility.
+- Tier: standard. securityReview: yes. The security-reviewer read entry 11 and this task on 2026-12-27 and accepted them with text fixes, which are in this version. **Code may start.** The diff is still to be read.
+- Order: merged **before 11B-T5**, the first dispatch by a server (WB-011 part B). "Before part C" is too late: a daemon of part B keeps the worker streams of real dispatches in its spool, and a daemon of part C on the same data folder could send them. If T19 merges later than that, part C must say why such a spool is refused.
+- It waits for no PM question, not for 12-PM-9 either. It shares no file with 11B-T0 to 11B-T4 and may run beside them.
+- Problem: a break-glass redaction clears a hash only in the evidence row and in `EVIDENCE_CREATED`. Today a result above the event limit puts the hash of `result.json` into `EXECUTION_COMPLETED` too. There it would stay, and a viewer could confirm a guess of a weak secret.
+- There are two writers of the reference, and both change:
+  - the worker: `finish` in `crates/wb-worker/src/run.rs` (about line 650), when the event is refused as too large;
+  - the daemon: `Check::redacted` in `crates/wb-daemon/src/supervisor/frames.rs` (about line 263), when redaction makes the event too large.
+
+**T19a, backend-engineer.** Files: `crates/wb-worker/src/run.rs`, `crates/wb-worker/src/run/tests.rs`, `crates/wb-daemon/src/supervisor/frames.rs`, `Cargo.toml` and `Cargo.lock` (version only).
+- **Condition: the version of the workspace goes from 0.1.0 to 0.1.1 in the same commit.** For `container` the worker does not ship with the daemon: it is inside an image that the operator builds. The probe compares only `wb-worker <version>`, so an old image of version 0.1.0 would pass, and its worker would still send the hash. With the new version the existing check refuses it (`version_differs`), and the operator builds the image again. Not the minor number: the server judges it, and a server that is not updated yet would refuse the node. Fixtures that say "0.1.0" as the version of a daemon stay valid.
+  Alternative, if the version may not change: `Check::redacted` rebuilds every `output` with `truncated: true` and `evidencePath: "result.json"` (entry 11 says why it is not chosen).
+- Worker: `finish` gets a `bool`, "`result.json` was announced", in the place of `result_sha256`. The reference gets `evidencePath` only when it is true, as today.
+- Daemon: the field `result_sha256` of `Check` and the lines that fill it go. `Check.paths` knows already whether `result.json` was announced.
+- Nothing else changes: `EVIDENCE_CREATED` keeps its `sha256`, and so do the copy, the upload path and the limits. No change in `proto/`, `crates/wb-domain/` or `freeze.json`, not even a comment.
+- **Tests to rewrite, never weaken.** Both pin the hash in the reference today. Each becomes an exact comparison of the whole `output`, and keeps the control that the `EVIDENCE_CREATED` of `result.json` holds the hash:
+  - `an_output_above_64_kib_becomes_a_reference_to_result_json` in `run/tests.rs` (about line 266);
+  - `a_completed_output_that_grows_too_large_becomes_a_reference` in `frames.rs` (about line 549), which looks only for parts of the text today.
+- New unit test, one for each writer: `result.json` was not announced, and `output` is exactly `{"truncated": true}`. Both pass on the old code too. Report them as controls, not as proof of the change.
+
+**T19b, qa-engineer.** File: new `crates/wb-acceptance/tests/d_result_reference.rs`; not `d_supervisor.rs`, which 11B-T5 changes. It uses the harness of `support/node.rs` and changes nothing on the machine. It can be written beside T19a. Each test is seen to fail on the code and the text before the change.
+- `t12c52a_the_worker_puts_no_hash_into_the_result_reference`: the real worker with the fake agent. `["replay", file]` gets a copy of `recording()` whose last `result` line holds a text of 70,000 characters.
+- `t12c52a_the_daemon_puts_no_hash_into_the_result_reference`: the fake worker. It announces `result.json` and `transcript.ndjson`, then sends `execution.completed` with an `output` below 64 KiB that redaction makes larger, as `t10b09` does with its keys. The keys stand only in `output`. `result.json` holds none, else the daemon redacts its copy and the hash of the copy is no longer H.
+- Both assert:
+  - the run is a success, with exactly one `EXECUTION_COMPLETED`;
+  - its `output` is exactly `{"evidencePath": "result.json", "truncated": true}`;
+  - the hash H, taken from the `EVIDENCE_CREATED` of `result.json`, is the SHA-256 of the copy in `artifacts/`;
+  - a search for H through every stored event of the worker stream and of the daemon streams finds it in exactly one event, that `EVIDENCE_CREATED`. This is the control as well: a search that finds nothing fails;
+  - H stands exactly once in the raw bytes of all `.seg` files below `spool/`. This count is needed beside the search above, because `streams()` in `support/feed.rs` stops without a word at the first record that it cannot decode.
+- `t12c52a_the_adapter_spec_asks_for_no_hash_outside_the_evidence`: reads `docs/p0/03` and compares exact texts. In §3.2 the new text ``{"evidencePath": "result.json", "truncated": true}`` is there, and the old text ``{"evidencePath": "result.json", "sha256": "...", "truncated": true}`` is nowhere in the file. In §4 point 8 the new sentence of T19c is there, and the old words "và SHA-256 của bản đầy đủ" are nowhere in the file. It does not ask that `sha256` is absent: the rule of §3.2 is one long line that may name the hash of the evidence row, and the section on the scan of `out/` keeps its SHA-256.
+
+**T19c, solution-architect.** Docs, in the same commit as the code:
+- `docs/p0/03` §3.2: the reference becomes `{"evidencePath": "result.json", "truncated": true}`, or `{"truncated": true}` when `result.json` was not announced. One sentence is added: the hash is only in `EVIDENCE_CREATED` and in the evidence row (ADR-0033 point 13).
+- `docs/p0/03` §4 point 8, the last sentence becomes: "Phần bị cắt mang `truncated = true` và `originalBytes`; bản đầy đủ nằm trong transcript."
+- ADR-0033, Context (line 8, which says that `EXECUTION_COMPLETED` carries the hash) and point 13 ("This ADR does not make that change", and the order "before WB-011 part C"): a dated note that the change is made by T19, and that the order was before 11B-T5.
+- `docs/p0/08` §12a, first line of the addition of 2026-12-27: the code change of point 13 is no longer open.
+- `docs/specs/WB-010-tasks.md` 10.6, "Frames": a dated note that the reference has no `sha256` any more.
+- Entry 11: status and the names of the reviewers.
+- `docs/p0/06` needs no change: §4 and §10 name no hash of the reference. The hash of `EVIDENCE_CREATED`, the one of a placeholder and `commandSha256` stay.
+
+**What this proves of 12C-52** (approved by advisor decision 21). Only the event part of half (a), on the node. The columns of (a) need the ingest and the evidence store (WB-011 parts C and E); half (b) needs the command of WB-012 part C. So 12C-52 is never reported as passed by this task. `check.sh` does not count keys of 12C and goes on printing part 12C as NOT RUN; the task that builds part C adds the keys.
+
+**The security-reviewer reads in the diff:** both writers; the new version, and that the probe refuses an image of 0.1.0; no other event of worker or daemon carries the hash of an evidence file; the reference without `result.json`; the search of the tests really covers both streams.
+
+**Checks:** `cargo fmt`, `cargo clippy -D warnings`, the tests of `wb-worker`, `wb-daemon` and `wb-acceptance`. `freeze` and `proto_check` stay green without a re-bless; a difference means that the change touched too much.
+
+**Known limit:** an agent, or a worker that was taken over, can write any hash into its own result or tool text. This task removes the hash that the platform itself adds, not one that the agent writes.
+
+**Two other hashes, not changed here; for the split of WB-011 part E:**
+- `docs/p0/06` §7 plans an expected `sha256` in the payload of `UPLOAD_ARTIFACT`. The command is not built. Its payload would be stored in `command.payload`, a column outside the evidence row, and point 13 of ADR-0033 forbids that. The split of part E removes the field from the plan, or names the evidence row instead.
+- `approval.command_sha256` hashes the argv before redaction. It is no hash of evidence, so point 13 does not cover it. But it allows the same guess of a weak secret in a command. The split of part E records it as open, and it is decided with the approvals of M5.
+- Covers: part of 12C-52 (a).
+
 ## 5. Criteria
 
 | Criteria | Product | Test | Where it runs |
@@ -457,6 +512,8 @@ if { [ "${WB_SERVICE_TESTS:-}" != 1 ] || [ "${RUNNER_ENVIRONMENT:-}" != github-h
 | 12B-26 | T9b | T9 (server test, not over HTTP) | `linux`, `macos` |
 
 12E-13 is **partial** in this wave, as 12A-08 was in the first: the event and the node log are proven. Its clause on the audit record says little yet, because the server stores such an event only as a placeholder and its audit record holds a count. The clause is proven with 11C-16, in the ingest.
+
+T19 is no task of Wave 2 and has no row above. It proves only the event part of 12C-52 (a) on the node; 12C-52 stays open.
 
 12B-25 is not accepted by this wave: its dispatch half is 12B-25b in Wave 3. 12E-08 and 12E-10 test code that exists. If a limit does not hold, it is a finding of high severity and a new task, not a changed criterion.
 
@@ -475,6 +532,10 @@ The [L] and [K] tests use the feed of WB-010 and the fake agent, as in the first
 | The option of T13 is set by habit, or in CI | security-reviewer; `pipeline-check.sh` |
 | The option reaches the service tests, which empty the data folder of a real node | security-reviewer, T13: `guard()` of `s_service.rs` is unchanged |
 | A definition with a timeout above 3600 s worked before and now fails at submit | wanted (12B-23); `deploy/README.md`, section "Upgrade", gets one line (T14) |
+| T19 merges after 11B-T5: a spool keeps the hash, part C sends it, and the stored event keeps it for ever | EM (order); the condition stands in `WB-011-tasks-2.md` and `WB-011.md`, part C |
+| An old worker image still sends the hash after T19 | security-reviewer, T19a: the new version makes the probe refuse the image |
+| T19 changes only one of the two writers of the reference | security-reviewer and code-reviewer, T19; one acceptance test for each writer |
+| T19: a reader takes the wrong `result.json` when an execution had two workers | architect, at the split of WB-011 parts C and E (section 8, note 17) |
 
 **The security-reviewer reads before the build:** 3.2 (T7), 3.3 (T9b), 3.4 (T13, read; the diff is still to be read). Before later waves: the text of T16 (part C of WB-012), and the relay criteria against `egress.rs` after T7 (11D-T0).
 
@@ -515,6 +576,9 @@ None stops the tasks named beside it, except where said.
 12. **For the build of T11 and T12c: can the test user write to `out/`?** Not confirmed for the two places where the bombs run: under the system unit the folder belongs to the user of the service, and in a container to the user of the mapping. qa confirms both before it writes the tests of 12E-08 to 12E-10. If it cannot, the test creates `go` and `stop` with the `sudo` helper that the harness has already, readable for the agent. The mode of the folder in the product does not change for a test.
 13. **T17, the cluster gate: settled, no question.** The code holds the gate until the database is dropped (field `_gate` of `TestDb`), as the text of T17 says.
 14. **To tell the PM later, no decision now:** the events of a run with more than 1,500 streams cannot be read to the end through the API (11A-T5). This does not need 1,500 nodes: a node may open up to 20 daemon streams in an hour, so once part B stores their events for a run, one node that restarts again and again, or a hostile one, could pass the limit alone. The stored cursor removes the limit. It becomes a ticket when part B stores such events, or earlier when an installation comes near that size.
+15. **T19 and the approval of 12C-52: settled, no question.** 12C-52 is approved by advisor decision 21. T19 can be built now.
+16. **T19, no new `schemaVersion`.** Entry 11 of `change-procedure.md` reads the rule "removed field" of C3 as a rule for the fields that C3 names, not for a key inside the free value `output`, and only while no such event is stored. Recommended: yes. If no, `EXECUTION_COMPLETED` gets `schemaVersion` 2, which changes C3 and is a larger task.
+17. **T19, how a reader finds the row; for the split of WB-011 parts C and E, does not stop T19.** ADR-0033 point 13 says "by execution and path". The unique key of `docs/p0/07` is `(worker_instance_id, logical_path)`. The event carries the `workerId`, so a reader of the event has an exact key. A reader of a copied column (`agent_execution.output`, `workflow_run.result`) does not. Recommended: that split says which worker counts when an execution had more than one.
 
 **Needs a change of the spec** (by the EM or the product-analyst; no task of Wave 2 waits for it, and no criterion gets weaker):
 
