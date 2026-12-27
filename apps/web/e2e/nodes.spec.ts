@@ -3,7 +3,7 @@
 //
 // A token is a credential: every one made here goes into the seeds file, and no assertion takes it
 // as an argument (a failure would copy it into the report). The page is asked for booleans.
-import type { BrowserContext, Locator, Page } from "@playwright/test";
+import type { BrowserContext, Locator, Page, Request } from "@playwright/test";
 import { messages } from "../src/messages";
 import {
   createAdminAccount,
@@ -125,23 +125,29 @@ function tokenInPage(page: Page, token: string): Promise<boolean> {
 const fieldHolds = (page: Page, token: string) =>
   tokenField(page).evaluate((el, value) => (el as HTMLInputElement).value === value, token);
 
-/** Counts the API requests of a page and how many are still open. */
+/**
+ * Counts the API requests of a page and tracks the ones still open. Open requests are kept by
+ * identity: added on `request`, removed on `requestfinished` or `requestfailed`. A counter went
+ * to -1 once (Firefox, 8E-11): an end event came for a request whose start this page had not
+ * counted (one begun before the listeners, or a second end event for the same request). Removing
+ * an unknown or already removed request does nothing here.
+ */
 function watchRequests(page: Page) {
-  const seen = { api: 0, nodes: 0, posts: 0, open: 0 };
+  const seen = { api: 0, nodes: 0, posts: 0 };
+  const open = new Set<Request>();
   const isApi = (url: string) => new URL(url).pathname.startsWith("/api/");
   page.on("request", (r) => {
     if (!isApi(r.url())) return;
     seen.api += 1;
-    seen.open += 1;
+    open.add(r);
     if (new URL(r.url()).pathname === NODES_API) seen.nodes += 1;
     if (r.method() === "POST" && new URL(r.url()).pathname === ENROLL_API) seen.posts += 1;
   });
-  const done = (r: { url(): string }) => {
-    if (isApi(r.url())) seen.open -= 1;
-  };
+  const done = (r: Request) => void open.delete(r);
   page.on("requestfinished", done);
   page.on("requestfailed", done);
-  const settled = () => expect.poll(() => seen.open).toBe(0);
+  const settled = () =>
+    expect.poll(() => Array.from(open, (r) => `${r.method()} ${r.url()}`)).toEqual([]);
   return { seen, settled };
 }
 
