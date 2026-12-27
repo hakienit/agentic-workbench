@@ -140,7 +140,7 @@ pub struct AgentExecutionOutput {
 ```
 
 Luật:
-- `result` đi trong `output` của `EXECUTION_COMPLETED`, nên theo giới hạn 64 KiB của `06-event-protocol.md` mục 10. Lớn hơn thì worker ghi toàn bộ vào `out/result.json` (evidence) và `result` chỉ giữ `{"evidencePath": "result.json", "sha256": "...", "truncated": true}`. Worker luôn ghi `out/result.json`, kể cả khi result nhỏ.
+- `result` đi trong `output` của `EXECUTION_COMPLETED`, nên theo giới hạn 64 KiB của `06-event-protocol.md` mục 10. Lớn hơn thì worker ghi toàn bộ vào `out/result.json` (evidence) và `result` chỉ giữ `{"evidencePath": "result.json", "truncated": true}`, hoặc `{"truncated": true}` khi `result.json` chưa được khai báo. Hash của `result.json` chỉ có trong `EVIDENCE_CREATED` và trong hàng evidence (ADR-0033 điểm 13). Worker luôn ghi `out/result.json`, kể cả khi result nhỏ.
 - Evidence và subagent không nằm trong Output. Chúng đi qua `EVIDENCE_CREATED` và `AGENT_DELEGATED` (G-04).
 - Output là báo cáo của worker. Control plane quyết trạng thái `AgentExecution` và `WorkflowTask` (AP-01; mục 05).
 
@@ -275,7 +275,7 @@ Giao thức cụ thể là của framework (stream-json của Claude Code, ACP).
 5. **stderr là telemetry.** Worker đọc stderr, redact, cắt ở 1 MiB mỗi execution, ghi vào log của worker. stderr không bao giờ thành event.
 6. **Bản ghi thô.** Worker ghi toàn bộ stdout của agent, đã redact, vào `out/transcript.ndjson` (evidence). Event log chỉ giữ tóm tắt; bản ghi đầy đủ là evidence. Lý do: giữ event log nhỏ mà vẫn truy vết được.
 7. **Redact trước khi phát.** Worker redact payload trước khi đưa vào `EventSink`: giá trị secret của execution (so khớp chính xác) và mẫu khoá phổ biến. Daemon và control plane redact thêm lần nữa (ADR-0005 điểm 8).
-8. **Giới hạn kích thước event** theo `06-event-protocol.md` mục 10: một event tối đa 64 KiB; trích tham số và kết quả trong `AGENT_TOOL_CALL` tối đa 8 KiB mỗi trường. Phần bị cắt mang `truncated = true`, `originalBytes` và SHA-256 của bản đầy đủ; bản đầy đủ nằm trong transcript.
+8. **Giới hạn kích thước event** theo `06-event-protocol.md` mục 10: một event tối đa 64 KiB; trích tham số và kết quả trong `AGENT_TOOL_CALL` tối đa 8 KiB mỗi trường. Phần bị cắt mang `truncated = true` và `originalBytes`; bản đầy đủ nằm trong transcript.
 
 ## 5. Vòng đời `AgentExecution` nhìn từ worker
 

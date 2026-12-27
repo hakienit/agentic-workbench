@@ -381,7 +381,7 @@ if { [ "${WB_SERVICE_TESTS:-}" != 1 ] || [ "${RUNNER_ENVIRONMENT:-}" != github-h
   - group 12B, added: `t12b23_`, `t12b25a_` (exactly 1 each), `t12b26u_` (at least 1);
   - printed as run by other jobs: 12E-07 to 12E-10;
   - printed as partial: 12E-13;
-  - printed as NOT RUN with the reason: 12E-11, 12E-15 to 12E-17, 12B-24, 12B-25b, 12B-27, and part 12C with 11E-21.
+  - printed as NOT RUN with the reason: 12E-11, 12E-15 to 12E-17, 12B-24, 12B-25b, 12B-27, and part 12C with 11E-21. Since T19 (2026-12-27) 12C-52 is printed as PARTIAL instead: only the event part of its half (a) is proven, by the three tests `t12c52a_` of the event-part group. 12C-01 to 12C-51 and 11E-21 stay NOT RUN.
 - **Never weaken:** the old counts (21 and 5 in `sandbox-check.sh`, the names in `container-check.sh`) stay and the new ones come beside them.
 - A key without a test is MISSING and fails the run, as today.
 
@@ -445,10 +445,10 @@ if { [ "${WB_SERVICE_TESTS:-}" != 1 ] || [ "${RUNNER_ENVIRONMENT:-}" != github-h
 ### T19. Drop the hash from the result reference
 
 - Source: ADR-0033 point 13; item 6 of section 2.2; entry 11 of `docs/p0/contracts/change-procedure.md`, which holds the shape before and after, and the compatibility.
-- Tier: standard. securityReview: yes. The security-reviewer read entry 11 and this task on 2026-12-27 and accepted them with text fixes, which are in this version. **Code may start.** The diff is still to be read.
+- Tier: standard. securityReview: yes. The security-reviewer read entry 11 and this task on 2026-12-27 and accepted them with text fixes, which are in this version. The security-reviewer read the T19 diff on 2026-12-27 and accepted it.
 - Order: merged **before 11B-T5**, the first dispatch by a server (WB-011 part B). "Before part C" is too late: a daemon of part B keeps the worker streams of real dispatches in its spool, and a daemon of part C on the same data folder could send them. If T19 merges later than that, part C must say why such a spool is refused.
 - It waits for no PM question, not for 12-PM-9 either. It shares no file with 11B-T0 to 11B-T4 and may run beside them.
-- Problem: a break-glass redaction clears a hash only in the evidence row and in `EVIDENCE_CREATED`. Today a result above the event limit puts the hash of `result.json` into `EXECUTION_COMPLETED` too. There it would stay, and a viewer could confirm a guess of a weak secret.
+- Problem: a break-glass redaction clears a hash only in the evidence row and in `EVIDENCE_CREATED`. Today (before T19, built 2026-12-27) a result above the event limit puts the hash of `result.json` into `EXECUTION_COMPLETED` too. There it would stay, and a viewer could confirm a guess of a weak secret.
 - There are two writers of the reference, and both change:
   - the worker: `finish` in `crates/wb-worker/src/run.rs` (about line 650), when the event is refused as too large;
   - the daemon: `Check::redacted` in `crates/wb-daemon/src/supervisor/frames.rs` (about line 263), when redaction makes the event too large.
@@ -484,7 +484,7 @@ if { [ "${WB_SERVICE_TESTS:-}" != 1 ] || [ "${RUNNER_ENVIRONMENT:-}" != github-h
 - Entry 11: status and the names of the reviewers.
 - `docs/p0/06` needs no change: §4 and §10 name no hash of the reference. The hash of `EVIDENCE_CREATED`, the one of a placeholder and `commandSha256` stay.
 
-**What this proves of 12C-52** (approved by advisor decision 21). Only the event part of half (a), on the node. The columns of (a) need the ingest and the evidence store (WB-011 parts C and E); half (b) needs the command of WB-012 part C. So 12C-52 is never reported as passed by this task. `check.sh` does not count keys of 12C and goes on printing part 12C as NOT RUN; the task that builds part C adds the keys.
+**What this proves of 12C-52** (approved by advisor decision 21). Only the event part of half (a), on the node. The columns of (a) need the ingest and the evidence store (WB-011 parts C and E); half (b) needs the command of WB-012 part C. So 12C-52 is never reported as passed by this task. `check.sh` counts the three tests of T19 (`t12c52a_`, at least 3) as the event-part group and prints 12C-52 as PARTIAL; it goes on printing 12C-01 to 12C-51 as NOT RUN. The task that builds part C adds the other keys.
 
 **The security-reviewer reads in the diff:** both writers; the new version, and that the probe refuses an image of 0.1.0; no other event of worker or daemon carries the hash of an evidence file; the reference without `result.json`; the search of the tests really covers both streams.
 
@@ -576,7 +576,7 @@ None stops the tasks named beside it, except where said.
 12. **For the build of T11 and T12c: can the test user write to `out/`?** Not confirmed for the two places where the bombs run: under the system unit the folder belongs to the user of the service, and in a container to the user of the mapping. qa confirms both before it writes the tests of 12E-08 to 12E-10. If it cannot, the test creates `go` and `stop` with the `sudo` helper that the harness has already, readable for the agent. The mode of the folder in the product does not change for a test.
 13. **T17, the cluster gate: settled, no question.** The code holds the gate until the database is dropped (field `_gate` of `TestDb`), as the text of T17 says.
 14. **To tell the PM later, no decision now:** the events of a run with more than 1,500 streams cannot be read to the end through the API (11A-T5). This does not need 1,500 nodes: a node may open up to 20 daemon streams in an hour, so once part B stores their events for a run, one node that restarts again and again, or a hostile one, could pass the limit alone. The stored cursor removes the limit. It becomes a ticket when part B stores such events, or earlier when an installation comes near that size.
-15. **T19 and the approval of 12C-52: settled, no question.** 12C-52 is approved by advisor decision 21. T19 can be built now.
+15. **T19 and the approval of 12C-52: settled, no question.** 12C-52 is approved by advisor decision 21. T19 is built (2026-12-27) and merged with the T19 commit.
 16. **T19, no new `schemaVersion`.** Entry 11 of `change-procedure.md` reads the rule "removed field" of C3 as a rule for the fields that C3 names, not for a key inside the free value `output`, and only while no such event is stored. Recommended: yes. If no, `EXECUTION_COMPLETED` gets `schemaVersion` 2, which changes C3 and is a larger task.
 17. **T19, how a reader finds the row; for the split of WB-011 parts C and E, does not stop T19.** ADR-0033 point 13 says "by execution and path". The unique key of `docs/p0/07` is `(worker_instance_id, logical_path)`. The event carries the `workerId`, so a reader of the event has an exact key. A reader of a copied column (`agent_execution.output`, `workflow_run.result`) does not. Recommended: that split says which worker counts when an execution had more than one.
 

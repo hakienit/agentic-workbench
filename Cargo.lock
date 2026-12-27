@@ -2520,7 +2520,7 @@ dependencies = [
 
 [[package]]
 name = "wb-acceptance"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2547,7 +2547,7 @@ dependencies = [
 
 [[package]]
 name = "wb-daemon"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "bollard",
@@ -2574,7 +2574,7 @@ dependencies = [
 
 [[package]]
 name = "wb-domain"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "seccompiler",
@@ -2587,7 +2587,7 @@ dependencies = [
 
 [[package]]
 name = "wb-fake-agent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "serde_json",
@@ -2596,7 +2596,7 @@ dependencies = [
 
 [[package]]
 name = "wb-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pbjson",
  "pbjson-build",
@@ -2617,7 +2617,7 @@ dependencies = [
 
 [[package]]
 name = "wb-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2",
  "axum",
@@ -2646,7 +2646,7 @@ dependencies = [
 
 [[package]]
 name = "wb-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "deadpool-postgres",
  "serde_json",
@@ -2661,7 +2661,7 @@ dependencies = [
 
 [[package]]
 name = "wb-worker"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "rustix",
@@ -2677,7 +2677,7 @@ dependencies = [
 
 [[package]]
 name = "wb-workflow"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",

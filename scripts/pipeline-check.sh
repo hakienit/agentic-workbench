@@ -583,6 +583,23 @@ chk_key_list() {  # chk_key_list <script> <tests file> <list line> <fragment> <p
     [ "$(key_tests "$tests" "$k")" -eq 1 ] || { reason="$tests has not exactly 1 test that starts with $k"; return 1; }
   done
 }
+# WB-012 T19: the key of part C in check.sh (group 12C). The entry stands on a line of its own and is no comment, the awk pattern
+# that collects the names reads the letter c, the summary prints 12C-52 as partial and the rest of part C as NOT RUN, and the
+# test file has at least as many tests as the minimum of the entry.
+chk_check_sh_12c() {  # chk_check_sh_12c <check.sh> <tests file> <prefix> <minimum>
+  chk_file "$1" || return 1
+  chk_file "$2" || return 1
+  local code n
+  code=$(grep -v '^[[:space:]]*#' "$1" || true)
+  [ "$(grep -cxF -- "expected+=(\"12C-52a-event-part=$3:$4\")" <<<"$code" || true)" -eq 1 ] || { reason="$1 lacks the line expected+=(\"12C-52a-event-part=$3:$4\")"; return 1; }
+  # the key is counted once: no second entry (in any form, e.g. without a minimum) may count the same tests as a criterion
+  [ "$(grep -v '^[[:space:]]*print ' <<<"$code" | grep -cF -- "$3" || true)" -eq 1 ] || { reason="$1 names $3 in more than one line outside the printed lines"; return 1; }
+  grep -qF -- 'match(n, /^t1[12][abce][0-9][0-9][a-z]?_/)' <<<"$code" || { reason="$1: the awk pattern does not read the letter c of t12c..."; return 1; }
+  grep -qF -- 'print "    12C-52: PARTIAL: only its event half (a)' <<<"$code" || { reason="$1 does not print 12C-52 as partial"; return 1; }
+  grep -qF -- 'print "    12C-01 to 12C-51 and 11E-21: NOT RUN:' <<<"$code" || { reason="$1 does not print the rest of part C as NOT RUN"; return 1; }
+  n=$(key_tests "$2" "$3")
+  [ "$n" -ge "$4" ] || { reason="$2 has $n tests that start with $3, the minimum is $4"; return 1; }
+}
 
 # The ONE hosted proof step of 12E-20 (3.4), by its whole text, as it stands in ci.yml (6 spaces of indent). It is the last step of
 # sandbox-linux, after the full run. Only here (and in no other file below .github/) the variable of the option is named. The
@@ -1908,6 +1925,24 @@ s_service() {
   }
   # shellcheck disable=SC2086
   crit 4A-16 key-list-container-check chk_key_list "$root/scripts/container-check.sh" "$ctr_t" "$c_line" "$c_frag" $c_keys
+  # WB-012 T19: the key 12C-52a-event-part=t12c52a_ of check.sh
+  local rr_t="$root/crates/wb-acceptance/tests/d_result_reference.rs"
+  st_reset
+  st_ok chk_check_sh_12c "$root/scripts/check.sh" "$rr_t" t12c52a_ 3
+  grep -vF -- '"12C-52a-event-part=t12c52a_:3"' "$root/scripts/check.sh" >"$fx/c12-nokey.sh" || true
+  sed 's/^expected+=("12C-52a-event-part=t12c52a_:3")/# &/' "$root/scripts/check.sh" >"$fx/c12-comment.sh"
+  sed 's/\[abce\]\[0-9\]/[abe][0-9]/' "$root/scripts/check.sh" >"$fx/c12-nopattern.sh"
+  grep -vF -- '12C-52: PARTIAL' "$root/scripts/check.sh" >"$fx/c12-nopartial.sh" || true
+  grep -vF -- '12C-01 to 12C-51 and 11E-21: NOT RUN' "$root/scripts/check.sh" >"$fx/c12-nonotrun.sh" || true
+  sed 's/fn t12c52a_the_daemon/fn renamed_the_daemon/' "$rr_t" >"$fx/c12-fewtests.rs"
+  sed '/12C-52: PARTIAL/s/^/# /' "$root/scripts/check.sh" >"$fx/c12-partialcomment.sh"
+  for k in nokey comment nopattern nopartial nonotrun partialcomment; do st_bad chk_check_sh_12c "$fx/c12-$k.sh" "$rr_t" t12c52a_ 3; done
+  # a second entry for the same tests, here without a minimum (it would count them as a criterion of its own)
+  sed 's/^expected+=("12C-52a-event-part=t12c52a_:3")/&\nexpected+=("12C=t12c52a_")/' "$root/scripts/check.sh" >"$fx/c12-second.sh"
+  st_bad chk_check_sh_12c "$fx/c12-second.sh" "$rr_t" t12c52a_ 3
+  st_bad chk_check_sh_12c "$root/scripts/check.sh" "$fx/c12-fewtests.rs" t12c52a_ 3
+  st_bad chk_check_sh_12c "$root/scripts/check.sh" "$fx/nosuchfile" t12c52a_ 3
+  crit 4A-16 check-sh-key-12c chk_check_sh_12c "$root/scripts/check.sh" "$rr_t" t12c52a_ 3
   # 4A-16: the variable of the option is named in the proof step and in no other file below .github/
   st_reset
   st_ok chk_machine_var "$fx/sbx-good.yml" "$fx/svc-good.yml"
@@ -2982,7 +3017,7 @@ run_static() {
   s_ignored
   s_chrome
   s_web_image
-  finish 104
+  finish 105
 }
 
 run_msrv() {
