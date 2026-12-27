@@ -37,7 +37,7 @@ const PROFILE: &str = "/etc/apparmor.d/wb-daemon";
 
 /// The installed daemon with its profile, not yet started. `granted`: the consent.
 async fn prepared(agent: &Path, granted: Option<&str>) -> Node {
-    guard();
+    guard_machine();
     Node::enrolled("max_workers = 4\n", agent, "granted/repo", granted).await
 }
 
@@ -257,7 +257,7 @@ fn probe_agent() -> PathBuf {
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t10c01_without_namespaces_landlock_or_seccomp_the_profile_is_not_reported() {
-    guard();
+    guard_machine();
     // `sudo` sets the core limit to 0 by default (sudoers(5), "Resource limits"), and under a hard
     // limit of 0 the launcher refuses the profile (`core_limit_refused`). The wrapped daemon gets
     // back the limit that a directly started one has, so that the wrapper differs by its filter only.
@@ -351,6 +351,7 @@ async fn t10c01_without_namespaces_landlock_or_seccomp_the_profile_is_not_report
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t10c02_nothing_outside_the_workspace_can_be_written() {
+    guard_machine();
     let mut node = sandbox().await;
     let outside = node.root().join("outside");
     let read_only = node.root().join("granted/ref");
@@ -450,6 +451,7 @@ async fn staying(node: &mut Node, mark: &str) -> Dispatch {
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t10c03_neither_a_key_nor_another_workspace_can_be_read() {
+    guard_machine();
     for sandboxed in [true, false] {
         let mut node = if sandboxed {
             sandbox().await
@@ -494,6 +496,7 @@ async fn through_proxy(
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t10c04_the_proxy_refuses_what_the_allowlist_does_not_name() {
+    guard_machine();
     let mut node = sandbox().await;
     let address = private_address().to_string();
     let (name, _a) = host_name(&address);
@@ -623,6 +626,7 @@ async fn t10c04_the_proxy_refuses_what_the_allowlist_does_not_name() {
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t10c05_there_is_no_network_without_the_proxy() {
+    guard_machine();
     let mut node = sandbox().await;
     let mut without = control().await;
     let address = private_address().to_string();
@@ -674,6 +678,7 @@ async fn t10c05_there_is_no_network_without_the_proxy() {
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t10c06_no_socket_of_the_host_or_of_another_execution_answers() {
+    guard_machine();
     let mut node = sandbox().await;
     let docker = Path::new("/var/run/docker.sock");
     assert!(docker.exists(), "NOT RUN: the runner has no Docker socket");
@@ -735,6 +740,7 @@ impl Drop for Killed {
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t10c07_no_marker_of_another_process_is_seen() {
+    guard_machine();
     let mark = format!("wbmark-{}", Uuid::now_v7().simple());
     // A process of the same user with the marker in its arguments and its environment.
     let sleeper = Killed(
@@ -779,6 +785,7 @@ async fn t10c07_no_marker_of_another_process_is_seen() {
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t10c08_the_allowed_work_succeeds() {
+    guard_machine();
     let mut node = sandbox().await;
     assert_eq!(errno(&mut node, &[json!("read"), json!("a.txt")]).await, 0);
 
@@ -815,6 +822,7 @@ fn new_mark() -> (String, SweepArg) {
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t10c09_a_detached_child_dies_before_anything_is_read_or_deleted() {
+    guard_machine();
     let gone =
         async |mark: &str| wait_for("the death of the child", || marked(mark).is_empty()).await;
 
@@ -1179,6 +1187,7 @@ async fn self_check_finds(
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t10c10_a_sandbox_built_wrong_ends_the_worker_with_30_and_withdraws_the_profile() {
+    guard_machine();
     let work = |node: &Node| node.command(dump());
     for (wrong, checks) in [
         (
@@ -1214,6 +1223,7 @@ async fn t10c10_a_sandbox_built_wrong_ends_the_worker_with_30_and_withdraws_the_
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t10c11_without_consent_the_execution_is_refused() {
+    guard_machine();
     for granted in [None, Some("granted/elsewhere")] {
         let mut node = prepared(&fake_agent(), granted).await;
         node.run_with(&[]);
@@ -1241,7 +1251,7 @@ async fn t10c11_without_consent_the_execution_is_refused() {
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t10c16_every_call_of_the_filter_list_is_refused() {
-    guard();
+    guard_machine();
     // The entry `unused` (a number that no call has) is run and is NO proof: the kernel alone answers
     // `ENOSYS` there too. Its proof is the unit test of `wb_domain::seccomp` with the sentinel.
     let names = filtered();
@@ -1265,6 +1275,7 @@ async fn t10c16_every_call_of_the_filter_list_is_refused() {
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t10c17_the_worker_gives_the_agent_nothing_of_itself() {
+    guard_machine();
     let mut node = sandbox().await;
     let denied = |report: &Value| {
         // Process 1: the parent of the agent is the worker itself, not something between them.
@@ -1341,6 +1352,7 @@ impl Drop for Tracer {
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t10c18_no_program_of_the_repository_is_started_outside_the_sandbox() {
+    guard_machine();
     let mut node = sandbox().await;
     let marker = node.root().join("started-by-git");
     let monitor = node.root().join("monitor.sh");
@@ -1536,6 +1548,7 @@ async fn probe(
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t10c19_a_denied_path_stays_closed() {
+    guard_machine();
     let agent = probe_agent();
     // Written as the host path of the repository, or as its path inside.
     for inside in [false, true] {
@@ -1721,6 +1734,7 @@ async fn t10c19_a_denied_path_stays_closed() {
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t10i03p_a_denied_path_that_git_ignores_is_there_and_cannot_be_read() {
+    guard_machine();
     let agent = probe_agent();
     let mut node = sandbox_with(&agent, &[]).await;
     let repo = node.repo();
@@ -1775,6 +1789,7 @@ async fn t10i03p_a_denied_path_that_git_ignores_is_there_and_cannot_be_read() {
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t10i04p_the_profile_stays_after_ignore_rules_that_are_not_understood() {
+    guard_machine();
     let mut node = prepared(&fake_agent(), None).await;
     // The whole file system, written by the test: a source outside the node is needed.
     grant(&node.data(), &node.project, Path::new("/"));
@@ -1872,6 +1887,7 @@ async fn t10i04p_the_profile_stays_after_ignore_rules_that_are_not_understood() 
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t10i09p_a_denied_config_does_not_open_a_repository_that_cannot_be_carried() {
+    guard_machine();
     let agent = probe_agent();
     let mut node = sandbox_with(&agent, &[]).await;
     let repo = node.repo();
@@ -1911,6 +1927,7 @@ async fn t10i09p_a_denied_config_does_not_open_a_repository_that_cannot_be_carri
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t10i08_a_read_only_entry_that_reaches_the_repository_is_refused() {
+    guard_machine();
     let mut node = sandbox().await;
     let repo = node.repo();
     let granted = node.root().join("granted");
@@ -1987,6 +2004,7 @@ async fn t10i08_a_read_only_entry_that_reaches_the_repository_is_refused() {
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t10c20_a_denied_path_that_is_not_there_is_refused_or_stays_unusable() {
+    guard_machine();
     let agent = probe_agent();
     let mut node = sandbox_with(&agent, &[]).await;
     let repo = node.repo();
@@ -2072,6 +2090,7 @@ async fn t10c20_a_denied_path_that_is_not_there_is_refused_or_stays_unusable() {
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t10c21_a_sandbox_without_one_deny_entry_is_found_by_the_self_check() {
+    guard_machine();
     for below in [false, true] {
         let (mut node, fault) = faultable().await;
         let reference = node.root().join("granted/ref");
@@ -2186,6 +2205,7 @@ fn the_probe_agent_reports_error_numbers() {
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t12a10p_a_clean_stop_deletes_out_home_and_tmp_of_a_sandboxed_attempt() {
+    guard_machine();
     let mut node = sandbox().await;
     let prompt = node.leaving();
     let command = node.command(prompt);
@@ -2311,6 +2331,7 @@ fn closing(address: &str, sent: &[u8]) -> Counting {
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t12e01p_the_proxy_closes_a_tunnel_whose_sni_names_another_host() {
+    guard_machine();
     let mut node = sandbox().await;
     let address = private_address().to_string();
 
@@ -2365,6 +2386,7 @@ async fn t12e01p_the_proxy_closes_a_tunnel_whose_sni_names_another_host() {
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t12e02p_a_hello_that_names_the_host_passes() {
+    guard_machine();
     let mut node = sandbox().await;
     let address = private_address().to_string();
     // Each case changes one thing of the plain hello of the host.
@@ -2404,6 +2426,7 @@ async fn t12e02p_a_hello_that_names_the_host_passes() {
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t12e03p_bytes_that_are_not_a_hello_are_refused_without_the_flag() {
+    guard_machine();
     let mut node = sandbox().await;
     let address = private_address().to_string();
     // The port is not 80, and `allowPlainHttp` is off: only a hello passes.
@@ -2430,6 +2453,7 @@ async fn t12e03p_bytes_that_are_not_a_hello_are_refused_without_the_flag() {
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t12e04p_plain_http_passes_with_the_flag() {
+    guard_machine();
     let mut node = sandbox().await;
     let address = private_address().to_string();
     // The control of 12E-03, case plain HTTP: the same bytes, the flag on.
@@ -2446,6 +2470,7 @@ async fn t12e04p_plain_http_passes_with_the_flag() {
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t12e05p_a_hello_without_a_server_name_is_refused() {
+    guard_machine();
     let mut node = sandbox().await;
     let address = private_address().to_string();
     for plain in [false, true] {
@@ -2481,6 +2506,7 @@ async fn t12e05p_a_hello_without_a_server_name_is_refused() {
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t12e06p_a_hello_above_16_kib_is_refused_and_one_that_stops_closes_in_time() {
+    guard_machine();
     let mut node = sandbox().await;
     let address = private_address().to_string();
 
@@ -2576,6 +2602,7 @@ async fn t12e06p_a_hello_above_16_kib_is_refused_and_one_that_stops_closes_in_ti
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t12e07p_a_dns_query_of_the_agent_reaches_no_resolver() {
+    guard_machine();
     let mut node = sandbox().await;
     let mut without = control().await;
     let private = private_address();
@@ -2644,6 +2671,7 @@ async fn t12e07p_a_dns_query_of_the_agent_reaches_no_resolver() {
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t12e22p_the_flag_opens_plain_http_only() {
+    guard_machine();
     let mut node = sandbox().await;
     let address = private_address().to_string();
     // `allowPlainHttp` on: first bytes that are neither HTTP nor a hello are refused and counted.

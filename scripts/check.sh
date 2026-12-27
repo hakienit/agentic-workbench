@@ -220,10 +220,10 @@ expected+=("12B=t12b23_:1:1" "12B=t12b25a_:1:1" "12E=t12e12_:1:1" "12E=t12e13_:1
 # T9b: the 18 server tests of 12B-26 (runs_tests.rs, policy.rs); at least 18, so a removed test cannot hide.
 expected+=("12B=t12b26u_:18")
 # Step 2 of the second wave: the unit tests of the egress proxy (T7, crates/wb-daemon/src/egress.rs; at least as many as exist today:
-# 1, 2, 2, 1, 1, 7 and 2, so a removed test cannot hide; a new test of a key needs its minimum raised here) and the three record tests of g_records.rs (t12e18_ 4 tests, t12e20_ 11, t12e21_ 7; at least that many).
+# 1, 2, 2, 1, 1, 7 and 2, so a removed test cannot hide; a new test of a key needs its minimum raised here) and the three record tests of g_records.rs (t12e18_ 4 tests, t12e20_ 14, t12e21_ 7; at least that many).
 # The sandbox halves t12e01p_ to t12e07p_ and t12e22p_ are other keys that scripts/sandbox-check.sh counts.
 expected+=("12E=t12e01_:1" "12E=t12e02_:2" "12E=t12e03_:2" "12E=t12e04_:1" "12E=t12e05_:1" "12E=t12e06_:7" "12E=t12e22_:2")
-expected+=("12E=t12e18_:4" "12E=t12e20_:11" "12E=t12e21_:7")
+expected+=("12E=t12e18_:4" "12E=t12e20_:14" "12E=t12e21_:7")
 i=1; while [ "$i" -le 15 ]; do expected+=("11A=t11a$(printf %02d "$i")_:1:1"); i=$((i + 1)); done
 expected+=("CI-01=ci01" "CI-02=ci02" "CI-03=ci03" "CI-06=ci06" "CI-07=ci07" "CI-11=ci11" "CI-05=ci05")
 expected+=("CI-08=t3b26" "CI-08=t3b27" "CI-10=t3c06")

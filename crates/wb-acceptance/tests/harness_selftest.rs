@@ -1830,3 +1830,310 @@ fn t11_go_gate_is_never_seen_empty() {
         &bad[..bad.len().min(3)]
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// 12E-20 (T13b): the guard at the call sites of the tests that change the machine
+// ---------------------------------------------------------------------------------------------
+
+fn lookup_pairs(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+    move |name| {
+        pairs
+            .iter()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| (*v).to_owned())
+    }
+}
+
+const OPTION_SET: &[(&str, &str)] = &[("WB_SANDBOX_CHECK_MACHINE", "this-machine-may-be-changed")];
+
+#[test]
+fn t12e20_the_guard_of_the_tests_refuses_without_the_option_and_accepts_with_it() {
+    use support::sandbox::guard_machine_with;
+    let refused = |pairs: &'static [(&str, &str)], user: &str, system: &str, uid: u32| {
+        std::panic::catch_unwind(|| guard_machine_with(lookup_pairs(pairs), user, system, uid))
+            .is_err()
+    };
+    // No variable at all, on Linux, as a normal user: refused.
+    assert!(refused(&[], "alice", "Linux", 1000));
+    // The right value, but not Linux, or root: refused.
+    assert!(refused(OPTION_SET, "alice", "Darwin", 501));
+    assert!(refused(OPTION_SET, "root", "Linux", 0));
+    // A wrong value, an empty value, the whole value plus a space: refused.
+    for wrong in ["yes", "1", "", "this-machine-may-be-changed "] {
+        let pairs: &'static [(&str, &str)] =
+            Box::leak(vec![("WB_SANDBOX_CHECK_MACHINE", wrong)].into_boxed_slice());
+        assert!(refused(pairs, "alice", "Linux", 1000), "{wrong:?}");
+    }
+    // The two hosted variables on the machine of a person (not user `runner`): refused.
+    let hosted: &'static [(&str, &str)] = &[
+        ("WB_SERVICE_TESTS", "1"),
+        ("RUNNER_ENVIRONMENT", "github-hosted"),
+    ];
+    assert!(refused(hosted, "alice", "Linux", 1000));
+    // What passes: the option on Linux as a normal user, and the hosted condition.
+    assert!(!refused(OPTION_SET, "alice", "Linux", 1000));
+    assert!(!refused(hosted, "runner", "Linux", 1001));
+    // Accepted fake inputs open nothing: only `guard_machine` on the real inputs opens the helpers.
+    assert!(!support::sandbox::machine_accepted());
+}
+
+/// The tests that change the machine, found by what they name or call.
+const CHANGES_THE_MACHINE: &[&str] = &[
+    "/etc/hosts",
+    "sysctl",
+    "ip addr",
+    "\"addr\"",
+    "fork-bomb",
+    "eat-memory",
+    "sudo(",
+    "\"sudo\"",
+    "Restore::new",
+    "host_entry(",
+    "host_name(",
+    "machine_lock(",
+    "apparmor_parser",
+    "umount",
+];
+
+/// Files whose every ignored test changes the machine (they install the daemon, load a profile,
+/// mount, or start a unit), whatever words the body holds. Not a machine test: nothing here.
+const ALL_IGNORED_ARE_MACHINE_TESTS: &[&str] = &["d_sandbox.rs", "d_container.rs", "s_service.rs"];
+const NOT_MACHINE_TESTS: &[&str] = &["the_probe_agent_reports_error_numbers"];
+
+struct TestFn<'a> {
+    name: &'a str,
+    line: usize,
+    ignored: bool,
+    body: Vec<&'a str>,
+}
+
+/// The attribute text of the `fn` at line `i`: walking up, an attribute line (also one of a
+/// multi-line `cfg_attr`), a comment or a blank line belongs to it; any other line is code and ends it.
+fn attributes_above(lines: &[&str], i: usize) -> String {
+    let (mut found, mut open) = (Vec::new(), 0i32);
+    for l in lines[..i].iter().rev() {
+        let t = l.trim();
+        let delta = t.chars().filter(|c| ")]".contains(*c)).count() as i32
+            - t.chars().filter(|c| "([".contains(*c)).count() as i32;
+        if open > 0 || t.starts_with("#[") || t.starts_with(')') {
+            open += delta;
+            found.push(t);
+        } else if !(t.is_empty() || t.starts_with("//")) {
+            break;
+        }
+    }
+    found.join("\n")
+}
+
+/// Every `fn` that is a test or is ignored: `fn`, `async fn`, `pub fn`, `pub(crate) async fn`, at
+/// any indentation (inside a `mod` too), whatever stands between its attributes and it.
+fn test_fns(source: &str) -> Vec<TestFn<'_>> {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut found = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let indent = &line[..line.len() - line.trim_start().len()];
+        let mut rest = line.trim_start();
+        if let Some(after) = rest.strip_prefix("pub") {
+            rest = after.trim_start_matches(|c| c != ' ').trim_start();
+        }
+        let rest = rest.strip_prefix("async ").unwrap_or(rest);
+        let Some(rest) = rest.strip_prefix("fn ") else {
+            continue;
+        };
+        let attributes = attributes_above(&lines, i);
+        let ignored = attributes.contains("ignore");
+        if !ignored && !(attributes.contains("#[test]") || attributes.contains("::test")) {
+            continue;
+        }
+        let open = i + lines[i..]
+            .iter()
+            .position(|l| l.trim_end().ends_with('{'))
+            .expect("the body opens");
+        let close = open
+            + lines[open..]
+                .iter()
+                .position(|l| *l == format!("{indent}}}"))
+                .expect("the body closes");
+        found.push(TestFn {
+            name: rest.split(['(', '<']).next().unwrap_or(rest),
+            line: i + 1,
+            ignored,
+            body: lines[open + 1..close].to_vec(),
+        });
+    }
+    found
+}
+
+fn ignored_tests(source: &str) -> Vec<TestFn<'_>> {
+    test_fns(source).into_iter().filter(|t| t.ignored).collect()
+}
+
+/// The tests of `file` that change the machine and are not safe: an ignored one that does not
+/// start with the guard of its file (`guard_machine();` in `d_*`, `guard();`, hosted only, in
+/// `s_service.rs`; the first statement, so that nothing is run, read or written before it), and, in
+/// the three machine files, a test that is NOT ignored but holds one of the words (a plain
+/// `cargo test` would run it).
+fn unguarded(file: &str, source: &str) -> Vec<String> {
+    let call = if file == "s_service.rs" {
+        "guard();"
+    } else {
+        "guard_machine();"
+    };
+    let whole = ALL_IGNORED_ARE_MACHINE_TESTS.contains(&file);
+    test_fns(source)
+        .into_iter()
+        .filter(|t| !NOT_MACHINE_TESTS.contains(&t.name))
+        .filter_map(|t| {
+            let code: Vec<&str> = t
+                .body
+                .iter()
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty() && !l.starts_with("//"))
+                .collect();
+            let text = code.join("\n");
+            let words = CHANGES_THE_MACHINE.iter().any(|word| text.contains(word));
+            let what = if !t.ignored {
+                (whole && words).then_some(" (not ignored)")
+            } else {
+                ((whole || words) && code.first() != Some(&call)).then_some("")
+            }?;
+            Some(format!("{file}:{} {}{what}", t.line, t.name))
+        })
+        .collect()
+}
+
+#[test]
+fn t12e20_the_scan_for_the_guard_finds_a_test_without_it() {
+    // One line each, so that this file holds no `fn` at column 0 inside a string.
+    let bare =
+        "#[ignore = \"job\"]\nasync fn t12e_new() {\n    let _h = host_entry(\"a\", \"b\");\n}\n";
+    let guarded = "#[ignore = \"job\"]\nasync fn t12e_new() {\n    // why\n    guard_machine();\n    let _h = host_entry(\"a\", \"b\");\n}\n";
+    let late = "#[ignore = \"job\"]\nasync fn t12e_new() {\n    let _n = sandbox().await;\n    guard_machine();\n    sysctl(\"a\", \"b\");\n}\n";
+    let on_hosts = "#[tokio::test]\n#[ignore = \"job\"]\nasync fn t12e_new() {\n    std::fs::write(\"/etc/hosts\", \"\");\n}\n";
+    let cfg = "#[cfg_attr(\n    target_os = \"linux\",\n    ignore = \"x\"\n)]\nasync fn s_new() {\n    let bomb = [\"fork-bomb\"];\n}\n";
+    let quiet = "#[ignore = \"job\"]\nasync fn not_machine() {\n    let x = 1;\n}\n";
+    let not_ignored = "#[test]\nfn t12e_unit() {\n    sysctl(\"a\", \"b\");\n}\n";
+    let doc_only =
+        "/// not ignored, a doc line\n#[test]\nfn t12e_unit() {\n    sysctl(\"a\", \"b\");\n}\n";
+
+    assert_eq!(unguarded("d_x.rs", bare), ["d_x.rs:2 t12e_new"]);
+    assert!(unguarded("d_x.rs", guarded).is_empty());
+    assert_eq!(unguarded("d_x.rs", late), ["d_x.rs:2 t12e_new"]);
+    assert_eq!(unguarded("d_x.rs", on_hosts), ["d_x.rs:3 t12e_new"]);
+    assert_eq!(unguarded("d_x.rs", cfg), ["d_x.rs:5 s_new"]);
+    assert!(unguarded("d_x.rs", quiet).is_empty());
+    assert!(unguarded("d_x.rs", not_ignored).is_empty());
+    assert!(unguarded("d_x.rs", doc_only).is_empty());
+    // The hosted-only `guard()` is not the guard of `d_*`, and the option guard is not `s_service.rs`'s.
+    let hosted_only = guarded.replace("guard_machine", "guard");
+    assert_eq!(
+        unguarded("d_sandbox.rs", &hosted_only),
+        ["d_sandbox.rs:2 t12e_new"]
+    );
+    assert!(unguarded("s_service.rs", &hosted_only).is_empty());
+    assert_eq!(
+        unguarded("s_service.rs", guarded),
+        ["s_service.rs:2 t12e_new"]
+    );
+    // In the three files, an ignored test is a machine test whatever words it holds.
+    assert_eq!(
+        unguarded("d_sandbox.rs", quiet),
+        ["d_sandbox.rs:2 not_machine"]
+    );
+
+    // A test that is NOT ignored but holds a word of the list is flagged in the three machine
+    // files (a plain `cargo test` would run it), and only there. `"sudo"` is `Command::new("sudo")`.
+    let plain = "#[test]\nfn t_plain() {\n    Command::new(\"sudo\");\n}\n";
+    assert_eq!(
+        unguarded("d_container.rs", plain),
+        ["d_container.rs:2 t_plain (not ignored)"]
+    );
+    assert_eq!(
+        unguarded("s_service.rs", plain),
+        ["s_service.rs:2 t_plain (not ignored)"]
+    );
+    assert!(unguarded("d_x.rs", plain).is_empty());
+    // The same word inside an ignored test is flagged by the guard rule.
+    let sudo = "#[ignore = \"j\"]\nasync fn t_sudo() {\n    Command::new(\"sudo\");\n}\n";
+    assert_eq!(unguarded("d_x.rs", sudo), ["d_x.rs:2 t_sudo"]);
+    // `pub fn` and `pub(crate) async fn`.
+    let public = "#[ignore = \"j\"]\npub fn t_pub() {\n    sysctl(\"a\", \"b\");\n}\n";
+    let public_crate =
+        "#[ignore = \"j\"]\npub(crate) async fn t_pub() {\n    sysctl(\"a\", \"b\");\n}\n";
+    assert_eq!(unguarded("d_x.rs", public), ["d_x.rs:2 t_pub"]);
+    assert_eq!(unguarded("d_x.rs", public_crate), ["d_x.rs:2 t_pub"]);
+    // Indentation inside a `mod`.
+    let inside = "mod m {\n    #[ignore = \"j\"]\n    async fn t_in() {\n        sysctl(\"a\", \"b\");\n    }\n}\n";
+    assert_eq!(unguarded("d_x.rs", inside), ["d_x.rs:3 t_in"]);
+    let inside_ok = inside.replace("sysctl", "guard_machine();\n        sysctl");
+    assert!(unguarded("d_x.rs", &inside_ok).is_empty());
+    // `ignore` apart from its `fn`: a blank line, a comment, or other attributes between.
+    let blank =
+        "#[ignore = \"j\"]\n\n#[tokio::test]\nasync fn t_blank() {\n    sysctl(\"a\", \"b\");\n}\n";
+    let other = "#[ignore = \"j\"]\n#[tokio::test]\n#[allow(unused)]\nasync fn t_other() {\n    sysctl(\"a\", \"b\");\n}\n";
+    let between = "#[ignore = \"j\"]\n// why\n/// doc\nasync fn t_between() {\n    sysctl(\"a\", \"b\");\n}\n";
+    let cfg_first = "#[cfg_attr(\n    target_os = \"linux\",\n    ignore = \"x\"\n)]\n\n#[tokio::test]\nasync fn t_cfg() {\n    sysctl(\"a\", \"b\");\n}\n";
+    assert_eq!(unguarded("d_x.rs", blank), ["d_x.rs:4 t_blank"]);
+    assert_eq!(unguarded("d_x.rs", other), ["d_x.rs:4 t_other"]);
+    assert_eq!(unguarded("d_x.rs", between), ["d_x.rs:4 t_between"]);
+    assert_eq!(unguarded("d_x.rs", cfg_first), ["d_x.rs:7 t_cfg"]);
+    // Code between the attributes and an unrelated earlier item ends the search: the `ignore` of the
+    // item above is not the `ignore` of this one.
+    let apart = "#[ignore = \"j\"]\nfn other_one() {\n    let x = 1;\n}\n\nfn helper() {\n    sysctl(\"a\", \"b\");\n}\n";
+    assert!(unguarded("d_x.rs", apart).is_empty());
+}
+
+#[test]
+fn t12e20_every_ignored_test_that_changes_the_machine_starts_with_its_guard() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let (mut seen, mut missing) = (Vec::new(), Vec::new());
+    let mut files: Vec<_> = std::fs::read_dir(&dir)
+        .expect("the tests folder")
+        .map(|e| e.expect("an entry").path())
+        .filter(|p| p.extension().is_some_and(|x| x == "rs"))
+        .collect();
+    files.sort();
+    for path in files {
+        let file = path
+            .file_name()
+            .expect("a name")
+            .to_string_lossy()
+            .into_owned();
+        let source = std::fs::read_to_string(&path).expect("a test file");
+        seen.extend(
+            ignored_tests(&source)
+                .into_iter()
+                .map(|t| (file.clone(), t.name.to_owned())),
+        );
+        missing.extend(unguarded(&file, &source));
+    }
+    assert!(
+        missing.is_empty(),
+        "ignored tests that change the machine without the guard as first statement: {missing:#?}"
+    );
+    // The scan saw the tests that the plan names, and enough of each file to be no empty scan.
+    let in_file = |file: &str| seen.iter().filter(|(f, _)| f == file).count();
+    assert!(in_file("d_sandbox.rs") >= 30, "{}", in_file("d_sandbox.rs"));
+    assert!(
+        in_file("d_container.rs") >= 15,
+        "{}",
+        in_file("d_container.rs")
+    );
+    assert!(in_file("s_service.rs") >= 15, "{}", in_file("s_service.rs"));
+    for (file, prefix) in [
+        ("d_sandbox.rs", "t12e01p_"),
+        ("d_sandbox.rs", "t12e07p_"),
+        ("d_sandbox.rs", "t12e22p_"),
+        ("d_container.rs", "t12e07k_"),
+        ("d_container.rs", "t12e10k_"),
+        ("d_container.rs", "t10d_the_limits"),
+        ("s_service.rs", "s_wb012_e08_"),
+        ("s_service.rs", "s_wb012_e09_"),
+        ("s_service.rs", "s_wb012_e10_"),
+    ] {
+        assert!(
+            seen.iter().any(|(f, n)| f == file && n.starts_with(prefix)),
+            "the scan did not find {prefix} in {file}"
+        );
+    }
+}
