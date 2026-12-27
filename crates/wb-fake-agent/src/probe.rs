@@ -1962,9 +1962,10 @@ mod tests {
     #[test]
     fn a_banner_behind_the_head_counts_when_the_send_fails() {
         // The proxy writes the head and a banner at once and goes away without reading the bytes
-        // of the client, so the send of 1 MiB meets a closed or reset connection.
+        // of the client, so the send meets a closed or reset connection.
         let (address, serve) = fake_proxy(b"HTTP/1.1 200 OK\r\n\r\nBANNER", drop);
-        let frame = vec![7u8; FRAME_MAX];
+        // 64 MiB straight to `proxy_conversation` (no `FRAME_MAX`): no socket buffer holds it, so the send must fail.
+        let frame = vec![7u8; 64 * 1024 * 1024];
         let done = proxy_conversation(address, "t:1", Some(&frame), secs(10)).unwrap();
         assert_eq!(done["status"], 200, "{done}");
         assert_eq!(done["received"], 6, "{done}");
