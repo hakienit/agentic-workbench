@@ -36,6 +36,7 @@ Trên dây, lỗi chỉ mang `code` (dạng `nhóm.tên`), `message` đã redact
 | `agent.no_result` | adapter (03) | agent_reasoning | có | 12 |
 | `agent.output_invalid`, `evidence.missing` | control plane; `evidence.missing` cũng do daemon khi run báo thành công mà thiếu `result.json` hoặc transcript (WB-010 phần B, 2026-12-24; 04 §11) | agent_reasoning | có | 12 |
 | `validation.definition`, `validation.policy_ceiling`, `validation.credential_mode` | control plane (R4 của mục 05) | validation | không | không có: lỗi của run, không của attempt |
+| `validation.submitter` (đề xuất 2026-12-27, WB-012 12B-26; chưa dựng, chờ EM chốt tên) | control plane (R4 của mục 05) | validation | không | không có: lỗi của run, không của attempt |
 
 Bổ sung 2026-12-25 (WB-010 phần D, trạng thái ở `docs/specs/WB-010.md`), hồ sơ `container`: `limit.memory` cũng do worker phát, khi agent bị kill vì bộ nhớ mà worker còn sống. Worker cũng phát `sandbox.setup_failed` khi agent báo thành công nhưng worker không đọc được `memory.events`; trường hợp này agent đã chạy và hồ sơ không bị bỏ. Lớp và cờ retry không đổi.
 
@@ -269,7 +270,7 @@ Nơi đến:
 
 **Redaction log**: hai lớp như mục 08 §9 (daemon trước khi spool hoặc ghi log node; control plane trước khi ghi DB hoặc log). Áp cho payload event, log, transcript, artifact văn bản, `message` và `detail` của lỗi. Thêm:
 - Không bao giờ ghi giá trị secret, token session, enrollment token, khoá riêng, header `Authorization` và `Cookie`.
-- Prompt và output đầy đủ không vào log; log chỉ ghi độ dài và hash, nội dung nằm trong artifact transcript.
+- Prompt và output đầy đủ không vào log; log chỉ ghi độ dài và hash, nội dung nằm trong artifact transcript. Ngoại lệ (2026-12-27, ADR-0033, proposed): không ghi hash của nội dung evidence, kể cả khi hash không khớp, và không ghi đường dẫn trong kho, vì đường dẫn chứa hash; chỉ ghi id evidence và mã lỗi. Hash còn trong log thì sau khi xoá nội dung vẫn xác nhận được một lần đoán secret yếu.
 - Log truy cập HTTP ghi mẫu route, không ghi đường dẫn thô và query.
 - Kiểu secret không in được, nên `{:?}` một struct chứa secret không làm lộ giá trị. Test SEC-11 (mục 08 §15) kiểm từng lớp riêng.
 

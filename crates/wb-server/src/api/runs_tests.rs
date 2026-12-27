@@ -755,6 +755,24 @@ async fn a_definition_gets_the_next_version_and_an_agent_of_another_project_is_r
 
 // ---- HTTP ----
 
+/// The routes with `caller` already authenticated, over the state of `w`.
+fn app(w: &World, caller: &Caller) -> Router {
+    let mut router = Router::new();
+    for m in mounts::all() {
+        router = router.route(m.path, m.handler);
+    }
+    let caller = caller.clone();
+    router
+        .layer(middleware::from_fn(move |mut req: Request, next: Next| {
+            let caller = caller.clone();
+            async move {
+                req.extensions_mut().insert(caller);
+                next.run(req).await
+            }
+        }))
+        .with_state(w.state.clone())
+}
+
 async fn send(
     w: &World,
     caller: &Caller,
@@ -763,20 +781,7 @@ async fn send(
     key: Option<&str>,
     body: Option<Value>,
 ) -> (u16, Value) {
-    let mut router = Router::new();
-    for m in mounts::all() {
-        router = router.route(m.path, m.handler);
-    }
-    let caller = caller.clone();
-    let app = router
-        .layer(middleware::from_fn(move |mut req: Request, next: Next| {
-            let caller = caller.clone();
-            async move {
-                req.extensions_mut().insert(caller);
-                next.run(req).await
-            }
-        }))
-        .with_state(w.state.clone());
+    let app = app(w, caller);
     let mut b = crate::api::state::testing::request(method, uri);
     if let Some(k) = key {
         b = b.header("idempotency-key", k);
@@ -1374,5 +1379,195 @@ async fn an_agent_with_a_subagent_depth_above_the_cap_is_refused_at_creation() {
         let (status, e) = send(&w, &w.caller, "POST", &uri, None, Some(body(depth))).await;
         assert_eq!(status, 201, "{e}");
     }
+    w.db.drop_database().await;
+}
+
+/// A run with `extra` more streams of `per_stream` events each, next to its own run stream: every
+/// extra event copies the first event of the run stream. Returns the run id. One statement per table,
+/// so the seed of 1,500 streams takes a moment.
+async fn run_with_streams(w: &World, extra: i64, per_stream: i64) -> Uuid {
+    let def = definition(w, "one", vec![task("a", w.agent, &[])]).await;
+    let run = w
+        .state
+        .workflow
+        .submit_run(&request(w, def, "k", &w.caller))
+        .await
+        .unwrap()
+        .id
+        .as_uuid();
+    let c = w.db.sql().await;
+    c.execute(
+        "INSERT INTO event_stream (stream_id, kind, organization_id, workflow_run_id, last_seq)
+         SELECT gen_random_uuid(), 'worker', $2, $1, $4 FROM generate_series(1, $3::bigint)",
+        &[&run, &w.org, &extra, &per_stream],
+    )
+    .await
+    .expect("streams");
+    c.execute(
+        "INSERT INTO platform_event (stream_id, seq, event_id, event_type, schema_version,
+             organization_id, workspace_id, project_id, workflow_run_id, source_type, source_id,
+             correlation_id, occurred_at, payload)
+         SELECT s.stream_id, g, gen_random_uuid(), t.event_type, t.schema_version,
+             t.organization_id, t.workspace_id, t.project_id, t.workflow_run_id, t.source_type,
+             t.source_id, gen_random_uuid(), t.occurred_at, t.payload
+         FROM event_stream s
+         CROSS JOIN generate_series(1, $2::bigint) g
+         CROSS JOIN (SELECT * FROM platform_event WHERE stream_id = $1 AND seq = 1) t
+         WHERE s.workflow_run_id = $1 AND s.stream_id <> $1",
+        &[&run, &per_stream],
+    )
+    .await
+    .expect("events");
+    run
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sixty_five_streams_are_paged_to_the_end_with_every_event_once() {
+    let w = world().await;
+    let run = run_with_streams(&w, 64, 3).await;
+    let mut expected: Vec<(Uuid, i64)> =
+        w.db.sql()
+            .await
+            .query(
+                "SELECT stream_id, seq FROM platform_event WHERE workflow_run_id = $1",
+                &[&run],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+    expected.sort();
+    assert!(expected.len() > 64 * 3);
+
+    let mut seen = Vec::new();
+    let mut uri = format!("/api/v1/workflow-runs/{run}/events?limit=7");
+    for _ in 0..expected.len() {
+        let (status, page) = send(&w, &w.caller, "GET", &uri, None, None).await;
+        assert_eq!(status, 200, "{page}");
+        for e in page["items"].as_array().unwrap() {
+            let stream: Uuid = e["streamId"].as_str().unwrap().parse().unwrap();
+            seen.push((stream, e["sequence"].as_i64().unwrap()));
+        }
+        match page["nextCursor"].as_str() {
+            Some(c) => uri = format!("/api/v1/workflow-runs/{run}/events?limit=7&cursor={c}"),
+            None => break,
+        }
+    }
+    // Every event once, in the order of (stream, sequence), over 65 streams.
+    assert_eq!(seen, expected);
+    assert_eq!(
+        seen.iter()
+            .map(|e| e.0)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        65
+    );
+    w.db.drop_database().await;
+}
+
+/// More than 1,500 streams cannot ride in one cursor (docs/specs/WB-011-tasks-2.md 11A-T5). The server says
+/// so with 500 and a log line at the first full page whose cursor would need the 1,501st entry; it never ends the
+/// list early with no word and never hands out a cursor that it refuses on the next request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_run_with_more_streams_than_a_cursor_holds_ends_in_an_internal_error() {
+    let w = world().await;
+    let run = run_with_streams(&w, 1_700, 1).await;
+    let mut uri = format!("/api/v1/workflow-runs/{run}/events?limit=200");
+    let mut statuses = Vec::new();
+    for _ in 0..20 {
+        let (status, page) = send(&w, &w.caller, "GET", &uri, None, None).await;
+        statuses.push(status);
+        if status != 200 {
+            assert_eq!(page["error"]["code"], "internal.error", "{page}");
+            break;
+        }
+        let cursor = page["nextCursor"]
+            .as_str()
+            .expect("a full page has a cursor");
+        uri = format!("/api/v1/workflow-runs/{run}/events?limit=200&cursor={cursor}");
+    }
+    // Seven full pages carry at most 1,400 streams; the eighth needs more than 1,500.
+    assert_eq!(statuses, [200, 200, 200, 200, 200, 200, 200, 500]);
+    w.db.drop_database().await;
+}
+
+/// A cursor of `n` invented streams (ids 1 to `n`, sequence 0), in the form of the server.
+fn invented_cursor(n: u128) -> String {
+    use base64::Engine as _;
+    let mut bytes = Vec::new();
+    for i in 1..=n {
+        bytes.extend_from_slice(Uuid::from_u128(i).as_bytes());
+        bytes.extend_from_slice(&0u64.to_be_bytes());
+    }
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// 11A-T5: a cursor of 1,500 streams is 48,000 characters in the request line. A unit test of
+/// `decode_cursor` cannot show that the HTTP server library takes such a line (the `http` crate
+/// refuses a URI above 65,534), so this goes through `axum::serve` and a socket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cursor_of_1500_streams_crosses_the_real_listener_and_1501_is_refused_cleanly() {
+    let w = world().await;
+    let def = definition(&w, "one", vec![task("a", w.agent, &[])]).await;
+    let run = w
+        .state
+        .workflow
+        .submit_run(&request(&w, def, "k", &w.caller))
+        .await
+        .unwrap()
+        .id
+        .as_uuid();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(axum::serve(listener, app(&w, &w.caller)).into_future());
+    let get = move |n: u128, limit: u32| {
+        let uri = format!(
+            "/api/v1/workflow-runs/{run}/events?limit={limit}&cursor={}",
+            invented_cursor(n)
+        );
+        tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Write};
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            let line = format!("GET {uri} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            assert!(
+                line.len() > 48_000,
+                "the request line is the 48,000 characters"
+            );
+            s.write_all(line.as_bytes()).unwrap();
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).unwrap();
+            String::from_utf8_lossy(&out).into_owned()
+        })
+    };
+    // 1,500 streams, a page that is not full: 200 and the events of the run stream.
+    let ok = get(1_500, 200).await.unwrap();
+    assert!(
+        ok.starts_with("HTTP/1.1 200 "),
+        "{}",
+        &ok[..ok.len().min(300)]
+    );
+    assert!(ok.contains("\"items\":[{"), "{}", &ok[..ok.len().min(300)]);
+    assert!(!ok.contains("nextCursor"));
+    // 1,501 streams: 400 on the field `cursor`, not a reset and not a 414/431 of the library.
+    let bad = get(1_501, 200).await.unwrap();
+    assert!(
+        bad.starts_with("HTTP/1.1 400 "),
+        "{}",
+        &bad[..bad.len().min(300)]
+    );
+    assert!(bad.contains("\"field\":\"cursor\""), "{bad}");
+    // 1,500 invented streams and a full page: the next cursor would hold 1,501. The server says
+    // so with a plain 500 (a limit of the server, logged); the answer is complete, not a reset.
+    let full = get(1_500, 1).await.unwrap();
+    assert!(
+        full.starts_with("HTTP/1.1 500 "),
+        "{}",
+        &full[..full.len().min(300)]
+    );
+    assert!(full.contains("internal.error"));
+    server.abort();
     w.db.drop_database().await;
 }

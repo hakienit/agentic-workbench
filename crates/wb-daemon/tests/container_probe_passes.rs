@@ -10,15 +10,31 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use std::{fs, io::Write as _};
 
+mod sandbox_guard;
+
 const NODE: &str = "00000000-0000-7000-8000-0000000000d8";
 
-/// Refuses on anything but a hosted runner, before anything is made.
+/// Refuses on anything but a hosted runner or a Linux machine with the option set, before anything is made.
 fn guard() {
     let user = Command::new("id").arg("-un").output().expect("id");
-    let hosted = std::env::var("WB_SERVICE_TESTS").is_ok_and(|v| v == "1")
-        && std::env::var("RUNNER_ENVIRONMENT").is_ok_and(|v| v == "github-hosted")
-        && String::from_utf8_lossy(&user.stdout).trim() == "runner";
-    assert!(hosted, "refused: this test runs only on a hosted runner");
+    let uid = Command::new("id").arg("-u").output().expect("id");
+    let uid_str = String::from_utf8_lossy(&uid.stdout)
+        .trim()
+        .parse::<u32>()
+        .unwrap_or(0);
+    let system = Command::new("uname").arg("-s").output().expect("uname");
+    let system_str = String::from_utf8_lossy(&system.stdout).trim().to_string();
+
+    let allowed = sandbox_guard::guard_allows(
+        |name| std::env::var(name).ok(),
+        String::from_utf8_lossy(&user.stdout).trim(),
+        &system_str,
+        uid_str,
+    );
+    assert!(
+        allowed,
+        "refused: this test runs only on a hosted runner or a Linux machine with WB_SANDBOX_CHECK_MACHINE=this-machine-may-be-changed"
+    );
 }
 
 fn var(name: &str) -> String {

@@ -12,6 +12,8 @@ use std::process::{Child, Command, Stdio};
 
 use rustix::process::{DumpableBehavior, dumpable_behavior, getgid, getuid, set_dumpable_behavior};
 
+mod sandbox_guard;
+
 const CHILD: &str = "WB_PROC_VISIBILITY_CHILD";
 const READY: &str = "READY-FOR-READING ";
 /// What the child is started with, and what its `cmdline` must show.
@@ -70,12 +72,15 @@ fn proc_visibility() {
         format!("--reuid={uid}"),
         format!("--regid={}", getgid().as_raw()),
     );
-    // The guard of every test that uses `sudo`.
+    // The guard of every test that uses `sudo`: the hosted job, or a Linux machine with the option (WB-012 3.4).
     // Variables can be set on a person's machine too, so the user is asked as well.
     let user = Command::new("id").arg("-un").output().expect("id");
-    let hosted = std::env::var("WB_SERVICE_TESTS").is_ok_and(|v| v == "1")
-        && std::env::var("RUNNER_ENVIRONMENT").is_ok_and(|v| v == "github-hosted")
-        && String::from_utf8_lossy(&user.stdout).trim() == "runner";
+    let hosted = sandbox_guard::guard_allows(
+        |name| std::env::var(name).ok(),
+        String::from_utf8_lossy(&user.stdout).trim(),
+        "Linux",
+        uid,
+    );
     if hosted {
         let mut way = [&["sudo", "-n"], &unshare[..]].concat();
         way.extend(["--", "setpriv", &reuid, &regid, "--clear-groups", "--"]);

@@ -47,6 +47,7 @@ const TABLE: &[(&str, RetryClass)] = &[
     ("validation.definition", Validation),
     ("validation.policy_ceiling", Validation),
     ("validation.credential_mode", Validation),
+    ("validation.submitter", Validation),
 ];
 
 fn all_strings() -> Vec<&'static str> {
@@ -54,10 +55,10 @@ fn all_strings() -> Vec<&'static str> {
 }
 
 #[test]
-fn a18_the_transcription_has_33_distinct_codes() {
+fn a18_the_transcription_has_34_distinct_codes() {
     let codes: BTreeSet<&str> = TABLE.iter().map(|(c, _)| *c).collect();
-    assert_eq!(TABLE.len(), 33);
-    assert_eq!(codes.len(), 33, "the transcription repeats a code");
+    assert_eq!(TABLE.len(), 34);
+    assert_eq!(codes.len(), 34, "the transcription repeats a code");
 }
 
 #[test]
@@ -72,7 +73,7 @@ fn a18_error_code_all_equals_the_09_table() {
         extra.is_empty() && missing.is_empty(),
         "ErrorCode::ALL has {extra:?} that 09 does not, and lacks {missing:?}"
     );
-    assert_eq!(ErrorCode::ALL.len(), 33);
+    assert_eq!(ErrorCode::ALL.len(), 34);
 }
 
 #[test]
@@ -100,20 +101,20 @@ fn a18_each_code_has_exactly_one_class() {
     let total: usize = by_class.values().map(Vec::len).sum();
     assert_eq!(total, ErrorCode::ALL.len());
     let counts: BTreeMap<&str, usize> = by_class.iter().map(|(k, v)| (*k, v.len())).collect();
-    // 12 infrastructure, 7 framework, 3 agent_reasoning, 6 policy, 2 not applicable, 3 validation;
+    // 12 infrastructure, 7 framework, 3 agent_reasoning, 6 policy, 2 not applicable, 4 validation;
     // testing none
     assert_eq!(counts.get("infrastructure"), Some(&12));
     assert_eq!(counts.get("framework"), Some(&7));
     assert_eq!(counts.get("agent_reasoning"), Some(&3));
     assert_eq!(counts.get("policy"), Some(&6));
     assert_eq!(counts.get("not_applicable"), Some(&2));
-    assert_eq!(counts.get("validation"), Some(&3));
+    assert_eq!(counts.get("validation"), Some(&4));
     assert_eq!(
         counts.get("testing"),
         None,
         "no code of class testing in P0"
     );
-    assert_eq!(counts.values().sum::<usize>(), 33);
+    assert_eq!(counts.values().sum::<usize>(), 34);
 }
 
 #[test]
@@ -167,7 +168,7 @@ fn a18_the_policy_class_is_policy_dot_star_and_three_limits() {
     );
 }
 
-/// 09 section 1: the catalogue has exactly three `validation.*` codes (05 R4). Any other word of
+/// 09 section 1: the catalogue has exactly four `validation.*` codes (05 R4). Any other word of
 /// that group is refused, like every unknown code (D11, WB-001 W2).
 #[test]
 fn a18_unknown_codes_are_rejected() {
@@ -180,13 +181,15 @@ fn a18_unknown_codes_are_rejected() {
         BTreeSet::from([
             "validation.definition",
             "validation.policy_ceiling",
-            "validation.credential_mode"
+            "validation.credential_mode",
+            "validation.submitter"
         ])
     );
     for good in [
         "validation.definition",
         "validation.policy_ceiling",
         "validation.credential_mode",
+        "validation.submitter",
     ] {
         assert!(good.parse::<ErrorCode>().is_ok(), "{good:?}");
     }
@@ -201,6 +204,10 @@ fn a18_unknown_codes_are_rejected() {
         "validation.definition ",
         "validation.Definition",
         "validation.policy-ceiling",
+        "validation.submittal",
+        "validation.submitters",
+        "validation.submit",
+        "validation.submitter.extra",
         "policy",
         "worker",
         "Policy.Revoked",
@@ -291,14 +298,15 @@ const RETRY_BY_DEFAULT: &[(&str, bool)] = &[
     ("validation.definition", false),
     ("validation.policy_ceiling", false),
     ("validation.credential_mode", false),
+    ("validation.submitter", false),
 ];
 
 #[test]
-fn d34_the_flag_transcription_covers_the_same_33_codes_as_the_class_table() {
+fn d34_the_flag_transcription_covers_the_same_34_codes_as_the_class_table() {
     let flags: BTreeSet<&str> = RETRY_BY_DEFAULT.iter().map(|(c, _)| *c).collect();
     let classes: BTreeSet<&str> = TABLE.iter().map(|(c, _)| *c).collect();
-    assert_eq!(RETRY_BY_DEFAULT.len(), 33);
-    assert_eq!(flags.len(), 33, "the transcription repeats a code");
+    assert_eq!(RETRY_BY_DEFAULT.len(), 34);
+    assert_eq!(flags.len(), 34, "the transcription repeats a code");
     assert_eq!(flags, classes);
 }
 
@@ -322,12 +330,12 @@ fn d34_every_code_of_all_has_a_transcribed_flag() {
             "{c}"
         );
     }
-    // 15 codes retry by default and 18 do not
+    // 15 codes retry by default and 19 do not
     let yes = ErrorCode::ALL
         .iter()
         .filter(|c| c.retryable_by_default())
         .count();
-    assert_eq!((yes, ErrorCode::ALL.len() - yes), (15, 18));
+    assert_eq!((yes, ErrorCode::ALL.len() - yes), (15, 19));
 }
 
 /// 09 section 1: the class does not decide the flag. A framework code may or may not retry, and

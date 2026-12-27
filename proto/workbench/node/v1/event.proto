@@ -335,7 +335,7 @@ message WorkerStartedPayload {
   // process or container: the profile actually built.
   string isolation = 2;
   uint32 pid = 3;
-  // How many entries the copy of the repository left out (ADR-0032). Absent means "not reported", never 0.
+  // How many entries the copy of the repository left out (WB-012 12E-14). Absent means "not reported", never 0.
   optional uint64 ignored_entries = 4;
 }
 

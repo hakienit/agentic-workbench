@@ -22,7 +22,7 @@ str_enum! {
 }
 
 str_enum! {
-    /// Every code of the 09 section 1 table: 33 codes, each with exactly one class.
+    /// Every code of the 09 section 1 table: 34 codes, each with exactly one class.
     pub enum ErrorCode {
         PlatformUnavailable => "platform.unavailable",
         NodeUnreachable => "node.unreachable",
@@ -57,6 +57,7 @@ str_enum! {
         ValidationDefinition => "validation.definition",
         ValidationPolicyCeiling => "validation.policy_ceiling",
         ValidationCredentialMode => "validation.credential_mode",
+        ValidationSubmitter => "validation.submitter",
     }
 }
 
@@ -81,9 +82,10 @@ impl ErrorCode {
             PolicyRevoked | PolicyViolation | PolicyUnsupported | LimitMemory | LimitProcesses
             | LimitOutput => RetryClass::Policy,
             AgentNoResult | AgentOutputInvalid | EvidenceMissing => RetryClass::AgentReasoning,
-            ValidationDefinition | ValidationPolicyCeiling | ValidationCredentialMode => {
-                RetryClass::Validation
-            }
+            ValidationDefinition
+            | ValidationPolicyCeiling
+            | ValidationCredentialMode
+            | ValidationSubmitter => RetryClass::Validation,
         }
     }
 
@@ -117,7 +119,8 @@ impl ErrorCode {
             | LimitOutput
             | ValidationDefinition
             | ValidationPolicyCeiling
-            | ValidationCredentialMode => false,
+            | ValidationCredentialMode
+            | ValidationSubmitter => false,
         }
     }
 }
@@ -127,8 +130,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalogue_has_33_unique_dotted_codes() {
-        assert_eq!(ErrorCode::ALL.len(), 33);
+    fn catalogue_has_34_unique_dotted_codes() {
+        assert_eq!(ErrorCode::ALL.len(), 34);
         let mut seen = std::collections::HashSet::new();
         for c in ErrorCode::ALL {
             let s = c.as_str();
@@ -200,12 +203,12 @@ mod tests {
     }
 
     #[test]
-    fn validation_codes_are_three_and_never_retried() {
+    fn validation_codes_are_four_and_never_retried() {
         let v: Vec<_> = ErrorCode::ALL
             .iter()
             .filter(|c| c.retry_class() == RetryClass::Validation)
             .collect();
-        assert_eq!(v.len(), 3);
+        assert_eq!(v.len(), 4);
         for c in v {
             assert!(c.as_str().starts_with("validation."), "{c:?}");
             assert!(!c.retryable_by_default(), "{c:?}");

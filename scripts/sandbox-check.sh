@@ -21,21 +21,27 @@
 # key the script compares /usr/local/bin/wb-worker with the normal build, puts the normal build back if it differs
 # (and says so), and after the last key it puts it back once more.
 # THIS SCRIPT CHANGES THE MACHINE: it uses sudo, writes /usr/local/bin and /etc/apparmor.d and loads a
-# profile. It removes nothing at the end, because a hosted runner is thrown away. It must never run on a
-# person's machine, so the first statement refuses unless both are set: WB_SERVICE_TESTS=1 (set only by the
-# hosted job) and RUNNER_ENVIRONMENT=github-hosted (set by the hosted runner itself) and the user is `runner`. The tests that use
-# sudo repeat the guard. No secret is needed or read. No Postgres and no network are used.
+# profile. The first statement refuses unless this is the hosted CI job (WB_SERVICE_TESTS=1, RUNNER_ENVIRONMENT=github-hosted
+# and the user is `runner`) or a Linux machine where the user is not root and has set
+# WB_SANDBOX_CHECK_MACHINE=this-machine-may-be-changed (docs/specs/WB-012-tasks-2.md 3.4). On such a machine it refuses
+# further, before the build and the first change, if `sudo -n true` fails, if the unit wb-daemon is not stopped and disabled
+# (system manager, user manager, --global), or if a process named wb-daemon runs; then it prints what it changes and
+# leaves behind (deploy/README.md, "Running the sandbox scripts on a machine that is not hosted"). An EXIT trap removes
+# both programs from /usr/local/bin unless the last step installed the normal builds and the run passed, so a failed run,
+# an interrupted run and the run of one named test leave none. A kill -9 runs no trap. The tests that use sudo repeat the
+# guard. No secret is needed or read. No Postgres and no network are used.
 #
 # The tests do not exist yet (tasks C-08 and C-13). Until they do, this script fails with a message that
 # says so: a run without tests is never a pass. Every test of a key is `t10cNN...` (NN is the number of the
 # key) in tests/d_sandbox.rs or tests/d_consent.rs of wb-acceptance.
 set -euo pipefail
 
-# The third condition cannot be faked with a variable: it asks the system for the user name, and the user of the
-# hosted runner is `runner`. (Nobody sets RUNNER_ENVIRONMENT by hand either, but a variable is easy to set.)
-if [ "${WB_SERVICE_TESTS:-}" != 1 ] || [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ] || [ "$(id -un)" != runner ]; then
-  echo "sandbox-check: refusing to run: it installs a profile and programs and needs sudo; it runs only in the hosted CI job" >&2
-  echo "sandbox-check: (WB_SERVICE_TESTS=1, RUNNER_ENVIRONMENT=github-hosted and the user runner are all required)" >&2
+# The guard (exact text: docs/specs/WB-012-tasks-2.md 3.4; scripts/pipeline-check.sh compares the whole line). Inline, because a
+# sourced file would run before the refusal.
+if { [ "${WB_SERVICE_TESTS:-}" != 1 ] || [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ] || [ "$(id -un)" != runner ]; } && { [ "${WB_SANDBOX_CHECK_MACHINE:-}" != this-machine-may-be-changed ] || [ "$(uname -s)" != Linux ] || ! [ "$(id -u)" -gt 0 ]; }; then
+  echo "sandbox-check: refusing to run: it installs a profile and programs and needs sudo" >&2
+  echo "sandbox-check: either the hosted CI job (WB_SERVICE_TESTS=1, RUNNER_ENVIRONMENT=github-hosted, user runner)" >&2
+  echo "sandbox-check: or a Linux machine with WB_SANDBOX_CHECK_MACHINE=this-machine-may-be-changed (not root)" >&2
   exit 1
 fi
 
@@ -83,6 +89,72 @@ fi
 command -v sudo >/dev/null 2>&1 || die "sudo not found"
 sudo -n true 2>/dev/null || die "sudo needs a password; a hosted runner has none"
 
+# The option admitted this run, or the hosted job did. Before any build or change, refuse in this order: the unit
+# wb-daemon (it would start a failpoints daemon, now or at the next boot), then any process named wb-daemon. The text tells the
+# operator to stop and disable the unit; this script never does it. Same function in sandbox-check.sh and container-check.sh.
+wb_daemon_refusals() {
+  local scope out load active file how d runtime rc
+  runtime=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+  how="stop and disable the unit yourself (systemctl stop wb-daemon; systemctl disable wb-daemon, also with --user); this script does not"
+  for scope in --system --user; do
+    if [ "$scope" = --user ] && ! [ -S "$runtime/systemd/private" ]; then
+      # No user manager runs, so nothing of it can be active. Its unit files are looked for on disk instead.
+      d=${XDG_CONFIG_HOME:-${HOME:-/nonexistent}/.config}/systemd/user
+      if compgen -G "$d/wb-daemon.service" >/dev/null || compgen -G "$d/*.wants/wb-daemon.service" >/dev/null; then
+        die "a user unit wb-daemon exists under $d and the user manager is not running, so it cannot be asked: $how"
+      fi
+      continue
+    fi
+    out=$(XDG_RUNTIME_DIR=$runtime systemctl "$scope" show -p LoadState,ActiveState,UnitFileState wb-daemon 2>&1) \
+      || die "the query of the unit wb-daemon in the $scope manager failed ($out): $how"
+    load=$(printf '%s\n' "$out" | sed -n 's/^LoadState=//p')
+    active=$(printf '%s\n' "$out" | sed -n 's/^ActiveState=//p')
+    file=$(printf '%s\n' "$out" | sed -n 's/^UnitFileState=//p')
+    { [ -n "$load" ] && [ -n "$active" ]; } || die "the answer for the unit wb-daemon in the $scope manager cannot be read ($out): $how"
+    case "$active" in inactive | failed) ;; *) die "the unit wb-daemon ($scope manager) is $active, not inactive or failed: $how" ;; esac
+    if [ "$load" != not-found ]; then
+      case "$file" in disabled | masked) ;; *) die "the unit wb-daemon ($scope manager) is '$file', not disabled or masked: $how" ;; esac
+    fi
+  done
+  out=$(LC_ALL=C systemctl --global is-enabled wb-daemon 2>&1) || true
+  case "$out" in
+    disabled | masked | *"No such file"* | *not-found*) ;;
+    *) die "systemctl --global is-enabled wb-daemon says '$out', not disabled or masked: $how" ;;
+  esac
+  # Only exit code 1 of pgrep (no process) passes: a missing pgrep or any other failure refuses.
+  command -v pgrep >/dev/null 2>&1 || die "pgrep not found, so a running wb-daemon cannot be looked for"
+  rc=0
+  pgrep -x wb-daemon >/dev/null 2>&1 || rc=$?
+  case "$rc" in
+    0) die "a process named wb-daemon is running; stop it first" ;;
+    1) ;;
+    *) die "pgrep failed (exit code $rc), so a running wb-daemon cannot be looked for" ;;
+  esac
+}
+
+if [ "${WB_SANDBOX_CHECK_MACHINE:-}" = this-machine-may-be-changed ]; then
+  command -v systemctl >/dev/null 2>&1 || die "systemctl not found, so the unit wb-daemon cannot be asked"
+  wb_daemon_refusals
+fi
+
+# What this run changes and leaves behind. Printed before the build and the first change. The same facts are in
+# deploy/README.md, "Running the sandbox scripts on a machine that is not hosted".
+cat <<'TEXT'
+sandbox-check: THIS RUN CHANGES THIS MACHINE. It will:
+sandbox-check:   - replace wb-daemon and wb-worker in /usr/local/bin and write /etc/apparmor.d/wb-daemon (loaded with apparmor_parser);
+sandbox-check:     it can tighten the owner and mode of the folders above them. A failed run, an interrupted run and the run of
+sandbox-check:     one named test leave NEITHER program installed, also when a release build was there before: install it again.
+sandbox-check:   - while the tests run, set: kernel.yama.ptrace_scope=0, net.ipv4.ip_unprivileged_port_start=80 and
+sandbox-check:     user.max_user_namespaces=0; add the address 169.254.169.254 on lo; make mounts; unload the AppArmor profile
+sandbox-check:     wb-daemon (one test); add lines of the form "<address> h<32 hex digits>.test" to /etc/hosts.
+sandbox-check: ONLY THE TEST PROCESS PUTS THESE BACK. If it is killed (kill -9), a power cut, or it hits the limit of 900 s of a test,
+sandbox-check: they stay and the machine is weaker than before. A test whose undo fails (the permission of sudo ran out) prints
+sandbox-check: "NOT RESTORED" with the command. Then: restart the machine; a restart does not clean /etc/hosts, so run
+sandbox-check:   sudo sed -i '/ h[0-9a-f]\{32\}\.test$/d' /etc/hosts
+sandbox-check: after a kill -9 or when the trap of this script could not run: sudo rm -f /usr/local/bin/wb-daemon /usr/local/bin/wb-worker
+sandbox-check: Part G of WB-011 installs the release build again before the key is typed.
+TEXT
+
 # 1. Build. The daemon and a worker with the test switches are the failpoints builds (only the daemon has the
 # feed; the worker switches are for the two faults of the worker); the worker that stays installed is the normal build.
 step "cargo build wb-daemon and wb-worker (failpoints), wb-worker (normal)"
@@ -109,6 +181,36 @@ while IFS= read -r text; do
   if grep -a -q -F -e "$text" "$worker_normal"; then die "the normal build of wb-worker holds the test-only text '$text'"; fi
   grep -a -q -F -e "$text" "$worker_fault" || die "the failpoints build of wb-worker lacks the text '$text'"
 done < <(switch_texts wb-worker)
+
+# Create work folder early, before the trap that references it
+work=$(mktemp -d)
+
+# Flag to track if the normal builds were successfully installed; set after the last normal install
+programs_ok=0
+
+# Set up the EXIT trap to clean up installed programs if the run fails or is interrupted.
+# The programs go first, the work folder second. The trap runs in the hosted job too, and uses sudo -n (which may
+# have expired: then it prints the command, still deletes the work folder and exits with a code other than 0).
+# Only a passed run with programs_ok=1 (the normal builds installed by the last step) keeps the programs.
+cleanup_handler() {
+  local code=$?
+  # A second signal must not end the trap before the programs are removed.
+  trap '' INT TERM HUP
+  if [ "$programs_ok" -ne 1 ] || [ "$code" -ne 0 ]; then
+    if ! sudo -n rm -f /usr/local/bin/wb-daemon /usr/local/bin/wb-worker; then
+      echo "sandbox-check: could not remove the programs; run: sudo rm -f /usr/local/bin/wb-daemon /usr/local/bin/wb-worker" >&2
+      rm -rf "$work"
+      [ "$code" -ne 0 ] || code=1
+      exit "$code"
+    fi
+  fi
+  rm -rf "$work"
+  exit "$code"
+}
+trap cleanup_handler EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # 2. Install, as root: the programs and the profile. The files must be owned by root and not writable by
 # others, and so must every parent folder, or the runner user could swap what the profile is tied to.
@@ -173,9 +275,6 @@ WB_DAEMON_BIN=/usr/local/bin/wb-daemon
 WB_WORKER_BIN=/usr/local/bin/wb-worker
 WB_WORKER_TEST_BIN=$worker_fault
 export WB_DAEMON_BIN WB_WORKER_BIN WB_WORKER_TEST_BIN
-
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
 
 # restore_worker <when>: the installed wb-worker must be the normal build, byte for byte. A test that swapped in the
 # failpoints build and did not put it back is named, and the normal build is installed again.
@@ -333,6 +432,8 @@ if [ "$normal_ok" -eq 1 ]; then
 fi
 if [ "$normal_ok" -eq 1 ]; then
   echo "sandbox-check: EXTRA normal_build PASS (no criterion)"
+  # Normal builds are successfully installed; skip program removal in the trap
+  programs_ok=1
 else
   echo "sandbox-check: EXTRA normal_build FAIL"
   n_extra_fail=$((n_extra_fail + 1))

@@ -35,7 +35,7 @@ Generic bodies of routes that were never served become schemas. Requests refuse 
 - Success stays 201 for the two `create` routes and 202 for submit.
 - **422** is declared for `createAgentDefinition` and `createWorkflowDefinition` only. Body as every error: `error.code` = `input.unprocessable`, `error.field` = the path of the bad field, for example `spec.tasks`. A body that is not the declared shape stays 400 `input.invalid`. Why a new code: criterion 11A-05 asks for 422, and `docs/p0/02` §6.1 binds `input.invalid` to 400.
 - `output_schema` of criterion 11A-04 is a field of the agent definition (`docs/p0/07` §3.3). The task names the agent.
-- `listWorkflowRuns` stays planned: no criterion of part A needs it.
+- `listWorkflowRuns` stays planned in this part: no criterion of part A needs it. WB-013 part A builds it (13A-01 to 13A-04), before part F.
 
 ### 2.2 Definitions
 
@@ -225,5 +225,5 @@ Gates: each task runs `cargo fmt`, `clippy -D warnings` and the tests of its cra
 | C: ingest | parts A and B; 11-PM-1 |
 | D: provider keys, relay, 11D-06, 11D-08, 11D-21, 11D-25 | parts B and C; WB-012 12E-01 to 12E-06, 12E-22; 11-PM-2 for one case of 11D-21 |
 | E: evidence | parts B and C; WB-012 part C; 11-PM-1 |
-| F: whole path, `listWorkflowRuns`, no planned route left (11F-21) | parts A to E |
+| F: whole path, no route of parts A to F left in the planned list (11F-21). `listWorkflowRuns` is built earlier, by WB-013 part A; 11F-21 still checks it | parts A to E |
 | G: one real run | the gate, 11-PM-2, 11-PM-3, 11-PM-6, 11-PM-7 |

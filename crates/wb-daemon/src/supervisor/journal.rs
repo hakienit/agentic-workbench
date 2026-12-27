@@ -533,13 +533,17 @@ pub fn task_rejected(e: &Entry, reason: TaskRejectedReason) -> pb::PlatformEvent
     daemon_event(e, e.event, now(), None, payload)
 }
 
-pub fn worker_started(e: &Entry, pid: u32, isolation: IsolationProfile) -> pb::PlatformEvent {
+pub fn worker_started(
+    e: &Entry,
+    pid: u32,
+    isolation: IsolationProfile,
+    ignored_entries: u64,
+) -> pb::PlatformEvent {
     let payload = EventPayload::WorkerStarted(WorkerStartedPayload {
         worker_id: WorkerId::from_uuid(e.worker),
         isolation,
         pid,
-        // Not reported in this wave (12E-12 is part E).
-        ignored_entries: None,
+        ignored_entries: Some(ignored_entries),
     });
     daemon_event(e, Uuid::now_v7(), now(), None, payload)
 }
@@ -993,12 +997,20 @@ pub(super) mod tests {
         );
         let mut rejected = e;
         rejected.accepted = false;
+        let started = worker_started(&e, 7, IsolationProfile::Process, 0);
+        // A copy that left nothing out says 0; it does not say nothing.
+        let Some(pb::platform_event::Payload::WorkerStarted(payload)) = &started.payload else {
+            panic!("no WORKER_STARTED");
+        };
+        assert_eq!(payload.ignored_entries, Some(0));
+        let counted = worker_started(&e, 7, IsolationProfile::Process, 5);
+        let Some(pb::platform_event::Payload::WorkerStarted(payload)) = &counted.payload else {
+            panic!("no WORKER_STARTED");
+        };
+        assert_eq!(payload.ignored_entries, Some(5));
         for event in events
             .into_iter()
-            .chain([
-                task_accepted(&e),
-                worker_started(&e, 7, IsolationProfile::Process),
-            ])
+            .chain([task_accepted(&e), started, counted])
             .chain([task_rejected(&rejected, TaskRejectedReason::Capacity)])
         {
             event_from_proto(event, StreamKind::Daemon).unwrap();

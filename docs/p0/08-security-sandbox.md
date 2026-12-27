@@ -463,6 +463,10 @@ Hành vi:
   - Log của node (thay cho "mỗi quyết định ghi log" ở trên): mỗi lời từ chối một dòng, và mỗi kết nối được phép một dòng khi kết thúc. Mỗi loại tối đa 100 dòng trong 10 s mỗi execution, phần hơn gộp vào một dòng có tổng số. Trong event `policy.denied`, `denials` là số lời từ chối từ event trước (06 §4); tổng là phép cộng qua các event. `maxPolicyDenials` tính mọi lời từ chối.
   - Daemon chết đột ngột thì mất các lời từ chối sau event cuối (thường tối đa khoảng 10 s; lâu hơn nếu spool đang đầy), nên tổng chỉ là cận dưới. Dấu hiệu: `WORKER_EXITED` không có cả `exitCode` lẫn `signal`. Điều này xảy ra được cả với execution Completed, khi event kết thúc đã vào spool trước lúc daemon chết.
   - Hai giới hạn đã biết: `CONNECT` tới một cổng được phép vẫn mang được HTTP thường cho tới khi có bước đọc ClientHello (chưa làm ở phần C, hạn là trước khi đóng M4); riêng cổng 80, `CONNECT` bị từ chối khi không có `allowPlainHttp`; địa chỉ công khai mà cloud gán cho node qua NAT không được nhận ra là của node.
+- Bổ sung 2026-12-27 (thiết kế, chưa dựng; WB-012 12E-01 đến 12E-06, 12E-22; luật đầy đủ ở `docs/specs/WB-012-tasks-2.md` 3.2), bước đọc ClientHello:
+  - Sau `200` của `CONNECT`, proxy đọc tối đa 16 KiB trong 10 s từ phía agent. Chưa có kết luận thì không byte nào đi theo chiều nào.
+  - Qua khi: ClientHello có đúng một SNI, trùng host của chính `CONNECT` đó (không phải một mục wildcard của allowlist); hoặc HTTP/1.x thường khi có `allowPlainHttp`. Mọi trường hợp khác, kể cả không có SNI, thì đóng và tính là một denial, không có 403 vì `200` đã gửi. Agent im lặng hoặc dừng giữa chừng thì chỉ đóng, không tính.
+  - Giới hạn đã biết: sau ClientHello đầu tiên tunnel không được đọc nữa; tên bên trong ClientHello mã hoá (ECH) không thấy được, chỉ so tên bên ngoài; header `Host` của HTTP thường trong tunnel không được so. Host dùng chung hoặc CDN chọn trang đích theo header `Host` bên trong TLS: agent gửi SNI đúng tên được phép rồi vẫn tới được một trang khác trên cùng hạ tầng đó, không cần server được phép hợp tác, và proxy không thấy. TLS tới một địa chỉ IP không có SNI nên bị đóng, kể cả khi có `allowIpLiterals`.
 
 | Lớp vượt rào | Ví dụ | Chặn bằng |
 |---|---|---|
@@ -629,6 +633,8 @@ Bảng `AuditRecord` (G-08, mục 07 sở hữu cột), tách khỏi event log: 
 | `action` | Khi nào | Người làm | `details` |
 |---|---|---|---|
 | `data.break_glass` | `wb-server break-glass redact` thành công (§12a); đích `platform_event` / `<stream>,<seq>` hoặc `audit_record` / id bản ghi, `organization_id` của đích | `system`, không id | `{"reason": mã, "ticket": s, "operator": tên tự khai, "newContentSha256": h}` |
+| `data.break_glass_started` (ADR-0033, proposed, chưa xây) | bước 1 của `redact --artifact` hoặc `redact --orphans`, trước khi xoá file nào; đích `evidence_artifact` / id đã gõ, hoặc `organization` / id | `system`, không id | `{"redactionId": id, "reason": mã, "ticket": s, "operator": tên tự khai}`, thêm `"evidenceIds": [id]` và `"missingIds": [id]`, hoặc `"files": n` |
+| `data.break_glass` cho evidence (ADR-0033, proposed, chưa xây) | bước cuối của hai lệnh đó; cùng đích | `system`, không id | như dòng trên (không có `missingIds`), thêm `"startedChainSeq": n`, `"filesDeleted": n`, `"filesMissing": n` (của lần chạy đã hoàn tất); với `--artifact` còn `"events": ["<stream>,<seq>"]` và `"newContentSha256": h` của tombstone. Không có hash của nội dung evidence hay đường dẫn trong kho |
 
 Các bản ghi `denied` phía gRPC chỉ ghi lần đầu của mỗi cửa sổ 60 giây theo (địa chỉ hoặc node, hành động); các lần sau chỉ đếm bằng metric.
 
@@ -663,6 +669,15 @@ Ghi chú 2026-12-24 (WB-009, `docs/specs/WB-009-tasks.md` 2.5 đến 2.9, ADR-00
 - `search` không đọc trên một snapshot: hàng ghi trong lúc tìm có thể bị sót. Đổi secret trước, tìm, xoá, rồi tìm lại. So khớp chính xác, kể cả hoa thường và khoảng trắng; các dạng tìm được: nguyên văn, JSON escape một hoặc hai lần, URL-encoded, base64 không ngắt dòng. Dạng khác và đoạn bị cắt có thể bị sót, nên "0 found" không phải bằng chứng.
 - `--ticket` hay `--operator` trông giống khoá là lỗi cú pháp (thoát 2): `sk-` ở đầu một từ, `AKIA`, `ghp_`, `github_pat_`, hoặc tên có một từ dài quá 40 ký tự.
 - Hàm của migration 0002 không phải `SECURITY DEFINER` và đặt `search_path = pg_catalog, pg_temp`; một test kiểm không hàm nào trong `public` là `SECURITY DEFINER`.
+
+Bổ sung 2026-12-27 cho evidence (ADR-0033, proposed, chưa xây; security-reviewer đã đọc 2026-12-27, chờ câu trả lời 12-PM-9). ADR giữ thiết kế đầy đủ:
+- `redact --artifact <id> --rows <n>` xoá file, rồi xoá cả hai hash, `failure` và payload `EVIDENCE_CREATED` khỏi DB. Ba bước: đánh dấu và ghi `data.break_glass_started`; xoá file; ghi `data.break_glass`. Từ bước 1, route nội dung trả tombstone. Tới bước 3, route event của run vẫn có thể trả hash đã khai.
+- Chạy lại chỉ đi tiếp khi thư mục kho có file đánh dấu mang đúng id của lần xoá đó, và dùng lý do của bản ghi bắt đầu. Không có file đó thì không đổi gì và thoát 1; nếu file bị mất, operator kiểm đúng thư mục rồi tạo lại bằng tay.
+- Lệnh không phân biệt được một bản sao đầy đủ của kho với kho thật. Nó in thư mục đã dùng, số file đã xoá và số file không thấy; operator phải so thư mục đó với thư mục của `serve`.
+- Chỉ xoá file thường, không theo link.
+- `search` đọc cả file evidence. Thiếu thư mục, thiếu file của hàng `stored` hay file không đọc được: in id evidence, nói là tìm chưa đủ và thoát 1, không bao giờ chỉ in "0 found".
+- `redact --orphans` xoá file không có hàng. Không bao giờ chạy nó sau khi khôi phục DB hoặc thư mục kho. Câu hỏi có cho chạy sau khi khôi phục thư mục hay không đang chờ PM (12-PM-9, câu thứ hai).
+- `data.break_glass_started` được bảo vệ như `data.break_glass`.
 
 - Denial từ node tới control plane: tool bị từ chối đi trong `AGENT_TOOL_CALL` với quyết định `denied` (mục 06). Denial của proxy đi trong `EXECUTION_PROGRESS` với `kind = policy.denied` trên stream của daemon (host, cổng, số denial gộp; tối đa một event mỗi 10 s mỗi execution; mục 06 §4, mục 04 §9.5); chi tiết từng denial nằm trong log của node. Control plane ghi `AuditRecord` `policy.denied` gộp theo execution khi ingest event đó. Vượt `maxPolicyDenials` thì có `EXECUTION_FAILED` `policy.violation` như mọi vi phạm khác.
 

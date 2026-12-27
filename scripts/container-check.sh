@@ -26,17 +26,23 @@
 # Debian image and, for the probe test image, the package archive of the image (python3).
 #
 # THIS SCRIPT CHANGES THE MACHINE: it uses sudo (delegation for the user manager, lingering, a drop-in for the Docker
-# service) and starts services, images and containers. It removes nothing at the end, because a hosted runner is thrown
-# away. It must never run on a person's machine, so the first statement refuses unless WB_SERVICE_TESTS=1 (set only by
-# the hosted job), RUNNER_ENVIRONMENT=github-hosted (set by the hosted runner itself) and the user is `runner`. The tests
-# repeat the guard.
+# service), restarts the session manager of the user and Docker, and starts services, images and containers. The first
+# statement refuses unless this is the hosted CI job (WB_SERVICE_TESTS=1, RUNNER_ENVIRONMENT=github-hosted and the user is
+# `runner`) or a Linux machine where the user is not root and has set WB_SANDBOX_CHECK_MACHINE=this-machine-may-be-changed
+# (docs/specs/WB-012-tasks-2.md 3.4). On such a machine it refuses further, before the build and the first change, if
+# `sudo -n true` fails, if the unit wb-daemon is not stopped and disabled, or if a process named wb-daemon runs; then it
+# prints what it changes and leaves behind (deploy/README.md, "Running the sandbox scripts on a machine that is not hosted").
+# It removes nothing at the end, so on a person's machine Docker keeps a proxy setting that points nowhere until the printed
+# commands are run. It restarts the user manager, which can end a desktop session: run it from SSH or a text console.
+# The tests repeat the guard.
 set -euo pipefail
 
-# The third condition cannot be faked with a variable: it asks the system for the user name, and the user of the
-# hosted runner is `runner`. (Nobody sets RUNNER_ENVIRONMENT by hand either, but a variable is easy to set.)
-if [ "${WB_SERVICE_TESTS:-}" != 1 ] || [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ] || [ "$(id -un)" != runner ]; then
-  echo "container-check: refusing to run: it starts services, builds images and needs sudo; it runs only in the hosted CI job" >&2
-  echo "container-check: (WB_SERVICE_TESTS=1, RUNNER_ENVIRONMENT=github-hosted and the user runner are all required)" >&2
+# The guard (exact text: docs/specs/WB-012-tasks-2.md 3.4; scripts/pipeline-check.sh compares the whole line). Inline, because a
+# sourced file would run before the refusal.
+if { [ "${WB_SERVICE_TESTS:-}" != 1 ] || [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ] || [ "$(id -un)" != runner ]; } && { [ "${WB_SANDBOX_CHECK_MACHINE:-}" != this-machine-may-be-changed ] || [ "$(uname -s)" != Linux ] || ! [ "$(id -u)" -gt 0 ]; }; then
+  echo "container-check: refusing to run: it starts services, builds images and needs sudo" >&2
+  echo "container-check: either the hosted CI job (WB_SERVICE_TESTS=1, RUNNER_ENVIRONMENT=github-hosted, user runner)" >&2
+  echo "container-check: or a Linux machine with WB_SANDBOX_CHECK_MACHINE=this-machine-may-be-changed (not root)" >&2
   exit 1
 fi
 
@@ -53,6 +59,74 @@ fail() { echo "container-check: FAIL $*"; fails=$((fails + 1)); }
 [ "$(uname -s)" = Linux ] || die "this needs Linux, this is $(uname -s)"
 [ "$(id -u)" -ne 0 ] || die "run as the normal runner user, not root"
 sudo -n true 2>/dev/null || die "sudo needs a password; a hosted runner has none"
+
+# The option admitted this run, or the hosted job did. Before any build or change, refuse in this order: the unit
+# wb-daemon (it would start a failpoints daemon, now or at the next boot), then any process named wb-daemon. The text tells the
+# operator to stop and disable the unit; this script never does it. Same function in sandbox-check.sh and container-check.sh.
+wb_daemon_refusals() {
+  local scope out load active file how d runtime rc
+  runtime=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+  how="stop and disable the unit yourself (systemctl stop wb-daemon; systemctl disable wb-daemon, also with --user); this script does not"
+  for scope in --system --user; do
+    if [ "$scope" = --user ] && ! [ -S "$runtime/systemd/private" ]; then
+      # No user manager runs, so nothing of it can be active. Its unit files are looked for on disk instead.
+      d=${XDG_CONFIG_HOME:-${HOME:-/nonexistent}/.config}/systemd/user
+      if compgen -G "$d/wb-daemon.service" >/dev/null || compgen -G "$d/*.wants/wb-daemon.service" >/dev/null; then
+        die "a user unit wb-daemon exists under $d and the user manager is not running, so it cannot be asked: $how"
+      fi
+      continue
+    fi
+    out=$(XDG_RUNTIME_DIR=$runtime systemctl "$scope" show -p LoadState,ActiveState,UnitFileState wb-daemon 2>&1) \
+      || die "the query of the unit wb-daemon in the $scope manager failed ($out): $how"
+    load=$(printf '%s\n' "$out" | sed -n 's/^LoadState=//p')
+    active=$(printf '%s\n' "$out" | sed -n 's/^ActiveState=//p')
+    file=$(printf '%s\n' "$out" | sed -n 's/^UnitFileState=//p')
+    { [ -n "$load" ] && [ -n "$active" ]; } || die "the answer for the unit wb-daemon in the $scope manager cannot be read ($out): $how"
+    case "$active" in inactive | failed) ;; *) die "the unit wb-daemon ($scope manager) is $active, not inactive or failed: $how" ;; esac
+    if [ "$load" != not-found ]; then
+      case "$file" in disabled | masked) ;; *) die "the unit wb-daemon ($scope manager) is '$file', not disabled or masked: $how" ;; esac
+    fi
+  done
+  out=$(LC_ALL=C systemctl --global is-enabled wb-daemon 2>&1) || true
+  case "$out" in
+    disabled | masked | *"No such file"* | *not-found*) ;;
+    *) die "systemctl --global is-enabled wb-daemon says '$out', not disabled or masked: $how" ;;
+  esac
+  # Only exit code 1 of pgrep (no process) passes: a missing pgrep or any other failure refuses.
+  command -v pgrep >/dev/null 2>&1 || die "pgrep not found, so a running wb-daemon cannot be looked for"
+  rc=0
+  pgrep -x wb-daemon >/dev/null 2>&1 || rc=$?
+  case "$rc" in
+    0) die "a process named wb-daemon is running; stop it first" ;;
+    1) ;;
+    *) die "pgrep failed (exit code $rc), so a running wb-daemon cannot be looked for" ;;
+  esac
+}
+
+if [ "${WB_SANDBOX_CHECK_MACHINE:-}" = this-machine-may-be-changed ]; then
+  command -v systemctl >/dev/null 2>&1 || die "systemctl not found, so the unit wb-daemon cannot be asked"
+  wb_daemon_refusals
+fi
+
+# What this run changes and leaves behind. Printed before the build and the first change. The same facts are in
+# deploy/README.md, "Running the sandbox scripts on a machine that is not hosted".
+cat <<'TEXT'
+container-check: THIS RUN CHANGES THIS MACHINE. It will:
+container-check:   - turn on lingering for the user (loginctl enable-linger), write /etc/systemd/system/user@.service.d/delegate.conf, then
+container-check:     RESTART THE SESSION MANAGER OF THE USER (user@<uid>.service), which ends the user's running services;
+container-check:     that can end a desktop session and the terminal that runs this script: RUN IT FROM SSH OR A TEXT CONSOLE;
+container-check:   - write /etc/systemd/system/docker.service.d/wb-marker.conf and RESTART DOCKER, which can stop running containers;
+container-check:   - leave images in the stores of podman and Docker;
+container-check:   - while the tests run: add lines of the form "<address> h<32 hex digits>.test" to /etc/hosts.
+container-check: DOCKER IS LEFT WITH A PROXY SETTING THAT POINTS NOWHERE, so image pulls fail until you run
+container-check:   sudo rm /etc/systemd/system/docker.service.d/wb-marker.conf && sudo systemctl daemon-reload && sudo systemctl restart docker
+container-check: To undo the rest: sudo rm /etc/systemd/system/user@.service.d/delegate.conf, sudo systemctl daemon-reload and,
+container-check: if lingering was off before, sudo loginctl disable-linger <user>.
+container-check: ONLY THE TEST PROCESS PUTS THE /etc/hosts LINES BACK. If it is killed (kill -9), a power cut, or it hits a limit, they stay;
+container-check: a test whose undo fails prints "NOT RESTORED" with the command. A restart does not clean /etc/hosts, so run
+container-check:   sudo sed -i '/ h[0-9a-f]\{32\}\.test$/d' /etc/hosts
+TEXT
+
 for tool in jq curl python3 tar awk od git; do
   command -v "$tool" >/dev/null 2>&1 || die "NOT RUN: $tool not found"
 done
