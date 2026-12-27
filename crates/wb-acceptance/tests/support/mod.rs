@@ -15,6 +15,8 @@
 //! - `feed` (WB-010 10.1): the test feed, the files of a worker's run and processes.
 //! - `sandbox` (WB-010 part C): the guard of tests that use `sudo`, the open names of the design,
 //!   changes of the machine that are undone, and the process table.
+//! - `hello` (WB-012 T11): ClientHellos, the fake origin that counts, the UDP listener and the
+//!   cgroup reader and gates of the attack tests.
 //!
 //! Every test calls `server.finish().await` at its end. Test names start with the criterion id.
 #![allow(
@@ -29,6 +31,7 @@ pub mod db;
 pub mod client;
 pub mod daemon;
 pub mod feed;
+pub mod hello;
 pub mod node_client;
 pub mod relay;
 pub mod sandbox;
