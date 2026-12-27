@@ -42,7 +42,7 @@ git_line=$(git --version 2>&1 | head -n 1) || true
 echo "check.sh: $git_line"
 git_nums=$(printf '%s' "$git_line" | sed -nE 's/^git version ([0-9]+)\.([0-9]+).*/\1 \2/p')
 if [ -z "$git_nums" ]; then
-  echo "check.sh: NOT RUN: no git found; the tests t10i02, t10i04, t10i05, t10i07 and t10i09 need git 2.45 or newer" >&2
+  echo "check.sh: NOT RUN: no git found; the tests t10i02, t10i04, t10i05, t10i07, t10i09, t12e12 and t12e13 need git 2.45 or newer" >&2
   exit 1
 fi
 read -r git_major git_minor <<<"$git_nums"
@@ -214,6 +214,11 @@ for k in t10i02_ t10i04_ t10i05_ t10i07_ t10i09_; do expected+=("10I=$k"); done
 for i in 01 02 03 04 05 06 07 08 09 10 12; do expected+=("12A=t12a${i}_:1:1"); done
 for i in 01 02 03 04 05 20 22; do expected+=("12B=t12b${i}_:1:1"); done
 expected+=("12B=t12b21a_:1:1")
+# Step 1 of the second wave (T12a, T12b): the end-to-end halves of 12B-23, 12B-25a, 12E-12 and 12E-13 (12E-13 stays partial until
+# 11C-16). The unit tests t12b23u_, t12b25au_ and t12e12u_ are other keys and never satisfy these.
+expected+=("12B=t12b23_:1:1" "12B=t12b25a_:1:1" "12E=t12e12_:1:1" "12E=t12e13_:1:1")
+# T9b: the 18 server tests of 12B-26 (runs_tests.rs, policy.rs); at least 18, so a removed test cannot hide.
+expected+=("12B=t12b26u_:18")
 i=1; while [ "$i" -le 15 ]; do expected+=("11A=t11a$(printf %02d "$i")_:1:1"); i=$((i + 1)); done
 expected+=("CI-01=ci01" "CI-02=ci02" "CI-03=ci03" "CI-06=ci06" "CI-07=ci07" "CI-11=ci11" "CI-05=ci05")
 expected+=("CI-08=t3b26" "CI-08=t3b27" "CI-10=t3c06")
@@ -230,7 +235,7 @@ awk -v expect="${expected[*]}" '
     else if (n ~ /^t9[bc][0-9][0-9]/) seen[substr(n, 1, 5)]++
     else if (n ~ /^t10[abc][0-9][0-9]/) seen[substr(n, 1, 6)]++
     else if (n ~ /^t10i[0-9][0-9]_/) seen[substr(n, 1, 7)]++
-    else if (match(n, /^t1[12][ab][0-9][0-9][a-z]?_/)) seen[substr(n, 1, RLENGTH)]++
+    else if (match(n, /^t1[12][abe][0-9][0-9][a-z]?_/)) seen[substr(n, 1, RLENGTH)]++
     else if (match(n, /^ci[0-9][0-9]_t3c[0-9][0-9]_/)) seen[substr(n, 6, 5)]++
     if (n ~ /^ci[0-9][0-9]/)       seen[substr(n, 1, 4)]++
     else if (bin ~ /^ci[0-9][0-9]_/) seen[substr(bin, 1, 4)]++

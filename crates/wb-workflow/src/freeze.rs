@@ -8,7 +8,7 @@
 use std::fmt;
 
 use wb_domain::adapter::{Permission, ToolDefinition};
-use wb_domain::entity::AdapterImpl;
+use wb_domain::entity::{AdapterImpl, MemberRole};
 use wb_domain::error::ErrorCode;
 use wb_domain::event::EventPayload;
 use wb_domain::ids::{
@@ -98,6 +98,20 @@ pub type EncodeFn = fn(&EventPayload) -> serde_json::Value;
 
 /// The `tools` and `permissions` of `AgentExecutionInput` as a pure function of the frozen
 /// snapshot (`docs/p0/08` section 3): `wb-server::policy::projection`, given at construction like
-/// `freeze`. ADR-0035 names this one with `freeze` and the event encoder: three functions
+/// `freeze`. ADR-0035 names this one with `freeze`, the event encoder and `may_submit`: four functions
 /// that `wb-server` gives at construction.
 pub type ProjectFn = fn(&PolicySnapshot) -> (Vec<ToolDefinition>, Vec<Permission>);
+
+/// The roles of the submitter on the chain of the project of a run, read under a lock
+/// (`wb_store::workflow::lock_run_submitter`): the membership of exactly that organization,
+/// workspace and project. A level without a row is `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SubmitterRoles {
+    pub organization: Option<MemberRole>,
+    pub workspace: Option<MemberRole>,
+    pub project: Option<MemberRole>,
+}
+
+/// Whether these roles hold `run.submit` (`wb-server::policy::may_submit`): the fourth function
+/// that `wb-server` gives at construction (ADR-0035 point 6). It has no default that allows.
+pub type MaySubmitFn = fn(&SubmitterRoles) -> bool;

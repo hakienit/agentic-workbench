@@ -57,6 +57,7 @@ impl AppState {
             crate::policy::freeze::freeze,
             crate::policy::project_for_execution,
             crate::node_gateway::encode_payload,
+            crate::policy::may_submit,
             config.api_key_relay_verified,
         ));
         AppState {

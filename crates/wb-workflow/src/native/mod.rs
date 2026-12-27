@@ -47,7 +47,8 @@ use crate::backend::{ExecutionView, RunView, SubmitRun, TaskView, WorkflowBacken
 use crate::definition::{self, DefinitionError, Spec};
 use crate::executions::{self, Frozen};
 use crate::freeze::{
-    AgentInput, EncodeFn, FreezeFn, FreezeInput, ProjectFn, TaskInput, ValidationFailure,
+    AgentInput, EncodeFn, FreezeFn, FreezeInput, MaySubmitFn, ProjectFn, SubmitterRoles, TaskInput,
+    ValidationFailure,
 };
 use crate::orchestrator::{self, PlanError, Step, TaskNode};
 
@@ -102,17 +103,21 @@ pub struct NativeBackend {
     freeze: FreezeFn,
     project: ProjectFn,
     encode: EncodeFn,
+    /// Whether the roles of the submitter hold `run.submit` (12B-26). Required: no default.
+    may_submit: MaySubmitFn,
     /// `WB_API_KEY_RELAY_VERIFIED`: off, `api-key` is off for every submitter.
     api_key_relay_verified: bool,
 }
 
 impl NativeBackend {
-    /// `freeze`, `project` and `encode` are the functions that `wb-server` gives (ADR-0035).
+    /// `freeze`, `project`, `encode` and `may_submit` are the functions that `wb-server` gives
+    /// (ADR-0035). `may_submit` has no default: a backend without it cannot be built.
     pub fn new(
         db: Arc<Db>,
         freeze: FreezeFn,
         project: ProjectFn,
         encode: EncodeFn,
+        may_submit: MaySubmitFn,
         api_key_relay_verified: bool,
     ) -> Self {
         Self {
@@ -120,6 +125,7 @@ impl NativeBackend {
             freeze,
             project,
             encode,
+            may_submit,
             api_key_relay_verified,
         }
     }
@@ -416,8 +422,33 @@ impl NativeBackend {
     }
 
     /// Everything that Validating reads (docs/p0/05 section 2.1) and `freeze` for every task.
-    /// A fault of the data is `Checked::Fail`; a failing store is an `Err`.
+    /// A fault of the data is `Checked::Fail`; a failing store is an `Err`. The submitter comes
+    /// first, under the lock of the run and before the definition is read (12B-26): a lock error or
+    /// a lock timeout is an `Err`, so the transaction rolls back and the run stays in `validating`.
     async fn check_run(&self, tx: &Tx<'_>, run: &WorkflowRun) -> Result<(Clock, Checked), Error> {
+        let roles = wb_store::workflow::lock_run_submitter(
+            tx,
+            run.submitted_by.as_uuid(),
+            run.organization_id.as_uuid(),
+            run.workspace_id.as_uuid(),
+            run.project_id.as_uuid(),
+        )
+        .await?;
+        let allowed = roles.is_some_and(|r| {
+            (self.may_submit)(&SubmitterRoles {
+                organization: r.organization,
+                workspace: r.workspace,
+                project: r.project,
+            })
+        });
+        if !allowed {
+            // One text for a disabled user, no membership and a role without `run.submit`: it
+            // names no user, no role and no cause.
+            let (now, ids) = wb_store::workflow::get_step_clock(tx, 1).await?;
+            let clock = Clock { now, ids, tasks: 0 };
+            let failure = ValidationFailure::new(ErrorCode::ValidationSubmitter, SUBMITTER_TEXT);
+            return Ok((clock, Checked::Fail(failure)));
+        }
         let fail = |text: String| {
             Checked::Fail(ValidationFailure::new(
                 ErrorCode::ValidationDefinition,
@@ -769,6 +800,9 @@ struct Pending {
     execution: Option<AgentExecutionId>,
     payload: EventPayload,
 }
+
+/// The failure text of 12B-26: the same for every cause, so that it tells nothing about the user.
+const SUBMITTER_TEXT: &str = "submitter_not_allowed";
 
 /// The ids of transaction 3, all taken before the first write: `tasks` task ids, then `tasks`
 /// execution ids, then `tasks` snapshot ids, then the event ids.

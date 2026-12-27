@@ -33,6 +33,7 @@ use std::time::{Duration, Instant};
 use node::*;
 use support::feed::*;
 use support::sandbox::Stops;
+use support::scan::{Seeds, scan_bytes, scan_dir};
 
 // ---- git, the judge ----
 
@@ -315,8 +316,8 @@ impl Bench {
     }
 
     /// One execution of `source` that completes; `look` gets the folder of the attempt while it
-    /// still stands.
-    async fn looked_at(&mut self, source: &Path, look: impl Fn(&Path)) {
+    /// still stands. Gives what the daemon wrote for it.
+    async fn looked_at(&mut self, source: &Path, look: impl Fn(&Path)) -> Ended {
         let d = self.command(source);
         let stops = self.stops.as_ref().expect("a daemon with stops");
         rearm(&mut self.node, stops).await;
@@ -332,6 +333,7 @@ impl Bench {
         .await;
         assert_eq!(ended.failure(), None, "{source:?}: {}", self.log_end());
         assert!(*seen.borrow(), "the copy of {source:?} was not seen");
+        ended
     }
 
     async fn copy_of(&mut self, source: &Path) -> Tree {
@@ -2406,4 +2408,207 @@ async fn t10i09_no_setting_remote_or_log_of_git_reaches_the_copy() {
         }
         assert_eq!(outer_state(), before, "the outer repository changed");
     }
+}
+
+// ---- WB-012 part E: what the daemon says about the entries that it left out ----
+
+/// What git itself says it ignores in `source`: the paths, an ignored folder as one.
+fn ignored_by_git(home: &Path, source: &Path) -> BTreeSet<Vec<u8>> {
+    let args = [
+        "ls-files",
+        "-z",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+    ];
+    split0(&git(home, source, &[&args[..], &["--directory"]].concat()))
+}
+
+/// The entries that are left out are not in the copy of this attempt.
+fn not_in_the_copy(attempt: &Path, left_out: &BTreeSet<Vec<u8>>) {
+    for path in left_out {
+        let at = attempt.join("repo").join(OsStr::from_bytes(path));
+        assert!(
+            at.symlink_metadata().is_err(),
+            "left out, and in the copy: {}",
+            path.escape_ascii()
+        );
+    }
+}
+
+/// 12E-12: the `WORKER_STARTED` that the daemon wrote holds the number of entries that the copy left
+/// out, an ignored folder as one. Per case: nothing ignored (0 is a report), files at several
+/// depths, a folder with a nested folder, both. N is written here, and git is asked too, so that
+/// the number is not tuned to the daemon. The event is read from the spool of the daemon.
+#[tokio::test]
+async fn t12e12_the_started_event_holds_the_number_of_entries_that_the_copy_left_out() {
+    let mut bench = Bench::new(true, &[]).await;
+    let home = bench.home();
+    let build = ["build/a", "build/b", "build/deep/c", "build/deep/deeper/d"];
+    let logs = ["x.log", "src/y.log", "src/deep/z.log"];
+    // A folder whose files are all ignored is no ignored folder to git: each has a file that stays.
+    let kept = ["a.txt", "src/b.txt", "src/deep/c.txt"];
+    let cases: [(&str, &str, Vec<&str>, usize); 5] = [
+        ("nothing", "*.log\nbuild/\n", vec!["a.txt", "src/b.txt"], 0),
+        ("files", "*.log\n", [&kept[..], &logs].concat(), 3),
+        ("folder", "build/\n", [&kept[..], &build].concat(), 1),
+        (
+            "both",
+            "*.log\nbuild/\n",
+            [&kept[..], &logs[..2], &build].concat(),
+            3,
+        ),
+        // A file that a negation brings back is in the copy and is not counted.
+        (
+            "negated",
+            "*.log\n!keep.log\n",
+            vec!["a.txt", "keep.log", "x.log"],
+            1,
+        ),
+    ];
+    for (name, rules, files, want) in cases {
+        let source = bench.folder(name);
+        git_repo(&home, &source);
+        write(&source.join(".gitignore"), rules.as_bytes());
+        for file in &files {
+            write(&source.join(file), format!("{name} {file}\n").as_bytes());
+        }
+        let left_out = ignored_by_git(&home, &source);
+        assert_eq!(left_out.len(), want, "{name}: git says {left_out:?}");
+        let ended = bench
+            .looked_at(&source, |attempt| not_in_the_copy(attempt, &left_out))
+            .await;
+        let started = ended.started.expect("WORKER_STARTED");
+        assert_eq!(started.ignored_entries, Some(want as u64), "{name}");
+    }
+}
+
+/// 12E-13, the part that the daemon can show: a file that the copy leaves out, whose name looks
+/// like a key and whose content holds a mark, leaves neither the name nor the mark in the raw spool
+/// or in the log of the node. The audit record is not read here: the daemon sends no name, so a test
+/// of it would prove nothing; 12E-13 stays partial until 11C-16.
+///
+/// Three entries: a name that a pattern ignores, a name that `.gitignore` holds word for word, and
+/// a folder with a key in it. Controls, so that a search that is broken cannot pass: the same search
+/// finds the mark in the source and the name in a listing of it, and finds the id of this very
+/// execution (which the daemon writes everywhere) in the spool and in the log; and a mark that is
+/// put into a copy of the spool and into a copy of the log is found there.
+#[tokio::test]
+async fn t12e13_no_name_or_mark_of_a_left_out_key_is_in_the_spool_or_the_log() {
+    let mut bench = Bench::new(true, &[]).await;
+    let home = bench.home();
+    let source = bench.folder("e13");
+    git_repo(&home, &source);
+    let by_pattern = format!("id_rsa-{}.pem", random12());
+    let by_name = format!("deploy-key-{}", random12());
+    let folder = format!("keys-{}", random12());
+    let inner = format!("key-{}", random12());
+    let key_in_folder = format!("{folder}/{inner}");
+    write(
+        &source.join(".gitignore"),
+        format!("*.pem\n{by_name}\n{folder}/\n").as_bytes(),
+    );
+    let seeds = Seeds::new();
+    let marks: Vec<(String, String)> = [&by_pattern, &by_name, &key_in_folder]
+        .map(|file| (file.clone(), format!("MARK-{}", random12())))
+        .to_vec();
+    for (file, mark) in &marks {
+        write(&source.join(file), format!("{mark}\n").as_bytes());
+        seeds.add(&format!("the mark of {}", &file[..6]), mark);
+    }
+    seeds.add("the name of the key that a pattern ignores", &by_pattern);
+    seeds.add("the name of the key that .gitignore holds", &by_name);
+    seeds.add("the name of the folder with a key", &folder);
+    seeds.add("the base name of the key in the folder", &inner);
+    write(&source.join("a.txt"), b"kept\n");
+    let left_out = ignored_by_git(&home, &source);
+    assert_eq!(left_out.len(), 3, "git says {left_out:?}");
+
+    // Control 1: the search finds the marks in the source, and a name in a listing of it.
+    let in_source = scan_dir(&source.join(&folder), &seeds).expect("the source");
+    assert_eq!(in_source.len(), 1, "{in_source:?}");
+    let listing = ignored_by_git(&home, &source);
+    let listing: Vec<u8> = listing.into_iter().flatten().collect();
+    assert!(!scan_bytes("a listing", &listing, &seeds).is_empty());
+    for (file, _) in &marks {
+        let bytes = std::fs::read(source.join(file)).expect("the key");
+        assert!(!scan_bytes(file, &bytes, &seeds).is_empty(), "{file}");
+    }
+
+    let ended = bench
+        .looked_at(&source, |attempt| not_in_the_copy(attempt, &left_out))
+        .await;
+    assert_eq!(
+        ended
+            .started
+            .as_ref()
+            .expect("WORKER_STARTED")
+            .ignored_entries,
+        Some(3)
+    );
+
+    let data = bench.node.data();
+    let log_file = bench
+        .node
+        .run
+        .as_ref()
+        .expect("a daemon")
+        .log_path()
+        .to_owned();
+    let log = std::fs::read(log_file).expect("the log");
+    let spool = data.join("spool");
+    assert!(!bench.node.d.spool_files().is_empty(), "no spool");
+    assert!(!log.is_empty(), "no log");
+    let found = scan_dir(&spool, &seeds).expect("the spool");
+    assert_eq!(found, [], "the spool");
+    let found = scan_bytes("the log", &log, &seeds);
+    assert_eq!(found, [], "the log");
+
+    // Control 2: the id of this execution is in both.
+    let execution = Seeds::new();
+    execution.add("the id of the execution", &ended_id(&ended));
+    assert!(!scan_dir(&spool, &execution).expect("the spool").is_empty());
+    assert!(!scan_bytes("the log", &log, &execution).is_empty());
+
+    // Control 3: what is put into a copy of the spool and of the log is found there.
+    let planted = Apart::new("e13");
+    let copy = planted.0.join("spool");
+    let out = Command::new("cp")
+        .arg("-a")
+        .arg(&spool)
+        .arg(&copy)
+        .output()
+        .expect("cp");
+    assert!(out.status.success(), "cp");
+    let (segment, _) = bench
+        .node
+        .d
+        .spool_files()
+        .into_iter()
+        .find(|(name, _)| name.ends_with(".seg"))
+        .expect("a segment");
+    let every: Vec<u8> = marks
+        .iter()
+        .flat_map(|(file, mark)| format!("\n{file} {mark}\n").into_bytes())
+        .chain(format!("\n{folder}\n").into_bytes())
+        .collect();
+    append(&copy.join(segment), &every);
+    let in_spool = scan_dir(&copy, &seeds).expect("the copy");
+    let in_log = scan_bytes("the log", &[&log[..], &every].concat(), &seeds);
+    for found in [in_spool, in_log] {
+        let labels: BTreeSet<_> = found.iter().map(|f| f.label.as_str()).collect();
+        assert_eq!(labels.len(), 7, "{found:?}");
+    }
+}
+
+/// 12 random hex digits of an id. The seeds of the search are shorter than 24 bytes, so that no
+/// seed is also searched by its first 16 bytes: those are the same for two ids made in one moment,
+/// and they are at the start of every id that the daemon writes.
+fn random12() -> String {
+    id().replace('-', "")[20..].to_owned()
+}
+
+fn ended_id(ended: &Ended) -> String {
+    let event = ended.daemon.first().expect("an event of the daemon");
+    event.execution_id.clone().expect("an execution id")
 }

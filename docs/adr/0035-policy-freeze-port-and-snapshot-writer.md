@@ -23,7 +23,7 @@ Ticket: WB-011 (part A: 11A-09, 11A-10, 11A-11)
    - `workflow_definition.spec_sha256` is the SHA-256, in lowercase hex, of the JSON of the typed spec: the value that is stored, not the bytes of the request.
    - `workflow_run.failure` of a run that fails in Validating is `{code, class, message}`. `class` is the retry class of the code, here always `validation`. `message` names a field, never a value.
    - The actor of every step of a run is `workflow_run.submitted_by` (point 3).
-6. **Fourth function (added 2026-12-27, not built; WB-012 12B-26, 12B-27).** `may_submit(&SubmitterRoles) -> bool` (type `MaySubmitFn`), implemented in `wb-server::policy` with the role table of `docs/p0/08` §2. `wb-workflow` reads the roles of the submitter under a lock, in the transaction of the step, and asks this function; it never reads the role table itself. Validating uses it, and E3 uses the same one. Contract: `docs/specs/WB-012-tasks-2.md` 3.3.
+6. **Fourth function (added 2026-12-27; built for Validating in T9b, not yet for E3; WB-012 12B-26, 12B-27).** `may_submit(&SubmitterRoles) -> bool` (type `MaySubmitFn`), implemented in `wb-server::policy` with the role table of `docs/p0/08` §2. `wb-workflow` reads the roles of the submitter under a lock, in the transaction of the step, and asks this function; it never reads the role table itself. Validating uses it, and E3 uses the same one. Contract: `docs/specs/WB-012-tasks-2.md` 3.3.
 
 ## Consequences
 - `docs/p0/07` §4, row `execution_policy_snapshot`: "computed by `policy`, written by `wb-workflow::executions` at E2". The rule "one writer" holds.

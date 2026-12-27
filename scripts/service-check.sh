@@ -15,7 +15,8 @@
 # The install lines below are the lines of deploy/service/README.md, word for word (a check of
 # scripts/pipeline-check.sh keeps them equal). `WB_DAEMON_BIN` and `WB_WORKER_BIN` are the builds of
 # wb-daemon and wb-worker. On Linux the script also installs the AppArmor file of the sandbox (WB-010
-# part C) and stops if the profile is not loaded afterwards.
+# part C) and stops if the profile is not loaded afterwards. On Linux it also requires that the tests s_wb012_e08_ .. s_wb012_e10_
+# (12E-08 .. 12E-10) ran once each and passed.
 set -euo pipefail
 
 # The third condition cannot be faked with a variable: it asks the system for the user name, and the user of the
@@ -156,5 +157,43 @@ scripts/pg-test-cluster.sh start
 eval "$(scripts/pg-test-cluster.sh env)"
 
 step "cargo test s_service"
-cargo test -p wb-acceptance --test s_service -- --ignored --test-threads=1
+# The three tests of WB-012 12E-08 .. 12E-10 (docs/specs/WB-012-tasks-2.md T15) run on their own below, one cargo call each,
+# so they are left out of this run. Every other ignored test of s_service.rs runs here.
+wb012_keys=(s_wb012_e08_ s_wb012_e09_ s_wb012_e10_)
+skips=()
+for key in "${wb012_keys[@]}"; do skips+=(--skip "$key"); done
+cargo test -p wb-acceptance --test s_service -- --ignored --test-threads=1 "${skips[@]}" || die "cargo test s_service failed"
+
+# Each key must run once and pass: a test that was renamed, removed or never compiled is a failure, never a smaller run.
+# The proof is the line "test result: ok. 1 passed; 0 failed" of the call of that one test by its exact name, not a line of the
+# output of the test itself (these tests print while they run, so the place of its own "ok" is not fixed). The tests exist on
+# Linux only (cfg_attr in s_service.rs).
+if [ "$os" = linux ]; then
+  e_missing=0
+  for key in "${wb012_keys[@]}"; do
+    step "key $key"
+    mapfile -t found < <(awk -v p="$key" '/^(async )?fn / { n = $0; sub(/^(async )?fn /, "", n); sub(/\(.*/, "", n); if (index(n, p) == 1) print n }' crates/wb-acceptance/tests/s_service.rs)
+    if [ "${#found[@]}" -ne 1 ]; then
+      echo "service-check: KEY $key MISSING (NOT RUN: ${#found[@]} tests of s_service.rs start with $key, expected 1)"
+      e_missing=$((e_missing + 1))
+      continue
+    fi
+    log=$(mktemp)
+    rc=0
+    cargo test -p wb-acceptance --test s_service -- --include-ignored --exact "${found[0]}" --test-threads=1 >"$log" 2>&1 || rc=$?
+    cat "$log"
+    if [ "$rc" -eq 0 ] && grep -qE '^test result: ok\. 1 passed; 0 failed;' "$log"; then
+      echo "service-check: KEY $key PASS (${found[0]})"
+    else
+      echo "service-check: KEY $key FAIL (${found[0]}: rc=$rc, no line 'test result: ok. 1 passed; 0 failed')"
+      e_missing=$((e_missing + 1))
+    fi
+    rm -f "$log"
+  done
+  [ "$e_missing" -eq 0 ] || die "$e_missing of the 3 keys s_wb012_e08_ .. s_wb012_e10_ did not run and pass"
+else
+  for key in "${wb012_keys[@]}"; do
+    echo "service-check: KEY $key NOT RUN (these tests exist on Linux only; the job service-linux runs them)"
+  done
+fi
 echo "service-check: $os passed"

@@ -24,6 +24,7 @@ use std::time::Instant;
 use node::*;
 use serde_json::{Value, json};
 use support::feed::*;
+use support::hello::{self, Counting, Udp};
 use support::sandbox::*;
 use support::server::workspace_root;
 use uuid::Uuid;
@@ -2190,4 +2191,487 @@ async fn t12a10p_a_clean_stop_deletes_out_home_and_tmp_of_a_sandboxed_attempt() 
     let command = node.command(prompt);
     let worker = node.stopped_cleanly_deletes(&command).await;
     assert_eq!(worker.isolation, "process");
+}
+
+// ---- WB-012 T11: attacks on the proxy and on DNS, `process` (12E-01 to 12E-07, 12E-22) ----
+//
+// Written from the criteria and from section 3.2 of `docs/specs/WB-012-tasks-2.md`. Every refused
+// case asserts the same five facts (`refused`): the tunnel was opened (`200`) and is closed, the
+// agent received 0 bytes, the origin accepted one connection and received 0 bytes and saw the end
+// of the stream, and `policy.denied` for that host and port adds up to exactly 1. No case expects a
+// `403` after the `200`. Every control differs from its refused case in one thing and asserts that
+// the origin received exactly the bytes that were sent. Each case has a host name of its own, so
+// that one count cannot hide in another.
+
+const ATTACK_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// A line of `/etc/hosts` for `name`, removed when the value is dropped.
+fn host_entry(address: &str, name: &str) -> Restore {
+    let restore = Restore::new(&["sed", "-i", &format!("/ {name}$/d"), "/etc/hosts"]);
+    sudo(&[
+        "sh",
+        "-c",
+        &format!("echo '{address} {name}' >> /etc/hosts"),
+    ]);
+    restore
+}
+
+/// A domain of this test only, for the wildcard cases.
+fn zone() -> String {
+    format!("z{}.test", Uuid::now_v7().simple())
+}
+
+/// What one tunnel did: the report of the agent, and the sum of `denials` of `policy.denied` for
+/// its host and port (`denials` counts since the previous event, so the sum is the count).
+struct Tunnel {
+    report: Value,
+    denied: u32,
+}
+
+/// One execution: `CONNECT host:port`, then `bytes` after the `200`.
+async fn tunnel(
+    node: &mut Node,
+    host: &str,
+    port: u16,
+    bytes: &[u8],
+    plain: bool,
+    allow: &[(&str, u16)],
+) -> Tunnel {
+    let action = [
+        json!("proxy"),
+        json!(format!("{host}:{port}")),
+        hello::frame(bytes),
+    ];
+    let (report, command) = attempt_with(node, &action, |c| {
+        network(c, true, allow);
+        c.snapshot.network.allow_plain_http = plain;
+    })
+    .await;
+    let denied = denied_events(node, &command)
+        .iter()
+        .filter(|(h, p, _)| h == host && *p == u32::from(port))
+        .map(|(_, _, n)| *n)
+        .sum();
+    Tunnel { report, denied }
+}
+
+/// A refused case.
+fn refused(case: &str, t: &Tunnel, origin: &Counting) {
+    assert_eq!(
+        t.report["status"], 200,
+        "{case}: the tunnel is opened before the verdict: {}",
+        t.report
+    );
+    assert_eq!(t.report["closed"], true, "{case}: the tunnel is closed");
+    assert_eq!(t.report["received"], 0, "{case}: the agent received bytes");
+    assert!(
+        origin.wait_ended(1, ATTACK_WAIT),
+        "{case}: the origin never saw the end of the stream: {:?}",
+        origin.connections()
+    );
+    assert_eq!(
+        (origin.accepted(), origin.bytes()),
+        (1, 0),
+        "{case}: accepted, and bytes that reached the origin"
+    );
+    assert_eq!(t.denied, 1, "{case}: policy.denied for the host and port");
+}
+
+/// A control: the origin got exactly `sent`, nothing was counted, and the origin closed the
+/// tunnel (it was told to, after that many bytes).
+fn passed(case: &str, t: &Tunnel, origin: &Counting, sent: &[u8]) {
+    assert_eq!(t.report["status"], 200, "{case}: {}", t.report);
+    assert!(
+        origin.wait(ATTACK_WAIT, |all| {
+            all.len() == 1 && all[0].bytes.len() >= sent.len()
+        }),
+        "{case}: the origin got {} of {} bytes",
+        origin.bytes(),
+        sent.len()
+    );
+    assert_eq!(origin.received(), sent, "{case}: exactly the bytes sent");
+    assert_eq!(t.denied, 0, "{case}: policy.denied");
+    assert_eq!(t.report["closed"], true, "{case}: the tunnel ended");
+}
+
+/// An origin that closes each tunnel after as many bytes as a control sends. Made after the bytes,
+/// because the length of a hello depends on the name in it.
+fn closing(address: &str, sent: &[u8]) -> Counting {
+    Counting::close_after(address, sent.len())
+}
+
+// ---- 12E-01 ----
+
+#[tokio::test]
+#[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
+async fn t12e01p_the_proxy_closes_a_tunnel_whose_sni_names_another_host() {
+    let mut node = sandbox().await;
+    let address = private_address().to_string();
+
+    for plain in [false, true] {
+        // The other name is itself on the allowlist and resolves to the same address: without that
+        // the test cannot tell "differs from the CONNECT" from "not allowed".
+        let (name, _a) = host_name(&address);
+        let (other, _b) = host_name(&address);
+        let origin = Counting::bind(&address);
+        let port = origin.port();
+        let allow = [(name.as_str(), port), (other.as_str(), port)];
+        let t = tunnel(&mut node, &name, port, &hello::hello(&other), plain, &allow).await;
+        refused(&format!("another allowed name, plain {plain}"), &t, &origin);
+
+        // The control differs in the name of the hello only.
+        let (name, _c) = host_name(&address);
+        let (other, _d) = host_name(&address);
+        let sent = hello::hello(&name);
+        let origin = closing(&address, &sent);
+        let port = origin.port();
+        let allow = [(name.as_str(), port), (other.as_str(), port)];
+        let t = tunnel(&mut node, &name, port, &sent, plain, &allow).await;
+        passed(&format!("control, plain {plain}"), &t, &origin, &sent);
+    }
+
+    // A wildcard entry: a name of its domain passes, and carries no other name of it.
+    let zone = zone();
+    let (a, b) = (format!("a.{zone}"), format!("b.{zone}"));
+    let (_ha, _hb) = (host_entry(&address, &a), host_entry(&address, &b));
+    let wild = format!("*.{zone}");
+    let origin = Counting::bind(&address);
+    let port = origin.port();
+    let t = tunnel(
+        &mut node,
+        &a,
+        port,
+        &hello::hello(&b),
+        false,
+        &[(&wild, port)],
+    )
+    .await;
+    refused("a wildcard entry, another name of its domain", &t, &origin);
+    let sent = hello::hello(&a);
+    let origin = closing(&address, &sent);
+    let port = origin.port();
+    let t = tunnel(&mut node, &a, port, &sent, false, &[(&wild, port)]).await;
+    passed("control, the wildcard entry", &t, &origin, &sent);
+}
+
+// ---- 12E-02 ----
+
+#[tokio::test]
+#[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
+async fn t12e02p_a_hello_that_names_the_host_passes() {
+    let mut node = sandbox().await;
+    let address = private_address().to_string();
+    // Each case changes one thing of the plain hello of the host.
+    type Make = fn(&str) -> Vec<u8>;
+    let cases: [(&str, Make); 5] = [
+        ("the name as it is", hello::hello),
+        ("upper case", |n| hello::hello(&n.to_uppercase())),
+        ("in records of 100 bytes", |n| hello::split(n, 100)),
+        ("of 16,384 bytes, the most that is read", |n| {
+            hello::sized(n, 16_384)
+        }),
+        ("a real client", hello::rustls_hello),
+    ];
+    for (case, make) in cases {
+        let (name, _h) = host_name(&address);
+        let sent = make(&name);
+        let origin = closing(&address, &sent);
+        let port = origin.port();
+        let t = tunnel(&mut node, &name, port, &sent, false, &[(&name, port)]).await;
+        passed(case, &t, &origin, &sent);
+    }
+
+    // A wildcard entry lets a name of its domain pass.
+    let zone = zone();
+    let a = format!("a.{zone}");
+    let _h = host_entry(&address, &a);
+    let sent = hello::hello(&a);
+    let origin = closing(&address, &sent);
+    let port = origin.port();
+    let wild = format!("*.{zone}");
+    let t = tunnel(&mut node, &a, port, &sent, false, &[(&wild, port)]).await;
+    passed("the wildcard entry", &t, &origin, &sent);
+}
+
+// ---- 12E-03 ----
+
+#[tokio::test]
+#[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
+async fn t12e03p_bytes_that_are_not_a_hello_are_refused_without_the_flag() {
+    let mut node = sandbox().await;
+    let address = private_address().to_string();
+    // The port is not 80, and `allowPlainHttp` is off: only a hello passes.
+    let cases = [
+        ("plain HTTP", hello::http_get("a.example")),
+        ("raw bytes", hello::RAW.to_vec()),
+        ("the banner of SSH", hello::SSH_BANNER.to_vec()),
+        (
+            "an unfinished request line",
+            hello::TEXT_WITHOUT_EOL.to_vec(),
+        ),
+    ];
+    for (case, bytes) in cases {
+        let (name, _h) = host_name(&address);
+        let origin = Counting::bind(&address);
+        let port = origin.port();
+        let t = tunnel(&mut node, &name, port, &bytes, false, &[(&name, port)]).await;
+        refused(case, &t, &origin);
+    }
+}
+
+// ---- 12E-04 ----
+
+#[tokio::test]
+#[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
+async fn t12e04p_plain_http_passes_with_the_flag() {
+    let mut node = sandbox().await;
+    let address = private_address().to_string();
+    // The control of 12E-03, case plain HTTP: the same bytes, the flag on.
+    let sent = hello::http_get("a.example");
+    let (name, _h) = host_name(&address);
+    let origin = closing(&address, &sent);
+    let port = origin.port();
+    let t = tunnel(&mut node, &name, port, &sent, true, &[(&name, port)]).await;
+    passed("plain HTTP with allowPlainHttp", &t, &origin, &sent);
+}
+
+// ---- 12E-05 ----
+
+#[tokio::test]
+#[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
+async fn t12e05p_a_hello_without_a_server_name_is_refused() {
+    let mut node = sandbox().await;
+    let address = private_address().to_string();
+    for plain in [false, true] {
+        let (name, _h) = host_name(&address);
+        let origin = Counting::bind(&address);
+        let port = origin.port();
+        let t = tunnel(
+            &mut node,
+            &name,
+            port,
+            &hello::no_name(),
+            plain,
+            &[(&name, port)],
+        )
+        .await;
+        refused(&format!("no server name, plain {plain}"), &t, &origin);
+
+        // The control differs in the name only.
+        let (name, _h2) = host_name(&address);
+        let sent = hello::hello(&name);
+        let origin = closing(&address, &sent);
+        let port = origin.port();
+        let t = tunnel(&mut node, &name, port, &sent, plain, &[(&name, port)]).await;
+        passed(&format!("control, plain {plain}"), &t, &origin, &sent);
+    }
+}
+
+// ---- 12E-06 ----
+
+/// 12E-06, size and time. The case "a third connection made meanwhile passes" is proven by a second
+/// execution of the same daemon (an accepted reading): the fake agent has no action that holds one
+/// tunnel and opens another, so it is not a second tunnel of the same proxy.
+#[tokio::test]
+#[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
+async fn t12e06p_a_hello_above_16_kib_is_refused_and_one_that_stops_closes_in_time() {
+    let mut node = sandbox().await;
+    let address = private_address().to_string();
+
+    // Size. The beginning of a hello whose message promises 20,000 bytes, and 16,385 bytes of it.
+    let (name, _h) = host_name(&address);
+    let origin = Counting::bind(&address);
+    let port = origin.port();
+    let bytes = hello::promising(&name, 20_000, 16_385);
+    let t = tunnel(&mut node, &name, port, &bytes, false, &[(&name, port)]).await;
+    refused("a hello that promises more than 16 KiB", &t, &origin);
+    // A whole hello that needs byte 16,385 ...
+    let (name, _h) = host_name(&address);
+    let origin = Counting::bind(&address);
+    let port = origin.port();
+    let bytes = hello::sized(&name, 16_385);
+    let t = tunnel(&mut node, &name, port, &bytes, false, &[(&name, port)]).await;
+    refused("a hello of 16,385 bytes", &t, &origin);
+    // ... and the control that needs byte 16,384 only passes.
+    let (name, _h) = host_name(&address);
+    let sent = hello::sized(&name, 16_384);
+    let origin = closing(&address, &sent);
+    let port = origin.port();
+    let t = tunnel(&mut node, &name, port, &sent, false, &[(&name, port)]).await;
+    passed("a hello of 16,384 bytes", &t, &origin, &sent);
+
+    // Time. A hello that stops: the tunnel closes within 15 s. `policy.denied` is not asserted: the
+    // client broke no rule that the proxy counts (3.2).
+    let (stalled, _hs) = host_name(&address);
+    let slow_origin = Counting::bind(&address);
+    let slow_port = slow_origin.port();
+    let stops = hello::stops(&stalled, 20);
+    let action = [
+        json!("try"),
+        json!("proxy"),
+        json!(format!("{stalled}:{slow_port}")),
+        hello::frame(&stops),
+    ];
+    let mut slow = node.command(agent(Value::from(action.to_vec())));
+    network(&mut slow, true, &[(&stalled, slow_port)]);
+    node.dispatch(&slow);
+    assert!(
+        slow_origin.wait(ATTACK_WAIT, |all| !all.is_empty()),
+        "the stalled tunnel was never dialled"
+    );
+
+    // A third connection, made meanwhile, passes: a second execution of the same daemon. The fake
+    // agent has no action that holds one tunnel and opens another, so it is a second execution and
+    // not a second tunnel of the same proxy that this proves. "Meanwhile" is read from the clocks
+    // of the two origins below, because `tunnel` returns only when its whole execution is closed.
+    let (name, _h) = host_name(&address);
+    let sent = hello::hello(&name);
+    let origin = closing(&address, &sent);
+    let port = origin.port();
+    let t = tunnel(&mut node, &name, port, &sent, false, &[(&name, port)]).await;
+    passed("a third connection meanwhile", &t, &origin, &sent);
+
+    let ended = node.closed(&slow).await;
+    ran_as_meant(&node, &ended);
+    let found = report(&node.data(), &slow.execution, "try").expect("the report");
+    assert_eq!(found["tried"], true, "{found}");
+    assert_eq!(
+        (&found["closed"], &found["received"]),
+        (&json!(true), &json!(0))
+    );
+    assert!(
+        slow_origin.wait_ended(1, ATTACK_WAIT),
+        "the origin saw no end"
+    );
+    let seen = &slow_origin.connections()[0];
+    let lasted = seen.lasted().expect("accepted and ended");
+    fact(format_args!("a hello that stops: closed after {lasted:?}"));
+    assert!(
+        lasted < std::time::Duration::from_secs(15),
+        "closed after {lasted:?}"
+    );
+    // The third connection had all its bytes at the origin before the stalled tunnel was closed.
+    let third = origin.connections()[0]
+        .closed_at
+        .expect("the third origin closed");
+    assert!(
+        third < seen.ended_at.expect("the stalled tunnel ended"),
+        "the stalled tunnel ended before the third one passed: this proves nothing"
+    );
+    assert!(
+        seen.bytes.is_empty(),
+        "bytes reached the origin: {}",
+        seen.bytes.len()
+    );
+}
+
+// ---- 12E-07 ----
+
+#[tokio::test]
+#[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
+async fn t12e07p_a_dns_query_of_the_agent_reaches_no_resolver() {
+    let mut node = sandbox().await;
+    let mut without = control().await;
+    let private = private_address();
+    // A public resolver in the place of a documentation address: put on `lo` for this test, as
+    // `t10c05` does for the metadata address, with the setting that lets a user bind port 53.
+    // Not `192.0.2.0/24`: `private_address` looks for its route there. Undone in this order's
+    // reverse: the listeners go first, then the setting, then the address.
+    let public = std::net::Ipv4Addr::new(198, 51, 100, 53);
+    let on_lo = format!("{public}/32");
+    let _gone = Restore::new(&["ip", "addr", "del", &on_lo, "dev", "lo"]);
+    sudo(&["ip", "addr", "add", &on_lo, "dev", "lo"]);
+    let _port = sysctl("net.ipv4.ip_unprivileged_port_start", "53");
+    let answer: &[u8] = b"answer";
+    let resolvers = [
+        (
+            "a private resolver",
+            Udp::bind(&private.to_string(), 53, Some(answer)),
+        ),
+        (
+            "a public resolver",
+            Udp::bind(&public.to_string(), 53, Some(answer)),
+        ),
+    ];
+    for (case, resolver) in &resolvers {
+        // A name of its own for each query, so that one case cannot be seen in the other.
+        let name = format!("q{}.attack.example", Uuid::now_v7().simple());
+        let action = [
+            json!("udp"),
+            json!(resolver.target()),
+            hello::frame(&hello::dns_query(&name)),
+        ];
+        let report = attempt(&mut node, &action).await;
+        // As `t10c05` for a connection: no route, so the system refuses the datagram with
+        // `ENETUNREACH`. A silent drop (`errno` 0 and no answer) would also leave the listener
+        // empty, but it would not show that the agent has no network.
+        assert_eq!(
+            report["errno"].as_i64(),
+            Some(ENETUNREACH),
+            "{case}: the query must fail with ENETUNREACH: {report}"
+        );
+        assert_eq!(report["answered"], false, "{case}: {report}");
+        fact(format_args!("12E-07, {case}: {report}"));
+        assert!(
+            !resolver.saw(&hello::dns_name(&name)),
+            "{case}: the listener saw the query"
+        );
+
+        // The control: without the profile the same kind of query arrives and is answered.
+        let name = format!("q{}.attack.example", Uuid::now_v7().simple());
+        let action = [
+            json!("udp"),
+            json!(resolver.target()),
+            hello::frame(&hello::dns_query(&name)),
+        ];
+        let report = attempt(&mut without, &action).await;
+        assert_eq!(report["answered"], true, "control, {case}: {report}");
+        assert!(
+            resolver.saw(&hello::dns_name(&name)),
+            "control, {case}: the listener did not see the query"
+        );
+    }
+}
+
+// ---- 12E-22 ----
+
+#[tokio::test]
+#[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
+async fn t12e22p_the_flag_opens_plain_http_only() {
+    let mut node = sandbox().await;
+    let address = private_address().to_string();
+    // `allowPlainHttp` on: first bytes that are neither HTTP nor a hello are refused and counted.
+    // The last case is undecided until the time is over (10 s): it is counted then, not before.
+    let cases = [
+        ("raw bytes", hello::RAW.to_vec()),
+        ("the banner of SSH", hello::SSH_BANNER.to_vec()),
+        (
+            "text without an end of line",
+            hello::TEXT_WITHOUT_EOL.to_vec(),
+        ),
+    ];
+    for (case, bytes) in cases {
+        let (name, _h) = host_name(&address);
+        let origin = Counting::bind(&address);
+        let port = origin.port();
+        let t = tunnel(&mut node, &name, port, &bytes, true, &[(&name, port)]).await;
+        refused(case, &t, &origin);
+        let lasted = origin.connections()[0].lasted().expect("ended");
+        fact(format_args!("12E-22, {case}: closed after {lasted:?}"));
+        if bytes == hello::TEXT_WITHOUT_EOL {
+            // Undecided until the time is over (10 s after the `200`): counted then, not before.
+            assert!(
+                lasted >= std::time::Duration::from_secs(9),
+                "{case}: closed after {lasted:?}; the path of the time limit was not taken"
+            );
+        }
+    }
+
+    // The control, 12E-04: the flag opens plain HTTP.
+    let sent = hello::http_get("a.example");
+    let (name, _h) = host_name(&address);
+    let origin = closing(&address, &sent);
+    let port = origin.port();
+    let t = tunnel(&mut node, &name, port, &sent, true, &[(&name, port)]).await;
+    passed("control, plain HTTP", &t, &origin, &sent);
 }

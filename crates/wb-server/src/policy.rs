@@ -114,6 +114,19 @@ pub fn decide(
     }
 }
 
+/// 12B-26: whether the roles that Validating read under a lock hold `run.submit`. The one role
+/// table is `decide`; the installation admin flag gives nothing, so it is `false` here (an
+/// installation admin without a membership is refused). It is the fourth function that
+/// `AppState::new` gives to the workflow backend.
+pub(crate) fn may_submit(roles: &wb_workflow::freeze::SubmitterRoles) -> bool {
+    let roles = ScopeRoles {
+        org: roles.organization,
+        workspace: roles.workspace,
+        project: roles.project,
+    };
+    decide(Permission::RunSubmit, false, Some(&roles)) == Decision::Allow
+}
+
 /// Who may create an enrollment token, and who may still use one (WB-008 2.8, 8A-32): the one rule
 /// of `POST /node-enrollments` and of the recheck inside `Enroll`.
 ///
@@ -427,5 +440,29 @@ mod tests {
             decide_enrollment(me, false, &viewer, Personal, Some(&shared)),
             Deny
         );
+    }
+
+    /// 12B-26: `may_submit` is `decide(RunSubmit)` over the roles of the chain, with no second role
+    /// table: a role on any one level that grants it is enough (a union), and a missing chain
+    /// refuses (the installation flag never reaches it).
+    #[test]
+    fn t12b26u_may_submit_follows_run_submit_over_the_union_of_the_chain() {
+        use wb_workflow::freeze::SubmitterRoles as R;
+        let at = |organization, workspace, project| R {
+            organization,
+            workspace,
+            project,
+        };
+        assert!(!may_submit(&R::default()), "no membership");
+        for &role in MemberRole::ALL {
+            let expect = role_grants(role, P::RunSubmit);
+            assert_eq!(may_submit(&at(Some(role), None, None)), expect, "{role:?}");
+            assert_eq!(may_submit(&at(None, Some(role), None)), expect, "{role:?}");
+            assert_eq!(may_submit(&at(None, None, Some(role))), expect, "{role:?}");
+        }
+        assert!(!may_submit(&at(Some(Viewer), Some(Viewer), Some(Viewer))));
+        // A lower role on the project takes nothing away from a higher one above it.
+        assert!(may_submit(&at(Some(Admin), None, Some(Viewer))));
+        assert!(may_submit(&at(None, Some(Operator), Some(Viewer))));
     }
 }
