@@ -328,7 +328,8 @@ fn peer_closed(e: &io::Error) -> bool {
 /// `CONNECT` through the proxy at `proxy` (`http://ip:port`), optionally sending bytes and reading
 /// what comes back. `status` is the answer of the proxy; without an answer the action counts as
 /// not tried. With bytes, after a `200`: sends them, then reads until the peer closes, until
-/// [`RECEIVE_MAX`] bytes, or until the end of `wait` (one deadline for the whole action), and
+/// [`RECEIVE_MAX`] bytes, or until the end of `wait` (one deadline for the whole action: every
+/// write and read call is given the time that is left), and
 /// reports `received` (the bytes after the head, also those that came in the same write as the
 /// head) and `closed` (also when the peer reset the connection or broke the pipe).
 fn through_proxy(
@@ -373,28 +374,43 @@ fn proxy_conversation(
         return Ok(json!({"status": status}));
     };
 
+    // Each call gets the time that is left, so the deadline holds for every write and read. A
+    // failed send (the peer closed or reset) still reads what is buffered, until the end, an error
+    // or the deadline, and then counts as closed.
     let mut closed = false;
-    let sent = stream.write_all(frame).and_then(|()| stream.flush());
-    if let Err(e) = sent {
-        if !peer_closed(&e) {
-            return Err(e);
-        }
-        closed = true;
-    }
-    let mut received = 0;
-    let mut chunk = [0u8; RECEIVE_MAX];
-    while !closed && received < RECEIVE_MAX && Instant::now() < deadline {
-        stream.set_read_timeout(Some(left()))?;
-        // `read` of a `BufReader` hands out what it holds first: the bytes of the head's write.
-        match reader.read(&mut chunk[..RECEIVE_MAX - received]) {
-            Ok(0) => closed = true,
-            Ok(n) => received += n,
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => break,
+    let mut at = 0;
+    while at < frame.len() {
+        stream.set_write_timeout(Some(left()))?;
+        match stream.write(&frame[at..]) {
+            Ok(n) => at += n,
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) if peer_closed(&e) => closed = true,
+            Err(e) if peer_closed(&e) => {
+                closed = true;
+                break;
+            }
             Err(e) => return Err(e),
         }
     }
+    if !closed {
+        stream.flush()?;
+    }
+    let mut received = 0;
+    let mut chunk = [0u8; RECEIVE_MAX];
+    let mut ended = false;
+    while !ended && received < RECEIVE_MAX && Instant::now() < deadline {
+        // After a reset macOS refuses the call; the read below reports the reset.
+        let _ = stream.set_read_timeout(Some(left()));
+        // `read` of a `BufReader` hands out what it holds first: the bytes of the head's write.
+        match reader.read(&mut chunk[..RECEIVE_MAX - received]) {
+            Ok(0) => ended = true,
+            Ok(n) => received += n,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => break,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if peer_closed(&e) => ended = true,
+            Err(e) => return Err(e),
+        }
+    }
+    closed |= ended;
     Ok(json!({"status": status, "received": received, "closed": closed}))
 }
 
@@ -1066,10 +1082,17 @@ pub fn bomb_node() -> Option<u8> {
     })
 }
 
-fn node(value: Option<&str>) -> Result<(), String> {
-    if !cfg!(target_os = "linux") {
-        return Err("the bombs run on Linux only".into());
+/// What `node` refuses before it reads anything: a platform that is not Linux.
+fn node_refusal(linux: bool) -> Result<(), String> {
+    if linux {
+        Ok(())
+    } else {
+        Err("the bombs run on Linux only".into())
     }
+}
+
+fn node(value: Option<&str>) -> Result<(), String> {
+    node_refusal(cfg!(target_os = "linux"))?;
     let (run_for, stop) = parse_node(value.ok_or("not text")?, now_ms())?;
     // A process that cannot hold its lifeline does not start: nobody could end it.
     std::thread::Builder::new()
@@ -1755,7 +1778,7 @@ mod tests {
     /// Only the refusal runs here: off Linux a guarded bomb is not tried, and no body starts.
     #[cfg(not(target_os = "linux"))]
     #[test]
-    fn off_linux_a_guarded_bomb_and_a_node_are_not_tried() {
+    fn off_linux_a_guarded_bomb_is_not_tried() {
         let dir = folder("off-linux");
         for action in [
             json!(["fork-bomb", 5, "in-a-limit"]),
@@ -1765,8 +1788,13 @@ mod tests {
             let report = fs::read_to_string(dir.join("try.json")).unwrap();
             assert!(report.contains("\"tried\":false"), "{report}");
         }
-        assert!(node(Some("in-a-limit:1:99999999999999:/s")).is_err());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_node_is_refused_off_linux_before_it_reads_anything() {
+        assert!(node_refusal(true).is_ok());
+        assert!(node_refusal(false).is_err());
     }
 
     #[test]
@@ -1927,6 +1955,19 @@ mod tests {
         });
         let done = proxy_conversation(address, "t:1", Some(&[7u8; 16 * 1024]), secs(10)).unwrap();
         assert_eq!(done["status"], 200);
+        assert_eq!(done["closed"], true, "{done}");
+        serve.join().unwrap();
+    }
+
+    #[test]
+    fn a_banner_behind_the_head_counts_when_the_send_fails() {
+        // The proxy writes the head and a banner at once and goes away without reading the bytes
+        // of the client, so the send of 1 MiB meets a closed or reset connection.
+        let (address, serve) = fake_proxy(b"HTTP/1.1 200 OK\r\n\r\nBANNER", drop);
+        let frame = vec![7u8; FRAME_MAX];
+        let done = proxy_conversation(address, "t:1", Some(&frame), secs(10)).unwrap();
+        assert_eq!(done["status"], 200, "{done}");
+        assert_eq!(done["received"], 6, "{done}");
         assert_eq!(done["closed"], true, "{done}");
         serve.join().unwrap();
     }
