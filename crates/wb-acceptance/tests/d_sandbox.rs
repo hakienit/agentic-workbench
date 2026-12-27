@@ -2289,6 +2289,12 @@ fn passed(case: &str, t: &Tunnel, origin: &Counting, sent: &[u8]) {
         origin.bytes(),
         sent.len()
     );
+    // The end of the stream first: a byte that came after the expected length is counted too.
+    assert!(
+        origin.wait_ended(1, ATTACK_WAIT),
+        "{case}: the origin never saw the end of the stream: {:?}",
+        origin.connections()
+    );
     assert_eq!(origin.received(), sent, "{case}: exactly the bytes sent");
     assert_eq!(t.denied, 0, "{case}: policy.denied");
     assert_eq!(t.report["closed"], true, "{case}: the tunnel ended");

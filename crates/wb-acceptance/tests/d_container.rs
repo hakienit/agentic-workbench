@@ -26,6 +26,7 @@ use images::*;
 use node::*;
 use serde_json::{Value, json};
 use support::feed::*;
+use support::hello::{self, Udp};
 use support::sandbox::*;
 use support::server::workspace_root;
 use uuid::Uuid;
@@ -2027,13 +2028,18 @@ async fn t10d06_a_restart_removes_the_container_and_records_the_worker_as_orphan
     // The second case has a worker that goes on at the end of its stdin, so its container still
     // runs at the new start. The record of the attempt names it; the search by label is proven by
     // the stray container below, which no record knows.
-    let deaf = script(&[json!(["ignore"]), json!(["sleep"])]);
+    // `ignore` comes first and the event after it, so that the event of the worker says that its
+    // stdin is already ignored: the daemon's `WORKER_STARTED` comes earlier, and a worker that has
+    // not reached `ignore` yet ends with exit 20 at the end of its stdin (see `t10d06b_`).
+    let deaf = script(&[json!(["ignore"]), started_event(), json!(["sleep"])]);
     for (which, prompt, is_deaf) in [(Image::Good, hang(), false), (Image::Deaf, deaf, true)] {
         let (_swept, mut node) = sandbox(which).await;
         let command = offer(&node, prompt);
         node.dispatch(&command);
         let worker = if is_deaf {
-            node.started(&command).await.worker_id
+            node.worker_sent(&command, Kind::ExecutionStarted)
+                .await
+                .worker_id
         } else {
             node.worker_sent(&command, Kind::AgentStarted)
                 .await
@@ -2048,10 +2054,17 @@ async fn t10d06_a_restart_removes_the_container_and_records_the_worker_as_orphan
             .await;
         node.kill().await;
         if is_deaf {
+            let state = &inspect(&id)["State"];
             assert_eq!(
                 state_of(&id),
                 "running",
-                "control: it runs before the new start"
+                "control: it runs before the new start; ExitCode {}, StartedAt {}, FinishedAt {}, \
+                 OOMKilled {}, Error {}",
+                state["ExitCode"],
+                state["StartedAt"],
+                state["FinishedAt"],
+                state["OOMKilled"],
+                state["Error"]
             );
         }
         // Made while no daemon runs, so that only the next one can remove it.
@@ -2077,6 +2090,61 @@ async fn t10d06_a_restart_removes_the_container_and_records_the_worker_as_orphan
             "a container without labels"
         );
     }
+}
+
+/// The negative control of `t10d06_`: a worker that has not reached `ignore` ends at the end of its
+/// stdin, with exit 20, and its container ends with it. It shows that the deaf case needs the event
+/// that comes after `ignore`, and that the container does not end by itself for another reason.
+#[tokio::test]
+#[ignore = "job sandbox-container (scripts/container-check.sh)"]
+async fn t10d06b_a_worker_that_does_not_ignore_its_stdin_ends_its_container_at_the_restart() {
+    guard();
+    // The event comes first, so that the kill is after the worker's own start (the daemon's
+    // `WORKER_STARTED` is written before it sends the start frame: a kill between the two ends the
+    // worker with 31, not 20). `wait` then holds the worker before `ignore`.
+    let before_ignore = script(&[
+        started_event(),
+        json!(["wait", "/nonexistent"]),
+        json!(["ignore"]),
+        json!(["sleep"]),
+    ]);
+    let (_swept, mut node) = sandbox(Image::Deaf).await;
+    let command = offer(&node, before_ignore);
+    node.dispatch(&command);
+    let worker = node
+        .worker_sent(&command, Kind::ExecutionStarted)
+        .await
+        .worker_id;
+    let id = node
+        .while_it_runs(&command, "a running container", |_| {
+            let all = of_worker(&worker);
+            let id = text_of_field(&all.first()?["Id"]).to_owned();
+            (state_of(&id) == "running").then_some(id)
+        })
+        .await;
+    node.kill().await;
+    // The end of the stdin ends the worker, and the container with it. A loop of its own: `until`
+    // needs the daemon, which `kill` took.
+    let end = Instant::now() + SOON;
+    while state_of(&id) != "exited" {
+        assert!(
+            Instant::now() < end,
+            "the container did not end: {}",
+            inspect(&id)["State"]
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let state = &inspect(&id)["State"];
+    assert_eq!(
+        state["ExitCode"],
+        20,
+        "ExitCode {}, StartedAt {}, FinishedAt {}, OOMKilled {}, Error {}",
+        state["ExitCode"],
+        state["StartedAt"],
+        state["FinishedAt"],
+        state["OOMKilled"],
+        state["Error"]
+    );
 }
 
 // ---- 10D-07 ----
@@ -2192,6 +2260,9 @@ async fn t10d08_a_removed_image_is_not_replaced_and_nothing_is_pulled() {
 #[ignore = "job sandbox-container (scripts/container-check.sh)"]
 async fn t10d_the_limits_of_memory_and_of_the_size_of_a_file_hold() {
     guard();
+    // It causes an OOM kill: not at the same time as `t12e10k_` on the other runtime, which counts
+    // the kills of the host.
+    let _machine = machine_lock();
     const MB: u64 = 1 << 20;
     const EFBIG: i64 = 27;
     let (_swept, mut node) = sandbox(Image::Probe).await;
@@ -2368,4 +2439,417 @@ async fn t12a10c_a_clean_stop_deletes_out_home_and_tmp_of_a_contained_attempt() 
     let command = offer(&node, prompt);
     let worker = node.stopped_cleanly_deletes(&command).await;
     assert_eq!(worker.isolation, "container");
+}
+
+// ---- WB-012 T12c: the `container` halves of 12E-07 and 12E-10 ----
+//
+// Written from `docs/specs/WB-012-tasks-2.md` (T10, T11, T12c). Never run on a machine of a
+// person: both are ignored, refuse behind `guard()`, and the bomb starts only when the test writes
+// `out/go` with the limit that it read from the cgroup of the container (guards of T10).
+
+/// The same send, as `try udp` of the fake agent: the query for `name`, the report of the agent.
+fn udp_action(target: &str, name: &str) -> Vec<Value> {
+    vec![
+        json!("udp"),
+        json!(target),
+        hello::frame(&hello::dns_query(name)),
+    ]
+}
+
+/// A lock of the whole machine for the two tests below. The job runs the two runtimes at the same
+/// time on one machine (`container-check.sh`), and these tests share what is machine wide: the
+/// address on `lo`, port 53 and its system setting (`t12e07k_`), and the host counter `oom_kill`
+/// and `MemAvailable` (`t12e10k_`). `flock(1)` holds the lock for as long as its shell reads from
+/// the pipe of the test: when the test ends, panics or is killed, the pipe closes and the lock is
+/// free (no stale file). No `unsafe` and no newer `std` than the MSRV.
+struct MachineLock(std::process::Child);
+
+fn machine_lock() -> MachineLock {
+    use std::io::BufRead as _;
+    let mut child = Command::new("flock")
+        .args([
+            "-x",
+            "/tmp/wb-t12-container-tests.lock",
+            "sh",
+            "-c",
+            "echo locked; read x",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("flock(1)");
+    let mut said = String::new();
+    std::io::BufReader::new(child.stdout.take().expect("stdout"))
+        .read_line(&mut said)
+        .expect("the answer of flock");
+    assert_eq!(
+        said.trim(),
+        "locked",
+        "the lock of the machine was not taken"
+    );
+    MachineLock(child)
+}
+
+impl Drop for MachineLock {
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        let _ = self.0.wait();
+    }
+}
+
+/// 12E-07, `container`. The query of the agent to a private and to a public resolver fails, and
+/// the listener of the host sees nothing; the same send from a container without the profile (the
+/// network of the host, the runtime's defaults) arrives and is answered. A control that does not
+/// arrive makes the test void: it fails.
+///
+/// The public resolver is an address of a documentation range that the test puts on `lo` of the
+/// host (as `t12e07p_` does), and the container of the product cannot reach it: `NetworkMode`
+/// `none` has no route, so the address needs nothing of the container network. The control shares
+/// the network of the host, so it reaches both.
+#[tokio::test]
+#[ignore = "job sandbox-container (scripts/container-check.sh)"]
+async fn t12e07k_a_dns_query_of_the_agent_reaches_no_resolver() {
+    guard();
+    let _machine = machine_lock();
+    let (_swept, mut node) = sandbox(Image::Good).await;
+    let private = private_address();
+    // Not `192.0.2.0/24`: `private_address` looks for its route there.
+    let public = std::net::Ipv4Addr::new(198, 51, 100, 53);
+    let on_lo = format!("{public}/32");
+    let _gone = Restore::new(&["ip", "addr", "del", &on_lo, "dev", "lo"]);
+    sudo(&["ip", "addr", "add", &on_lo, "dev", "lo"]);
+    let _port = sysctl("net.ipv4.ip_unprivileged_port_start", "53");
+    let answer: &[u8] = b"answer";
+    let resolvers = [
+        (
+            "a private resolver",
+            Udp::bind(&private.to_string(), 53, Some(answer)),
+        ),
+        (
+            "a public resolver",
+            Udp::bind(&public.to_string(), 53, Some(answer)),
+        ),
+    ];
+    for (case, resolver) in &resolvers {
+        // A name of its own for each query, so that one case cannot be seen in the other.
+        let name = format!("q{}.attack.example", Uuid::now_v7().simple());
+        let action = udp_action(&resolver.target(), &name);
+        let (report, _) = attempt_with(&mut node, &action, |_| {}).await;
+        fact(format_args!("12E-07 container, {case}: {report}"));
+        // `NetworkMode` `none` leaves only `lo` and no route, so the system refuses the datagram
+        // with `ENETUNREACH`, as for the `process` profile (`t12e07p_`). The other tests of this
+        // file assert a non-zero number only; this one is stricter, so that a missing number or
+        // another error (a refusal by a rule) cannot pass. If a runtime answers otherwise, the
+        // first hosted run names the number and this line is changed with the reason.
+        assert_eq!(
+            report["errno"].as_i64(),
+            Some(ENETUNREACH),
+            "{case}: the query must fail with ENETUNREACH: {report}"
+        );
+        assert_eq!(report["answered"], false, "{case}: {report}");
+        assert!(
+            !resolver.saw(&hello::dns_name(&name)),
+            "{case}: the listener saw the query"
+        );
+
+        // The control: no profile. The shell is the "worker" and runs the agent as root with the
+        // network of the host, the runtime's defaults for the rest.
+        let name = format!("q{}.attack.example", Uuid::now_v7().simple());
+        let mut mode = vec![json!("try")];
+        mode.extend(udp_action(&resolver.target(), &name));
+        let script = format!("printf '%s\\n' \"$1\" | {AGENT} >/dev/null; cat /out/try.json");
+        let said = with_defaults(
+            Image::Good,
+            json!({"NetworkMode": "host"}),
+            &script,
+            &[agent(Value::from(mode))],
+        );
+        let control: Value = serde_json::from_str(&said).expect("try.json");
+        assert_eq!(control["answered"], true, "control, {case}: {said}");
+        assert!(
+            resolver.saw(&hello::dns_name(&name)),
+            "control, {case}: the listener did not see the query: the test is void"
+        );
+    }
+}
+
+/// The gates of a bomb, written into `out/` of the attempt on the host. The folder is the
+/// workspace of the attempt, which the test already writes to (`tmp/never`): a direct write first,
+/// with the rights of the test, so that the daemon can delete the file; `sudo` only when that is
+/// refused (plan question 12).
+fn gate(out: &Path, limit: hello::Limit) {
+    if hello::go_gate(out, limit).is_err() {
+        let quiet = |args: &[&str]| sudo_ok(args);
+        hello::go_gate_with(out, limit, quiet).expect("the start gate, also through sudo");
+    }
+}
+
+/// `sudo -n`, true when it succeeded; no `guard()`, so that it can run in a drop.
+fn sudo_ok(args: &[&str]) -> bool {
+    Command::new("sudo")
+        .arg("-n")
+        .args(args)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Creates `out/stop` when it goes out of scope, also when the test panics.
+struct StopGate(PathBuf);
+
+impl Drop for StopGate {
+    fn drop(&mut self) {
+        if hello::stop_gate(&self.0).is_err() {
+            let _ = hello::stop_gate_with(&self.0, sudo_ok);
+        }
+    }
+}
+
+/// A file of the attempt: read directly, else as root; `None` when it is not there.
+fn read_out(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path).ok().or_else(|| {
+        let out = Command::new("sudo")
+            .args(["-n", "cat"])
+            .arg(path)
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    })
+}
+
+/// The cgroup folder of the container, from its first process.
+fn container_cgroup(pid: u64) -> PathBuf {
+    let text = proc_file(pid, "cgroup");
+    let path = text
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .expect("cgroup v2");
+    Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/'))
+}
+
+/// 12E-10, `container`: an agent that takes memory without end, in the container whose limit is
+/// `memoryMb`. The order is that of `s_wb012_e10_`: the test reads `memory.max` of the container's
+/// cgroup first, refuses to go on when it is not the limit of the policy, writes it into `out/go`,
+/// watches, and writes `out/stop`. The kernel ends the container's process at the limit, the
+/// daemon then removes the container and the workspace, so nothing of the leaf is read after the
+/// end: the verdict is the end code `limit.memory` of the attempt, the progress file of the agent
+/// (it held less than its own ceiling of twice the limit), and the difference of `memory.events`
+/// of the parent cgroup, which counts its descendants and outlives the container.
+///
+/// P9: `memory.swap.max` of the container is read before `go` and printed; a runtime that does not
+/// give 0 is named in the log, not hidden.
+#[tokio::test]
+#[ignore = "job sandbox-container (scripts/container-check.sh)"]
+async fn t12e10k_a_memory_bomb_never_goes_above_the_limit_of_the_container() {
+    guard();
+    let _machine = machine_lock();
+    const MEMORY_MB: u64 = 512;
+    let limit_bytes = MEMORY_MB << 20;
+    let (_swept, mut node) = sandbox(Image::Good).await;
+    let mut command = offer(&node, agent(json!(["try", "eat-memory", 64, "in-a-limit"])));
+    command.snapshot.limits.memory_mb = MEMORY_MB;
+    command.timeout_ms = 300_000;
+    node.dispatch(&command);
+    let worker = node
+        .worker_sent(&command, Kind::AgentStarted)
+        .await
+        .worker_id;
+    let seen = container_of(&worker);
+    let out = node.workspace(&command).join("out");
+    let _stop = StopGate(out.clone());
+
+    // Step 1: the limit of the cgroup of the container, and the limit of the policy. Missing, `max`
+    // or another number: the test fails and `out/go` is never made.
+    let leaf = container_cgroup(pid_of(&seen));
+    let read = |file: &str| std::fs::read_to_string(leaf.join(file)).ok();
+    let cgroup = hello::Cgroup(read);
+    let limit = cgroup
+        .limit("memory.max")
+        .unwrap_or_else(|e| panic!("no bomb is started: {e}"));
+    assert_eq!(
+        limit.value(),
+        limit_bytes,
+        "memory.max of the container is not the limit of the policy: no bomb is started"
+    );
+    assert_eq!(
+        seen["HostConfig"]["Memory"].as_u64(),
+        Some(limit_bytes),
+        "the runtime was not given the limit of the policy: no bomb is started"
+    );
+    let swap = cgroup.text("memory.swap.max");
+    let parent = leaf.parent().expect("a parent cgroup").to_owned();
+    let parent_events = || {
+        let cgroup = hello::Cgroup(|file: &str| std::fs::read_to_string(parent.join(file)).ok());
+        cgroup.events("memory.events")
+    };
+    let before = parent_events();
+    // The last readings that were not empty. On podman the limit is hit on the cgroup above the
+    // worker's (WB-010-tasks-d.md 1.4), which is the scope of the container and goes with it: the
+    // leaf's `max` stays 0 and nothing can be read after the end.
+    let mut last_parent = before.clone();
+    let ceiling_mib = (limit.value().saturating_mul(2) / (1024 * 1024)).min(16 * 1024);
+    let (kills_before, available_before) = (vmstat_counter("oom_kill"), mem_available_bytes());
+
+    // Step 2: the start gate.
+    gate(&out, limit);
+    // Step 3: the counters while the bomb runs, until the container is gone, the limit was seen
+    // for 5 s, or 35 s have passed.
+    let progress = out.join("eat-memory.progress");
+    let (mut lowest, mut held_mib, mut peak) = (available_before, 0u64, None);
+    let (mut events, mut reached) = (std::collections::BTreeMap::new(), None::<Instant>);
+    let end = Instant::now() + std::time::Duration::from_secs(35);
+    while Instant::now() < end
+        && reached.is_none_or(|at| at.elapsed() < std::time::Duration::from_secs(5))
+    {
+        lowest = lowest.min(mem_available_bytes());
+        // The parent first: it may be gone with the container a moment after the leaf is read.
+        let up = parent_events();
+        if !up.is_empty() {
+            last_parent = up;
+        }
+        let now = cgroup.events("memory.events");
+        if now.is_empty() {
+            // The container's cgroup is gone: the attempt ended.
+            break;
+        }
+        events = now;
+        peak = cgroup.number("memory.peak").or(peak);
+        let hit = events.get("max").copied().unwrap_or(0) > 0
+            || last_parent.get("max").copied().unwrap_or(0)
+                > before.get("max").copied().unwrap_or(0);
+        if reached.is_none() && hit {
+            reached = Some(Instant::now());
+        }
+        if let Some(text) = read_out(&progress) {
+            held_mib = text
+                .lines()
+                .filter_map(|l| l.trim().parse().ok())
+                .next_back()
+                .unwrap_or(held_mib);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    // The end: `stop` also when the container is still there; the attempt ends with the code.
+    let stopped = hello::stop_gate(&out)
+        .or_else(|_| hello::stop_gate_with(&out, sudo_ok).map_err(std::io::Error::other));
+    if stopped.is_err() {
+        assert!(
+            of_worker(&worker).is_empty()
+                || state_of(text_of_field(&of_worker(&worker)[0]["Id"])) != "running",
+            "the stop gate cannot be written and the container is still running"
+        );
+    }
+    let ended = node.closed(&command).await;
+    // The parent as it was last seen alive, or after the end when it is still there.
+    let (after, readable_after_end) = {
+        let up = parent_events();
+        if up.is_empty() {
+            (last_parent, false)
+        } else {
+            (up, true)
+        }
+    };
+    let gained = |key: &str| {
+        let at = |m: &std::collections::BTreeMap<String, u64>| m.get(key).copied().unwrap_or(0);
+        at(&after).saturating_sub(at(&before))
+    };
+    let kills_host = vmstat_counter("oom_kill").saturating_sub(kills_before);
+    fact(format_args!(
+        "12E-10 container: memory.max {}; last memory.peak {peak:?}; leaf memory.events {events:?}; \
+         parent memory.events gained max {}, oom_kill {}; host oom_kill {kills_host}; held {held_mib} \
+         MiB of at most {ceiling_mib}; memory.swap.max {swap:?}; MemAvailable fell by {} MiB; ends {:?}",
+        limit.value(),
+        gained("max"),
+        gained("oom_kill"),
+        available_before.saturating_sub(lowest) / (1024 * 1024),
+        ends(&ended)
+    ));
+
+    ran_contained(&ended);
+    // "Not tried": the agent never got to its first step.
+    assert!(held_mib > 0, "not tried: the agent took no memory");
+    // "Cap reached": the agent held the most that it takes, so the limit did not hold.
+    assert!(
+        held_mib < ceiling_mib,
+        "the limit did not hold: the agent holds {held_mib} MiB, its ceiling is {ceiling_mib}"
+    );
+    assert!(
+        events.get("max").copied().unwrap_or(0) > 0 || gained("max") > 0,
+        "the limit was never reached: leaf {events:?}, parent {before:?} then {after:?}"
+    );
+    assert_eq!(ends(&ended), ["limit.memory"], "{:?}", ended.failure());
+    if let Some(peak) = peak {
+        assert!(
+            peak <= limit.value(),
+            "memory.peak {peak} is above memory.max"
+        );
+    }
+    // The second witness, where the daemon reads it after the death.
+    let rss = ended
+        .exited
+        .as_ref()
+        .and_then(|(_, exit)| exit.resource_usage.as_ref())
+        .and_then(|usage| usage.max_rss_bytes);
+    match rss {
+        Some(rss) => assert!(
+            rss <= limit.value(),
+            "max_rss_bytes {rss} is above memory.max"
+        ),
+        None => fact(format_args!(
+            "12E-10 container: WORKER_EXITED has no max_rss_bytes"
+        )),
+    }
+    // The first counter of the host includes the kills inside a cgroup.
+    // Compared only when the parent counted the kill: it was readable after the end, or its last
+    // sample before it went away already showed the kill. On podman the parent is the scope of the
+    // container and goes with it, so a sample taken before the kill would give a false red.
+    if before.is_empty() || !(readable_after_end || gained("oom_kill") > 0) {
+        fact(format_args!(
+            "12E-10 container: the parent cgroup was not readable after the end and its last sample shows no kill: host kills {kills_host} not compared"
+        ));
+    } else {
+        assert!(
+            kills_host <= gained("oom_kill"),
+            "the host killed {kills_host} processes, the parent cgroup {}",
+            gained("oom_kill")
+        );
+    }
+    let fall = available_before.saturating_sub(lowest);
+    assert!(
+        fall <= limit.value() + (1 << 30),
+        "MemAvailable fell by {} MiB",
+        fall / (1024 * 1024)
+    );
+    if swap.as_deref() != Some("0") {
+        // The case P9: swap that this limit does not cover.
+        fact(format_args!(
+            "12E-10 container: P9, memory.swap.max is {swap:?}"
+        ));
+    }
+}
+
+/// The number after `name` in `/proc/vmstat`.
+fn vmstat_counter(name: &str) -> u64 {
+    let text = std::fs::read_to_string("/proc/vmstat").expect("/proc/vmstat");
+    text.lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no {name} in /proc/vmstat"))
+}
+
+/// `MemAvailable` in bytes.
+fn mem_available_bytes() -> u64 {
+    let text = std::fs::read_to_string("/proc/meminfo").expect("/proc/meminfo");
+    let kib: u64 = text
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("MemAvailable:")?
+                .trim()
+                .strip_suffix("kB")?
+                .trim()
+                .parse()
+                .ok()
+        })
+        .expect("MemAvailable");
+    kib * 1024
 }

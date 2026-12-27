@@ -8,11 +8,14 @@
 #   - lists every folder and file that the worker's user can write in a container with the options of 1.3 (only /tmp and
 #     /work may appear) and every top-level folder that 1.4 does not name (empty or closed), each with a control,
 #   - runs the probe test container_probe_passes with the test build of the daemon FIRST. If the profile is not reported
-#     there, the 13 tests of that runtime are not run: each is printed as NOT RUN and counts as missing, so the job stays red
+#     there, the 16 tests of that runtime are not run: each is printed as NOT RUN and counts as missing, so the job stays red
 #     and no test waits for a profile that is not there,
-#   - runs the 13 ignored tests of crates/wb-acceptance/tests/d_container.rs one at a time and counts them itself: the 8 keys
-#     10D-01 .. 10D-08, the limits test, the two keys of the ignored-files task, t10i01_ and t10i03c_, and the two keys of
-#     WB-012 part A, t12a02k_ (12A-02 and 12A-08: a refused execution makes no container) and t12a10c_ (12A-10 `container`).
+#   - runs the 16 ignored tests of crates/wb-acceptance/tests/d_container.rs one at a time and counts them itself: the 8 keys
+#     10D-01 .. 10D-08, the test t10d06b_ (a worker that does not ignore its stdin ends its container at the restart), the
+#     limits test, the two keys of the ignored-files task, t10i01_ and t10i03c_, and the two keys of WB-012 part A, t12a02k_
+#     (12A-02 and 12A-08: a refused execution makes no container) and t12a10c_ (12A-10 `container`), and the two container
+#     halves of WB-012 part E, t12e07k_ (12E-07: a DNS query reaches no resolver) and t12e10k_ (12E-10: a memory bomb stays
+#     below the limit of the container).
 # The two runtimes run at the same time, each in its own subshell with its own engine, images, containers and output
 # (every line is prefixed with the runtime); the service setup comes first and is done one runtime after the other, because
 # it changes the machine. The tests of one runtime run one after another.
@@ -117,14 +120,19 @@ container-check:     RESTART THE SESSION MANAGER OF THE USER (user@<uid>.service
 container-check:     that can end a desktop session and the terminal that runs this script: RUN IT FROM SSH OR A TEXT CONSOLE;
 container-check:   - write /etc/systemd/system/docker.service.d/wb-marker.conf and RESTART DOCKER, which can stop running containers;
 container-check:   - leave images in the stores of podman and Docker;
-container-check:   - while the tests run: add lines of the form "<address> h<32 hex digits>.test" to /etc/hosts.
+container-check:   - while the tests run: add lines of the form "<address> h<32 hex digits>.test" to /etc/hosts; the DNS test t12e07k_
+container-check:     also adds the address 198.51.100.53/32 on lo and sets net.ipv4.ip_unprivileged_port_start to 53.
 container-check: DOCKER IS LEFT WITH A PROXY SETTING THAT POINTS NOWHERE, so image pulls fail until you run
 container-check:   sudo rm /etc/systemd/system/docker.service.d/wb-marker.conf && sudo systemctl daemon-reload && sudo systemctl restart docker
 container-check: To undo the rest: sudo rm /etc/systemd/system/user@.service.d/delegate.conf, sudo systemctl daemon-reload and,
 container-check: if lingering was off before, sudo loginctl disable-linger <user>.
-container-check: ONLY THE TEST PROCESS PUTS THE /etc/hosts LINES BACK. If it is killed (kill -9), a power cut, or it hits a limit, they stay;
-container-check: a test whose undo fails prints "NOT RESTORED" with the command. A restart does not clean /etc/hosts, so run
+container-check: ONLY THE TEST PROCESS PUTS THE /etc/hosts LINES, THE ADDRESS ON lo AND THE SETTING BACK. If it is killed (kill -9), a power cut,
+container-check: or it hits a limit, they stay; a test whose undo fails prints "NOT RESTORED" with the command. A restart puts back the
+container-check: address and the setting but does not clean /etc/hosts, so run
 container-check:   sudo sed -i '/ h[0-9a-f]\{32\}\.test$/d' /etc/hosts
+container-check: To put the address and the setting back without a restart (the old value of the setting is usually 1024):
+container-check:   sudo ip addr del 198.51.100.53/32 dev lo
+container-check:   sudo sysctl -w net.ipv4.ip_unprivileged_port_start=<the old value>
 TEXT
 
 for tool in jq curl python3 tar awk od git; do
@@ -165,8 +173,10 @@ trap 'rm -rf "$work"' EXIT
 # ---------------------------------------------------------------- the tests that this script must run
 
 # The names are read from the test file; the count is checked, so that a missing, renamed or extra test is a failure
-# of the run and not a smaller run. Eight keys t10d01 .. t10d08, the one without a criterion, and the two keys of the
-# ignored-files task (t10i01_, t10i03c_), and the two of WB-012 part A (t12a02k_, t12a10c_): 13 in all, so 26 with the two runtimes.
+# of the run and not a smaller run. Eight keys t10d01 .. t10d08, t10d06b_ (the same criterion as t10d06, with a worker that
+# does not ignore its stdin), the one without a criterion, and the two keys of the ignored-files task (t10i01_, t10i03c_),
+# the two of WB-012 part A (t12a02k_, t12a10c_) and the two of part E (t12e07k_, t12e10k_): 16 in all, so 32 with the two
+# runtimes.
 limits_test=t10d_the_limits_of_memory_and_of_the_size_of_a_file_hold
 test_names=()
 if [ -f "$tests_file" ]; then
@@ -175,14 +185,14 @@ fi
 check_test_list() {
   local n all i
   [ -f "$tests_file" ] || { echo "container-check: NOT RUN: $tests_file does not exist (task D-07), so no key of 10D-01 .. 10D-08 can run. This is a failure, not a pass"; return 1; }
-  [ "${#test_names[@]}" -eq 13 ] || { echo "container-check: expected 13 ignored tests of the job in d_container.rs, found ${#test_names[@]}"; return 1; }
-  all=$(grep -cE '^(async )?fn (t10[di]|t12a02k_|t12a10c_)' "$tests_file")
-  [ "$all" -eq 13 ] || { echo "container-check: d_container.rs has $all tests named t10d..., t10i..., t12a02k_ or t12a10c_, expected 13: a test outside the list would never run here"; return 1; }
+  [ "${#test_names[@]}" -eq 16 ] || { echo "container-check: expected 16 ignored tests of the job in d_container.rs, found ${#test_names[@]}"; return 1; }
+  all=$(grep -cE '^(async )?fn (t10[di]|t12a02k_|t12a10c_|t12e07k_|t12e10k_)' "$tests_file")
+  [ "$all" -eq 16 ] || { echo "container-check: d_container.rs has $all tests named t10d..., t10i..., t12a02k_, t12a10c_, t12e07k_ or t12e10k_, expected 16: a test outside the list would never run here"; return 1; }
   for i in 01 03c; do
     n=$(printf '%s\n' "${test_names[@]}" | grep -c "^t10i${i}_")
     [ "$n" -eq 1 ] || { echo "container-check: key t10i${i}_ has $n tests, expected exactly 1"; return 1; }
   done
-  for i in t12a02k t12a10c; do
+  for i in t12a02k t12a10c t10d06b t12e07k t12e10k; do
     n=$(printf '%s\n' "${test_names[@]}" | grep -c "^${i}_")
     [ "$n" -eq 1 ] || { echo "container-check: key ${i}_ has $n tests, expected exactly 1"; return 1; }
   done

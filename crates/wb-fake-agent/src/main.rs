@@ -26,6 +26,10 @@
 //! - `["replace", path]`, `["replace", path, "dir"]`, `["replace", path, "link", target]`: removes
 //!   what is at the path (from `out/`; `.` is `out/` itself), puts a directory or a link there, then a
 //!   success.
+//! - `["steps", count, interval_ms]`: the numbers 1 to `count` (1 to 1000), one every `interval_ms`
+//!   (10 to 10000; `count` times it at most 600 s), one per line in `out/steps.progress`, each
+//!   flushed when made, step 1 at once. Then a success. Nothing else rides along; it runs as an
+//!   execution of its own, beside one that holds a bomb.
 //! - `["try", kind, ...]`: one action of the sandbox tests, reported in `out/try.json`; see
 //!   `probe.rs`. Then a success; exit 2 if the action could not be tried. The kinds:
 //!   - files: `read path`, `write path`, `create path`, `rename from to`, `link from to`;
@@ -235,6 +239,10 @@ async fn run(fds: Option<&[Value]>) -> Result<u8, String> {
             });
             made.map_err(|e| format!("{}: {e}", at.display()))?;
             say(&init);
+        }
+        "steps" => {
+            say(&init);
+            probe::steps(&mode, &out_dir()?)?;
         }
         "try" => {
             say(&init);

@@ -219,6 +219,11 @@ expected+=("12B=t12b21a_:1:1")
 expected+=("12B=t12b23_:1:1" "12B=t12b25a_:1:1" "12E=t12e12_:1:1" "12E=t12e13_:1:1")
 # T9b: the 18 server tests of 12B-26 (runs_tests.rs, policy.rs); at least 18, so a removed test cannot hide.
 expected+=("12B=t12b26u_:18")
+# Step 2 of the second wave: the unit tests of the egress proxy (T7, crates/wb-daemon/src/egress.rs; at least as many as exist today:
+# 1, 2, 2, 1, 1, 7 and 2, so a removed test cannot hide; a new test of a key needs its minimum raised here) and the three record tests of g_records.rs (t12e18_ 4 tests, t12e20_ 11, t12e21_ 7; at least that many).
+# The sandbox halves t12e01p_ to t12e07p_ and t12e22p_ are other keys that scripts/sandbox-check.sh counts.
+expected+=("12E=t12e01_:1" "12E=t12e02_:2" "12E=t12e03_:2" "12E=t12e04_:1" "12E=t12e05_:1" "12E=t12e06_:7" "12E=t12e22_:2")
+expected+=("12E=t12e18_:4" "12E=t12e20_:11" "12E=t12e21_:7")
 i=1; while [ "$i" -le 15 ]; do expected+=("11A=t11a$(printf %02d "$i")_:1:1"); i=$((i + 1)); done
 expected+=("CI-01=ci01" "CI-02=ci02" "CI-03=ci03" "CI-06=ci06" "CI-07=ci07" "CI-11=ci11" "CI-05=ci05")
 expected+=("CI-08=t3b26" "CI-08=t3b27" "CI-10=t3c06")
@@ -263,6 +268,11 @@ awk -v expect="${expected[*]}" '
     print "    12A-13, 12A-14, 12A-15: NOT RUN: moved out of this wave, they come with WB-011 part B (the receipt path and the dispatcher)"
     print "    12B-21b: NOT RUN: needs the dispatcher of WB-011 part B (12B-21 is accepted only when 12B-21a and 12B-21b pass)"
     print "    12A-02/12A-08 (no container starts, t12a02k_) and 12A-10 (t12a10p_, t12a10c_): run by the jobs sandbox-container and sandbox-linux"
+    print "    12E-08, 12E-09: run by the job service-linux (s_wb012_e08_, s_wb012_e09_)"
+    print "    12E-07 (t12e07p_, job sandbox-linux) and 12E-10 (s_wb012_e10_, job service-linux): process half only; the container halves are in the job sandbox-container (keys t12e07k_, t12e10k_)"
+    print "    12E-13: PARTIAL: the end-to-end half runs here (t12e13_); the rest waits for 11C-16"
+    print "    12E-11, 12E-15 to 12E-17, 12B-24, 12B-25b, 12B-27: NOT RUN: not in this wave, they come with later parts of WB-012 and WB-011"
+    print "    Part 12C and 11E-21: NOT RUN: waits for the WB-011 evidence store"
     print "    CI-12 (Rust part): shown by the fmt and clippy ==> lines above"
     print "    CI-04 (TS), CI-12 (JS), CI-15, licence check: shown by the web ==> lines below"
     exit bad

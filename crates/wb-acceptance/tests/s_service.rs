@@ -1611,25 +1611,7 @@ impl Bomb {
             async move { there }
         })
         .await;
-        // `<data>/work/<execution>-<fence>/out`: the name of an attempt (`Entry::name`).
-        let glob = format!(
-            "{}/work/{}-*/out",
-            installed.data.display(),
-            command.execution
-        );
-        let mut found = String::new();
-        wait(unit, "the folder out/ of the attempt", || {
-            let script = format!("ls -d {glob} 2>/dev/null; true");
-            let listed = sudo(&["sh", "-c", &script]).stdout;
-            found = String::from_utf8_lossy(&listed)
-                .lines()
-                .next()
-                .unwrap_or("")
-                .to_owned();
-            let there = !found.is_empty();
-            async move { there }
-        })
-        .await;
+        let found = attempt_out(installed, &command.execution).await;
 
         let cgroup = cgroup_of(&leaf);
         let limit = |file: &str, want: u64| {
@@ -1647,7 +1629,7 @@ impl Bomb {
         let memory = limit("memory.max", memory_mb * 1024 * 1024);
         Bomb {
             command,
-            out: PathBuf::from(found),
+            out: found,
             leaf,
             pids,
             memory,
@@ -1685,6 +1667,106 @@ impl Bomb {
 fn cgroup_of(leaf: &Path) -> Cgroup<impl Fn(&str) -> Option<String> + use<>> {
     let leaf = leaf.to_owned();
     Cgroup(move |file| cat_as_root(&leaf.join(file)))
+}
+
+/// `<data>/work/<execution>-<fence>/out` of an attempt, once it is there (`Entry::name`).
+async fn attempt_out(installed: &Installed, execution: &str) -> PathBuf {
+    let glob = format!("{}/work/{execution}-*/out", installed.data.display());
+    let mut found = String::new();
+    wait(installed.unit, "the folder out/ of the attempt", || {
+        let script = format!("ls -d {glob} 2>/dev/null; true");
+        let listed = sudo(&["sh", "-c", &script]).stdout;
+        found = String::from_utf8_lossy(&listed)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_owned();
+        let there = !found.is_empty();
+        async move { there }
+    })
+    .await;
+    PathBuf::from(found)
+}
+
+/// One look at the steps file: when, and how many whole lines (`None`: no file).
+type Look = (Instant, Option<usize>);
+
+/// The numbered steps of the fake agent (`["steps", count, interval_ms]`), looked at from the
+/// outside by a thread of the test: each look is `(time, lines)`, `None` when the file is gone.
+/// Only whole lines count (a line is written in two pieces). Every look is also checked: the
+/// lines are exactly 1 to n, so a gap or a duplicate is kept in `bad`.
+struct StepsLook {
+    looks: std::sync::Arc<std::sync::Mutex<Vec<Look>>>,
+    bad: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StepsLook {
+    /// Looks every 50 ms until the file has `count` lines, is gone, or 200 s have passed.
+    fn start(file: PathBuf, count: usize) -> StepsLook {
+        let looks = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let bad = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (seen, wrong) = (looks.clone(), bad.clone());
+        let thread = std::thread::spawn(move || {
+            let end = Instant::now() + Duration::from_secs(200);
+            let mut started = false;
+            while Instant::now() < end {
+                let text = cat_as_root(&file);
+                let now = Instant::now();
+                let lines = text.map(|t| {
+                    let whole = t.rfind('\n').map_or("", |i| &t[..=i]);
+                    whole.lines().map(str::to_owned).collect::<Vec<_>>()
+                });
+                let n = lines.as_ref().map(Vec::len);
+                if let Some(lines) = &lines {
+                    let right = lines
+                        .iter()
+                        .enumerate()
+                        .all(|(i, l)| l.parse::<usize>().ok() == Some(i + 1));
+                    if !right {
+                        wrong.lock().unwrap().push(format!("{lines:?}"));
+                    }
+                    started |= n > Some(0);
+                }
+                seen.lock().unwrap().push((now, n));
+                if n.is_none() && started || n == Some(count) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        StepsLook {
+            looks,
+            bad,
+            thread: Some(thread),
+        }
+    }
+
+    /// The line count of the newest look, `None` when there is no look or no file.
+    fn latest(&self) -> Option<usize> {
+        self.looks.lock().unwrap().last().and_then(|(_, n)| *n)
+    }
+
+    /// Waits for the end of the thread; the looks and the wrong ones.
+    fn finish(mut self) -> (Vec<Look>, Vec<String>) {
+        self.thread
+            .take()
+            .expect("a thread")
+            .join()
+            .expect("the look");
+        let looks = self.looks.lock().unwrap().clone();
+        (looks, self.bad.lock().unwrap().clone())
+    }
+}
+
+/// The lines of the steps file at the last look before `at`.
+fn lines_before(looks: &[Look], at: Instant) -> usize {
+    looks
+        .iter()
+        .take_while(|(t, _)| *t <= at)
+        .filter_map(|(_, n)| *n)
+        .last()
+        .unwrap_or(0)
 }
 
 /// Step 4 for `fork-bomb`: tried, and the limit held.
@@ -1823,11 +1905,21 @@ async fn s_wb012_e08_a_fork_bomb_never_goes_above_the_limit_of_the_worker() {
     assert!(watched.highest <= ceiling, "a sample above pids.max");
 }
 
-/// 12E-09: while the bomb runs the heartbeats leave on time, and a second execution goes on.
+/// 12E-09: while the bomb runs the heartbeats leave on time, and a second execution keeps its
+/// progress.
 ///
-/// PARTIAL. "The second execution keeps its progress" is covered only as far as the execution
-/// completes while the bomb runs. Numbered steps before, during and after the bomb are NOT covered:
-/// `wb-fake-agent` has no action that emits steps over time.
+/// Three executions of one daemon (`max_workers` is 4): the steps (`["steps", 160, 500]`: the
+/// numbers 1 to 160 in `out/steps.progress`, one every 500 ms, 80 s) are offered first, then the
+/// bomb, then in the middle of the watch an execution that dumps and ends. "Keeps its progress" is
+/// the steps file: a thread of the test looks at it every 50 ms, and the test asserts that the
+/// file ends as exactly 1 to 160 with no gap and no duplicate in any look, that lines came before
+/// the bomb, during its window and after its stop, and that during the window no line waited more
+/// than 3 intervals (the look has its own delay, which this limit leaves room for). The beat of the
+/// daemon: no gap above 3 times the interval of `Welcome`.
+///
+/// Not covered: the steps are written by the agent, not events of the platform; there is no
+/// `EXECUTION_PROGRESS` of numbered steps in the protocol that this run could count at the control
+/// plane. The file is the evidence that the agent was not starved.
 #[cfg_attr(
     target_os = "linux",
     tokio::test(flavor = "multi_thread"),
@@ -1837,12 +1929,36 @@ async fn s_wb012_e09_a_fork_bomb_does_not_stop_the_heartbeats_or_a_second_execut
     guard();
     // The heartbeat of `Welcome` in the fake control plane (`n_common`: `heartbeat_interval_ms`).
     const INTERVAL: Duration = Duration::from_millis(1_000);
+    const STEPS: usize = 160;
+    const STEP_MS: u64 = 500;
     let unit = Unit::System;
     let installed = Installed::new(unit, &[], false).await;
+
+    // The steps run first, and are already running when the bomb is offered.
+    let mut steps = installed
+        .node
+        .command(agent(json!(["steps", STEPS, STEP_MS])));
+    steps.timeout_ms = 300_000;
+    installed.offer(&steps);
+    let steps_file = attempt_out(&installed, &steps.execution)
+        .await
+        .join("steps.progress");
+    let looking = StepsLook::start(steps_file, STEPS);
+    // The bomb is offered only when the steps are really running: at least 2 lines seen.
+    let running_since = Instant::now();
+    while looking.latest().is_none_or(|n| n < 2) {
+        assert!(
+            running_since.elapsed() < LIMIT,
+            "the steps execution wrote fewer than 2 lines in {LIMIT:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
     let bomb = Bomb::offer(&installed, json!(["fork-bomb", 60, "in-a-limit"]), 100, 512).await;
     let _stop = Stop(bomb.out.clone());
     let cgroup = bomb.cgroup();
 
+    let go_at = Instant::now();
     bomb.go(bomb.pids);
     // About the middle of the watch the second execution is offered. It must start and end while
     // the bomb runs: its own clock marks are taken, and `None` below would mean "never offered".
@@ -1860,9 +1976,11 @@ async fn s_wb012_e09_a_fork_bomb_does_not_stop_the_heartbeats_or_a_second_execut
     let still = cgroup.number("pids.current");
     let events = cgroup.events("pids.events");
     // `failure()` is `None` when the second execution has no `EXECUTION_FAILED`: it succeeded.
+    // `offered .. before its end` is an upper limit of its duration: `closed_at` is taken after the
+    // watch, not at the end of the execution.
     fact(format_args!(
-        "12E-09: longest gap between heartbeats {:?}; second execution offered {:?} before its end, \
-         worker {:?}, failure {:?}, completed {}",
+        "12E-09: longest gap between heartbeats {:?}; second execution offered at most {:?} before \
+         the look at its end, worker {:?}, failure {:?}, completed {}",
         watched.longest_gap,
         offered_at.map(|at| closed_at.duration_since(at)),
         after.started.as_ref().map(|w| w.isolation.as_str()),
@@ -1871,6 +1989,12 @@ async fn s_wb012_e09_a_fork_bomb_does_not_stop_the_heartbeats_or_a_second_execut
     ));
     let stop_at = Instant::now();
     let (_, found) = bomb.stop(&installed).await;
+
+    // The steps go on after the stop, to their end. The thread ends with the file at 160 lines.
+    let (looks, bad) = tokio::task::spawn_blocking(move || looking.finish())
+        .await
+        .expect("the look at the steps");
+    let (steps_ended, steps_seen) = installed.closed(&steps).await;
 
     assert!(!watched.gone && still.is_some(), "the bomb ended early");
     bomb_report_holds(&found);
@@ -1900,11 +2024,60 @@ async fn s_wb012_e09_a_fork_bomb_does_not_stop_the_heartbeats_or_a_second_execut
         "a gap of {:?} between heartbeats",
         watched.longest_gap
     );
-    // The part of "keeps its progress" that the fake agent can show: the second execution reached
-    // its agent and completed while the bomb ran. Numbered steps before, during and after the bomb
-    // need an action that emits them over time, and `wb-fake-agent` has none.
     assert_eq!(after.failure(), None, "the second execution");
     assert_eq!(count(&after.worker, Kind::ExecutionCompleted), 1);
+
+    // The steps: the progress of an execution that was running when the bomb started.
+    assert!(
+        bad.is_empty(),
+        "a look at the steps found a gap or a duplicate: {bad:?}"
+    );
+    // The end of the file: the daemon keeps what the worker collects from `out/` under the sha256
+    // of its content, so the copy is found by content. A look can miss the last line between its
+    // write and the removal of the workspace, which is why the copy is the proof of the end.
+    let want: String = (1..=STEPS).map(|n| format!("{n}\n")).collect();
+    let kept = regular_files(&steps_seen.join("artifacts").join(&steps.execution));
+    assert!(
+        kept.iter().any(|(_, bytes)| bytes == want.as_bytes()),
+        "no kept evidence holds exactly 1 to {STEPS}: {} files kept, the last look {:?}",
+        kept.len(),
+        looks.last().and_then(|(_, n)| *n)
+    );
+    assert_eq!(steps_ended.failure(), None, "the steps execution");
+    assert_eq!(count(&steps_ended.worker, Kind::ExecutionCompleted), 1);
+    let (before, at_stop) = (lines_before(&looks, go_at), lines_before(&looks, stop_at));
+    fact(format_args!(
+        "12E-09: steps: {before} lines before the bomb, {at_stop} at its stop, {STEPS} at the end; {} looks",
+        looks.len()
+    ));
+    assert!(before >= 1, "no step before the bomb: nothing to keep");
+    assert!(
+        at_stop > before,
+        "no step during the bomb: {before} before, {at_stop} at the stop"
+    );
+    assert!(
+        at_stop < STEPS,
+        "the steps ended before the stop ({at_stop} of {STEPS}): the lines after it were not proven"
+    );
+    // The longest time that a line waited while the bomb ran. A look sees a line up to one look
+    // late, which the limit of 3 intervals has room for.
+    let (mut previous, mut changed, mut stall) = (before, go_at, Duration::ZERO);
+    for (at, n) in looks.iter().filter(|(t, _)| *t >= go_at && *t <= stop_at) {
+        // The wait up to this look, then the reset when it saw a new line.
+        stall = stall.max(at.duration_since(changed));
+        if let Some(n) = n.filter(|n| *n > previous) {
+            (previous, changed) = (n, *at);
+        }
+    }
+    // And from the last new line to the stop: the end of the window is not a look.
+    stall = stall.max(stop_at.saturating_duration_since(changed));
+    fact(format_args!(
+        "12E-09: the longest wait for a step during the bomb: {stall:?}"
+    ));
+    assert!(
+        stall <= Duration::from_millis(STEP_MS) * 3,
+        "a step waited {stall:?} while the bomb ran (limit 3 intervals)"
+    );
 }
 
 /// The growth of a counter of `memory.events` between two readings.

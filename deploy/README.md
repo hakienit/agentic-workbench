@@ -352,9 +352,11 @@ What `sandbox-check.sh` changes and leaves behind:
   run of one named test leave **neither program installed**, also when a release build was there before: an EXIT trap
   removes both. Install the release build again afterwards (part G of WB-011 does it before the key is typed). If the
   permission of `sudo` has run out by then, the trap prints the command and the script exits with a code other than 0.
-- While its tests run it sets `kernel.yama.ptrace_scope=0`, `net.ipv4.ip_unprivileged_port_start=80` and
-  `user.max_user_namespaces=0`, adds the address `169.254.169.254` on `lo`, makes mounts, unloads the AppArmor profile
-  of the daemon (one test), and adds lines of the form `<address> h<32 hex digits>.test` to `/etc/hosts`.
+- While its tests run it sets `kernel.yama.ptrace_scope=0`, `net.ipv4.ip_unprivileged_port_start=80` (the DNS test
+  `t12e07p_` sets `net.ipv4.ip_unprivileged_port_start=53` instead) and `user.max_user_namespaces=0`, adds the
+  addresses `169.254.169.254` and `198.51.100.53/32` (`t12e07p_`) on `lo`, makes mounts, unloads the AppArmor profile
+  of the daemon (one test), and adds lines of the form `<address> h<32 hex digits>.test`,
+  `<address> a.z<32 hex digits>.test` and `<address> b.z<32 hex digits>.test` to `/etc/hosts`.
 
 What `container-check.sh` changes and leaves behind:
 
@@ -367,6 +369,8 @@ What `container-check.sh` changes and leaves behind:
   To undo the rest: `sudo rm /etc/systemd/system/user@.service.d/delegate.conf`, `sudo systemctl daemon-reload` and, if
   lingering was off before, `sudo loginctl disable-linger <user>`.
 - It leaves images in the stores of podman and Docker, and adds the same lines to `/etc/hosts` while its tests run.
+  The DNS test `t12e07k_` also adds the address `198.51.100.53/32` on `lo` and sets
+  `net.ipv4.ip_unprivileged_port_start` to `53`.
 
 **Only the test process puts the settings back.** If it is killed (`kill -9`), the machine loses power, or a test
 hits its limit of 900 s, they stay and the machine is weaker than before. A test whose undo fails (for example the
@@ -374,10 +378,14 @@ permission of `sudo` ran out) prints `NOT RESTORED` with the command. Then:
 
 1. Restart the machine. This puts back the sysctl settings, the address on `lo`, the mounts and the AppArmor profile.
 2. A restart does not clean `/etc/hosts`. Look into it and delete the lines that the tests added (the names have the
-   form `h<32 hex digits>.test`): `sudo sed -i '/ h[0-9a-f]\{32\}\.test$/d' /etc/hosts`.
+   form `h<32 hex digits>.test`, `a.z<32 hex digits>.test` and `b.z<32 hex digits>.test`):
+   `sudo sed -i -e '/ h[0-9a-f]\{32\}\.test$/d' -e '/ [ab]\.z[0-9a-f]\{32\}\.test$/d' /etc/hosts`.
 3. After a `kill -9`, or when the trap could not remove them, delete both programs:
    `sudo rm -f /usr/local/bin/wb-daemon /usr/local/bin/wb-worker`. A `kill -9` runs no trap.
-4. Install the release build again after a failed run or the run of one named test (part G of WB-011 does it).
+4. After a run of `container-check.sh` that was killed, a restart is enough for the address and the setting. Without a
+   restart: `sudo ip addr del 198.51.100.53/32 dev lo` and
+   `sudo sysctl -w net.ipv4.ip_unprivileged_port_start=<the old value>` (usually `1024`; `80` after `sandbox-check.sh`).
+5. Install the release build again after a failed run or the run of one named test (part G of WB-011 does it).
 
 ## Disable a node: what stays on the machine
 
