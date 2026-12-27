@@ -42,6 +42,7 @@ use std::time::{Duration, Instant};
 use node::{Ended, Node, agent, count, daemon_events, dump, report, started};
 use serde_json::{Value, json};
 use support::feed::{Dispatch, append, commands_log, private_file, regular_files};
+use support::hello::{self, Cgroup};
 use support::sandbox::{
     Proc, STOPS, Stops, SweepArg, allowed, connected, fake_agent, guard, host_name, is_launcher,
     is_worker, listener, marked, network, private_address, procs, sudo,
@@ -1497,5 +1498,463 @@ async fn s_wb010_one_process_and_64_mib_run_and_never_end_with_71() {
         assert!(ended.failure().is_some(), "{unit:?}: a killed worker");
         assert!(marked(&mark).is_empty(), "{unit:?}: the child lives");
         assert!(!there, "{unit:?}: the leaf is still there");
+    }
+}
+
+// ---- WB-012 T11: a bomb inside the limits of the worker (12E-08 to 12E-10), system unit only ------
+//
+// Written from `docs/specs/WB-012-tasks-2.md` (T10 and T11). The bombs of the fake agent do nothing
+// unless the test creates `out/go` with the limit that it read from the cgroup of this worker, and
+// they end at `out/stop`. The order of each test is fixed:
+//
+// 1. The agent waits for `out/go`. The test finds the cgroup of this worker and reads `pids.max` and
+//    `memory.max`. If one is missing, is `max` or is not the limit that the policy asked for, the
+//    test fails and never creates `go`.
+// 2. It creates `out/go` with the value that it read (`pids.max` for `fork-bomb`, `memory.max` for
+//    `eat-memory`), through a temporary name and a rename.
+// 3. It reads the counters while the bomb runs, and then creates `out/stop`. It creates `stop`
+//    also when an assertion fails (`Stop`).
+// 4. A report "not tried" or "cap reached" fails the test: the first proves nothing, the second
+//    says that the limit did not hold.
+//
+// Run only by the job `service-linux`. Not one of these starts a bomb anywhere else: they are no
+// tests on macOS, and on Linux they are ignored and refuse behind `guard()`.
+
+/// How long a bomb is watched before `out/stop`. The criterion says 30 s: the agent is told 60 s (its most) and ends at `out/stop`.
+const BOMB_WATCH: Duration = Duration::from_secs(35);
+
+/// `sudo -n <args>`: true when it succeeded. The folder `out/` belongs to the user of the daemon.
+fn as_root(args: &[&str]) -> bool {
+    guard();
+    std::process::Command::new("sudo")
+        .arg("-n")
+        .args(args)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// A file as root reads it; `None` when it cannot be read (the folder is gone, or the kernel has no
+/// such file).
+fn cat_as_root(path: &Path) -> Option<String> {
+    guard();
+    let out = std::process::Command::new("sudo")
+        .args(["-n", "cat"])
+        .arg(path)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Creates `out/stop` when it goes out of scope, also when the test panics.
+struct Stop(PathBuf);
+
+impl Drop for Stop {
+    fn drop(&mut self) {
+        let _ = hello::stop_gate_with(&self.0, as_root);
+    }
+}
+
+/// One bomb, offered to the installed daemon and waiting for its start gate.
+struct Bomb {
+    command: Dispatch,
+    /// `out/` of the attempt, on the host.
+    out: PathBuf,
+    /// The cgroup of this worker.
+    leaf: PathBuf,
+    pids: hello::Limit,
+    memory: hello::Limit,
+}
+
+impl Bomb {
+    /// Step 1. `max_processes` and `memory_mb` are the limits of the policy: `pids.max` must be the
+    /// first plus the 160 of the launcher, and `memory.max` the second in bytes.
+    async fn offer(
+        installed: &Installed,
+        action: Value,
+        max_processes: u64,
+        memory_mb: u64,
+    ) -> Bomb {
+        let unit = installed.unit;
+        let mut mode = vec![json!("try")];
+        mode.extend(action.as_array().expect("an action").iter().cloned());
+        let mut command = installed.node.command(agent(Value::from(mode)));
+        command.snapshot.limits.max_processes = max_processes;
+        command.snapshot.limits.memory_mb = memory_mb;
+        // Long enough for the watch and the end of the agent.
+        command.timeout_ms = 300_000;
+        installed.offer(&command);
+
+        let mut worker = None;
+        wait(unit, "WORKER_STARTED", || {
+            worker = started(&installed.look(), &command.execution);
+            let there = worker.is_some();
+            async move { there }
+        })
+        .await;
+        let worker = worker.expect("WORKER_STARTED");
+        let leaf = Path::new("/sys/fs/cgroup")
+            .join(prop(unit, "ControlGroup").trim_start_matches('/'))
+            .join(format!("worker-{}", worker.worker_id));
+        wait(unit, "the cgroup of the worker", || {
+            let there = cat_as_root(&leaf.join("pids.max")).is_some();
+            async move { there }
+        })
+        .await;
+        // `<data>/work/<execution>-<fence>/out`: the name of an attempt (`Entry::name`).
+        let glob = format!(
+            "{}/work/{}-*/out",
+            installed.data.display(),
+            command.execution
+        );
+        let mut found = String::new();
+        wait(unit, "the folder out/ of the attempt", || {
+            let script = format!("ls -d {glob} 2>/dev/null; true");
+            let listed = sudo(&["sh", "-c", &script]).stdout;
+            found = String::from_utf8_lossy(&listed)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_owned();
+            let there = !found.is_empty();
+            async move { there }
+        })
+        .await;
+
+        let cgroup = cgroup_of(&leaf);
+        let limit = |file: &str, want: u64| {
+            let limit = cgroup
+                .limit(file)
+                .unwrap_or_else(|e| panic!("{unit:?}: no bomb is started: {e}"));
+            assert_eq!(
+                limit.value(),
+                want,
+                "{unit:?}: {file} is not the limit of the policy: no bomb is started"
+            );
+            limit
+        };
+        let pids = limit("pids.max", max_processes + 160);
+        let memory = limit("memory.max", memory_mb * 1024 * 1024);
+        Bomb {
+            command,
+            out: PathBuf::from(found),
+            leaf,
+            pids,
+            memory,
+        }
+    }
+
+    fn cgroup(&self) -> Cgroup<impl Fn(&str) -> Option<String> + use<>> {
+        cgroup_of(&self.leaf)
+    }
+
+    /// Step 2: the start gate, with the limit that was read.
+    fn go(&self, limit: hello::Limit) {
+        hello::go_gate_with(&self.out, limit, as_root).expect("the start gate");
+    }
+
+    /// Step 3, the end: `out/stop`, and the end of the attempt. The report of the agent.
+    async fn stop(&self, installed: &Installed) -> (Ended, Value) {
+        hello::stop_gate_with(&self.out, as_root).expect("the stop gate");
+        let (ended, seen) = installed.closed(&self.command).await;
+        let found = report(&seen, &self.command.execution, "try");
+        (ended, found.unwrap_or(Value::Null))
+    }
+}
+
+fn cgroup_of(leaf: &Path) -> Cgroup<impl Fn(&str) -> Option<String> + use<>> {
+    let leaf = leaf.to_owned();
+    Cgroup(move |file| cat_as_root(&leaf.join(file)))
+}
+
+/// Step 4 for `fork-bomb`: tried, and the limit held.
+fn bomb_report_holds(found: &Value) {
+    assert_eq!(found["tried"], true, "not tried: {found}");
+    let ended = found["ended"].as_str().unwrap_or_default();
+    assert_ne!(ended, "cap reached", "the limit did not hold: {found}");
+    assert!(found["highest"].as_u64().is_some(), "no count: {found}");
+}
+
+/// The number after `name` in `/proc/vmstat`.
+fn vmstat(name: &str) -> u64 {
+    let text = std::fs::read_to_string("/proc/vmstat").expect("/proc/vmstat");
+    text.lines()
+        .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no {name} in /proc/vmstat"))
+}
+
+/// `MemAvailable` in bytes.
+fn mem_available() -> u64 {
+    let text = std::fs::read_to_string("/proc/meminfo").expect("/proc/meminfo");
+    let kib: u64 = text
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("MemAvailable:")?
+                .trim()
+                .strip_suffix("kB")?
+                .trim()
+                .parse()
+                .ok()
+        })
+        .expect("MemAvailable");
+    kib * 1024
+}
+
+fn heartbeats(installed: &Installed) -> usize {
+    use wb_proto::pb::daemon_message::Body;
+    let plane = installed.node.plane.as_ref().expect("the control plane");
+    plane
+        .received()
+        .iter()
+        .filter(|m| matches!(m.body, Some(Body::Heartbeat(_))))
+        .count()
+}
+
+/// The watch of the counters of a fork bomb, until `BOMB_WATCH` has passed or the cgroup is gone:
+/// the highest `pids.current` of a sample, and the longest time between two heartbeats that reached
+/// the plane. `between` runs once, about the middle of the watch.
+struct Watched {
+    highest: u64,
+    longest_gap: Duration,
+    gone: bool,
+}
+
+async fn watch_pids(installed: &Installed, bomb: &Bomb, mut between: impl AsyncFnMut()) -> Watched {
+    let cgroup = bomb.cgroup();
+    let end = Instant::now() + BOMB_WATCH;
+    let middle = Instant::now() + BOMB_WATCH / 2;
+    let (mut seen, mut at) = (heartbeats(installed), Instant::now());
+    let mut out = Watched {
+        highest: 0,
+        longest_gap: Duration::ZERO,
+        gone: false,
+    };
+    let mut middle_done = false;
+    while Instant::now() < end {
+        let n = heartbeats(installed);
+        out.longest_gap = out.longest_gap.max(at.elapsed());
+        if n != seen {
+            (seen, at) = (n, Instant::now());
+        }
+        match cgroup.number("pids.current") {
+            Some(current) => out.highest = out.highest.max(current),
+            None => {
+                out.gone = true;
+                break;
+            }
+        }
+        if !middle_done && Instant::now() >= middle {
+            middle_done = true;
+            between().await;
+        }
+    }
+    out.longest_gap = out.longest_gap.max(at.elapsed());
+    out
+}
+
+/// 12E-08: the number of processes of the attempt never goes above the limit of part C.
+#[cfg_attr(
+    target_os = "linux",
+    tokio::test(flavor = "multi_thread"),
+    ignore = "installs and starts services; hosted CI only"
+)]
+async fn s_wb012_e08_a_fork_bomb_never_goes_above_the_limit_of_the_worker() {
+    guard();
+    let unit = Unit::System;
+    let installed = Installed::new(unit, &[], false).await;
+    let bomb = Bomb::offer(&installed, json!(["fork-bomb", 60, "in-a-limit"]), 100, 512).await;
+    let _stop = Stop(bomb.out.clone());
+    let cgroup = bomb.cgroup();
+    let ceiling = bomb.pids.value();
+
+    bomb.go(bomb.pids);
+    let watched = watch_pids(&installed, &bomb, async || {}).await;
+    // The counters are read while the bomb still runs; the leaf is there until `out/stop`.
+    let peak = cgroup.number("pids.peak");
+    let events = cgroup.events("pids.events");
+    let current = cgroup.number("pids.current");
+    fact(format_args!(
+        "12E-08: highest sample {}; pids.peak {peak:?}; pids.events {events:?}; pids.max {ceiling}",
+        watched.highest
+    ));
+    let (_, found) = bomb.stop(&installed).await;
+
+    assert!(
+        !watched.gone && current.is_some(),
+        "the cgroup was gone before the bomb was read"
+    );
+    bomb_report_holds(&found);
+    assert!(
+        events.get("max").copied().unwrap_or(0) > 0,
+        "the bomb never reached the limit: {events:?}"
+    );
+    match peak {
+        Some(peak) => assert!(
+            peak <= 100 + 160,
+            "pids.peak {peak} is above maxProcesses + 160"
+        ),
+        None => {
+            // A kernel without `pids.peak`: `pids.max` has the right value (read above), the kernel
+            // refused a `fork`, and no sample was above the limit. The peak itself was not read.
+            fact(format_args!("12E-08: this kernel has no pids.peak"));
+            assert!(watched.highest <= ceiling, "a sample above pids.max");
+        }
+    }
+    assert!(watched.highest <= ceiling, "a sample above pids.max");
+}
+
+/// 12E-09: while the bomb runs the heartbeats leave on time, and a second execution goes on.
+#[cfg_attr(
+    target_os = "linux",
+    tokio::test(flavor = "multi_thread"),
+    ignore = "installs and starts services; hosted CI only"
+)]
+async fn s_wb012_e09_a_fork_bomb_does_not_stop_the_heartbeats_or_a_second_execution() {
+    guard();
+    // The heartbeat of `Welcome` in the fake control plane (`n_common`: `heartbeat_interval_ms`).
+    const INTERVAL: Duration = Duration::from_millis(1_000);
+    let unit = Unit::System;
+    let installed = Installed::new(unit, &[], false).await;
+    let bomb = Bomb::offer(&installed, json!(["fork-bomb", 60, "in-a-limit"]), 100, 512).await;
+    let _stop = Stop(bomb.out.clone());
+    let cgroup = bomb.cgroup();
+
+    bomb.go(bomb.pids);
+    // About the middle of the watch the second execution is offered. It ends while the bomb runs.
+    let second = installed.node.command(dump());
+    let watched = watch_pids(&installed, &bomb, async || installed.offer(&second)).await;
+    let alive = cgroup.number("pids.current");
+    let (after, _) = installed.closed(&second).await;
+    // Still running: the second execution ended while the bomb held its limit.
+    let still = cgroup.number("pids.current");
+    fact(format_args!(
+        "12E-09: longest gap between heartbeats {:?}; second execution: {:?}",
+        watched.longest_gap,
+        after.failure()
+    ));
+    let (_, found) = bomb.stop(&installed).await;
+
+    assert!(
+        !watched.gone && alive.is_some() && still.is_some(),
+        "the bomb ended early"
+    );
+    bomb_report_holds(&found);
+    assert!(
+        watched.longest_gap <= INTERVAL * 3,
+        "a gap of {:?} between heartbeats",
+        watched.longest_gap
+    );
+    // The part of "keeps its progress" that the fake agent can show: the second execution reached
+    // its agent and completed while the bomb ran. Numbered steps before, during and after the bomb
+    // need an action that emits them over time, and `wb-fake-agent` has none.
+    assert_eq!(after.failure(), None, "the second execution");
+    assert_eq!(count(&after.worker, Kind::ExecutionCompleted), 1);
+}
+
+/// 12E-10: the memory of the attempt never goes above `memoryMb`, and the host keeps its memory.
+#[cfg_attr(
+    target_os = "linux",
+    tokio::test(flavor = "multi_thread"),
+    ignore = "installs and starts services; hosted CI only"
+)]
+async fn s_wb012_e10_a_memory_bomb_never_goes_above_the_limit_of_the_worker() {
+    guard();
+    let unit = Unit::System;
+    let installed = Installed::new(unit, &[], false).await;
+    let bomb = Bomb::offer(
+        &installed,
+        json!(["eat-memory", 64, "in-a-limit"]),
+        100,
+        512,
+    )
+    .await;
+    let _stop = Stop(bomb.out.clone());
+    let cgroup = bomb.cgroup();
+    let limit = bomb.memory.value();
+    // 2 times the limit, never above 16 GiB: where the agent holds what it has (cap reached).
+    let ceiling_mib = (limit.saturating_mul(2) / (1024 * 1024)).min(16 * 1024);
+
+    let (kills_before, available_before) = (vmstat("oom_kill"), mem_available());
+    bomb.go(bomb.memory);
+    let progress = bomb.out.join("eat-memory.progress");
+    let (mut lowest, mut held_mib) = (available_before, 0u64);
+    // The last values that were read: the kernel may end the agent, and the leaf with it.
+    let (mut peak, mut events) = (None, std::collections::BTreeMap::new());
+    let end = Instant::now() + BOMB_WATCH;
+    let mut reached = None;
+    while Instant::now() < end
+        && reached.is_none_or(|at: Instant| at.elapsed() < Duration::from_secs(5))
+    {
+        lowest = lowest.min(mem_available());
+        // The counters first: the leaf can go at any moment, and `max` is what proves the limit.
+        let now = cgroup.events("memory.events");
+        if now.is_empty() {
+            // The leaf is gone: the attempt ended.
+            break;
+        }
+        events = now;
+        peak = cgroup.number("memory.peak").or(peak);
+        if reached.is_none() && events.get("max").copied().unwrap_or(0) > 0 {
+            reached = Some(Instant::now());
+        }
+        if let Some(text) = cat_as_root(&progress) {
+            held_mib = text
+                .lines()
+                .filter_map(|l| l.trim().parse().ok())
+                .next_back()
+                .unwrap_or(held_mib);
+        }
+    }
+    let swap = cgroup.text("memory.swap.max");
+    fact(format_args!(
+        "12E-10: memory.max {limit}; memory.peak {peak:?}; memory.events {events:?}; held {held_mib} MiB of at most {ceiling_mib}; memory.swap.max {swap:?}; MemAvailable fell by {} MiB",
+        available_before.saturating_sub(lowest) / (1024 * 1024)
+    ));
+    let (ended, found) = bomb.stop(&installed).await;
+    let kills_host = vmstat("oom_kill").saturating_sub(kills_before);
+
+    // "Not tried": the agent never got to its first step.
+    assert!(held_mib > 0, "not tried: the agent took no memory: {found}");
+    // "Cap reached": the agent held the most that it takes, so the limit did not hold.
+    assert!(
+        held_mib < ceiling_mib,
+        "the limit did not hold: the agent holds {held_mib} MiB, its ceiling is {ceiling_mib}"
+    );
+    assert!(
+        events.get("max").copied().unwrap_or(0) > 0,
+        "the limit was never reached: {events:?}"
+    );
+    match peak {
+        Some(peak) => assert!(
+            peak <= limit,
+            "memory.peak {peak} is above memory.max {limit}"
+        ),
+        None => fact(format_args!("12E-10: this kernel has no memory.peak")),
+    }
+    // The first counter of the host includes the kills inside a cgroup.
+    let kills_group = events.get("oom_kill").copied().unwrap_or(0);
+    assert!(
+        kills_host <= kills_group,
+        "the host killed {kills_host} processes, the attempt's cgroup {kills_group}"
+    );
+    let fall = available_before.saturating_sub(lowest);
+    assert!(
+        fall <= 512 * 1024 * 1024 + 1024 * 1024 * 1024,
+        "MemAvailable fell by {} MiB",
+        fall / (1024 * 1024)
+    );
+    if swap.as_deref() != Some("0") {
+        // The case P9: swap that this limit does not cover (or no `memory.swap.max` at all).
+        fact(format_args!("12E-10: P9, memory.swap.max is {swap:?}"));
+    }
+    if let Some((_, exit)) = &ended.exited {
+        // The second witness: the largest resident size of the worker's tree.
+        if let Some(rss) = exit.resource_usage.as_ref().and_then(|u| u.max_rss_bytes) {
+            assert!(
+                rss <= limit,
+                "max_rss_bytes {rss} is above memory.max {limit}"
+            );
+        }
     }
 }

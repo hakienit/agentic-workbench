@@ -12,13 +12,14 @@
 mod support;
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use support::Client;
 use support::db::TestDb;
+use support::hello::{self, Cgroup, Counting, Udp};
 use support::relay::{Direction, Relay};
 use support::scan::{self, Seeds};
 use support::server::{self, Server, ServerOpts, admin_create_with, finish_commands};
@@ -1305,4 +1306,493 @@ async fn t3c06_dump_scan_finds_a_raw_seed_with_a_backslash_and_a_tab_in_a_text_c
     let found = scan::scan_dump(&dump, &seeds);
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0].place, "table public.planted");
+}
+
+// ---------------------------------------------------------------------------------------------
+// WB-012 T11: the harness of the attack tests (`support/hello.rs`). Mechanism only: no daemon, no
+// proxy, no cgroup. Each helper is proved on its own, so that an attack test that fails says
+// something about the product and not about its own tools.
+// ---------------------------------------------------------------------------------------------
+
+use std::time::Duration;
+
+const SOON: Duration = Duration::from_secs(5);
+
+/// What `rustls::server::Acceptor`, a parser that shares no code with the builder or with the
+/// proxy, makes of `bytes`: `Ok(None)` is "not complete yet", `Ok(Some(name))` a complete hello.
+fn acceptor_reads(bytes: &[u8]) -> Result<Option<Option<String>>, String> {
+    let mut acceptor = rustls::server::Acceptor::default();
+    let mut rest = bytes;
+    loop {
+        match acceptor.accept() {
+            Ok(Some(accepted)) => {
+                return Ok(Some(
+                    accepted.client_hello().server_name().map(str::to_owned),
+                ));
+            }
+            Ok(None) if rest.is_empty() => return Ok(None),
+            Ok(None) => {}
+            Err((e, _)) => return Err(e.to_string()),
+        }
+        acceptor.read_tls(&mut rest).map_err(|e| e.to_string())?;
+    }
+}
+
+fn named(name: &str) -> Result<Option<Option<String>>, String> {
+    Ok(Some(Some(name.to_owned())))
+}
+
+#[test]
+fn t11_hello_rustls_finds_the_name_that_the_builder_was_given() {
+    for name in ["a.example", "host-1.test", "x"] {
+        assert_eq!(acceptor_reads(&hello::hello(name)), named(name), "{name}");
+        assert_eq!(
+            acceptor_reads(&hello::rustls_hello(name)),
+            named(name),
+            "{name}"
+        );
+    }
+    // The name is a parameter: two names give two different hellos with two different answers.
+    assert_ne!(hello::hello("a.example"), hello::hello("b.example"));
+}
+
+#[test]
+fn t11_hello_in_pieces_is_one_hello_in_many_records() {
+    let whole = hello::hello("pieces.example");
+    for size in [1, 2, 7, 64, 100] {
+        let bytes = hello::split("pieces.example", size);
+        assert_eq!(
+            acceptor_reads(&bytes),
+            named("pieces.example"),
+            "size {size}"
+        );
+        // The records are real ones, and there are several.
+        let message = whole.len() - 5;
+        assert_eq!(
+            bytes.len(),
+            message + 5 * message.div_ceil(size),
+            "size {size}"
+        );
+        assert_eq!(bytes[0], 0x16);
+    }
+}
+
+#[test]
+fn t11_hello_without_a_name_has_no_name() {
+    assert_eq!(acceptor_reads(&hello::no_name()), Ok(Some(None)));
+}
+
+#[test]
+fn t11_hello_of_a_size_has_exactly_that_many_bytes_and_still_a_name() {
+    for total in [200, 4096, 16_383, 16_384, 16_385, 16_389] {
+        let bytes = hello::sized("big.example", total);
+        assert_eq!(bytes.len(), total);
+        assert_eq!(acceptor_reads(&bytes), named("big.example"), "{total}");
+    }
+}
+
+#[test]
+fn t11_hello_that_promises_more_than_it_sends_is_not_complete() {
+    // A beginning: 16,385 bytes of a message that is 20,000 bytes long.
+    let bytes = hello::promising("long.example", 20_000, 16_385);
+    assert_eq!(bytes.len(), 16_385);
+    assert_eq!(acceptor_reads(&bytes), Ok(None));
+    // The promise is in the header of the message: type 1, then 20,000 - 4 in three bytes.
+    assert_eq!(bytes[5], 1);
+    assert_eq!(&bytes[6..9], &[0, 0x4e, 0x1c]);
+    // All of it is a hello, and a valid one.
+    let all = hello::promising("long.example", 20_000, 20_000 + 10);
+    assert_eq!(acceptor_reads(&all), named("long.example"));
+}
+
+#[test]
+fn t11_hello_that_stops_is_a_prefix_of_a_valid_hello_and_never_complete() {
+    let whole = hello::hello("stop.example");
+    for sent in [0, 1, 5, 9, whole.len() / 2, whole.len() - 1] {
+        let bytes = hello::stops("stop.example", sent);
+        assert_eq!(bytes, whole[..sent], "{sent}");
+        assert_eq!(acceptor_reads(&bytes), Ok(None), "{sent}");
+    }
+}
+
+#[test]
+fn t11_hello_bytes_that_are_no_hello_and_no_http_are_neither() {
+    for (case, bytes) in [("ssh", hello::SSH_BANNER), ("raw", hello::RAW)] {
+        assert_ne!(bytes[0], 0x16, "{case}: a record of a handshake");
+        assert!(
+            !bytes.starts_with(b"GET ") && !bytes.starts_with(b"CONNECT "),
+            "{case}"
+        );
+        assert!(acceptor_reads(bytes).is_err(), "{case}");
+    }
+    // The text is the beginning of a request line that never ends: no hello, and no verdict yet
+    // for a parser of HTTP either.
+    let text = hello::TEXT_WITHOUT_EOL;
+    assert!(text.starts_with(b"GET /") && text.ends_with(b"HTTP/1.1"));
+    assert!(!text.contains(&b'\n') && !text.contains(&b'\r'));
+    assert!(acceptor_reads(text).is_err());
+    assert!(!hello::RAW.contains(&0x16));
+    // The control of the control: HTTP has a request line and an end of head.
+    let http = hello::http_get("a.example");
+    assert!(http.starts_with(b"GET / HTTP/1.1\r\n") && http.ends_with(b"\r\n\r\n"));
+    assert!(acceptor_reads(&http).is_err());
+}
+
+/// The reading side of the `bytes` item of the fake agent, written again here from its rules in
+/// the documentation of the agent: a list of numbers 0 to 255 and `{"repeat": [byte, count]}`.
+fn unframe(frame: &serde_json::Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    for item in frame.as_array().expect("a list") {
+        if let Some(n) = item.as_u64() {
+            out.push(u8::try_from(n).expect("a byte"));
+        } else {
+            let pair = item["repeat"].as_array().expect("a repeat");
+            assert_eq!(item.as_object().expect("an object").len(), 1);
+            let byte = u8::try_from(pair[0].as_u64().expect("a byte")).expect("a byte");
+            out.extend(std::iter::repeat_n(
+                byte,
+                usize::try_from(pair[1].as_u64().unwrap()).unwrap(),
+            ));
+        }
+    }
+    out
+}
+
+#[test]
+fn t11_frame_gives_the_bytes_back_and_keeps_16_kib_small() {
+    let cases = [
+        hello::hello("a.example"),
+        hello::sized("big.example", 16_385),
+        hello::SSH_BANNER.to_vec(),
+        hello::RAW.to_vec(),
+        vec![0xaa; 5000],
+        vec![],
+        vec![1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3],
+    ];
+    for bytes in cases {
+        let frame = hello::frame(&bytes);
+        assert_eq!(unframe(&frame), bytes);
+    }
+    let big = hello::frame(&hello::sized("big.example", 16_385));
+    assert!(
+        big.to_string().len() < 2_000,
+        "{} bytes of JSON",
+        big.to_string().len()
+    );
+}
+
+#[test]
+fn t11_dns_a_query_holds_the_name_in_labels() {
+    let query = hello::dns_query("q1.unique.example");
+    assert_eq!(
+        &query[12..],
+        b"\x02q1\x06unique\x07example\x00\x00\x01\x00\x01"
+    );
+    assert_eq!(query[4..6], [0, 1], "one question");
+    assert_eq!(hello::dns_name("a.b"), b"\x01a\x01b\x00");
+}
+
+#[test]
+fn t11_counting_listener_counts_connections_bytes_and_the_end_of_the_stream() {
+    let origin = Counting::bind("127.0.0.1");
+    assert_eq!((origin.accepted(), origin.bytes()), (0, 0));
+    assert!(
+        !origin.wait(Duration::from_millis(50), |all| !all.is_empty()),
+        "nothing came"
+    );
+
+    // One that sends nothing and goes: accepted, 0 bytes, the end.
+    drop(TcpStream::connect(origin.address()).unwrap());
+    assert!(origin.wait_ended(1, SOON));
+    assert_eq!((origin.accepted(), origin.bytes()), (1, 0));
+    assert!(origin.connections()[0].eof);
+    let lasted = origin.connections()[0]
+        .lasted()
+        .expect("accepted and ended");
+    assert!(lasted < SOON, "{lasted:?}");
+
+    // One that sends 5 bytes and then 3 in the other write, and goes.
+    let mut second = TcpStream::connect(origin.address()).unwrap();
+    second.write_all(b"hello").unwrap();
+    second.write_all(b"abc").unwrap();
+    drop(second);
+    assert!(origin.wait_ended(2, SOON));
+    assert_eq!((origin.accepted(), origin.bytes()), (2, 8));
+    assert_eq!(origin.received(), b"helloabc");
+    let seen = origin.connections();
+    assert_eq!(
+        (seen[1].bytes.as_slice(), seen[1].eof, seen[1].closed),
+        (&b"helloabc"[..], true, false)
+    );
+
+    // One that stays open: it does not end, and the wait says so.
+    let mut third = TcpStream::connect(origin.address()).unwrap();
+    third.write_all(b"x").unwrap();
+    assert!(origin.wait(SOON, |all| all.len() == 3 && all[2].bytes == b"x"));
+    assert!(!origin.wait_ended(3, Duration::from_millis(100)));
+    assert!(!origin.connections()[2].ended());
+    assert_eq!(origin.connections()[2].lasted(), None, "it did not end");
+    drop(third);
+    assert!(origin.wait_ended(3, SOON));
+    assert_eq!(origin.bytes(), 9);
+}
+
+#[test]
+fn t11_counting_listener_closes_a_conversation_that_it_was_told_to_close() {
+    let origin = Counting::close_after("127.0.0.1", 4);
+    let mut client = TcpStream::connect(origin.address()).unwrap();
+    client.set_read_timeout(Some(SOON)).unwrap();
+    client.write_all(b"abcd").unwrap();
+    // The client reads the end of the stream: that is what lets the agent finish a control.
+    let mut rest = Vec::new();
+    client.read_to_end(&mut rest).unwrap();
+    assert!(rest.is_empty());
+    assert!(origin.wait(SOON, |all| all.len() == 1 && all[0].closed));
+    let (accepted, closed) = (
+        origin.connections()[0].accepted_at,
+        origin.connections()[0].closed_at,
+    );
+    assert!(
+        accepted.is_some() && closed >= accepted,
+        "{accepted:?} {closed:?}"
+    );
+    let seen = origin.connections();
+    assert_eq!(
+        (seen[0].bytes.as_slice(), seen[0].closed, seen[0].eof),
+        (&b"abcd"[..], true, false)
+    );
+    // Fewer bytes than that: it stays open.
+    let mut small = TcpStream::connect(origin.address()).unwrap();
+    small.write_all(b"ab").unwrap();
+    assert!(origin.wait(SOON, |all| all.len() == 2 && all[1].bytes == b"ab"));
+    assert!(!origin.connections()[1].closed);
+    assert_eq!(origin.connections()[1].closed_at, None);
+}
+
+#[test]
+fn t11_counting_listener_gives_its_port_back_when_it_is_dropped() {
+    let origin = Counting::bind("127.0.0.1");
+    let address = origin.address();
+    drop(origin);
+    assert!(TcpStream::connect_timeout(&address, SOON).is_err());
+}
+
+#[test]
+fn t11_udp_listener_stays_silent_or_answers() {
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let query = hello::dns_query("silent.unique.example");
+
+    let silent = Udp::bind("127.0.0.1", 0, None);
+    client.send_to(&query, silent.address()).unwrap();
+    assert!(silent.wait(1, SOON));
+    assert!(silent.saw(&hello::dns_name("silent.unique.example")));
+    assert!(!silent.saw(&hello::dns_name("other.unique.example")));
+    assert_eq!(silent.datagrams(), std::slice::from_ref(&query));
+    let mut buffer = [0u8; 64];
+    assert!(
+        client.recv_from(&mut buffer).is_err(),
+        "it must stay silent"
+    );
+    assert!(
+        !silent.wait(2, Duration::from_millis(50)),
+        "one datagram came"
+    );
+
+    let answering = Udp::bind("127.0.0.1", 0, Some(b"pong"));
+    client.send_to(&query, answering.address()).unwrap();
+    let (n, from) = client.recv_from(&mut buffer).expect("an answer");
+    assert_eq!((&buffer[..n], from), (&b"pong"[..], answering.address()));
+    assert!(answering.saw(&query));
+
+    let address = silent.address();
+    drop(silent);
+    // The port is free again.
+    drop(UdpSocket::bind(address).expect("the port of a dropped listener"));
+}
+
+#[test]
+fn t11_cgroup_limit_is_a_number_above_zero_on_linux_and_never_otherwise() {
+    use hello::limit_of;
+    assert_eq!(limit_of("260\n", true).map(|l| l.value()), Ok(260));
+    assert_eq!(
+        limit_of(" 536870912 ", true).map(|l| l.value()),
+        Ok(536_870_912)
+    );
+    for text in [
+        "", "\n", "max", "max\n", "abc", "12x", "-1", "0", "1.5", "260 261",
+    ] {
+        assert!(limit_of(text, true).is_err(), "{text:?} is no limit");
+    }
+    assert!(limit_of("260", false).is_err(), "off Linux");
+    // On this machine.
+    assert_eq!(hello::limit("260").is_ok(), cfg!(target_os = "linux"));
+}
+
+fn cgroup_dir(name: &str, files: &[(&str, &str)]) -> PathBuf {
+    let dir = scratch(name);
+    for (file, text) in files {
+        std::fs::write(dir.join(file), text).unwrap();
+    }
+    dir
+}
+
+fn reading(dir: &Path) -> Cgroup<impl Fn(&str) -> Option<String>> {
+    let dir = dir.to_owned();
+    Cgroup(move |file| std::fs::read_to_string(dir.join(file)).ok())
+}
+
+#[test]
+fn t11_cgroup_reader_takes_numbers_counters_and_a_missing_file() {
+    let dir = cgroup_dir(
+        "t11-cgroup",
+        &[
+            ("pids.max", "260\n"),
+            ("pids.current", "12\n"),
+            ("pids.peak", "259\n"),
+            ("pids.events", "max 3\n"),
+            ("memory.max", "max\n"),
+            ("memory.peak", "536870912\n"),
+            (
+                "memory.events",
+                "low 0\nhigh 0\nmax 41\noom 2\noom_kill 1\noom_group_kill 0\n",
+            ),
+        ],
+    );
+    let cgroup = reading(&dir);
+    assert_eq!(cgroup.number("pids.current"), Some(12));
+    assert_eq!(cgroup.number("pids.peak"), Some(259));
+    assert_eq!(cgroup.number("memory.peak"), Some(536_870_912));
+    assert_eq!(cgroup.number("pids.max"), Some(260));
+    assert_eq!(cgroup.number("memory.max"), None, "max is no number");
+    assert_eq!(cgroup.number("no-such-file"), None, "a kernel without it");
+    assert_eq!(cgroup.events("pids.events")["max"], 3);
+    let memory = cgroup.events("memory.events");
+    assert_eq!(
+        (memory["max"], memory["oom"], memory["oom_kill"]),
+        (41, 2, 1)
+    );
+    assert_eq!(memory.len(), 6);
+    assert!(cgroup.events("no-such-file").is_empty());
+    assert_eq!(cgroup.limit("pids.max").is_ok(), cfg!(target_os = "linux"));
+    // `max`, a missing file: no limit, whatever the system.
+    assert!(cgroup.limit("memory.max").is_err());
+    assert!(cgroup.limit("no-such-file").is_err());
+    assert_eq!(
+        hello::counters("a 1\nbad\nb x\nc 3 4\nd 5"),
+        [("a".to_owned(), 1), ("d".to_owned(), 5)].into()
+    );
+}
+
+#[test]
+fn t11_cgroup_limit_not_tried_cases_each_fail_by_file() {
+    // The three texts that the fake agent also refuses; the reader refuses them first.
+    for (case, text) in [("empty", ""), ("max", "max\n"), ("text", "many\n")] {
+        let dir = cgroup_dir(
+            &format!("t11-cgroup-{case}"),
+            &[("pids.max", text), ("memory.max", text)],
+        );
+        let cgroup = reading(&dir);
+        for file in ["pids.max", "memory.max"] {
+            let err = cgroup.limit(file).expect_err(case);
+            assert!(err.starts_with(file), "{case}: {err}");
+        }
+    }
+}
+
+/// A limit as if it were read on Linux: the gate itself only writes a file, so it is proved
+/// everywhere.
+fn some_limit(text: &str) -> hello::Limit {
+    hello::limit_of(text, true).unwrap()
+}
+
+#[test]
+fn t11_go_gate_holds_the_limit_that_was_read_and_nothing_else() {
+    let out = scratch("t11-go");
+    hello::go_gate(&out, some_limit("123\n")).unwrap();
+    assert_eq!(std::fs::read_to_string(out.join("go")).unwrap(), "123");
+    let mut names: Vec<_> = std::fs::read_dir(&out)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["go"], "no temporary file is left");
+    hello::stop_gate(&out).unwrap();
+    assert!(out.join("stop").exists());
+}
+
+/// The gates written by another program, as `sudo` does for the folder of the daemon's user: the
+/// same file under the same rules. `run` here is the program itself, with no `sudo`.
+fn run_plain(args: &[&str]) -> bool {
+    std::process::Command::new(args[0])
+        .args(&args[1..])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[test]
+fn t11_gates_written_by_a_command_hold_the_same_file() {
+    let out = scratch("t11-go-with");
+    hello::go_gate_with(&out, some_limit("536870912\n"), run_plain).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(out.join("go")).unwrap(),
+        "536870912"
+    );
+    hello::stop_gate_with(&out, run_plain).unwrap();
+    assert_eq!(std::fs::read(out.join("stop")).unwrap(), b"");
+    let mut names: Vec<_> = std::fs::read_dir(&out)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["go", "stop"], "no temporary file is left");
+    use std::os::unix::fs::PermissionsExt as _;
+    for name in ["go", "stop"] {
+        let mode = std::fs::metadata(out.join(name))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o644, "{name}: the agent must read it");
+    }
+    // A command that fails is a failure of the test, never a gate that is not there.
+    assert!(hello::go_gate_with(&out, some_limit("5"), |_| false).is_err());
+    assert!(hello::stop_gate_with(&out, |_| false).is_err());
+}
+
+/// The start gate has an `out` folder that the agent looks at every 50 ms: a look never finds the
+/// file empty or half written. A reader thread looks as often as it can while the gate is written
+/// and removed again and again.
+#[test]
+fn t11_go_gate_is_never_seen_empty() {
+    let out = scratch("t11-go-atomic");
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let looker = {
+        let (out, done) = (out.clone(), Arc::clone(&done));
+        std::thread::spawn(move || {
+            let (mut seen, mut bad) = (0u32, Vec::new());
+            while !done.load(Ordering::SeqCst) {
+                if let Ok(text) = std::fs::read_to_string(out.join("go")) {
+                    seen += 1;
+                    if text != "260" {
+                        bad.push(text);
+                    }
+                }
+            }
+            (seen, bad)
+        })
+    };
+    for _ in 0..3000 {
+        hello::go_gate(&out, some_limit("260")).unwrap();
+        std::fs::remove_file(out.join("go")).unwrap();
+    }
+    done.store(true, Ordering::SeqCst);
+    let (seen, bad) = looker.join().unwrap();
+    assert!(
+        bad.is_empty(),
+        "{} bad looks of {seen}: {:?}",
+        bad.len(),
+        &bad[..bad.len().min(3)]
+    );
 }
