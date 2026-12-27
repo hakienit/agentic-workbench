@@ -5,6 +5,7 @@
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use wb_domain::policy::NetworkAllow;
 
@@ -46,8 +47,9 @@ pub fn guard_allows(
     has_option && is_linux && is_not_root
 }
 
-/// The first statement of every test that changes the machine: nothing is run, read or written
-/// before it. This checks only the hosted condition.
+/// The first statement of every ignored test of `s_service.rs`: nothing is run, read or written
+/// before it. This checks only the hosted condition; `d_*.rs` call `guard_machine()` instead
+/// (hosted condition, or the option of WB-012 3.4).
 pub fn guard() {
     let id = Command::new("/usr/bin/id").arg("-un").output().expect("id");
     let user = String::from_utf8_lossy(&id.stdout);
@@ -56,6 +58,58 @@ pub fn guard() {
         "refused: these tests use sudo and change the machine; they run only in the hosted CI \
          jobs (user `runner`, WB_SERVICE_TESTS=1 and RUNNER_ENVIRONMENT=github-hosted are all required)"
     );
+}
+
+/// Set by `guard_machine` (never by `guard_machine_with`) after it accepted the real inputs; read
+/// by the shared helpers.
+static MACHINE_ACCEPTED: AtomicBool = AtomicBool::new(false);
+
+/// The rule of `guard_allows` with its inputs given, so that a test can feed it any case. Panics
+/// when it refuses. Pure: it sets nothing, so a test can feed it fake accepted values.
+pub fn guard_machine_with(
+    lookup: impl Fn(&str) -> Option<String>,
+    user: &str,
+    system: &str,
+    uid: u32,
+) {
+    assert!(
+        guard_allows(lookup, user, system, uid),
+        "refused: this test changes the machine (sudo, /etc/hosts, `lo`, sysctl, bombs). It runs \
+         in the hosted CI jobs (user `runner`, WB_SERVICE_TESTS=1 and RUNNER_ENVIRONMENT=github-hosted), \
+         or on a Linux machine that may be changed, as a user that is not root, with \
+         WB_SANDBOX_CHECK_MACHINE=this-machine-may-be-changed, which the person sets for that one \
+         command (deploy/README.md); the scripts only read it"
+    );
+}
+
+/// The first statement of every test of `d_sandbox.rs` and `d_container.rs`: nothing is run, read
+/// or written before it. Hosted condition, or the option of WB-012 3.4. `s_service.rs` keeps
+/// `guard()` (hosted only).
+pub fn guard_machine() {
+    let id = |flag: &str| {
+        let out = Command::new("/usr/bin/id").arg(flag).output().expect("id");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    let uid = id("-u").parse().expect("a numeric user id from `id -u`");
+    let system = match std::env::consts::OS {
+        "linux" => "Linux",
+        other => other,
+    };
+    guard_machine_with(|name| std::env::var(name).ok(), &id("-un"), system, uid);
+    // Only here, after the check on the real inputs.
+    MACHINE_ACCEPTED.store(true, Ordering::SeqCst);
+}
+
+/// True after `guard_machine` accepted the real inputs; a test of the harness reads it.
+pub fn machine_accepted() -> bool {
+    MACHINE_ACCEPTED.load(Ordering::SeqCst)
+}
+
+/// What the shared helpers below call: the hosted guard, or the caller that `guard_machine` took.
+fn helper_guard() {
+    if !MACHINE_ACCEPTED.load(Ordering::SeqCst) {
+        guard();
+    }
 }
 
 // ---- what the design does not fix: C-03 and C-10 take these names, or this block changes ----
@@ -216,7 +270,7 @@ pub fn run(program: &str, args: &[&str]) -> Output {
 
 /// `sudo -n <args>`, behind the guard.
 pub fn sudo(args: &[&str]) -> Output {
-    guard();
+    helper_guard();
     let all: Vec<&str> = std::iter::once("-n").chain(args.iter().copied()).collect();
     run("sudo", &all)
 }
@@ -226,7 +280,7 @@ pub struct Restore(Vec<String>);
 
 impl Restore {
     pub fn new(args: &[&str]) -> Restore {
-        guard();
+        helper_guard();
         Restore(args.iter().map(ToString::to_string).collect())
     }
 }
@@ -241,6 +295,7 @@ impl Drop for Restore {
 }
 
 pub fn sysctl(name: &str, value: &str) -> Restore {
+    helper_guard();
     let old = run("/usr/sbin/sysctl", &["-n", name]);
     let old = String::from_utf8_lossy(&old.stdout).trim().to_owned();
     let restore = Restore::new(&["sysctl", "-qw", &format!("{name}={old}")]);
@@ -250,6 +305,7 @@ pub fn sysctl(name: &str, value: &str) -> Restore {
 
 /// A name of `/etc/hosts` for `address`, unique to this call.
 pub fn host_name(address: &str) -> (String, Restore) {
+    helper_guard();
     let name = format!("h{}.test", uuid::Uuid::now_v7().simple());
     let restore = Restore::new(&["sed", "-i", &format!("/ {name}$/d"), "/etc/hosts"]);
     sudo(&[

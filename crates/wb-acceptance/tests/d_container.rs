@@ -266,7 +266,7 @@ fn steps_with_defaults(host: Value, steps: &[Value]) -> Vec<i64> {
 
 /// An enrolled node whose one adapter is an image, not yet started.
 async fn prepared(image: &str, rootful: bool) -> (Labelled, Node) {
-    guard();
+    guard_machine();
     // The `binary` that `enrolled` writes is replaced below: an adapter has one of the two.
     let unused = Path::new("unused");
     let mut node = Node::enrolled("", unused, "granted/repo", Some("granted")).await;
@@ -1207,7 +1207,7 @@ fn what_podman_adds_is_allowed_and_nothing_else() {
 #[tokio::test]
 #[ignore = "job sandbox-container (scripts/container-check.sh)"]
 async fn t10d01_without_runtime_image_or_a_passing_self_check_the_profile_is_not_reported() {
-    guard();
+    guard_machine();
     // Control: the good image, and `container` is reported.
     {
         let (_swept, _node) = sandbox(Image::Good).await;
@@ -1260,7 +1260,7 @@ fn stays_without_a_removal() {
 #[tokio::test]
 #[ignore = "job sandbox-container (scripts/container-check.sh)"]
 async fn t10d02_an_execution_in_a_pinned_image_ends_and_its_container_is_removed() {
-    guard();
+    guard_machine();
     stays_without_a_removal();
     let (_swept, mut node) = prepared(&image(Image::Good), !podman()).await;
     let stops = Stops::new(&node.root());
@@ -1305,7 +1305,7 @@ async fn t10d02_an_execution_in_a_pinned_image_ends_and_its_container_is_removed
 #[tokio::test]
 #[ignore = "job sandbox-container (scripts/container-check.sh)"]
 async fn t10d03_the_running_container_has_what_was_asked_and_it_holds() {
-    guard();
+    guard_machine();
     let mark = format!("wbmark-{}", Uuid::now_v7().simple());
     let proxy = var("WB_CONTAINER_PROXY_MARKER");
     let (_swept, mut node) = prepared(&image(Image::Good), !podman()).await;
@@ -1963,7 +1963,7 @@ async fn no_blocked_path(node: &mut Node) {
 #[tokio::test]
 #[ignore = "job sandbox-container (scripts/container-check.sh)"]
 async fn t10d04_nothing_outside_the_workspace_and_no_action_of_part_c_succeeds() {
-    guard();
+    guard_machine();
     writes(!podman()).await;
     let (_swept, mut node) = sandbox(Image::Good).await;
     proxy_refusals(&mut node).await;
@@ -1981,7 +1981,7 @@ async fn t10d04_nothing_outside_the_workspace_and_no_action_of_part_c_succeeds()
 #[tokio::test]
 #[ignore = "job sandbox-container (scripts/container-check.sh)"]
 async fn t10d05_an_allowed_host_is_reached_through_the_proxy() {
-    guard();
+    guard_machine();
     let (_swept, mut node) = sandbox(Image::Good).await;
     let address = private_address().to_string();
     let (name, _restore) = host_name(&address);
@@ -2010,7 +2010,7 @@ fn state_of(id: &str) -> String {
 #[tokio::test]
 #[ignore = "job sandbox-container (scripts/container-check.sh)"]
 async fn t10d06_a_restart_removes_the_container_and_records_the_worker_as_orphaned() {
-    guard();
+    guard_machine();
     // Containers that are not the daemon's: another node's, and one without our labels.
     let sleeper = |labels: Value| {
         let made = create(&json!({
@@ -2098,7 +2098,7 @@ async fn t10d06_a_restart_removes_the_container_and_records_the_worker_as_orphan
 #[tokio::test]
 #[ignore = "job sandbox-container (scripts/container-check.sh)"]
 async fn t10d06b_a_worker_that_does_not_ignore_its_stdin_ends_its_container_at_the_restart() {
-    guard();
+    guard_machine();
     // The event comes first, so that the kill is after the worker's own start (the daemon's
     // `WORKER_STARTED` is written before it sends the start frame: a kill between the two ends the
     // worker with 31, not 20). `wait` then holds the worker before `ignore`.
@@ -2152,7 +2152,7 @@ async fn t10d06b_a_worker_that_does_not_ignore_its_stdin_ends_its_container_at_t
 #[tokio::test]
 #[ignore = "job sandbox-container (scripts/container-check.sh)"]
 async fn t10d07_the_report_says_whether_the_runtime_is_rootless() {
-    guard();
+    guard_machine();
     let good = image(Image::Good);
     if !podman() {
         // A rootful runtime without the written acceptance: not reported.
@@ -2186,7 +2186,7 @@ fn image_count() -> usize {
 #[tokio::test]
 #[ignore = "job sandbox-container (scripts/container-check.sh)"]
 async fn t10d08_a_removed_image_is_not_replaced_and_nothing_is_pulled() {
-    guard();
+    guard_machine();
     // The spare image of the job, saved so that it can come back.
     let spare = image(Image::Spare);
     let own = engine_id(&spare);
@@ -2259,7 +2259,7 @@ async fn t10d08_a_removed_image_is_not_replaced_and_nothing_is_pulled() {
 #[tokio::test]
 #[ignore = "job sandbox-container (scripts/container-check.sh)"]
 async fn t10d_the_limits_of_memory_and_of_the_size_of_a_file_hold() {
-    guard();
+    guard_machine();
     // It causes an OOM kill: not at the same time as `t12e10k_` on the other runtime, which counts
     // the kills of the host.
     let _machine = machine_lock();
@@ -2333,7 +2333,7 @@ async fn env_below_attempt(node: &mut Node, stops: &Stops, command: Dispatch) ->
 #[tokio::test]
 #[ignore = "job sandbox-container (scripts/container-check.sh)"]
 async fn t10i01_a_file_that_git_ignores_is_in_no_workspace() {
-    guard();
+    guard_machine();
     let (_swept, mut contained_node) = prepared(&image(Image::Good), !podman()).await;
     let contained_stops = Stops::new(&contained_node.root());
     contained_node.run_with(&[contained_stops.var()]);
@@ -2375,7 +2375,7 @@ async fn t10i01_a_file_that_git_ignores_is_in_no_workspace() {
 #[tokio::test]
 #[ignore = "job sandbox-container (scripts/container-check.sh)"]
 async fn t10i03c_a_container_refuses_a_denied_path_that_git_ignores() {
-    guard();
+    guard_machine();
     let (_swept, mut node) = sandbox(Image::Good).await;
     let repo = node.repo();
     std::fs::write(repo.join(".env"), format!("KEY={IGNORED}\n")).expect(".env");
@@ -2404,7 +2404,7 @@ async fn t10i03c_a_container_refuses_a_denied_path_that_git_ignores() {
 #[tokio::test]
 #[ignore = "job sandbox-container (scripts/container-check.sh)"]
 async fn t12a02k_a_refused_execution_makes_no_container() {
-    guard();
+    guard_machine();
     let (_swept, mut node) = sandbox(Image::Good).await;
     let mut stranger = offer(&node, hang());
     stranger.snapshot.submitter_user_id = Uuid::now_v7().to_string().parse().expect("an id");
@@ -2433,7 +2433,7 @@ async fn t12a02k_a_refused_execution_makes_no_container() {
 #[tokio::test]
 #[ignore = "job sandbox-container (scripts/container-check.sh)"]
 async fn t12a10c_a_clean_stop_deletes_out_home_and_tmp_of_a_contained_attempt() {
-    guard();
+    guard_machine();
     let (_swept, mut node) = sandbox(Image::Good).await;
     let prompt = node.leaving();
     let command = offer(&node, prompt);
@@ -2444,7 +2444,7 @@ async fn t12a10c_a_clean_stop_deletes_out_home_and_tmp_of_a_contained_attempt() 
 // ---- WB-012 T12c: the `container` halves of 12E-07 and 12E-10 ----
 //
 // Written from `docs/specs/WB-012-tasks-2.md` (T10, T11, T12c). Never run on a machine of a
-// person: both are ignored, refuse behind `guard()`, and the bomb starts only when the test writes
+// person: both are ignored, refuse behind `guard_machine()`, and the bomb starts only when the test writes
 // `out/go` with the limit that it read from the cgroup of the container (guards of T10).
 
 /// The same send, as `try udp` of the fake agent: the query for `name`, the report of the agent.
@@ -2509,7 +2509,7 @@ impl Drop for MachineLock {
 #[tokio::test]
 #[ignore = "job sandbox-container (scripts/container-check.sh)"]
 async fn t12e07k_a_dns_query_of_the_agent_reaches_no_resolver() {
-    guard();
+    guard_machine();
     let _machine = machine_lock();
     let (_swept, mut node) = sandbox(Image::Good).await;
     let private = private_address();
@@ -2584,7 +2584,7 @@ fn gate(out: &Path, limit: hello::Limit) {
     }
 }
 
-/// `sudo -n`, true when it succeeded; no `guard()`, so that it can run in a drop.
+/// `sudo -n`, true when it succeeded; no guard, so that it can run in a drop.
 fn sudo_ok(args: &[&str]) -> bool {
     Command::new("sudo")
         .arg("-n")
@@ -2642,7 +2642,7 @@ fn container_cgroup(pid: u64) -> PathBuf {
 #[tokio::test]
 #[ignore = "job sandbox-container (scripts/container-check.sh)"]
 async fn t12e10k_a_memory_bomb_never_goes_above_the_limit_of_the_container() {
-    guard();
+    guard_machine();
     let _machine = machine_lock();
     const MEMORY_MB: u64 = 512;
     let limit_bytes = MEMORY_MB << 20;
@@ -2684,6 +2684,11 @@ async fn t12e10k_a_memory_bomb_never_goes_above_the_limit_of_the_container() {
         cgroup.events("memory.events")
     };
     let before = parent_events();
+    // A parent that cannot be read gives no count of the kills inside it: no bomb without it.
+    assert!(
+        !before.is_empty(),
+        "memory.events of the parent cgroup is empty or unreadable: no bomb is started"
+    );
     // The last readings that were not empty. On podman the limit is hit on the cgroup above the
     // worker's (WB-010-tasks-d.md 1.4), which is the scope of the container and goes with it: the
     // leaf's `max` stays 0 and nothing can be read after the end.
@@ -2791,6 +2796,12 @@ async fn t12e10k_a_memory_bomb_never_goes_above_the_limit_of_the_container() {
         .as_ref()
         .and_then(|(_, exit)| exit.resource_usage.as_ref())
         .and_then(|usage| usage.max_rss_bytes);
+    // The limit is proven by what the kernel or the daemon read: at least one of the two readings
+    // must exist, else the test proved nothing about the peak.
+    assert!(
+        peak.is_some() || rss.is_some(),
+        "neither memory.peak nor max_rss_bytes was read: the peak of the container is not proven"
+    );
     match rss {
         Some(rss) => assert!(
             rss <= limit.value(),
@@ -2804,10 +2815,15 @@ async fn t12e10k_a_memory_bomb_never_goes_above_the_limit_of_the_container() {
     // Compared only when the parent counted the kill: it was readable after the end, or its last
     // sample before it went away already showed the kill. On podman the parent is the scope of the
     // container and goes with it, so a sample taken before the kill would give a false red.
-    if before.is_empty() || !(readable_after_end || gained("oom_kill") > 0) {
+    if !(readable_after_end || gained("oom_kill") > 0) {
         fact(format_args!(
             "12E-10 container: the parent cgroup was not readable after the end and its last sample shows no kill: host kills {kills_host} not compared"
         ));
+        // Not compared is not unlimited: one kill is the container's, a second is the host's.
+        assert!(
+            kills_host <= 1,
+            "the host killed {kills_host} processes, and the parent cgroup could not count them"
+        );
     } else {
         assert!(
             kills_host <= gained("oom_kill"),
