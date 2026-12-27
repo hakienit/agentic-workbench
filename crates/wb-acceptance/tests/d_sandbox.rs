@@ -2469,6 +2469,9 @@ async fn t12e05p_a_hello_without_a_server_name_is_refused() {
 
 // ---- 12E-06 ----
 
+/// 12E-06, size and time. The case "a third connection made meanwhile passes" is proven by a second
+/// execution of the same daemon (an accepted reading): the fake agent has no action that holds one
+/// tunnel and opens another, so it is not a second tunnel of the same proxy.
 #[tokio::test]
 #[ignore = "job sandbox-linux (scripts/sandbox-check.sh)"]
 async fn t12e06p_a_hello_above_16_kib_is_refused_and_one_that_stops_closes_in_time() {
@@ -2599,12 +2602,15 @@ async fn t12e07p_a_dns_query_of_the_agent_reaches_no_resolver() {
             hello::frame(&hello::dns_query(&name)),
         ];
         let report = attempt(&mut node, &action).await;
-        // `errno` is 0 when the datagram was sent and nothing came back (a silent drop), and an
-        // error number when the system refused it; either way the query got no answer.
+        // As `t10c05` for a connection: no route, so the system refuses the datagram with
+        // `ENETUNREACH`. A silent drop (`errno` 0 and no answer) would also leave the listener
+        // empty, but it would not show that the agent has no network.
         assert_eq!(
-            report["answered"], false,
-            "{case}: the query must fail: {report}"
+            report["errno"].as_i64(),
+            Some(ENETUNREACH),
+            "{case}: the query must fail with ENETUNREACH: {report}"
         );
+        assert_eq!(report["answered"], false, "{case}: {report}");
         fact(format_args!("12E-07, {case}: {report}"));
         assert!(
             !resolver.saw(&hello::dns_name(&name)),

@@ -15,7 +15,8 @@
 # The install lines below are the lines of deploy/service/README.md, word for word (a check of
 # scripts/pipeline-check.sh keeps them equal). `WB_DAEMON_BIN` and `WB_WORKER_BIN` are the builds of
 # wb-daemon and wb-worker. On Linux the script also installs the AppArmor file of the sandbox (WB-010
-# part C) and stops if the profile is not loaded afterwards.
+# part C) and stops if the profile is not loaded afterwards. On Linux it also requires that the tests s_wb012_e08_ .. s_wb012_e10_
+# (12E-08 .. 12E-10) ran once each and passed.
 set -euo pipefail
 
 # The third condition cannot be faked with a variable: it asks the system for the user name, and the user of the
@@ -156,5 +157,33 @@ scripts/pg-test-cluster.sh start
 eval "$(scripts/pg-test-cluster.sh env)"
 
 step "cargo test s_service"
-cargo test -p wb-acceptance --test s_service -- --ignored --test-threads=1
+# To a file, then shown, so that the list of tests that ran can be read (a key below that did not run fails the job).
+log=$(mktemp)
+rc=0
+cargo test -p wb-acceptance --test s_service -- --ignored --test-threads=1 >"$log" 2>&1 || rc=$?
+cat "$log"
+[ "$rc" -eq 0 ] || die "cargo test s_service failed (rc=$rc)"
+
+# The tests of WB-012 12E-08 .. 12E-10 (docs/specs/WB-012-tasks-2.md T15): each name must have run once and passed. A test that
+# was renamed, removed or never compiled is a failure, never a smaller run. They exist on Linux only (cfg_attr in s_service.rs).
+wb012_keys=(s_wb012_e08_ s_wb012_e09_ s_wb012_e10_)
+if [ "$os" = linux ]; then
+  step "keys 12E-08 .. 12E-10"
+  e_missing=0
+  for key in "${wb012_keys[@]}"; do
+    n=$(grep -cE "^test ${key}[a-z0-9_]+ \.\.\. ok\$" "$log" || true)
+    if [ "$n" -eq 1 ]; then
+      echo "service-check: KEY $key PASS"
+    else
+      echo "service-check: KEY $key MISSING (NOT RUN: $n passed tests start with $key, expected exactly 1)"
+      e_missing=$((e_missing + 1))
+    fi
+  done
+  [ "$e_missing" -eq 0 ] || die "$e_missing of the 3 keys s_wb012_e08_ .. s_wb012_e10_ did not run and pass"
+else
+  for key in "${wb012_keys[@]}"; do
+    echo "service-check: KEY $key NOT RUN (these tests exist on Linux only; the job service-linux runs them)"
+  done
+fi
+rm -f "$log"
 echo "service-check: $os passed"

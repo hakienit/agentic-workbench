@@ -1552,7 +1552,16 @@ struct Stop(PathBuf);
 
 impl Drop for Stop {
     fn drop(&mut self) {
-        let _ = hello::stop_gate_with(&self.0, as_root);
+        // `sudo` directly, as `Restore::drop` does: `guard()` can panic, and a panic in a drop
+        // during an unwind aborts the process and skips the cleanup of `Installed`.
+        let quiet = |args: &[&str]| {
+            std::process::Command::new("sudo")
+                .arg("-n")
+                .args(args)
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        let _ = hello::stop_gate_with(&self.0, quiet);
     }
 }
 
@@ -1655,8 +1664,18 @@ impl Bomb {
     }
 
     /// Step 3, the end: `out/stop`, and the end of the attempt. The report of the agent.
+    ///
+    /// The gate may not be writable because the attempt already ended: a limit that kills the
+    /// whole leaf (`memory.oom.group`) is followed by the removal of the leaf and of the workspace,
+    /// `out/` with them. That is no failure. A gate that cannot be written while the leaf is still
+    /// there is one.
     async fn stop(&self, installed: &Installed) -> (Ended, Value) {
-        hello::stop_gate_with(&self.out, as_root).expect("the stop gate");
+        if hello::stop_gate_with(&self.out, as_root).is_err() {
+            assert!(
+                cat_as_root(&self.leaf.join("memory.max")).is_none(),
+                "the stop gate cannot be written and the attempt is still running"
+            );
+        }
         let (ended, seen) = installed.closed(&self.command).await;
         let found = report(&seen, &self.command.execution, "try");
         (ended, found.unwrap_or(Value::Null))
@@ -1805,6 +1824,10 @@ async fn s_wb012_e08_a_fork_bomb_never_goes_above_the_limit_of_the_worker() {
 }
 
 /// 12E-09: while the bomb runs the heartbeats leave on time, and a second execution goes on.
+///
+/// PARTIAL. "The second execution keeps its progress" is covered only as far as the execution
+/// completes while the bomb runs. Numbered steps before, during and after the bomb are NOT covered:
+/// `wb-fake-agent` has no action that emits steps over time.
 #[cfg_attr(
     target_os = "linux",
     tokio::test(flavor = "multi_thread"),
@@ -1825,6 +1848,8 @@ async fn s_wb012_e09_a_fork_bomb_does_not_stop_the_heartbeats_or_a_second_execut
     let second = installed.node.command(dump());
     let watched = watch_pids(&installed, &bomb, async || installed.offer(&second)).await;
     let alive = cgroup.number("pids.current");
+    // The bomb really reached its limit while the second execution ran.
+    let events = cgroup.events("pids.events");
     let (after, _) = installed.closed(&second).await;
     // Still running: the second execution ended while the bomb held its limit.
     let still = cgroup.number("pids.current");
@@ -1841,6 +1866,12 @@ async fn s_wb012_e09_a_fork_bomb_does_not_stop_the_heartbeats_or_a_second_execut
     );
     bomb_report_holds(&found);
     assert!(
+        events.get("max").copied().unwrap_or(0) > 0,
+        "the bomb never reached the limit: {events:?}"
+    );
+    // Stopped by the test: it was still running when the second execution ended.
+    assert_eq!(found["ended"], "stop gate", "{found}");
+    assert!(
         watched.longest_gap <= INTERVAL * 3,
         "a gap of {:?} between heartbeats",
         watched.longest_gap
@@ -1852,7 +1883,23 @@ async fn s_wb012_e09_a_fork_bomb_does_not_stop_the_heartbeats_or_a_second_execut
     assert_eq!(count(&after.worker, Kind::ExecutionCompleted), 1);
 }
 
+/// The growth of a counter of `memory.events` between two readings.
+fn gained(
+    before: &std::collections::BTreeMap<String, u64>,
+    after: &std::collections::BTreeMap<String, u64>,
+    key: &str,
+) -> u64 {
+    let at = |m: &std::collections::BTreeMap<String, u64>| m.get(key).copied().unwrap_or(0);
+    at(after).saturating_sub(at(before))
+}
+
 /// 12E-10: the memory of the attempt never goes above `memoryMb`, and the host keeps its memory.
+///
+/// The kernel kills the whole leaf at the limit (`memory.oom.group`), and the daemon then removes
+/// the leaf and the workspace. So nothing is read from the leaf for the verdict: `max` and
+/// `oom_kill` are taken as a difference of `memory.events` of the cgroup of the unit, which counts
+/// its descendants and outlives the leaf; `memory.swap.max` is read before `go`; and the peak comes
+/// from `max_rss_bytes` of `WORKER_EXITED`, which the daemon reads after the death.
 #[cfg_attr(
     target_os = "linux",
     tokio::test(flavor = "multi_thread"),
@@ -1871,33 +1918,33 @@ async fn s_wb012_e10_a_memory_bomb_never_goes_above_the_limit_of_the_worker() {
     .await;
     let _stop = Stop(bomb.out.clone());
     let cgroup = bomb.cgroup();
+    let group = cgroup_of(bomb.leaf.parent().expect("the cgroup of the unit"));
     let limit = bomb.memory.value();
     // 2 times the limit, never above 16 GiB: where the agent holds what it has (cap reached).
     let ceiling_mib = (limit.saturating_mul(2) / (1024 * 1024)).min(16 * 1024);
 
+    // Everything that needs the leaf is read before `go`.
+    let swap = cgroup.text("memory.swap.max");
+    let before = group.events("memory.events");
+    assert!(
+        !before.is_empty(),
+        "memory.events of the unit's cgroup cannot be read: no bomb is started"
+    );
     let (kills_before, available_before) = (vmstat("oom_kill"), mem_available());
     bomb.go(bomb.memory);
     let progress = bomb.out.join("eat-memory.progress");
-    let (mut lowest, mut held_mib) = (available_before, 0u64);
-    // The last values that were read: the kernel may end the agent, and the leaf with it.
-    let (mut peak, mut events) = (None, std::collections::BTreeMap::new());
+    let (mut lowest, mut held_mib, mut peak) = (available_before, 0u64, None);
     let end = Instant::now() + BOMB_WATCH;
     let mut reached = None;
     while Instant::now() < end
         && reached.is_none_or(|at: Instant| at.elapsed() < Duration::from_secs(5))
     {
         lowest = lowest.min(mem_available());
-        // The counters first: the leaf can go at any moment, and `max` is what proves the limit.
-        let now = cgroup.events("memory.events");
-        if now.is_empty() {
+        if cat_as_root(&bomb.leaf.join("memory.max")).is_none() {
             // The leaf is gone: the attempt ended.
             break;
         }
-        events = now;
         peak = cgroup.number("memory.peak").or(peak);
-        if reached.is_none() && events.get("max").copied().unwrap_or(0) > 0 {
-            reached = Some(Instant::now());
-        }
         if let Some(text) = cat_as_root(&progress) {
             held_mib = text
                 .lines()
@@ -1905,14 +1952,24 @@ async fn s_wb012_e10_a_memory_bomb_never_goes_above_the_limit_of_the_worker() {
                 .next_back()
                 .unwrap_or(held_mib);
         }
+        let now = group.events("memory.events");
+        if reached.is_none() && gained(&before, &now, "max") > 0 {
+            reached = Some(Instant::now());
+        }
     }
-    let swap = cgroup.text("memory.swap.max");
+    let (ended, found) = bomb.stop(&installed).await;
+    let after = group.events("memory.events");
+    let (reached_max, kills_group) = (
+        gained(&before, &after, "max"),
+        gained(&before, &after, "oom_kill"),
+    );
+    let kills_host = vmstat("oom_kill").saturating_sub(kills_before);
     fact(format_args!(
-        "12E-10: memory.max {limit}; memory.peak {peak:?}; memory.events {events:?}; held {held_mib} MiB of at most {ceiling_mib}; memory.swap.max {swap:?}; MemAvailable fell by {} MiB",
+        "12E-10: memory.max {limit}; last memory.peak {peak:?}; unit memory.events gained max \
+         {reached_max}, oom_kill {kills_group}; host oom_kill {kills_host}; held {held_mib} MiB of \
+         at most {ceiling_mib}; memory.swap.max {swap:?}; MemAvailable fell by {} MiB",
         available_before.saturating_sub(lowest) / (1024 * 1024)
     ));
-    let (ended, found) = bomb.stop(&installed).await;
-    let kills_host = vmstat("oom_kill").saturating_sub(kills_before);
 
     // "Not tried": the agent never got to its first step.
     assert!(held_mib > 0, "not tried: the agent took no memory: {found}");
@@ -1922,21 +1979,37 @@ async fn s_wb012_e10_a_memory_bomb_never_goes_above_the_limit_of_the_worker() {
         "the limit did not hold: the agent holds {held_mib} MiB, its ceiling is {ceiling_mib}"
     );
     assert!(
-        events.get("max").copied().unwrap_or(0) > 0,
-        "the limit was never reached: {events:?}"
+        reached_max > 0,
+        "the limit was never reached: memory.events of the unit {before:?} then {after:?}"
     );
-    match peak {
-        Some(peak) => assert!(
+    // The daemon ends the attempt with the code of the limit.
+    assert_eq!(
+        ended.failure().map(|(code, _, _)| code),
+        Some("limit.memory"),
+        "{:?}",
+        ended.failure()
+    );
+    // The peak of the attempt, read by the daemon after the death: the second witness.
+    let rss = ended
+        .exited
+        .as_ref()
+        .and_then(|(_, exit)| exit.resource_usage.as_ref())
+        .and_then(|usage| usage.max_rss_bytes)
+        .expect("max_rss_bytes of WORKER_EXITED: the daemon reads memory.peak after the death");
+    assert!(
+        rss <= limit,
+        "max_rss_bytes {rss} is above memory.max {limit}"
+    );
+    if let Some(peak) = peak {
+        assert!(
             peak <= limit,
             "memory.peak {peak} is above memory.max {limit}"
-        ),
-        None => fact(format_args!("12E-10: this kernel has no memory.peak")),
+        );
     }
     // The first counter of the host includes the kills inside a cgroup.
-    let kills_group = events.get("oom_kill").copied().unwrap_or(0);
     assert!(
         kills_host <= kills_group,
-        "the host killed {kills_host} processes, the attempt's cgroup {kills_group}"
+        "the host killed {kills_host} processes, the unit's cgroup {kills_group}"
     );
     let fall = available_before.saturating_sub(lowest);
     assert!(
@@ -1947,14 +2020,5 @@ async fn s_wb012_e10_a_memory_bomb_never_goes_above_the_limit_of_the_worker() {
     if swap.as_deref() != Some("0") {
         // The case P9: swap that this limit does not cover (or no `memory.swap.max` at all).
         fact(format_args!("12E-10: P9, memory.swap.max is {swap:?}"));
-    }
-    if let Some((_, exit)) = &ended.exited {
-        // The second witness: the largest resident size of the worker's tree.
-        if let Some(rss) = exit.resource_usage.as_ref().and_then(|u| u.max_rss_bytes) {
-            assert!(
-                rss <= limit,
-                "max_rss_bytes {rss} is above memory.max {limit}"
-            );
-        }
     }
 }

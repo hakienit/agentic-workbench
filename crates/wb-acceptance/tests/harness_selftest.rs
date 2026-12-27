@@ -1561,6 +1561,17 @@ fn t11_counting_listener_closes_a_conversation_that_it_was_told_to_close() {
         (seen[0].bytes.as_slice(), seen[0].closed, seen[0].eof),
         (&b"abcd"[..], true, false)
     );
+    // Only the write side was closed: a byte beyond the expected length is still counted, so that
+    // "exactly the bytes sent" can fail. The client sends two more and goes.
+    client.write_all(b"XY").unwrap();
+    drop(client);
+    assert!(origin.wait_ended(1, SOON));
+    let seen = origin.connections();
+    assert_eq!(
+        (seen[0].bytes.as_slice(), seen[0].closed, seen[0].eof),
+        (&b"abcdXY"[..], true, true),
+        "bytes after the expected length"
+    );
     // Fewer bytes than that: it stays open.
     let mut small = TcpStream::connect(origin.address()).unwrap();
     small.write_all(b"ab").unwrap();

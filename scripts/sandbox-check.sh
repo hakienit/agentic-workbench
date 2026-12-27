@@ -6,7 +6,9 @@
 #   scripts/sandbox-check.sh              every key 10C-01 .. 10C-21, then the four keys of the ignored-files task that need the
 #                                         sandbox (t10i03p_, t10i04p_, t10i08_, t10i09p_ of d_sandbox.rs, found by their prefix
 #                                         and run by their full name) and t12a10p_ (12A-10 `process`, WB-012 part A, the
-#                                         same way); a missing or failed key fails the run. The keys that run
+#                                         same way); a missing or failed key fails the run. A third group of 8 keys follows
+#                                         (t12e01p_ .. t12e07p_ and t12e22p_ of d_sandbox.rs, the attack tests of the `process`
+#                                         profile, 12E-01 .. 12E-07 and 12E-22, same way, own counts). The keys that run
 #                                         everywhere (t10i02, 04, 05, 07, 09 of d_ignored.rs) are counted by scripts/check.sh
 #                                         After the 21 keys it also runs the two tests of wb-daemon on the installed
 #                                         programs, launcher_starts_worker and probe_passes, and a last step (EXTRA normal_build) with the
@@ -387,6 +389,36 @@ for prefix in "${i_prefixes[@]}"; do
 done
 restore_worker "after the keys of the ignored-files task and 12A-10"
 
+# 4d. The attack tests of the `process` profile (WB-012 T11, docs/specs/WB-012-tasks-2.md): 12E-01 .. 12E-07 and 12E-22, the third
+# group, with its own counts. Same way as 4c: each key is found in d_sandbox.rs by the prefix of its name (exactly one test), run
+# by its full name, and must pass once. No git is needed. 12E-08 .. 12E-10 are s_wb012_e08_ .. e10_ of scripts/service-check.sh.
+step "the 8 keys of the attack tests of the process profile (12E-01 .. 12E-07, 12E-22)"
+e_prefixes=(t12e01p_ t12e02p_ t12e03p_ t12e04p_ t12e05p_ t12e06p_ t12e07p_ t12e22p_)
+e_pass=0
+e_fail=0
+e_missing=0
+for prefix in "${e_prefixes[@]}"; do
+  step "$prefix"
+  restore_worker "before $prefix"
+  mapfile -t found < <(awk -v p="$prefix" '/^(async )?fn / { n = $0; sub(/^(async )?fn /, "", n); sub(/\(.*/, "", n); if (index(n, p) == 1) print n }' "$tests_dir/d_sandbox.rs")
+  if [ "${#found[@]}" -ne 1 ]; then
+    verdict="MISSING (NOT RUN: ${#found[@]} tests of d_sandbox.rs start with $prefix, expected 1)"
+    e_missing=$((e_missing + 1))
+  else
+    WB_DAEMON_BIN=/usr/local/bin/wb-daemon run_tests "$work/e-$prefix.log" -p wb-acceptance --test d_sandbox -- --include-ignored --exact "${found[0]}" --test-threads=1
+    if [ "$rc" -eq 0 ] && [ "$passed" -eq 1 ]; then
+      verdict="PASS (${found[0]})"
+      e_pass=$((e_pass + 1))
+    else
+      verdict="FAIL (${found[0]}: rc=$rc, $passed passed)"
+      e_fail=$((e_fail + 1))
+    fi
+  fi
+  echo "sandbox-check: KEY $prefix $verdict"
+  summary="$summary$prefix $verdict"$'\n'
+done
+restore_worker "after the attack tests of the process profile"
+
 # The two Linux tests of wb-daemon that run on the installed programs. They are no criteria and count no key, but a
 # failure is a failure of the run, and so is a test that does not run (exactly one test must pass, found by its exact name).
 step "the two tests of wb-daemon on the installed programs (no criteria)"
@@ -443,7 +475,9 @@ step "summary"
 printf '%s' "$summary"
 echo "sandbox-check: KEYS pass=$n_pass fail=$n_fail missing=$n_missing of 21; extra tests failed: $n_extra_fail of 3"
 echo "sandbox-check: IGNORED-FILES AND 12A-10 KEYS pass=$i_pass fail=$i_fail missing=$i_missing of 5"
+echo "sandbox-check: ATTACK KEYS (12E-01 .. 12E-07, 12E-22) pass=$e_pass fail=$e_fail missing=$e_missing of 8"
 if [ "$n_pass" -ne 21 ] || [ "$n_fail" -ne 0 ] || [ "$n_missing" -ne 0 ]; then die "not all 21 keys passed"; fi
 if [ "$i_pass" -ne 5 ] || [ "$i_fail" -ne 0 ] || [ "$i_missing" -ne 0 ]; then die "not all 5 keys of the ignored-files task and 12A-10 passed"; fi
+if [ "$e_pass" -ne 8 ] || [ "$e_fail" -ne 0 ] || [ "$e_missing" -ne 0 ]; then die "not all 8 keys of the attack tests of the process profile passed"; fi
 if [ "$n_extra_fail" -ne 0 ]; then die "$n_extra_fail of the 3 extra steps (launcher_starts_worker, probe_passes, normal_build) failed"; fi
 echo "sandbox-check: passed"

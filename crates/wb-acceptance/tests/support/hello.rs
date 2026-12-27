@@ -271,8 +271,10 @@ impl Book {
 }
 
 /// A fake origin that counts. The thread of each connection reads until the peer ends the stream
-/// and writes nothing; with [`Counting::close_after`] it closes the connection itself once that
-/// many bytes came, because the agent reads until the peer closes (a control would take 30 s).
+/// and writes nothing; with [`Counting::close_after`] it ends its own side of the connection (the
+/// write side only) once that many bytes came, because the agent reads until the peer closes (a
+/// control would take 30 s). It goes on reading to the end, so a byte beyond the expected length is
+/// counted too and "exactly the bytes sent" can fail.
 pub struct Counting {
     address: SocketAddr,
     book: Arc<Book>,
@@ -414,16 +416,19 @@ fn read_all(mut stream: TcpStream, book: &Book, index: usize, close_after: Optio
                 });
             }
             Ok(n) => {
-                let mut done = false;
+                let mut crossed = false;
                 book.update(index, |s| {
                     s.bytes.extend_from_slice(&chunk[..n]);
-                    done = close_after.is_some_and(|limit| s.bytes.len() >= limit);
-                    s.closed = done;
-                    s.closed_at = done.then(Instant::now);
+                    if !s.closed && close_after.is_some_and(|limit| s.bytes.len() >= limit) {
+                        s.closed = true;
+                        s.closed_at = Some(Instant::now());
+                        crossed = true;
+                    }
                 });
-                if done {
-                    let _ = stream.shutdown(Shutdown::Both);
-                    return;
+                // Only the write side: the end of the stream is the signal that the agent waits
+                // for, and the read side stays open so that every later byte is counted too.
+                if crossed {
+                    let _ = stream.shutdown(Shutdown::Write);
                 }
             }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
@@ -629,7 +634,9 @@ pub fn go_gate(out: &Path, limit: Limit) -> std::io::Result<()> {
 /// The start gate when the folder `out` is not the test's (the daemon's user owns it): the same
 /// file, the same rename, made by `run`, which executes a command with the rights that are needed
 /// (`sudo`). The text is the limit and nothing else; the file is made by `sh`, so it is whole at
-/// the moment of the rename and readable by the agent (mode 0644).
+/// the moment of the rename and readable by the agent (mode 0644). The reader of this file is the
+/// fake agent, which takes a number and nothing else: do not reuse this for an agent that is not
+/// ours, because the file is made with the rights of `run` (root, in the tests).
 pub fn go_gate_with(out: &Path, limit: Limit, run: impl Fn(&[&str]) -> bool) -> Result<(), String> {
     let (temporary, go) = (out.join(".go.tmp"), out.join("go"));
     let script = "printf '%s' \"$1\" > \"$2\" && chmod 0644 \"$2\" && mv \"$2\" \"$3\"";

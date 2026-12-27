@@ -561,6 +561,24 @@ chk_unit_function() {  # chk_unit_function <sandbox-check.sh> <container-check.s
   grep -qF -- '--global is-enabled wb-daemon' <<<"$a" || { reason="wb_daemon_refusals does not ask --global is-enabled"; return 1; }
 }
 
+# WB-012 T15 (docs/specs/WB-012-tasks-2.md): a key list of a hosted job. The whole line of the list is compared (a key left in a
+# comment does not count), a fragment that counts or uses the list must stand in the script, and every key has exactly one
+# test in the test file (a key without a test is refused, a test without a key is not this check's task).
+key_tests() {  # key_tests <tests file> <prefix>: how many functions of the file start with the prefix
+  awk -v p="$2" '/^(async )?fn / { n = $0; sub(/^(async )?fn /, "", n); sub(/\(.*/, "", n); if (index(n, p) == 1) c++ } END { print c + 0 }' "$1"
+}
+chk_key_list() {  # chk_key_list <script> <tests file> <list line> <fragment> <prefix>...
+  chk_file "$1" || return 1
+  chk_file "$2" || return 1
+  local script=$1 tests=$2 line=$3 frag=$4 k
+  shift 4
+  [ "$(grep -cxF -- "$line" "$script" || true)" -eq 1 ] || { reason="$script lacks the exact line: $line"; return 1; }
+  grep -qF -- "$frag" "$script" || { reason="$script lacks: $frag"; return 1; }
+  for k in "$@"; do
+    [ "$(key_tests "$tests" "$k")" -eq 1 ] || { reason="$tests has not exactly 1 test that starts with $k"; return 1; }
+  done
+}
+
 # The ONE hosted proof step of 12E-20 (3.4), by its whole text, as it stands in ci.yml (6 spaces of indent). It is the last step of
 # sandbox-linux, after the full run. Only here (and in no other file below .github/) the variable of the option is named. The
 # step has no `sudo` and no cargo gate (chk_hosted_job refuses both).
@@ -1802,6 +1820,50 @@ s_service() {
   st_bad chk_unit_function "$root/scripts/sandbox-check.sh" "$fx/unitfn-other.sh"
   st_bad chk_unit_function "$fx/unitfn-noglobal.sh" "$fx/unitfn-noglobal.sh"
   crit 4A-16 unit-function-same chk_unit_function "$root/scripts/sandbox-check.sh" "$root/scripts/container-check.sh"
+  # WB-012 T15: the key lists of sandbox-check.sh (8 keys of T11, own count) and of service-check.sh (3 names, linux only)
+  local e_line='e_prefixes=(t12e01p_ t12e02p_ t12e03p_ t12e04p_ t12e05p_ t12e06p_ t12e07p_ t12e22p_)'
+  # shellcheck disable=SC2016  # text of the script, not an expansion
+  local e_frag='[ "$e_pass" -ne 8 ]' s_line='wb012_keys=(s_wb012_e08_ s_wb012_e09_ s_wb012_e10_)'
+  # shellcheck disable=SC2016
+  local s_frag='for key in "${wb012_keys[@]}"; do'
+  local e_keys="t12e01p_ t12e02p_ t12e03p_ t12e04p_ t12e05p_ t12e06p_ t12e07p_ t12e22p_" s_keys="s_wb012_e08_ s_wb012_e09_ s_wb012_e10_"
+  local sbx_t="$root/crates/wb-acceptance/tests/d_sandbox.rs" svc_t="$root/crates/wb-acceptance/tests/s_service.rs"
+  st_reset
+  # shellcheck disable=SC2086  # the key lists are words on purpose
+  {
+    st_ok chk_key_list "$root/scripts/sandbox-check.sh" "$sbx_t" "$e_line" "$e_frag" $e_keys
+    for k in $e_keys; do
+      sed "/^e_prefixes=/s/\([( ]\)$k\([ )]\)/\1\2/" "$root/scripts/sandbox-check.sh" >"$fx/kl-sbx-drop-$k.sh"
+      st_bad chk_key_list "$fx/kl-sbx-drop-$k.sh" "$sbx_t" "$e_line" "$e_frag" $e_keys
+      # the key only in a comment: the list line is gone
+      { printf '# %s\n' "$k"; sed "/^e_prefixes=/s/\([( ]\)$k\([ )]\)/\1\2/" "$root/scripts/sandbox-check.sh"; } >"$fx/kl-sbx-comment-$k.sh"
+      st_bad chk_key_list "$fx/kl-sbx-comment-$k.sh" "$sbx_t" "$e_line" "$e_frag" $e_keys
+      sed "s/fn $k/fn renamed_$k/" "$sbx_t" >"$fx/kl-sbx-notest-$k.rs"
+      st_bad chk_key_list "$root/scripts/sandbox-check.sh" "$fx/kl-sbx-notest-$k.rs" "$e_line" "$e_frag" $e_keys
+    done
+    # shellcheck disable=SC2016  # text of the script, not an expansion
+    sed 's/"\$e_pass" -ne 8 \]/"$e_pass" -ne 7 ]/' "$root/scripts/sandbox-check.sh" >"$fx/kl-sbx-count.sh"
+    st_bad chk_key_list "$fx/kl-sbx-count.sh" "$sbx_t" "$e_line" "$e_frag" $e_keys
+    st_bad chk_key_list "$root/scripts/sandbox-check.sh" "$fx/nosuchfile" "$e_line" "$e_frag" $e_keys
+  }
+  # shellcheck disable=SC2086
+  crit 4A-16 key-list-sandbox-check chk_key_list "$root/scripts/sandbox-check.sh" "$sbx_t" "$e_line" "$e_frag" $e_keys
+  st_reset
+  # shellcheck disable=SC2086
+  {
+    st_ok chk_key_list "$root/scripts/service-check.sh" "$svc_t" "$s_line" "$s_frag" $s_keys
+    for k in $s_keys; do
+      sed "/^wb012_keys=/s/\([( ]\)$k\([ )]\)/\1\2/" "$root/scripts/service-check.sh" >"$fx/kl-svc-drop-$k.sh"
+      st_bad chk_key_list "$fx/kl-svc-drop-$k.sh" "$svc_t" "$s_line" "$s_frag" $s_keys
+      sed "s/fn $k/fn renamed_$k/" "$svc_t" >"$fx/kl-svc-notest-$k.rs"
+      st_bad chk_key_list "$root/scripts/service-check.sh" "$fx/kl-svc-notest-$k.rs" "$s_line" "$s_frag" $s_keys
+    done
+    # shellcheck disable=SC2016  # text of the script, not an expansion
+    grep -vF -- '"${wb012_keys[@]}"' "$root/scripts/service-check.sh" >"$fx/kl-svc-unused.sh" || true
+    st_bad chk_key_list "$fx/kl-svc-unused.sh" "$svc_t" "$s_line" "$s_frag" $s_keys
+  }
+  # shellcheck disable=SC2086
+  crit 4A-16 key-list-service-check chk_key_list "$root/scripts/service-check.sh" "$svc_t" "$s_line" "$s_frag" $s_keys
   # 4A-16: the variable of the option is named in the proof step and in no other file below .github/
   st_reset
   st_ok chk_machine_var "$fx/sbx-good.yml" "$fx/svc-good.yml"
@@ -2876,7 +2938,7 @@ run_static() {
   s_ignored
   s_chrome
   s_web_image
-  finish 101
+  finish 103
 }
 
 run_msrv() {
