@@ -2593,6 +2593,124 @@ fn sudo_ok(args: &[&str]) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// What of a kernel log tells about OOM kills; nothing else of it is printed (the job log is public).
+const OOM_MARKS: &[&str] = &[
+    "oom-kill",
+    "Killed process",
+    "Memory cgroup",
+    "invoked oom-killer",
+    "oom_reaper",
+];
+
+/// The OOM lines of `text`, the last `last` of them, and a first line that says how many lines were
+/// kept of how many.
+fn oom_lines(text: &str, last: usize) -> String {
+    let all: Vec<&str> = text.lines().collect();
+    let kept: Vec<&str> = all
+        .iter()
+        .copied()
+        .filter(|l| OOM_MARKS.iter().any(|m| l.contains(m)))
+        .collect();
+    let shown = &kept[kept.len().saturating_sub(last)..];
+    format!(
+        "kept {} OOM lines of {} (showing {})\n{}",
+        kept.len(),
+        all.len(),
+        shown.len(),
+        shown.join("\n")
+    )
+}
+
+/// The OOM lines of what `sudo -n <args>` prints, the last `last` of them (`oom_lines`). No guard, so
+/// that it can run in a drop; the test that calls it is behind `guard_machine()`. When `sudo` is not
+/// available the text says so.
+fn sudo_tail(args: &[&str], last: usize) -> String {
+    match Command::new("sudo").arg("-n").args(args).output() {
+        Ok(out) if out.status.success() => oom_lines(&String::from_utf8_lossy(&out.stdout), last),
+        Ok(out) => format!("not available: sudo {args:?} ended with {}", out.status),
+        Err(why) => format!("not available: sudo {args:?}: {why}"),
+    }
+}
+
+#[test]
+fn oom_lines_keeps_only_the_oom_lines_and_counts_them() {
+    let log = "usb 1-1: new device\nfoo invoked oom-killer: gfp_mask=0x1\nsecret=hunter2 key\n\
+               Memory cgroup out of memory: Killed process 42 (eat)\noom_reaper: reaped process 42\n\
+               oom-kill:constraint=CONSTRAINT_MEMCG\nwlan0: link up";
+    let all = oom_lines(log, 60);
+    assert!(
+        all.starts_with("kept 4 OOM lines of 7 (showing 4)\n"),
+        "{all}"
+    );
+    assert!(
+        !all.contains("hunter2") && !all.contains("usb") && !all.contains("wlan0"),
+        "{all}"
+    );
+    // The last ones only, with the count of all.
+    let two = oom_lines(log, 2);
+    assert!(
+        two.starts_with("kept 4 OOM lines of 7 (showing 2)\n"),
+        "{two}"
+    );
+    assert!(
+        two.contains("oom_reaper") && two.contains("oom-kill:constraint"),
+        "{two}"
+    );
+    assert!(!two.contains("invoked"), "{two}");
+    assert_eq!(
+        oom_lines("nothing\nhere", 60),
+        "kept 0 OOM lines of 2 (showing 0)\n"
+    );
+}
+
+/// What can still be read of a cgroup folder that tells who was killed. `unreadable` for a file that
+/// is gone (the scope of a podman container goes with the container).
+fn cgroup_snapshot(dir: &Path) -> String {
+    [
+        "memory.events",
+        "memory.events.local",
+        "memory.peak",
+        "memory.max",
+        "memory.current",
+    ]
+    .iter()
+    .map(|file| {
+        let text = std::fs::read_to_string(dir.join(file)).map_or("unreadable".to_owned(), |t| {
+            t.split_whitespace().collect::<Vec<_>>().join(" ")
+        });
+        format!("{file}: {text}")
+    })
+    .collect::<Vec<_>>()
+    .join("; ")
+}
+
+/// Prints, when the test panics, what the kernel says about the kills: the cgroup files of the
+/// container's leaf and of its parent as far as they are readable, `dmesg` and the kernel journal.
+/// It only prints; it decides nothing.
+struct KillEvidence {
+    leaf: PathBuf,
+    parent: PathBuf,
+}
+
+impl Drop for KillEvidence {
+    fn drop(&mut self) {
+        use std::io::Write as _;
+        if !std::thread::panicking() {
+            return;
+        }
+        let _ = writeln!(
+            std::io::stderr(),
+            "12E-10 container, FAILED. leaf {}: {}\nparent {}: {}\nsudo dmesg, OOM lines only, last 60:\n{}\nsudo journalctl -k --no-pager, OOM lines only, last 60:\n{}",
+            self.leaf.display(),
+            cgroup_snapshot(&self.leaf),
+            self.parent.display(),
+            cgroup_snapshot(&self.parent),
+            sudo_tail(&["dmesg"], 60),
+            sudo_tail(&["journalctl", "-k", "--no-pager"], 60),
+        );
+    }
+}
+
 /// Creates `out/stop` when it goes out of scope, also when the test panics.
 struct StopGate(PathBuf);
 
@@ -2639,6 +2757,14 @@ fn container_cgroup(pid: u64) -> PathBuf {
 ///
 /// P9: `memory.swap.max` of the container is read before `go` and printed; a runtime that does not
 /// give 0 is named in the log, not hidden.
+///
+/// Observed once on podman (main run 52104227392; four earlier podman runs and every docker run
+/// passed): the worker was killed too and the attempt ended `worker.crashed`, not `limit.memory`;
+/// the host counted 2 `oom_kill`, the last `memory.peak` was 509 MiB of 512, and no `memory.events`
+/// sample showed a kill. The cause is UNCONFIRMED. The test keeps requiring `limit.memory`: the end
+/// code is the report of the product, and it is not accepted as `worker.crashed`. The end code is
+/// asserted first, so that it is not hidden behind "the limit was never reached", and on a failure
+/// the test prints the cgroup files, `dmesg` and the kernel journal (`KillEvidence`).
 #[tokio::test]
 #[ignore = "job sandbox-container (scripts/container-check.sh)"]
 async fn t12e10k_a_memory_bomb_never_goes_above_the_limit_of_the_container() {
@@ -2679,6 +2805,10 @@ async fn t12e10k_a_memory_bomb_never_goes_above_the_limit_of_the_container() {
     );
     let swap = cgroup.text("memory.swap.max");
     let parent = leaf.parent().expect("a parent cgroup").to_owned();
+    let _evidence = KillEvidence {
+        leaf: leaf.clone(),
+        parent: parent.clone(),
+    };
     let parent_events = || {
         let cgroup = hello::Cgroup(|file: &str| std::fs::read_to_string(parent.join(file)).ok());
         cgroup.events("memory.events")
@@ -2703,6 +2833,10 @@ async fn t12e10k_a_memory_bomb_never_goes_above_the_limit_of_the_container() {
     let progress = out.join("eat-memory.progress");
     let (mut lowest, mut held_mib, mut peak) = (available_before, 0u64, None);
     let (mut events, mut reached) = (std::collections::BTreeMap::new(), None::<Instant>);
+    // A witness that outlives the container: the host counter `oom_kill` at every sample (the last
+    // value is kept), and the last samples of all counters, for the messages.
+    let (started_at, mut kills_sampled) = (Instant::now(), 0u64);
+    let mut samples = std::collections::VecDeque::new();
     let end = Instant::now() + std::time::Duration::from_secs(35);
     while Instant::now() < end
         && reached.is_none_or(|at| at.elapsed() < std::time::Duration::from_secs(5))
@@ -2714,12 +2848,21 @@ async fn t12e10k_a_memory_bomb_never_goes_above_the_limit_of_the_container() {
             last_parent = up;
         }
         let now = cgroup.events("memory.events");
+        let now_peak = cgroup.number("memory.peak");
+        kills_sampled = vmstat_counter("oom_kill").saturating_sub(kills_before);
+        if samples.len() == 6 {
+            samples.pop_front();
+        }
+        samples.push_back(format!(
+            "+{}ms leaf {now:?} parent {last_parent:?} peak {now_peak:?} host oom_kill +{kills_sampled}",
+            started_at.elapsed().as_millis()
+        ));
         if now.is_empty() {
             // The container's cgroup is gone: the attempt ended.
             break;
         }
         events = now;
-        peak = cgroup.number("memory.peak").or(peak);
+        peak = now_peak.or(peak);
         let hit = events.get("max").copied().unwrap_or(0) > 0
             || last_parent.get("max").copied().unwrap_or(0)
                 > before.get("max").copied().unwrap_or(0);
@@ -2735,6 +2878,8 @@ async fn t12e10k_a_memory_bomb_never_goes_above_the_limit_of_the_container() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+    // One more reading of what is still there, before the stop gate and the removal.
+    let (final_leaf, final_parent) = (cgroup_snapshot(&leaf), cgroup_snapshot(&parent));
     // The end: `stop` also when the container is still there; the attempt ends with the code.
     let stopped = hello::stop_gate(&out)
         .or_else(|_| hello::stop_gate_with(&out, sudo_ok).map_err(std::io::Error::other));
@@ -2759,7 +2904,19 @@ async fn t12e10k_a_memory_bomb_never_goes_above_the_limit_of_the_container() {
         let at = |m: &std::collections::BTreeMap<String, u64>| m.get(key).copied().unwrap_or(0);
         at(&after).saturating_sub(at(&before))
     };
-    let kills_host = vmstat_counter("oom_kill").saturating_sub(kills_before);
+    // The counter only grows: the sample of the loop is a floor for the reading after the end.
+    let kills_host = vmstat_counter("oom_kill")
+        .saturating_sub(kills_before)
+        .max(kills_sampled);
+    let diag = format!(
+        "ends {:?}; daemon failure {:?}; worker exit {:?}; host oom_kill +{kills_host} (last sample in the loop +{kills_sampled}); \
+         leaf memory.events {events:?}; parent memory.events {before:?} then {after:?}; last samples {samples:?}; \
+         after the loop: leaf [{final_leaf}], parent [{final_parent}]; held {held_mib} MiB",
+        ends(&ended),
+        ended.failed,
+        ended.exited,
+    );
+    fact(format_args!("12E-10 container: {diag}"));
     fact(format_args!(
         "12E-10 container: memory.max {}; last memory.peak {peak:?}; leaf memory.events {events:?}; \
          parent memory.events gained max {}, oom_kill {}; host oom_kill {kills_host}; held {held_mib} \
@@ -2772,6 +2929,13 @@ async fn t12e10k_a_memory_bomb_never_goes_above_the_limit_of_the_container() {
     ));
 
     ran_contained(&ended);
+    // The end code first: it is the report of the product, and the assertions below say less about
+    // the cause when the attempt ended another way (`worker.crashed` was seen once on podman).
+    assert_eq!(
+        ends(&ended),
+        ["limit.memory"],
+        "the attempt did not end with limit.memory: {diag}"
+    );
     // "Not tried": the agent never got to its first step.
     assert!(held_mib > 0, "not tried: the agent took no memory");
     // "Cap reached": the agent held the most that it takes, so the limit did not hold.
@@ -2781,9 +2945,8 @@ async fn t12e10k_a_memory_bomb_never_goes_above_the_limit_of_the_container() {
     );
     assert!(
         events.get("max").copied().unwrap_or(0) > 0 || gained("max") > 0,
-        "the limit was never reached: leaf {events:?}, parent {before:?} then {after:?}"
+        "the limit was never reached: {diag}"
     );
-    assert_eq!(ends(&ended), ["limit.memory"], "{:?}", ended.failure());
     if let Some(peak) = peak {
         assert!(
             peak <= limit.value(),
