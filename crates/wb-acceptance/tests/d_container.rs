@@ -2593,18 +2593,74 @@ fn sudo_ok(args: &[&str]) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// The last `last` lines of what `sudo -n <args>` prints. No guard, so that it can run in a drop; the
-/// test that calls it is behind `guard_machine()`. When `sudo` is not available the text says so.
+/// What of a kernel log tells about OOM kills; nothing else of it is printed (the job log is public).
+const OOM_MARKS: &[&str] = &[
+    "oom-kill",
+    "Killed process",
+    "Memory cgroup",
+    "invoked oom-killer",
+    "oom_reaper",
+];
+
+/// The OOM lines of `text`, the last `last` of them, and a first line that says how many lines were
+/// kept of how many.
+fn oom_lines(text: &str, last: usize) -> String {
+    let all: Vec<&str> = text.lines().collect();
+    let kept: Vec<&str> = all
+        .iter()
+        .copied()
+        .filter(|l| OOM_MARKS.iter().any(|m| l.contains(m)))
+        .collect();
+    let shown = &kept[kept.len().saturating_sub(last)..];
+    format!(
+        "kept {} OOM lines of {} (showing {})\n{}",
+        kept.len(),
+        all.len(),
+        shown.len(),
+        shown.join("\n")
+    )
+}
+
+/// The OOM lines of what `sudo -n <args>` prints, the last `last` of them (`oom_lines`). No guard, so
+/// that it can run in a drop; the test that calls it is behind `guard_machine()`. When `sudo` is not
+/// available the text says so.
 fn sudo_tail(args: &[&str], last: usize) -> String {
     match Command::new("sudo").arg("-n").args(args).output() {
-        Ok(out) if out.status.success() => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let lines: Vec<&str> = text.lines().collect();
-            lines[lines.len().saturating_sub(last)..].join("\n")
-        }
+        Ok(out) if out.status.success() => oom_lines(&String::from_utf8_lossy(&out.stdout), last),
         Ok(out) => format!("not available: sudo {args:?} ended with {}", out.status),
         Err(why) => format!("not available: sudo {args:?}: {why}"),
     }
+}
+
+#[test]
+fn oom_lines_keeps_only_the_oom_lines_and_counts_them() {
+    let log = "usb 1-1: new device\nfoo invoked oom-killer: gfp_mask=0x1\nsecret=hunter2 key\n\
+               Memory cgroup out of memory: Killed process 42 (eat)\noom_reaper: reaped process 42\n\
+               oom-kill:constraint=CONSTRAINT_MEMCG\nwlan0: link up";
+    let all = oom_lines(log, 60);
+    assert!(
+        all.starts_with("kept 4 OOM lines of 7 (showing 4)\n"),
+        "{all}"
+    );
+    assert!(
+        !all.contains("hunter2") && !all.contains("usb") && !all.contains("wlan0"),
+        "{all}"
+    );
+    // The last ones only, with the count of all.
+    let two = oom_lines(log, 2);
+    assert!(
+        two.starts_with("kept 4 OOM lines of 7 (showing 2)\n"),
+        "{two}"
+    );
+    assert!(
+        two.contains("oom_reaper") && two.contains("oom-kill:constraint"),
+        "{two}"
+    );
+    assert!(!two.contains("invoked"), "{two}");
+    assert_eq!(
+        oom_lines("nothing\nhere", 60),
+        "kept 0 OOM lines of 2 (showing 0)\n"
+    );
 }
 
 /// What can still be read of a cgroup folder that tells who was killed. `unreadable` for a file that
@@ -2644,7 +2700,7 @@ impl Drop for KillEvidence {
         }
         let _ = writeln!(
             std::io::stderr(),
-            "12E-10 container, FAILED. leaf {}: {}\nparent {}: {}\nsudo dmesg | tail -n 60:\n{}\nsudo journalctl -k --no-pager | tail -n 60:\n{}",
+            "12E-10 container, FAILED. leaf {}: {}\nparent {}: {}\nsudo dmesg, OOM lines only, last 60:\n{}\nsudo journalctl -k --no-pager, OOM lines only, last 60:\n{}",
             self.leaf.display(),
             cgroup_snapshot(&self.leaf),
             self.parent.display(),
