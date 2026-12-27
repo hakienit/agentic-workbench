@@ -208,3 +208,94 @@ Not proven by design in part B: a normal build (11B-13, at the gate), the end of
 4. **The credential mode of a `process` run in 11B-01.** `freeze` never chooses `cli-login` (10-PM-6: off), so every run is `api-key`, and that goes to a personal node only with `WB_API_KEY_TO_PERSONAL_NODES`. Recommended: the test of 11B-01 sets this switch. Then without the switch no run reaches a personal node in M4, which is what the PM's answers on 10-PM-6 and 11-PM-2 lead to; the EM should tell the PM.
 5. **11-PM-1 (c).** The spec does not list which criteria (c) removes. If the PM answers (c), the EM needs that list from the product-analyst before any task here starts.
 6. The table of parts in `WB-011.md` says "nothing" under "Needs from the PM" for B, C and E; see `WB-012-tasks-2.md` section 8, question 5.
+
+## 11D-T0, result
+
+Written by the solution-architect on 2026-12-27, from main at `4197472`. By reading only: nothing was built or run, and the tests of `egress.rs` were read by name. The security-reviewer read this section on 2026-12-27 and accepts it with the notes at its end; where a note differs from the text above it, the note governs. "Relay" means the credential relay of ADR-0016. It does not exist. `crates/wb-worker/src/relay.rs` is another thing: it passes bytes from the loopback to the proxy socket and decides nothing.
+
+**Answer in short.** No criterion has to be weakened. The relay fits beside the proxy, not inside its request path: the proxy forwards what an agent asks for, and the relay sends one of a few fixed requests to one fixed host. It can share the counting, reporting, places and stop of `egress.rs`. It cannot share `parse`, `plain`, `permitted` or the ClientHello check.
+
+### Shared rules
+
+| Rule of the proxy | Does it fit the relay? |
+|---|---|
+| Allowlist (`permitted`) | No. The origin is fixed (ADR-0016 rule 1), and the relay must work although rule 8 takes that host from `CONNECT` |
+| ClientHello check (12E-01 to 12E-06, 12E-22) | Does not apply. The agent speaks plain HTTP to the relay, and the daemon makes the TLS itself. A ClientHello sent to the relay is an unreadable head: 400. The check stays unchanged for `CONNECT` |
+| 64 places, head of 16 KiB, 10 s for head, name and connection | Fits. `docs/p0/08` §8 says 64 for each execution, so both listeners share the places (C4) |
+| Address rules (`may_connect`) | Fits a normal build. It refuses loopback always, and the fake upstream of the tests is on loopback (C9) |
+| Denial records | Fits in form (host and port). Whether a refusal of the relay counts is not written anywhere (C3) |
+
+### By criterion
+
+"Architect" under "Decides" means: settled in the split of part D, and the EM or the advisor approves it with that split. No criterion changes by it.
+
+| Criterion | Fits the proxy as built? | What it forces | Decides |
+|---|---|---|---|
+| 11D-11 | No. `parse` takes only the absolute form, and refuses a `Host` that differs | A request reader of its own, for both forms, that ignores `Host` and the host of the target. `lines` and `token` can be reused | architect |
+| 11D-12 | No. `parse` forwards every header but seven | An allowlist of headers. Any authentication header without the exact placeholder is refused; other unknown headers are dropped. A request with no authentication header: C6 | EM |
+| 11D-13 | Nothing exists for paths | An exact list of method and path; every `%`, `..` and `//` is refused. The query and `HEAD /api/hello`: C6 | EM |
+| 11D-14 | No. `plain` copies the answer without reading it | The head of the answer is read; every 3xx becomes an error for the agent, without `Location` | architect |
+| 11D-15 | In part. `parse` refuses each `Transfer-Encoding`, and a repeated `Host` or `Content-Length`; other repeated headers pass | Every repeated header is refused. The criterion is stricter than ADR-0016 ("unusual" repeats) and governs. No second try after the first byte is sent | architect; the PM if only "unusual" repeats were refused |
+| 11D-16 | Nothing exists | 256 random bits for each execution, compared in constant time. No code of the daemon does either today. What it has may be enough: the random source of the `rustls` provider, and a comparison of two `sha2` hashes; checked in the split of part D | architect |
+| 11D-17, log | In part. `Report::Allowed` and `Refused` hold host and port only | A report with method, listed path, status and bytes. A refused request logs the number of the rule and never its path, because the agent chooses that text | architect |
+| 11D-17, `CONNECT` | **Conflict.** `permitted` lets the provider pass when it is in `network.allow`, which it is by default | C1 | architect |
+| 11D-18 | Yes; nothing in `egress.rs` | Two places in the memory of the daemon hold the key: the relay, until `stop()`, and the redactor of the execution (C7), until the evidence is copied and the last event is written. Both are overwritten then. The worker needs the address of the relay and the placeholder: C5 | architect |
+| 11D-19 | Nothing in `egress.rs`, but **a gap in the supervisor** | C7 | EM, and the PM for one reading |
+| 11D-23, 11D-24 | No TLS client exists here | `relay_tls.rs` of ADR-0034. `plain` cannot carry TLS: it uses one TCP stream from two threads. See C8 and C9 | architect |
+| 11D-28 | Nothing in `egress.rs` | The roots are read in admission, before `FetchSecret`. The test uses the file of the seam without a certificate in it, then with one; no switch is added | architect |
+| 11D-29 | Yes. `egress.rs` reads no variable, and `TcpStream` follows no proxy | Only the rule of ADR-0034 point 3: no key log and no reading of variables | nobody |
+
+### Conflicts and gaps
+
+- **C1. Rule 8 needs a refusal, not a shorter list.** An entry such as `*.anthropic.com` also lets the provider host pass, so removing the exact entry is not enough. `permitted` gets one refused host, checked after the name is in lower case and before the allowlist, for `CONNECT` and for plain HTTP, on every port. `Egress::start` in `supervisor/network.rs` and its caller `proxy()` in `attempt.rs` hand it over, only when the run uses the relay. The host comes from the fixed table of C6, never from the test seam: if it followed the replaced origin, a test could dial the real provider. Decides: architect.
+- **C2. No `NO_PROXY`.** `crates/wb-worker/src/process.rs` sets `HTTP_PROXY` and `HTTPS_PROXY`. A client that follows them sends its request for the relay to the egress proxy, which refuses and counts it. With the relay the worker also sets `NO_PROXY=127.0.0.1`. This opens nothing: the loopback of the sandbox is its own. Decides: architect.
+- **C3. Do refusals of the relay count towards `maxPolicyDenials`?** No criterion says so. Recommended: yes, with provider host and port 443 in the existing event, so no contract changes. One counter for both, because the attempt reads only `Proxy::count()`. Decides: EM.
+  Risk: with rule 8, the CLI's own calls to `api.anthropic.com` (list of connectors, seen in SP-02 without `--bare`) are refused and counted too, and the default limit is 20. Whether they occur with `--bare` is **not verified**; part G measures it. An exception from counting would change `docs/p0/08` §8 and is not proposed.
+- **C4. One object, two listeners.** Recommended: the second listener uses the same `Shared`, so count, window of 10 s, places and `stop()` stay one. Then `Place::take` must change: it reads and then adds, which is safe only because one thread accepts. With two threads it must be one atomic step, or more than 64 pass. The other way, a second object, makes 128 places and two counters, and changes `docs/p0/08` §8. Decides: architect.
+- **C5. The worker does not learn the relay.** `IpcStart` has no field for its address or the placeholder, and the adapter reads `ANTHROPIC_BASE_URL` and `ANTHROPIC_API_KEY` from the environment of the worker. Recommended: two additive fields of C1 (last used number 16), with an entry in `change-procedure.md`. Decides: architect; the EM tells the PM.
+- **C6. "The adapter declares" has no place.** ADR-0016 lets the adapter declare origin, headers and paths. `wb-domain/src/adapter.rs` has no such field, and the adapter code runs in the sandbox, so it must not tell the daemon where the key goes. Recommended: a fixed table in the daemon for each framework. Its host must equal the one in `wb-server/src/policy/freeze.rs` (`provider_of`), and a test compares them. SP-02 saw two requests of the real CLI, and the table must answer for both. Decides: EM.
+  - `POST /v1/messages?beta=true`: allow no query or exactly `beta=true`; refuse every other.
+  - `HEAD /api/hello`: on the list, but it never gets the real key. SP-02 does not say whether it carries the placeholder, so only this request may come without one. Every other request without an authentication header is refused.
+  - Paths after a first success (for example `count_tokens`) were not seen. They stay refused until part G.
+- **C7. The redactor is made once, when the daemon starts.** `Supervisor::start` fills it from the test feed. A key from `FetchSecret` comes later, so today nothing would redact it by value. Each execution needs its own redactor, made after the fetch and before the proxy starts, for the four uses of `shared.redactor` in `attempt.rs`: stderr, proxy, events, evidence. Decides: architect.
+  Also: `Check::redacted` in `frames.rs` redacts each event by itself, so it does not find a key split across two events. SEC-46 (`docs/p0/08` §15) asks that a secret split over two text deltas is redacted at the daemon. The accepted test `t10b10_` splits a value over two writes of the log, not over two events, so it does not cover this. A test that only looks for the key in one piece would pass without any redaction. Recommended: the test joins the text of the deltas, and the code must find the key there; part D first checks which stored event or file carries text of deltas at all. The weaker reading narrows an approved criterion and is the PM's.
+- **C8. The source test of ADR-0034 point 5 would fail on main.** It forbids `ClientConfig::builder` outside `enroll.rs` and `relay_tls.rs`. T7 added a test helper in `egress/hello.rs` that uses `ClientConfig::builder_with_provider`. Recommended: move that helper to a file below `crates/wb-daemon/tests/`, which the unit tests include with `#[path]`; do not make the source test skip `#[cfg(test)]` code. ADR-0034 is still "proposed". Decides: architect, with the security-reviewer.
+- **C9. The tests need TLS on loopback.** The address of the seam skips the name resolution and `may_connect`, in `failpoints` builds only, and never the certificate check. A normal build keeps `may_connect`, always without `allowPrivateRanges`. The fake upstream speaks TLS with a CA of its own (`docs/p0/10` §7.2). The tests also take the expired certificate, which ADR-0034 names and 11D-23 does not. Decides: architect.
+- **C10. Not verified, for part G:** whether the CLI sends `Content-Length` (a chunked request is refused), and whether the provider takes TLS 1.3 with HTTP/1.1.
+
+### For the EM
+
+1. To decide with the advisor: C3 (refusals count), C6 (table, query, `HEAD /api/hello`), C7 (the test joins the deltas).
+2. For the PM: nothing, unless a weaker reading of 11D-15 or 11D-19 is wanted.
+3. Part D changes at least these files outside the relay: `egress.rs`, `egress/hello.rs` (test helper), `failpoint.rs`, `supervisor/{network,attempt,admit,frames,mod}.rs`, `wb-worker/src/{ipc,process,run}.rs`, `worker_ipc.proto`. The split of part D gives each one owner.
+
+### The security-reviewer reads
+
+- Now: this section with ADR-0016 points 2 to 4 and ADR-0034; above all C1, C3, C6, C7 and C8.
+- In the diff of part D:
+  - `permitted`: the refused host wins over exact and wildcard entries, in any case of letters, for `CONNECT` and plain HTTP;
+  - the request reader: no raw byte is passed on, and each header is on the list;
+  - the comparison of the placeholder and where the random bits come from;
+  - the real header is added after all checks, once, and only on the TLS stream that passed the check;
+  - no log line or event holds a text of the agent's request;
+  - `Place::take` with two listeners, and `stop()`: both listeners closed, the upstream connection closed, the key of the relay overwritten; and the redactor of the execution dropped and overwritten at its end;
+  - the order: roots, `FetchSecret`, redactor, relay, worker;
+  - 12E-01 to 12E-06 and 12E-22 stay green without a change of their tests.
+
+### Notes of the security read (for the split of part D)
+
+Read on 2026-12-27. None of these is done yet; the split of part D gives each one a task.
+
+- **C8, source test.** Moving the helper opens a way around the test. So the test also refuses `#[path` and `include!` in `src/`, except the one line that includes the helper, under `#[cfg(test)]`. It forbids the word `ClientConfig`, not only `ClientConfig::builder`, outside `enroll.rs` and `relay_tls.rs`. ADR-0034 point 5 changes with it.
+- **C1, what stays open.** With `*.anthropic.com` in `network.allow`, other hosts of the provider still pass `CONNECT`. Either the whole domain of the provider is refused, or `docs/p0/08` §16 states this. The comparison removes one dot at the end first, as `same_host` does.
+- **Missed: a way out through the provider's own tools.** A request body can ask the provider to fetch a URL or to call a remote MCP server, and the relay does not read bodies. `docs/p0/08` §16 must state it. To decide: does `anthropic-beta` get a fixed list of values?
+- **C2, the address.** The base URL of the relay is the literal `127.0.0.1`, never `localhost`; else `NO_PROXY=127.0.0.1` does not match it.
+- **C3, what counts.** Only a refusal of the agent's request counts. A 3xx of the provider, a failed TLS check and a full place do not. The log lines of the relay have the same limit of 100 in each window.
+- **C5, place of the socket.** The socket of the relay stands in `run/` of the workspace, beside `proxy.sock`. Another place would be one more mount and would change 10D-03, which is the PM's.
+- **C6, ADR-0016.** The ADR gets an update note for the stricter table (query, every repeated header, the table in the daemon) and for `HEAD /api/hello` without the key.
+- **11D-18, copies of the key.** Two places are too few. The answer of `FetchSecret`, the serialised request and the buffers of TLS hold it too. The split names each copy and says which are overwritten and which cannot be.
+- **11D-28.** The seam replaces the list, so the test of 11D-28 does not prove it. A unit test covers the fixed list of root files.
+- **Also to read in the diff of part D:**
+  - one request for each connection, and no byte after `Content-Length` is passed on;
+  - the stop is checked again right before the key is written;
+  - the key is overwritten on every exit after `FetchSecret`, also after an error.
