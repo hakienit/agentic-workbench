@@ -217,6 +217,8 @@ expected+=("12B=t12b21a_:1:1")
 # Step 1 of the second wave (T12a, T12b): the end-to-end halves of 12B-23, 12B-25a, 12E-12 and 12E-13 (12E-13 stays partial until
 # 11C-16). The unit tests t12b23u_, t12b25au_ and t12e12u_ are other keys and never satisfy these.
 expected+=("12B=t12b23_:1:1" "12B=t12b25a_:1:1" "12E=t12e12_:1:1" "12E=t12e13_:1:1")
+# T9b: the 18 server tests of 12B-26 (runs_tests.rs, policy.rs); at least 18, so a removed test cannot hide.
+expected+=("12B=t12b26u_:18")
 i=1; while [ "$i" -le 15 ]; do expected+=("11A=t11a$(printf %02d "$i")_:1:1"); i=$((i + 1)); done
 expected+=("CI-01=ci01" "CI-02=ci02" "CI-03=ci03" "CI-06=ci06" "CI-07=ci07" "CI-11=ci11" "CI-05=ci05")
 expected+=("CI-08=t3b26" "CI-08=t3b27" "CI-10=t3c06")

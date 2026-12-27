@@ -96,6 +96,7 @@ async fn world_with(relay: bool, keys: bool) -> World {
         crate::policy::freeze::freeze,
         crate::policy::project_for_execution,
         crate::node_gateway::encode_payload,
+        crate::policy::may_submit,
         relay,
     ));
     World {
@@ -1570,4 +1571,707 @@ async fn a_cursor_of_1500_streams_crosses_the_real_listener_and_1501_is_refused_
     assert!(full.contains("internal.error"));
     server.abort();
     w.db.drop_database().await;
+}
+
+// ---- 12B-26: the submitter is checked again at Validating (docs/specs/WB-012.md) ----
+//
+// The cases call `submit_run` directly: over HTTP the route refuses such a user before a run exists,
+// and only `submit_run` moves a run out of `created`.
+
+/// What a run that the submitter check refused stores in `failure`: the code, its class and one
+/// constant text. No id, name, email, role or cause.
+fn submitter_failure() -> Value {
+    json!({
+        "code": "validation.submitter",
+        "class": "validation",
+        "message": "submitter_not_allowed",
+    })
+}
+
+/// An active user without any membership.
+async fn bare_user(w: &World, installation_admin: bool) -> Caller {
+    let user = Uuid::now_v7();
+    let email = format!("b{}@example.com", user.simple());
+    w.db.sql()
+        .await
+        .execute(
+            "INSERT INTO app_user (id, email, display_name, password_hash, is_installation_admin)
+             VALUES ($1, $2, 'Zed Quux', 'x', $3)",
+            &[&user, &email, &installation_admin],
+        )
+        .await
+        .expect("user");
+    Caller {
+        user_id: user,
+        email,
+        display_name: "Zed Quux".into(),
+        is_installation_admin: installation_admin,
+        session_id: "0".repeat(64),
+        client_ip: None,
+        request_id: None,
+    }
+}
+
+/// A membership row at exactly this scope.
+async fn grant(
+    w: &World,
+    user: &Caller,
+    org: Uuid,
+    scope: (Option<Uuid>, Option<Uuid>),
+    role: &str,
+) {
+    w.db.sql()
+        .await
+        .execute(
+            "INSERT INTO membership (id, user_id, organization_id, workspace_id, project_id, role)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+            &[
+                &Uuid::now_v7(),
+                &user.user_id,
+                &org,
+                &scope.0,
+                &scope.1,
+                &role,
+            ],
+        )
+        .await
+        .expect("membership");
+}
+
+/// The scopes that are not the chain of the run: another project of the workspace, another
+/// workspace with a project, and another organization with a workspace and a project.
+struct Siblings {
+    project: Uuid,
+    workspace: Uuid,
+    workspace_project: Uuid,
+    org: Uuid,
+    org_workspace: Uuid,
+    org_project: Uuid,
+}
+
+async fn siblings(w: &World) -> Siblings {
+    let s = Siblings {
+        project: Uuid::now_v7(),
+        workspace: Uuid::now_v7(),
+        workspace_project: Uuid::now_v7(),
+        org: Uuid::now_v7(),
+        org_workspace: Uuid::now_v7(),
+        org_project: Uuid::now_v7(),
+    };
+    let c = w.db.sql().await;
+    c.execute(
+        "INSERT INTO organization (id, slug, name) VALUES ($1, 'other', 'Other')",
+        &[&s.org],
+    )
+    .await
+    .expect("organization");
+    for (id, org) in [(s.workspace, w.org), (s.org_workspace, s.org)] {
+        c.execute(
+            "INSERT INTO workspace (id, organization_id, slug, name) VALUES ($1, $2, 'w2', 'W2')",
+            &[&id, &org],
+        )
+        .await
+        .expect("workspace");
+    }
+    for (id, org, workspace) in [
+        (s.project, w.org, w.workspace),
+        (s.workspace_project, w.org, s.workspace),
+        (s.org_project, s.org, s.org_workspace),
+    ] {
+        c.execute(
+            "INSERT INTO project (id, organization_id, workspace_id, slug, name, created_by)
+             VALUES ($1, $2, $3, $4, 'P2', $5)",
+            &[
+                &id,
+                &org,
+                &workspace,
+                &format!("p{}", id.simple()),
+                &w.caller.user_id,
+            ],
+        )
+        .await
+        .expect("project");
+    }
+    s
+}
+
+/// A run of `by`, left in `created` and then validated by `submit_run`.
+async fn submit_as(w: &World, def: Uuid, by: &Caller) -> wb_domain::entity::WorkflowRun {
+    let key = format!("k-{}-{}", by.user_id.simple(), def.simple());
+    left_in_created(w, def, &key, by).await;
+    w.state
+        .workflow
+        .submit_run(&request(w, def, &key, by))
+        .await
+        .expect("submit")
+}
+
+/// The run ended by R4 with the constant failure, and the stored rows hold nothing of the user.
+async fn assert_refused(w: &World, run: &wb_domain::entity::WorkflowRun, by: &Caller) {
+    assert_eq!(run.state.as_str(), "failed");
+    assert_eq!(run.failure, Some(submitter_failure()));
+    assert!(run.ended_at.is_some());
+    let id = run.id.as_uuid();
+    let stored = text_rows(
+        w,
+        "SELECT failure::text FROM workflow_run WHERE id = $1",
+        Some(id),
+    )
+    .await;
+    let events = text_rows(
+        w,
+        "SELECT payload ->> 'reason', payload::text FROM platform_event
+          WHERE workflow_run_id = $1 ORDER BY platform_event.seq",
+        Some(id),
+    )
+    .await;
+    // R2, then R4 with the code as its reason.
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[1][0], "validation.submitter");
+    for text in [&stored[0][0], &events[0][1], &events[1][1]] {
+        for secret in [
+            &by.email,
+            &by.display_name,
+            "viewer",
+            "maintainer",
+            "disabled",
+        ] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+    }
+}
+
+async fn assert_nothing_started(w: &World) {
+    for table in [
+        "workflow_task",
+        "agent_execution",
+        "execution_policy_snapshot",
+    ] {
+        assert_eq!(
+            w.db.count(&format!("SELECT count(*) FROM {table}")).await,
+            0,
+            "{table}"
+        );
+    }
+}
+
+fn assert_passed(run: &wb_domain::entity::WorkflowRun) {
+    assert_eq!(run.state.as_str(), "running");
+    assert!(run.failure.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t12b26u_a_disabled_submitter_fails_the_run_with_the_constant_text() {
+    let w = world().await;
+    let def = definition(&w, "wf", vec![task("a", w.agent, &[])]).await;
+    let by = member(&w, "admin").await;
+    w.db.sql()
+        .await
+        .execute(
+            "UPDATE app_user SET status = 'disabled' WHERE id = $1",
+            &[&by.user_id],
+        )
+        .await
+        .unwrap();
+    let run = submit_as(&w, def, &by).await;
+    assert_refused(&w, &run, &by).await;
+    assert_nothing_started(&w).await;
+    w.db.drop_database().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t12b26u_a_submitter_without_a_membership_fails_the_run_with_the_constant_text() {
+    let w = world().await;
+    let def = definition(&w, "wf", vec![task("a", w.agent, &[])]).await;
+    // Never had one, and had one that was removed.
+    let never = bare_user(&w, false).await;
+    let removed = member(&w, "admin").await;
+    w.db.sql()
+        .await
+        .execute(
+            "DELETE FROM membership WHERE user_id = $1",
+            &[&removed.user_id],
+        )
+        .await
+        .unwrap();
+    for by in [&never, &removed] {
+        let run = submit_as(&w, def, by).await;
+        assert_refused(&w, &run, by).await;
+    }
+    assert_nothing_started(&w).await;
+    w.db.drop_database().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t12b26u_a_submitter_lowered_to_viewer_fails_the_run_with_the_constant_text() {
+    let w = world().await;
+    let def = definition(&w, "wf", vec![task("a", w.agent, &[])]).await;
+    let by = member(&w, "admin").await;
+    w.db.sql()
+        .await
+        .execute(
+            "UPDATE membership SET role = 'viewer' WHERE user_id = $1",
+            &[&by.user_id],
+        )
+        .await
+        .unwrap();
+    let run = submit_as(&w, def, &by).await;
+    assert_refused(&w, &run, &by).await;
+    assert_nothing_started(&w).await;
+    w.db.drop_database().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t12b26u_every_role_that_holds_run_submit_passes_at_any_level_of_the_chain() {
+    let w = world().await;
+    let def = definition(&w, "wf", vec![task("a", w.agent, &[])]).await;
+    for role in ["admin", "maintainer", "operator"] {
+        let by = member(&w, role).await;
+        assert_passed(&submit_as(&w, def, &by).await);
+    }
+    // A role on only the organization, only the workspace, only the project.
+    let chain = [
+        (None, None),
+        (Some(w.workspace), None),
+        (Some(w.workspace), Some(w.project)),
+    ];
+    for scope in chain {
+        let by = bare_user(&w, false).await;
+        grant(&w, &by, w.org, scope, "operator").await;
+        assert_passed(&submit_as(&w, def, &by).await);
+    }
+    // An organization admin whose project role was removed still passes; with the project role
+    // lowered to viewer it passes too (the roles of the chain are a union).
+    let by = member(&w, "admin").await;
+    grant(
+        &w,
+        &by,
+        w.org,
+        (Some(w.workspace), Some(w.project)),
+        "viewer",
+    )
+    .await;
+    assert_passed(&submit_as(&w, def, &by).await);
+    w.db.sql()
+        .await
+        .execute(
+            "DELETE FROM membership WHERE user_id = $1 AND project_id IS NOT NULL",
+            &[&by.user_id],
+        )
+        .await
+        .unwrap();
+    let again = definition(&w, "wf2", vec![task("a", w.agent, &[])]).await;
+    assert_passed(&submit_as(&w, again, &by).await);
+    w.db.drop_database().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t12b26u_roles_of_sibling_scopes_count_for_nothing() {
+    let w = world().await;
+    let s = siblings(&w).await;
+    let def = definition(&w, "wf", vec![task("a", w.agent, &[])]).await;
+    let cases = [
+        ("other project", w.org, (Some(w.workspace), Some(s.project))),
+        ("other workspace", w.org, (Some(s.workspace), None)),
+        (
+            "project of another workspace",
+            w.org,
+            (Some(s.workspace), Some(s.workspace_project)),
+        ),
+        ("other organization", s.org, (None, None)),
+        (
+            "workspace of another organization",
+            s.org,
+            (Some(s.org_workspace), None),
+        ),
+        (
+            "project of another organization",
+            s.org,
+            (Some(s.org_workspace), Some(s.org_project)),
+        ),
+    ];
+    for (what, org, scope) in cases {
+        let by = bare_user(&w, false).await;
+        grant(&w, &by, org, scope, "admin").await;
+        let run = submit_as(&w, def, &by).await;
+        assert_eq!(run.state.as_str(), "failed", "{what}");
+        assert_refused(&w, &run, &by).await;
+    }
+    // A viewer on the chain with an admin on a sibling project is still a viewer.
+    let by = bare_user(&w, false).await;
+    grant(&w, &by, w.org, (None, None), "viewer").await;
+    grant(
+        &w,
+        &by,
+        w.org,
+        (Some(w.workspace), Some(s.project)),
+        "admin",
+    )
+    .await;
+    assert_refused(&w, &submit_as(&w, def, &by).await, &by).await;
+    assert_nothing_started(&w).await;
+    w.db.drop_database().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t12b26u_an_installation_admin_without_a_membership_is_refused() {
+    let w = world().await;
+    let def = definition(&w, "wf", vec![task("a", w.agent, &[])]).await;
+    let by = bare_user(&w, true).await;
+    let run = submit_as(&w, def, &by).await;
+    assert_refused(&w, &run, &by).await;
+    assert_nothing_started(&w).await;
+    w.db.drop_database().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t12b26u_the_first_user_disabled_and_the_run_resent_by_an_allowed_user_still_fails() {
+    let w = world().await;
+    let def = definition(&w, "wf", vec![task("a", w.agent, &[])]).await;
+    let first = member(&w, "admin").await;
+    let second = member(&w, "admin").await;
+    let run = left_in_created(&w, def, "k", &first).await;
+    w.db.sql()
+        .await
+        .execute(
+            "UPDATE app_user SET status = 'disabled' WHERE id = $1",
+            &[&first.user_id],
+        )
+        .await
+        .unwrap();
+    let taken = w
+        .state
+        .workflow
+        .submit_run(&request(&w, def, "k", &second))
+        .await
+        .unwrap();
+    assert_eq!(taken.id.as_uuid(), run);
+    assert_eq!(taken.submitted_by.as_uuid(), first.user_id);
+    assert_refused(&w, &taken, &first).await;
+    assert_nothing_started(&w).await;
+    w.db.drop_database().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t12b26u_a_bad_submitter_and_a_bad_definition_give_the_submitter_code() {
+    let w = world().await;
+    let def = definition(&w, "wf", vec![task("a", w.agent, &[])]).await;
+    // Versions are immutable by a trigger: the test database drops it to store a bad spec.
+    w.db.run("ALTER TABLE workflow_definition DISABLE TRIGGER workflow_definition_archive_only")
+        .await;
+    w.db.run(&format!(
+        "UPDATE workflow_definition SET spec = '{{}}' WHERE id = '{def}'"
+    ))
+    .await;
+    // The control: an allowed submitter reaches the definition and fails there.
+    let allowed = member(&w, "admin").await;
+    let run = submit_as(&w, def, &allowed).await;
+    assert_eq!(
+        run.failure.expect("failure")["code"],
+        "validation.definition"
+    );
+    // Disabled and bad definition: the submitter first.
+    let by = member(&w, "admin").await;
+    w.db.sql()
+        .await
+        .execute(
+            "UPDATE app_user SET status = 'disabled' WHERE id = $1",
+            &[&by.user_id],
+        )
+        .await
+        .unwrap();
+    let run = submit_as(&w, def, &by).await;
+    assert_refused(&w, &run, &by).await;
+    w.db.drop_database().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t12b26u_an_unknown_role_string_is_an_error_and_never_a_role() {
+    let w = world().await;
+    let def = definition(&w, "wf", vec![task("a", w.agent, &[])]).await;
+    let by = member(&w, "admin").await;
+    // The CHECK of the column refuses such a row: the test database drops it.
+    w.db.run("ALTER TABLE membership DROP CONSTRAINT membership_role_check")
+        .await;
+    w.db.sql()
+        .await
+        .execute(
+            "UPDATE membership SET role = 'superuser' WHERE user_id = $1",
+            &[&by.user_id],
+        )
+        .await
+        .unwrap();
+    let key = format!("k-{}", by.user_id.simple());
+    let run = left_in_created(&w, def, &key, &by).await;
+    let out = w
+        .state
+        .workflow
+        .submit_run(&request(&w, def, &key, &by))
+        .await;
+    assert!(matches!(out, Err(Error::Store(_))), "{out:?}");
+    assert_validating_untouched(&w, run).await;
+    w.db.drop_database().await;
+}
+
+/// A run that a failed step left alone: still `validating`, no failure, no `ended_at`, no task.
+async fn assert_validating_untouched(w: &World, run: Uuid) {
+    let row = text_rows(
+        w,
+        "SELECT state, COALESCE(failure::text, 'null'), (ended_at IS NULL)::text
+           FROM workflow_run WHERE id = $1",
+        Some(run),
+    )
+    .await;
+    assert_eq!(row, [["validating", "null", "true"]]);
+    let types: Vec<String> = events(w, run)
+        .await
+        .into_iter()
+        .map(|e| e[1].clone())
+        .collect();
+    assert_eq!(types, ["WORKFLOW_RUN_STATE_CHANGED"], "only R2");
+    assert_nothing_started(w).await;
+}
+
+/// A change to the submitter that another transaction holds uncommitted. Both are the plainest
+/// UPDATE of the row, the mode a disable or a change of a role takes at least (no `FOR UPDATE`).
+#[derive(Clone, Copy, Debug)]
+enum Change {
+    Disable,
+    Demote,
+}
+
+impl Change {
+    fn sql(self) -> &'static str {
+        match self {
+            Change::Disable => "UPDATE app_user SET status = 'disabled' WHERE id = $1",
+            Change::Demote => "UPDATE membership SET role = 'viewer' WHERE user_id = $1",
+        }
+    }
+}
+
+async fn backend_pid(c: &wb_store::db::Conn) -> i32 {
+    c.query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0)
+}
+
+/// Waits until a backend is blocked by `blocker` (the lock manager, not a sleep that guesses) and
+/// returns its pid. A task that ended did not wait.
+async fn blocked_by<T>(
+    obs: &wb_store::db::Conn,
+    blocker: i32,
+    task: &tokio::task::JoinHandle<T>,
+) -> i32 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(r) = obs
+            .query_opt(
+                "SELECT l.pid FROM pg_locks l
+                  WHERE NOT l.granted AND $1::int = ANY (pg_blocking_pids(l.pid)) LIMIT 1",
+                &[&blocker],
+            )
+            .await
+            .unwrap()
+        {
+            return r.get(0);
+        }
+        assert!(!task.is_finished(), "the task ended without waiting");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "nothing waits for the lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// A backend with its own pool of the owner role, for the sessions that hold and observe locks.
+async fn sessions(w: &World) -> Db {
+    Db::connect(&w.db.owner_url, 6).await.expect("owner pool")
+}
+
+async fn held_change_then(change: Change, commit: bool) {
+    let w = world().await;
+    let def = definition(&w, "wf", vec![task("a", w.agent, &[])]).await;
+    let by = member(&w, "admin").await;
+    let run = left_in_created(&w, def, "k", &by).await;
+    let pool = sessions(&w).await;
+    let (holder, obs) = (pool.client().await.unwrap(), pool.client().await.unwrap());
+    holder.batch_execute("BEGIN").await.unwrap();
+    holder.execute(change.sql(), &[&by.user_id]).await.unwrap();
+    let holder_pid = backend_pid(&holder).await;
+    let step = tokio::spawn({
+        let backend = Arc::clone(&w.state.workflow);
+        let req = request(&w, def, "k", &by);
+        async move { backend.submit_run(&req).await }
+    });
+    blocked_by(&obs, holder_pid, &step).await;
+    // The step waits in transaction 3: transaction 2 committed `validating`.
+    let state = text_rows(
+        &w,
+        "SELECT state FROM workflow_run WHERE id = $1",
+        Some(run),
+    )
+    .await;
+    assert_eq!(state, [["validating"]], "{change:?}");
+    holder
+        .batch_execute(if commit { "COMMIT" } else { "ROLLBACK" })
+        .await
+        .unwrap();
+    let done = step.await.unwrap().expect("submit");
+    if commit {
+        assert_refused(&w, &done, &by).await;
+        assert_nothing_started(&w).await;
+    } else {
+        assert_passed(&done);
+    }
+    drop((holder, obs, pool));
+    w.db.drop_database().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t12b26u_a_disable_in_flight_makes_the_step_wait_and_the_run_fails_after_its_commit() {
+    held_change_then(Change::Disable, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t12b26u_a_disable_in_flight_makes_the_step_wait_and_the_run_passes_after_its_rollback() {
+    held_change_then(Change::Disable, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t12b26u_a_demotion_in_flight_makes_the_step_wait_and_the_run_fails_after_its_commit() {
+    held_change_then(Change::Demote, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t12b26u_a_demotion_in_flight_makes_the_step_wait_and_the_run_passes_after_its_rollback() {
+    held_change_then(Change::Demote, false).await;
+}
+
+/// The reverse: the check has read the submitter and waits for a later row (the counter of the run
+/// stream, which R4 and R3 write after the check), so it still holds its locks. A disable and a
+/// change of a role must then wait for the check: the mode is `FOR SHARE`, which conflicts with
+/// both (`FOR KEY SHARE` conflicts with neither).
+async fn change_waits_for_the_check(change: Change) {
+    let w = world().await;
+    let def = definition(&w, "wf", vec![task("a", w.agent, &[])]).await;
+    let by = member(&w, "admin").await;
+    let run = left_in_created(&w, def, "k", &by).await;
+    // The state that a crash after transaction 2 leaves.
+    w.db.run(&format!(
+        "UPDATE workflow_run SET state = 'validating' WHERE id = '{run}'"
+    ))
+    .await;
+    let pool = sessions(&w).await;
+    let (holder, obs, other) = (
+        pool.client().await.unwrap(),
+        pool.client().await.unwrap(),
+        pool.client().await.unwrap(),
+    );
+    holder.batch_execute("BEGIN").await.unwrap();
+    holder
+        .execute(
+            "SELECT 1 FROM event_stream WHERE stream_id = $1 FOR UPDATE",
+            &[&run],
+        )
+        .await
+        .unwrap();
+    let holder_pid = backend_pid(&holder).await;
+    let step = tokio::spawn({
+        let backend = Arc::clone(&w.state.workflow);
+        let req = request(&w, def, "k", &by);
+        async move { backend.submit_run(&req).await }
+    });
+    let step_pid = blocked_by(&obs, holder_pid, &step).await;
+    let other_pid = backend_pid(&other).await;
+    let change_task = tokio::spawn({
+        let user = by.user_id;
+        async move { other.execute(change.sql(), &[&user]).await }
+    });
+    // The change waits for the transaction of the check, not for the holder.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let waits: bool = obs
+            .query_one(
+                "SELECT $2::int = ANY (pg_blocking_pids($1::int))",
+                &[&other_pid, &step_pid],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        if waits {
+            break;
+        }
+        assert!(
+            !change_task.is_finished(),
+            "{change:?} did not wait for the check"
+        );
+        assert!(std::time::Instant::now() < deadline, "{change:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    holder.batch_execute("ROLLBACK").await.unwrap();
+    // The check read the roles before the change: the run passes, and the change lands after it.
+    assert_passed(&step.await.unwrap().expect("submit"));
+    assert_eq!(change_task.await.unwrap().expect("change"), 1);
+    drop((holder, obs, pool));
+    w.db.drop_database().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t12b26u_a_disable_waits_for_the_check_while_it_holds_its_locks() {
+    change_waits_for_the_check(Change::Disable).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t12b26u_a_demotion_waits_for_the_check_while_it_holds_its_locks() {
+    change_waits_for_the_check(Change::Demote).await;
+}
+
+/// A lock timeout is an `Err` and a rollback, never a pass and never `validation.submitter`: the
+/// run stays in `validating`, and the same request finishes it later.
+async fn lock_timeout_leaves_the_run(change: Change) {
+    let w = world().await;
+    let def = definition(&w, "wf", vec![task("a", w.agent, &[])]).await;
+    let by = member(&w, "admin").await;
+    let run = left_in_created(&w, def, "k", &by).await;
+    // Serve connections set no `lock_timeout`: this pool does, through the URL.
+    let sep = if w.db.app_url.contains('?') { '&' } else { '?' };
+    let url = format!("{}{sep}options=-c%20lock_timeout%3D300ms", w.db.app_url);
+    let short = NativeBackend::new(
+        Arc::new(Db::connect(&url, 4).await.expect("app role")),
+        crate::policy::freeze::freeze,
+        crate::policy::project_for_execution,
+        crate::node_gateway::encode_payload,
+        crate::policy::may_submit,
+        true,
+    );
+    let pool = sessions(&w).await;
+    let holder = pool.client().await.unwrap();
+    holder.batch_execute("BEGIN").await.unwrap();
+    holder.execute(change.sql(), &[&by.user_id]).await.unwrap();
+    let out = short.submit_run(&request(&w, def, "k", &by)).await;
+    assert!(matches!(out, Err(Error::Store(_))), "{change:?}: {out:?}");
+    assert_validating_untouched(&w, run).await;
+    holder.batch_execute("ROLLBACK").await.unwrap();
+    let done = w
+        .state
+        .workflow
+        .submit_run(&request(&w, def, "k", &by))
+        .await
+        .expect("the same request finishes the run");
+    assert_eq!(done.id.as_uuid(), run);
+    assert_passed(&done);
+    drop((holder, pool));
+    w.db.drop_database().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t12b26u_a_lock_timeout_on_the_user_leaves_the_run_in_validating() {
+    lock_timeout_leaves_the_run(Change::Disable).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t12b26u_a_lock_timeout_on_the_membership_leaves_the_run_in_validating() {
+    lock_timeout_leaves_the_run(Change::Demote).await;
 }
