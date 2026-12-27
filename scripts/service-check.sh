@@ -157,27 +157,38 @@ scripts/pg-test-cluster.sh start
 eval "$(scripts/pg-test-cluster.sh env)"
 
 step "cargo test s_service"
-# To a file, then shown, so that the list of tests that ran can be read (a key below that did not run fails the job).
-log=$(mktemp)
-rc=0
-cargo test -p wb-acceptance --test s_service -- --ignored --test-threads=1 >"$log" 2>&1 || rc=$?
-cat "$log"
-[ "$rc" -eq 0 ] || die "cargo test s_service failed (rc=$rc)"
-
-# The tests of WB-012 12E-08 .. 12E-10 (docs/specs/WB-012-tasks-2.md T15): each name must have run once and passed. A test that
-# was renamed, removed or never compiled is a failure, never a smaller run. They exist on Linux only (cfg_attr in s_service.rs).
+# The three tests of WB-012 12E-08 .. 12E-10 (docs/specs/WB-012-tasks-2.md T15) run on their own below, one cargo call each,
+# so they are left out of this run. Every other ignored test of s_service.rs runs here.
 wb012_keys=(s_wb012_e08_ s_wb012_e09_ s_wb012_e10_)
+skips=()
+for key in "${wb012_keys[@]}"; do skips+=(--skip "$key"); done
+cargo test -p wb-acceptance --test s_service -- --ignored --test-threads=1 "${skips[@]}" || die "cargo test s_service failed"
+
+# Each key must run once and pass: a test that was renamed, removed or never compiled is a failure, never a smaller run.
+# The proof is the line "test result: ok. 1 passed; 0 failed" of the call of that one test by its exact name, not a line of the
+# output of the test itself (these tests print while they run, so the place of its own "ok" is not fixed). The tests exist on
+# Linux only (cfg_attr in s_service.rs).
 if [ "$os" = linux ]; then
-  step "keys 12E-08 .. 12E-10"
   e_missing=0
   for key in "${wb012_keys[@]}"; do
-    n=$(grep -cE "^test ${key}[a-z0-9_]+ \.\.\. ok\$" "$log" || true)
-    if [ "$n" -eq 1 ]; then
-      echo "service-check: KEY $key PASS"
+    step "key $key"
+    mapfile -t found < <(awk -v p="$key" '/^(async )?fn / { n = $0; sub(/^(async )?fn /, "", n); sub(/\(.*/, "", n); if (index(n, p) == 1) print n }' crates/wb-acceptance/tests/s_service.rs)
+    if [ "${#found[@]}" -ne 1 ]; then
+      echo "service-check: KEY $key MISSING (NOT RUN: ${#found[@]} tests of s_service.rs start with $key, expected 1)"
+      e_missing=$((e_missing + 1))
+      continue
+    fi
+    log=$(mktemp)
+    rc=0
+    cargo test -p wb-acceptance --test s_service -- --include-ignored --exact "${found[0]}" --test-threads=1 >"$log" 2>&1 || rc=$?
+    cat "$log"
+    if [ "$rc" -eq 0 ] && grep -qE '^test result: ok\. 1 passed; 0 failed;' "$log"; then
+      echo "service-check: KEY $key PASS (${found[0]})"
     else
-      echo "service-check: KEY $key MISSING (NOT RUN: $n passed tests start with $key, expected exactly 1)"
+      echo "service-check: KEY $key FAIL (${found[0]}: rc=$rc, no line 'test result: ok. 1 passed; 0 failed')"
       e_missing=$((e_missing + 1))
     fi
+    rm -f "$log"
   done
   [ "$e_missing" -eq 0 ] || die "$e_missing of the 3 keys s_wb012_e08_ .. s_wb012_e10_ did not run and pass"
 else
@@ -185,5 +196,4 @@ else
     echo "service-check: KEY $key NOT RUN (these tests exist on Linux only; the job service-linux runs them)"
   done
 fi
-rm -f "$log"
 echo "service-check: $os passed"

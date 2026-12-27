@@ -1844,26 +1844,35 @@ async fn s_wb012_e09_a_fork_bomb_does_not_stop_the_heartbeats_or_a_second_execut
     let cgroup = bomb.cgroup();
 
     bomb.go(bomb.pids);
-    // About the middle of the watch the second execution is offered. It ends while the bomb runs.
+    // About the middle of the watch the second execution is offered. It must start and end while
+    // the bomb runs: its own clock marks are taken, and `None` below would mean "never offered".
     let second = installed.node.command(dump());
-    let watched = watch_pids(&installed, &bomb, async || installed.offer(&second)).await;
-    let alive = cgroup.number("pids.current");
-    // The bomb really reached its limit while the second execution ran.
-    let events = cgroup.events("pids.events");
+    let offered_at = std::cell::Cell::new(None);
+    let watched = watch_pids(&installed, &bomb, async || {
+        offered_at.set(Some(Instant::now()));
+        installed.offer(&second);
+    })
+    .await;
+    let offered_at = offered_at.get();
     let (after, _) = installed.closed(&second).await;
-    // Still running: the second execution ended while the bomb held its limit.
+    let closed_at = Instant::now();
+    // The bomb is read after the second execution ended: still there, and at its limit.
     let still = cgroup.number("pids.current");
+    let events = cgroup.events("pids.events");
+    // `failure()` is `None` when the second execution has no `EXECUTION_FAILED`: it succeeded.
     fact(format_args!(
-        "12E-09: longest gap between heartbeats {:?}; second execution: {:?}",
+        "12E-09: longest gap between heartbeats {:?}; second execution offered {:?} before its end, \
+         worker {:?}, failure {:?}, completed {}",
         watched.longest_gap,
-        after.failure()
+        offered_at.map(|at| closed_at.duration_since(at)),
+        after.started.as_ref().map(|w| w.isolation.as_str()),
+        after.failure(),
+        count(&after.worker, Kind::ExecutionCompleted)
     ));
+    let stop_at = Instant::now();
     let (_, found) = bomb.stop(&installed).await;
 
-    assert!(
-        !watched.gone && alive.is_some() && still.is_some(),
-        "the bomb ended early"
-    );
+    assert!(!watched.gone && still.is_some(), "the bomb ended early");
     bomb_report_holds(&found);
     assert!(
         events.get("max").copied().unwrap_or(0) > 0,
@@ -1871,6 +1880,21 @@ async fn s_wb012_e09_a_fork_bomb_does_not_stop_the_heartbeats_or_a_second_execut
     );
     // Stopped by the test: it was still running when the second execution ended.
     assert_eq!(found["ended"], "stop gate", "{found}");
+    // The second execution was really measured: offered while the bomb ran, its worker started in
+    // the sandbox (a rejected or never started command has no worker), and it ended before the stop.
+    assert!(
+        offered_at.is_some_and(|at| at < closed_at && closed_at < stop_at),
+        "the second execution was not offered during the watch: {offered_at:?}"
+    );
+    let worker = after
+        .started
+        .as_ref()
+        .expect("WORKER_STARTED of the second execution");
+    assert_eq!(worker.isolation, "process", "the second execution");
+    assert!(
+        after.exited.is_some(),
+        "WORKER_EXITED of the second execution is missing"
+    );
     assert!(
         watched.longest_gap <= INTERVAL * 3,
         "a gap of {:?} between heartbeats",

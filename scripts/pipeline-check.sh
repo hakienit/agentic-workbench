@@ -570,10 +570,13 @@ key_tests() {  # key_tests <tests file> <prefix>: how many functions of the file
 chk_key_list() {  # chk_key_list <script> <tests file> <list line> <fragment> <prefix>...
   chk_file "$1" || return 1
   chk_file "$2" || return 1
-  local script=$1 tests=$2 line=$3 frag=$4 k
+  local script=$1 tests=$2 line=$3 frag=$4 k f
   shift 4
   [ "$(grep -cxF -- "$line" "$script" || true)" -eq 1 ] || { reason="$script lacks the exact line: $line"; return 1; }
-  grep -qF -- "$frag" "$script" || { reason="$script lacks: $frag"; return 1; }
+  # the fragment is one text or several lines; every line must stand in the script
+  while IFS= read -r f; do
+    grep -qF -- "$f" "$script" || { reason="$script lacks: $f"; return 1; }
+  done <<<"$frag"
   for k in "$@"; do
     [ "$(key_tests "$tests" "$k")" -eq 1 ] || { reason="$tests has not exactly 1 test that starts with $k"; return 1; }
   done
@@ -1825,7 +1828,7 @@ s_service() {
   # shellcheck disable=SC2016  # text of the script, not an expansion
   local e_frag='[ "$e_pass" -ne 8 ]' s_line='wb012_keys=(s_wb012_e08_ s_wb012_e09_ s_wb012_e10_)'
   # shellcheck disable=SC2016
-  local s_frag='for key in "${wb012_keys[@]}"; do'
+  local s_frag='-- --include-ignored --exact "${found[0]}" --test-threads=1'$'\n''grep -qE '"'"'^test result: ok\. 1 passed; 0 failed;'"'"' "$log"'
   local e_keys="t12e01p_ t12e02p_ t12e03p_ t12e04p_ t12e05p_ t12e06p_ t12e07p_ t12e22p_" s_keys="s_wb012_e08_ s_wb012_e09_ s_wb012_e10_"
   local sbx_t="$root/crates/wb-acceptance/tests/d_sandbox.rs" svc_t="$root/crates/wb-acceptance/tests/s_service.rs"
   st_reset
@@ -1859,8 +1862,11 @@ s_service() {
       st_bad chk_key_list "$root/scripts/service-check.sh" "$fx/kl-svc-notest-$k.rs" "$s_line" "$s_frag" $s_keys
     done
     # shellcheck disable=SC2016  # text of the script, not an expansion
-    grep -vF -- '"${wb012_keys[@]}"' "$root/scripts/service-check.sh" >"$fx/kl-svc-unused.sh" || true
-    st_bad chk_key_list "$fx/kl-svc-unused.sh" "$svc_t" "$s_line" "$s_frag" $s_keys
+    # the call of one test by its exact name, and the check of its result line, each taken out
+    grep -vF -- '--include-ignored --exact' "$root/scripts/service-check.sh" >"$fx/kl-svc-nocall.sh" || true
+    st_bad chk_key_list "$fx/kl-svc-nocall.sh" "$svc_t" "$s_line" "$s_frag" $s_keys
+    grep -vF -- 'test result: ok' "$root/scripts/service-check.sh" >"$fx/kl-svc-noresult.sh" || true
+    st_bad chk_key_list "$fx/kl-svc-noresult.sh" "$svc_t" "$s_line" "$s_frag" $s_keys
   }
   # shellcheck disable=SC2086
   crit 4A-16 key-list-service-check chk_key_list "$root/scripts/service-check.sh" "$svc_t" "$s_line" "$s_frag" $s_keys
