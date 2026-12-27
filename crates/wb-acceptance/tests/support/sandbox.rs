@@ -47,8 +47,9 @@ pub fn guard_allows(
     has_option && is_linux && is_not_root
 }
 
-/// The first statement of every test that changes the machine: nothing is run, read or written
-/// before it. This checks only the hosted condition.
+/// The first statement of every ignored test of `s_service.rs`: nothing is run, read or written
+/// before it. This checks only the hosted condition; `d_*.rs` call `guard_machine()` instead
+/// (hosted condition, or the option of WB-012 3.4).
 pub fn guard() {
     let id = Command::new("/usr/bin/id").arg("-un").output().expect("id");
     let user = String::from_utf8_lossy(&id.stdout);

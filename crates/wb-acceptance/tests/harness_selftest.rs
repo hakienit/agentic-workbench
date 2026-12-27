@@ -1895,10 +1895,31 @@ const CHANGES_THE_MACHINE: &[&str] = &[
     "umount",
 ];
 
-/// Files whose every ignored test changes the machine (they install the daemon, load a profile,
-/// mount, or start a unit), whatever words the body holds. Not a machine test: nothing here.
-const ALL_IGNORED_ARE_MACHINE_TESTS: &[&str] = &["d_sandbox.rs", "d_container.rs", "s_service.rs"];
-const NOT_MACHINE_TESTS: &[&str] = &["the_probe_agent_reports_error_numbers"];
+// What this scan is, and is not. It is a TEXT scan of `tests/*.rs`, a net against a forgotten guard, not a proof
+// that no test changes the machine. It does not see:
+// - a test made by a macro, or an `unsafe fn` test;
+// - a test file in a subfolder of `tests/`;
+// - a local function named `guard_machine` (or `guard`) that shadows the real one: the first statement is
+//   compared by text;
+// - a helper whose name is not in `CHANGES_THE_MACHINE`, or a local helper that runs `Command::new("sudo")` under
+//   another name, in a file that is not one of the named machine files (`d_*.rs` and `s_service.rs` are held
+//   to the guard in every ignored test, so a new `d_` file cannot slip through; a file with another name can).
+// - a test that is not ignored, in any file but the three named in `NAMED_MACHINE_FILES`.
+// The proof that `guard_machine` itself refuses is `t12e20_guard_machine_refuses_in_a_child_process`.
+
+/// The files whose ignored tests are all machine tests, whatever words the body holds: every `d_*.rs` (a sandbox,
+/// container or supervisor test installs the daemon, loads a profile, mounts or starts a container) and
+/// `s_service.rs` (units). A named exception is in `NOT_MACHINE_TESTS`.
+fn every_ignored_test_is_a_machine_test(file: &str) -> bool {
+    file.starts_with("d_") || file == "s_service.rs"
+}
+
+/// The files in which a test that is NOT ignored must not hold a word of the list either.
+const NAMED_MACHINE_FILES: &[&str] = &["d_sandbox.rs", "d_container.rs", "s_service.rs"];
+
+/// (file, test): changes nothing. By the pair, so a new test of the same name elsewhere is not excused.
+const NOT_MACHINE_TESTS: &[(&str, &str)] =
+    &[("d_sandbox.rs", "the_probe_agent_reports_error_numbers")];
 
 struct TestFn<'a> {
     name: &'a str,
@@ -1979,10 +2000,11 @@ fn unguarded(file: &str, source: &str) -> Vec<String> {
     } else {
         "guard_machine();"
     };
-    let whole = ALL_IGNORED_ARE_MACHINE_TESTS.contains(&file);
+    let whole = every_ignored_test_is_a_machine_test(file);
+    let named = NAMED_MACHINE_FILES.contains(&file);
     test_fns(source)
         .into_iter()
-        .filter(|t| !NOT_MACHINE_TESTS.contains(&t.name))
+        .filter(|t| !NOT_MACHINE_TESTS.contains(&(file, t.name)))
         .filter_map(|t| {
             let code: Vec<&str> = t
                 .body
@@ -1993,7 +2015,7 @@ fn unguarded(file: &str, source: &str) -> Vec<String> {
             let text = code.join("\n");
             let words = CHANGES_THE_MACHINE.iter().any(|word| text.contains(word));
             let what = if !t.ignored {
-                (whole && words).then_some(" (not ignored)")
+                (named && words).then_some(" (not ignored)")
             } else {
                 ((whole || words) && code.first() != Some(&call)).then_some("")
             }?;
@@ -2016,14 +2038,14 @@ fn t12e20_the_scan_for_the_guard_finds_a_test_without_it() {
     let doc_only =
         "/// not ignored, a doc line\n#[test]\nfn t12e_unit() {\n    sysctl(\"a\", \"b\");\n}\n";
 
-    assert_eq!(unguarded("d_x.rs", bare), ["d_x.rs:2 t12e_new"]);
-    assert!(unguarded("d_x.rs", guarded).is_empty());
-    assert_eq!(unguarded("d_x.rs", late), ["d_x.rs:2 t12e_new"]);
-    assert_eq!(unguarded("d_x.rs", on_hosts), ["d_x.rs:3 t12e_new"]);
-    assert_eq!(unguarded("d_x.rs", cfg), ["d_x.rs:5 s_new"]);
-    assert!(unguarded("d_x.rs", quiet).is_empty());
-    assert!(unguarded("d_x.rs", not_ignored).is_empty());
-    assert!(unguarded("d_x.rs", doc_only).is_empty());
+    assert_eq!(unguarded("e_x.rs", bare), ["e_x.rs:2 t12e_new"]);
+    assert!(unguarded("e_x.rs", guarded).is_empty());
+    assert_eq!(unguarded("e_x.rs", late), ["e_x.rs:2 t12e_new"]);
+    assert_eq!(unguarded("e_x.rs", on_hosts), ["e_x.rs:3 t12e_new"]);
+    assert_eq!(unguarded("e_x.rs", cfg), ["e_x.rs:5 s_new"]);
+    assert!(unguarded("e_x.rs", quiet).is_empty());
+    assert!(unguarded("e_x.rs", not_ignored).is_empty());
+    assert!(unguarded("e_x.rs", doc_only).is_empty());
     // The hosted-only `guard()` is not the guard of `d_*`, and the option guard is not `s_service.rs`'s.
     let hosted_only = guarded.replace("guard_machine", "guard");
     assert_eq!(
@@ -2034,6 +2056,21 @@ fn t12e20_the_scan_for_the_guard_finds_a_test_without_it() {
     assert_eq!(
         unguarded("s_service.rs", guarded),
         ["s_service.rs:2 t12e_new"]
+    );
+    // A new `d_` file: an ignored test without the guard is flagged whatever it holds; a pair exception holds
+    // for its own file only.
+    assert_eq!(unguarded("d_new.rs", quiet), ["d_new.rs:2 not_machine"]);
+    assert!(unguarded("d_new.rs", &quiet.replace("let x = 1;", "guard_machine();")).is_empty());
+    let probe =
+        "#[ignore = \"j\"]\nfn the_probe_agent_reports_error_numbers() {\n    let x = 1;\n}\n";
+    assert!(unguarded("d_sandbox.rs", probe).is_empty());
+    assert_eq!(
+        unguarded("d_container.rs", probe),
+        ["d_container.rs:2 the_probe_agent_reports_error_numbers"]
+    );
+    assert_eq!(
+        unguarded("d_new.rs", probe),
+        ["d_new.rs:2 the_probe_agent_reports_error_numbers"]
     );
     // In the three files, an ignored test is a machine test whatever words it holds.
     assert_eq!(
@@ -2052,35 +2089,35 @@ fn t12e20_the_scan_for_the_guard_finds_a_test_without_it() {
         unguarded("s_service.rs", plain),
         ["s_service.rs:2 t_plain (not ignored)"]
     );
-    assert!(unguarded("d_x.rs", plain).is_empty());
+    assert!(unguarded("e_x.rs", plain).is_empty());
     // The same word inside an ignored test is flagged by the guard rule.
     let sudo = "#[ignore = \"j\"]\nasync fn t_sudo() {\n    Command::new(\"sudo\");\n}\n";
-    assert_eq!(unguarded("d_x.rs", sudo), ["d_x.rs:2 t_sudo"]);
+    assert_eq!(unguarded("e_x.rs", sudo), ["e_x.rs:2 t_sudo"]);
     // `pub fn` and `pub(crate) async fn`.
     let public = "#[ignore = \"j\"]\npub fn t_pub() {\n    sysctl(\"a\", \"b\");\n}\n";
     let public_crate =
         "#[ignore = \"j\"]\npub(crate) async fn t_pub() {\n    sysctl(\"a\", \"b\");\n}\n";
-    assert_eq!(unguarded("d_x.rs", public), ["d_x.rs:2 t_pub"]);
-    assert_eq!(unguarded("d_x.rs", public_crate), ["d_x.rs:2 t_pub"]);
+    assert_eq!(unguarded("e_x.rs", public), ["e_x.rs:2 t_pub"]);
+    assert_eq!(unguarded("e_x.rs", public_crate), ["e_x.rs:2 t_pub"]);
     // Indentation inside a `mod`.
     let inside = "mod m {\n    #[ignore = \"j\"]\n    async fn t_in() {\n        sysctl(\"a\", \"b\");\n    }\n}\n";
-    assert_eq!(unguarded("d_x.rs", inside), ["d_x.rs:3 t_in"]);
+    assert_eq!(unguarded("e_x.rs", inside), ["e_x.rs:3 t_in"]);
     let inside_ok = inside.replace("sysctl", "guard_machine();\n        sysctl");
-    assert!(unguarded("d_x.rs", &inside_ok).is_empty());
+    assert!(unguarded("e_x.rs", &inside_ok).is_empty());
     // `ignore` apart from its `fn`: a blank line, a comment, or other attributes between.
     let blank =
         "#[ignore = \"j\"]\n\n#[tokio::test]\nasync fn t_blank() {\n    sysctl(\"a\", \"b\");\n}\n";
     let other = "#[ignore = \"j\"]\n#[tokio::test]\n#[allow(unused)]\nasync fn t_other() {\n    sysctl(\"a\", \"b\");\n}\n";
     let between = "#[ignore = \"j\"]\n// why\n/// doc\nasync fn t_between() {\n    sysctl(\"a\", \"b\");\n}\n";
     let cfg_first = "#[cfg_attr(\n    target_os = \"linux\",\n    ignore = \"x\"\n)]\n\n#[tokio::test]\nasync fn t_cfg() {\n    sysctl(\"a\", \"b\");\n}\n";
-    assert_eq!(unguarded("d_x.rs", blank), ["d_x.rs:4 t_blank"]);
-    assert_eq!(unguarded("d_x.rs", other), ["d_x.rs:4 t_other"]);
-    assert_eq!(unguarded("d_x.rs", between), ["d_x.rs:4 t_between"]);
-    assert_eq!(unguarded("d_x.rs", cfg_first), ["d_x.rs:7 t_cfg"]);
+    assert_eq!(unguarded("e_x.rs", blank), ["e_x.rs:4 t_blank"]);
+    assert_eq!(unguarded("e_x.rs", other), ["e_x.rs:4 t_other"]);
+    assert_eq!(unguarded("e_x.rs", between), ["e_x.rs:4 t_between"]);
+    assert_eq!(unguarded("e_x.rs", cfg_first), ["e_x.rs:7 t_cfg"]);
     // Code between the attributes and an unrelated earlier item ends the search: the `ignore` of the
     // item above is not the `ignore` of this one.
     let apart = "#[ignore = \"j\"]\nfn other_one() {\n    let x = 1;\n}\n\nfn helper() {\n    sysctl(\"a\", \"b\");\n}\n";
-    assert!(unguarded("d_x.rs", apart).is_empty());
+    assert!(unguarded("e_x.rs", apart).is_empty());
 }
 
 #[test]
@@ -2136,4 +2173,60 @@ fn t12e20_every_ignored_test_that_changes_the_machine_starts_with_its_guard() {
             "the scan did not find {prefix} in {file}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 12E-20 (T13b): `guard_machine()` itself refuses, in a process of its own
+// ---------------------------------------------------------------------------------------------
+
+const CHILD_FLAG: &str = "WB_SELFTEST_GUARD_CHILD";
+const CHILD_NAME: &str = "t12e20_guard_machine_child";
+
+/// The body of the child. In a normal run the flag is not set and this does nothing. In the child, the three
+/// variables that the guard reads are removed, so `guard_machine()` must panic; the child prints whether the
+/// helpers were opened and then ends with that panic.
+#[test]
+fn t12e20_guard_machine_child() {
+    if std::env::var_os(CHILD_FLAG).is_none() {
+        return;
+    }
+    let refused = std::panic::catch_unwind(support::sandbox::guard_machine);
+    println!("CHILD accepted={}", support::sandbox::machine_accepted());
+    if let Err(panic) = refused {
+        std::panic::resume_unwind(panic);
+    }
+    println!("CHILD the guard did not refuse");
+}
+
+#[test]
+fn t12e20_guard_machine_refuses_in_a_child_process() {
+    // The child gets none of the variables of the guard, and never the option.
+    let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+        .args(["--exact", CHILD_NAME, "--nocapture", "--test-threads=1"])
+        .env(CHILD_FLAG, "1")
+        .env_remove("WB_SANDBOX_CHECK_MACHINE")
+        .env_remove("WB_SERVICE_TESTS")
+        .env_remove("RUNNER_ENVIRONMENT")
+        .output()
+        .expect("the child test process");
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        !out.status.success(),
+        "the guard did not refuse in the child:\n{stdout}\n{stderr}"
+    );
+    assert!(
+        stderr.contains("refused: this test changes the machine"),
+        "the child failed, but not with the refusal:\n{stdout}\n{stderr}"
+    );
+    assert!(
+        stdout.contains("CHILD accepted=false"),
+        "the helpers were opened or the child did not run the guard:\n{stdout}\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("did not refuse"),
+        "the guard returned in the child:\n{stdout}"
+    );
 }

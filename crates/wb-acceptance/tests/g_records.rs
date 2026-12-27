@@ -749,6 +749,30 @@ const NEEDS_SANDBOX_SECTION: &[Need] = &[
         words: &["169.254.169.254", "`lo`"],
     },
     Need {
+        label: "the address of the DNS test on lo (sandbox-check.sh)",
+        words: &["198.51.100.53/32", "t12e07p_"],
+    },
+    Need {
+        label: "the port setting 53 (sandbox-check.sh)",
+        words: &["net.ipv4.ip_unprivileged_port_start=53"],
+    },
+    Need {
+        label: "the DNS test of container-check.sh: address and port setting 53",
+        words: &[
+            "t12e07k_",
+            "198.51.100.53/32",
+            "ip_unprivileged_port_start` to `53`",
+        ],
+    },
+    Need {
+        label: "the host names a.z and b.z",
+        words: &[
+            "a.z<32 hex digits>.test",
+            "b.z<32 hex digits>.test",
+            "[ab]\\.z[0-9a-f]\\{32\\}\\.test",
+        ],
+    },
+    Need {
         label: "mounts and the profile",
         words: &["mounts", "apparmor profile"],
     },
@@ -816,6 +840,60 @@ fn t12e20_the_operator_text_names_every_setting_and_the_steps_after_a_kill() {
     });
     assert_eq!(uncaught, Vec::<String>::new());
     assert!(section("# nothing\n", SANDBOX_SECTION).is_none());
+}
+
+/// The text without every line that holds `word`: a private copy in memory, never the file.
+fn without_lines_with(text: &str, word: &str) -> String {
+    text.lines()
+        .filter(|l| !l.contains(word))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn t12e20_the_text_check_notices_a_removed_sentence_about_the_address_the_port_or_the_names() {
+    let readme = read("deploy/README.md");
+    let text = section(&readme, SANDBOX_SECTION).expect("the section of T13");
+    assert!(missing(&blocks(text), NEEDS_SANDBOX_SECTION).is_empty());
+    // The sentences that name the address, the port setting and the names are cut from a copy.
+    for (word, labels) in [
+        (
+            "198.51.100.53/32",
+            &[
+                "the address of the DNS test on lo (sandbox-check.sh)",
+                "the DNS test of container-check.sh: address and port setting 53",
+            ][..],
+        ),
+        (
+            "ip_unprivileged_port_start=53",
+            &["the port setting 53 (sandbox-check.sh)"][..],
+        ),
+        (
+            "ip_unprivileged_port_start` to `53`",
+            &["the DNS test of container-check.sh: address and port setting 53"][..],
+        ),
+        ("a.z<32 hex digits>", &["the host names a.z and b.z"][..]),
+    ] {
+        let cut = without_lines_with(text, word);
+        assert_ne!(cut, text, "no line holds '{word}'");
+        let gone = missing(&blocks(&cut), NEEDS_SANDBOX_SECTION);
+        for label in labels {
+            assert!(
+                gone.contains(label),
+                "'{label}' not noticed without '{word}': {gone:?}"
+            );
+        }
+    }
+    // The same function on a text that never had the sentences.
+    let bare = "## Running the sandbox scripts on a machine that is not hosted\n\n- It sets `net.ipv4.ip_unprivileged_port_start=80`.\n";
+    let gone = missing(&blocks(bare), NEEDS_SANDBOX_SECTION);
+    for label in [
+        "the address of the DNS test on lo (sandbox-check.sh)",
+        "the port setting 53 (sandbox-check.sh)",
+        "the host names a.z and b.z",
+    ] {
+        assert!(gone.contains(&label), "{label}: {gone:?}");
+    }
 }
 
 /// The stand-ins of one machine, in a folder of its own. Nothing here reaches the real `sudo`, `systemctl` or `cargo`.
@@ -1354,6 +1432,11 @@ fn t12e20_the_script_prints_what_it_changes_before_the_build() {
                 "net.ipv4.ip_unprivileged_port_start=80",
                 "user.max_user_namespaces=0",
                 "169.254.169.254",
+                "198.51.100.53/32",
+                "net.ipv4.ip_unprivileged_port_start=53",
+                "a.z<32 hex digits>.test",
+                "b.z<32 hex digits>.test",
+                "[ab]\\.z[0-9a-f]\\{32\\}\\.test",
                 "mounts",
                 "AppArmor profile",
                 "/etc/hosts",
@@ -1374,6 +1457,9 @@ fn t12e20_the_script_prints_what_it_changes_before_the_build() {
                 "RESTART DOCKER",
                 "wb-marker.conf",
                 "POINTS NOWHERE",
+                "198.51.100.53/32",
+                "net.ipv4.ip_unprivileged_port_start to 53",
+                "ip addr del 198.51.100.53/32 dev lo",
                 "/etc/hosts",
                 "NOT RESTORED",
                 "kill -9",
@@ -1391,12 +1477,20 @@ fn t12e20_the_script_prints_what_it_changes_before_the_build() {
         let marker = out
             .find("THIS RUN CHANGES THIS MACHINE")
             .unwrap_or_else(|| panic!("{script} printed no list: {out}"));
+        let list = &out[marker..];
         for needle in needles {
             assert!(
-                out[marker..].contains(needle),
+                list.contains(needle),
                 "{script} does not print '{needle}': {out}"
             );
         }
+        // The check notices a list that lacks the sentence that names the address: a copy without its lines.
+        let cut = without_lines_with(list, "198.51.100.53/32");
+        assert_ne!(cut, list, "{script}: no line names the address");
+        assert!(
+            !cut.contains("198.51.100.53/32") && needles.iter().any(|n| !cut.contains(n)),
+            "{script}: the list without the address would still pass"
+        );
         assert!(!out.contains("refusing to run"), "{script}: {out}");
         assert_eq!(machine.log("sudo.log"), "-n true\n", "{script}");
     }
