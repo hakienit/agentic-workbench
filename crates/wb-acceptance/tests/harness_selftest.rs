@@ -1887,6 +1887,8 @@ const CHANGES_THE_MACHINE: &[&str] = &[
     "eat-memory",
     "sudo(",
     "\"sudo\"",
+    "sudo_ok",
+    "sudo_tail",
     "Restore::new",
     "host_entry(",
     "host_name(",
@@ -2093,6 +2095,26 @@ fn t12e20_the_scan_for_the_guard_finds_a_test_without_it() {
     // The same word inside an ignored test is flagged by the guard rule.
     let sudo = "#[ignore = \"j\"]\nasync fn t_sudo() {\n    Command::new(\"sudo\");\n}\n";
     assert_eq!(unguarded("e_x.rs", sudo), ["e_x.rs:2 t_sudo"]);
+    // The helpers of `d_container.rs` that call `sudo`, by call and as a value, in an ignored test and in
+    // a test that is not ignored. A definition (`fn sudo_ok`) is no test and is not scanned.
+    let by_call = "#[ignore = \"j\"]\nasync fn t_call() {\n    sudo_ok(&[\"id\"]);\n}\n";
+    let by_tail = "#[ignore = \"j\"]\nasync fn t_tail() {\n    sudo_tail(&[\"dmesg\"], 1);\n}\n";
+    let by_value = "#[ignore = \"j\"]\nasync fn t_value() {\n    f(sudo_ok);\n}\n";
+    let plain_ok = "#[test]\nfn t_plain_ok() {\n    sudo_ok(&[\"id\"]);\n}\n";
+    let plain_tail = "#[test]\nfn t_plain_tail() {\n    sudo_tail(&[\"id\"], 1);\n}\n";
+    let definition = "fn sudo_ok(args: &[&str]) -> bool {\n    true\n}\n";
+    assert_eq!(unguarded("e_x.rs", by_call), ["e_x.rs:2 t_call"]);
+    assert_eq!(unguarded("e_x.rs", by_tail), ["e_x.rs:2 t_tail"]);
+    assert_eq!(unguarded("e_x.rs", by_value), ["e_x.rs:2 t_value"]);
+    assert_eq!(
+        unguarded("d_container.rs", plain_ok),
+        ["d_container.rs:2 t_plain_ok (not ignored)"]
+    );
+    assert_eq!(
+        unguarded("d_container.rs", plain_tail),
+        ["d_container.rs:2 t_plain_tail (not ignored)"]
+    );
+    assert!(unguarded("d_container.rs", definition).is_empty());
     // `pub fn` and `pub(crate) async fn`.
     let public = "#[ignore = \"j\"]\npub fn t_pub() {\n    sysctl(\"a\", \"b\");\n}\n";
     let public_crate =
