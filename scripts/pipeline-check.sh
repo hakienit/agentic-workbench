@@ -570,12 +570,14 @@ key_tests() {  # key_tests <tests file> <prefix>: how many functions of the file
 chk_key_list() {  # chk_key_list <script> <tests file> <list line> <fragment> <prefix>...
   chk_file "$1" || return 1
   chk_file "$2" || return 1
-  local script=$1 tests=$2 line=$3 frag=$4 k f
+  local script=$1 tests=$2 line=$3 frag=$4 k f code
   shift 4
   [ "$(grep -cxF -- "$line" "$script" || true)" -eq 1 ] || { reason="$script lacks the exact line: $line"; return 1; }
   # the fragment is one text or several lines; every line must stand in the script
+  # (a line that starts with # is a comment: a fragment found only there does not count)
+  code=$(grep -v '^[[:space:]]*#' "$script" || true)
   while IFS= read -r f; do
-    grep -qF -- "$f" "$script" || { reason="$script lacks: $f"; return 1; }
+    grep -qF -- "$f" <<<"$code" || { reason="$script lacks: $f"; return 1; }
   done <<<"$frag"
   for k in "$@"; do
     [ "$(key_tests "$tests" "$k")" -eq 1 ] || { reason="$tests has not exactly 1 test that starts with $k"; return 1; }
@@ -1847,6 +1849,10 @@ s_service() {
     # shellcheck disable=SC2016  # text of the script, not an expansion
     sed 's/"\$e_pass" -ne 8 \]/"$e_pass" -ne 7 ]/' "$root/scripts/sandbox-check.sh" >"$fx/kl-sbx-count.sh"
     st_bad chk_key_list "$fx/kl-sbx-count.sh" "$sbx_t" "$e_line" "$e_frag" $e_keys
+    # the counting fragment only in a comment line (the comment is skipped in the search)
+    # shellcheck disable=SC2016  # text of the script, not an expansion
+    sed 's/^\(.*"\$e_pass" -ne 8 \]\)/# \1/' "$root/scripts/sandbox-check.sh" >"$fx/kl-sbx-count-comment.sh"
+    st_bad chk_key_list "$fx/kl-sbx-count-comment.sh" "$sbx_t" "$e_line" "$e_frag" $e_keys
     st_bad chk_key_list "$root/scripts/sandbox-check.sh" "$fx/nosuchfile" "$e_line" "$e_frag" $e_keys
   }
   # shellcheck disable=SC2086
@@ -1867,9 +1873,41 @@ s_service() {
     st_bad chk_key_list "$fx/kl-svc-nocall.sh" "$svc_t" "$s_line" "$s_frag" $s_keys
     grep -vF -- 'test result: ok' "$root/scripts/service-check.sh" >"$fx/kl-svc-noresult.sh" || true
     st_bad chk_key_list "$fx/kl-svc-noresult.sh" "$svc_t" "$s_line" "$s_frag" $s_keys
+    # the same two fragments only in a comment line: a commented-out call or check does not count
+    sed '/--include-ignored --exact/s/^/# /' "$root/scripts/service-check.sh" >"$fx/kl-svc-callcomment.sh"
+    st_bad chk_key_list "$fx/kl-svc-callcomment.sh" "$svc_t" "$s_line" "$s_frag" $s_keys
+    sed "/grep -qE '\\^test result: ok/s/^/# /" "$root/scripts/service-check.sh" >"$fx/kl-svc-resultcomment.sh"
+    st_bad chk_key_list "$fx/kl-svc-resultcomment.sh" "$svc_t" "$s_line" "$s_frag" $s_keys
   }
   # shellcheck disable=SC2086
   crit 4A-16 key-list-service-check chk_key_list "$root/scripts/service-check.sh" "$svc_t" "$s_line" "$s_frag" $s_keys
+  # WB-010 part D: container-check.sh counts 16 tests, and t10d06b_ is a key of its own (the loop `^t10d0${i}_` never matches it)
+  local c_line='  for i in t12a02k t12a10c t10d06b t12e07k t12e10k; do'
+  # shellcheck disable=SC2016  # text of the script, not an expansion
+  local c_frag='[ "${#test_names[@]}" -eq 16 ]'$'\n''[ "$all" -eq 16 ]'$'\n''grep -cE '"'"'^(async )?fn (t10[di]|t12a02k_|t12a10c_|t12e07k_|t12e10k_)'"'"
+  local c_keys="t10d01_ t10d02_ t10d03_ t10d04_ t10d05_ t10d06_ t10d06b_ t10d07_ t10d08_ t10i01_ t10i03c_ t12a02k_ t12a10c_ t12e07k_ t12e10k_"
+  local ctr_t="$root/crates/wb-acceptance/tests/d_container.rs"
+  st_reset
+  # shellcheck disable=SC2086  # the key list is words on purpose
+  {
+    st_ok chk_key_list "$root/scripts/container-check.sh" "$ctr_t" "$c_line" "$c_frag" $c_keys
+    for k in t12a02k t12a10c t10d06b t12e07k t12e10k; do
+      # the key taken out of the loop of the exact-1 check
+      sed "/^  for i in t12a02k/s/ $k//" "$root/scripts/container-check.sh" >"$fx/kl-ctr-drop-$k.sh"
+      st_bad chk_key_list "$fx/kl-ctr-drop-$k.sh" "$ctr_t" "$c_line" "$c_frag" $c_keys
+      # the test of the key renamed: the test file has no test of that name
+      sed "s/fn ${k}_/fn renamed_${k}_/" "$ctr_t" >"$fx/kl-ctr-notest-$k.rs"
+      st_bad chk_key_list "$root/scripts/container-check.sh" "$fx/kl-ctr-notest-$k.rs" "$c_line" "$c_frag" $c_keys
+    done
+    # a count that is one too small, and the new count only in a comment line
+    sed 's/-eq 16 \]/-eq 15 ]/g' "$root/scripts/container-check.sh" >"$fx/kl-ctr-count.sh"
+    st_bad chk_key_list "$fx/kl-ctr-count.sh" "$ctr_t" "$c_line" "$c_frag" $c_keys
+    # shellcheck disable=SC2016  # text of the script, not an expansion
+    sed '/"\$all" -eq 16/s/^/# /' "$root/scripts/container-check.sh" >"$fx/kl-ctr-count-comment.sh"
+    st_bad chk_key_list "$fx/kl-ctr-count-comment.sh" "$ctr_t" "$c_line" "$c_frag" $c_keys
+  }
+  # shellcheck disable=SC2086
+  crit 4A-16 key-list-container-check chk_key_list "$root/scripts/container-check.sh" "$ctr_t" "$c_line" "$c_frag" $c_keys
   # 4A-16: the variable of the option is named in the proof step and in no other file below .github/
   st_reset
   st_ok chk_machine_var "$fx/sbx-good.yml" "$fx/svc-good.yml"
@@ -2944,7 +2982,7 @@ run_static() {
   s_ignored
   s_chrome
   s_web_image
-  finish 103
+  finish 104
 }
 
 run_msrv() {

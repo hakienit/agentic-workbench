@@ -146,13 +146,15 @@ sandbox-check: THIS RUN CHANGES THIS MACHINE. It will:
 sandbox-check:   - replace wb-daemon and wb-worker in /usr/local/bin and write /etc/apparmor.d/wb-daemon (loaded with apparmor_parser);
 sandbox-check:     it can tighten the owner and mode of the folders above them. A failed run, an interrupted run and the run of
 sandbox-check:     one named test leave NEITHER program installed, also when a release build was there before: install it again.
-sandbox-check:   - while the tests run, set: kernel.yama.ptrace_scope=0, net.ipv4.ip_unprivileged_port_start=80 and
-sandbox-check:     user.max_user_namespaces=0; add the address 169.254.169.254 on lo; make mounts; unload the AppArmor profile
-sandbox-check:     wb-daemon (one test); add lines of the form "<address> h<32 hex digits>.test" to /etc/hosts.
+sandbox-check:   - while the tests run, set: kernel.yama.ptrace_scope=0, net.ipv4.ip_unprivileged_port_start=80 (the DNS test
+sandbox-check:     t12e07p_ sets net.ipv4.ip_unprivileged_port_start=53 instead) and user.max_user_namespaces=0; add the
+sandbox-check:     addresses 169.254.169.254 and 198.51.100.53/32 (t12e07p_) on lo; make mounts; unload the AppArmor profile
+sandbox-check:     wb-daemon (one test); add lines of the form "<address> h<32 hex digits>.test", "<address> a.z<32 hex digits>.test"
+sandbox-check:     and "<address> b.z<32 hex digits>.test" to /etc/hosts.
 sandbox-check: ONLY THE TEST PROCESS PUTS THESE BACK. If it is killed (kill -9), a power cut, or it hits the limit of 900 s of a test,
 sandbox-check: they stay and the machine is weaker than before. A test whose undo fails (the permission of sudo ran out) prints
 sandbox-check: "NOT RESTORED" with the command. Then: restart the machine; a restart does not clean /etc/hosts, so run
-sandbox-check:   sudo sed -i '/ h[0-9a-f]\{32\}\.test$/d' /etc/hosts
+sandbox-check:   sudo sed -i -e '/ h[0-9a-f]\{32\}\.test$/d' -e '/ [ab]\.z[0-9a-f]\{32\}\.test$/d' /etc/hosts
 sandbox-check: after a kill -9 or when the trap of this script could not run: sudo rm -f /usr/local/bin/wb-daemon /usr/local/bin/wb-worker
 sandbox-check: Part G of WB-011 installs the release build again before the key is typed.
 TEXT

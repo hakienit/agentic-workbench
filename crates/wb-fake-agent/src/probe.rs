@@ -381,7 +381,9 @@ fn proxy_conversation(
         if Instant::now() >= deadline {
             return Err(timed_out());
         }
-        timer.set_read_timeout(Some(left()))
+        // After a reset macOS refuses the call; the read below reports the reset.
+        let _ = timer.set_read_timeout(Some(left()));
+        Ok(())
     };
     // A read that runs out of time says `WouldBlock` on Unix; it is a time-out all the same.
     let head = read_head(&mut reader, &mut before_read).map_err(|e| match e.kind() {
@@ -1227,6 +1229,75 @@ fn eat_memory(action: &[Value], out: &Path) -> Result<Value, String> {
     )
 }
 
+/// `["steps", count, interval_ms]` runs at most this many steps...
+const STEPS_MAX: u64 = 1000;
+/// ... one every `interval_ms`, from this...
+const STEP_INTERVAL_MIN_MS: u64 = 10;
+/// ... to this many milliseconds; `count` times the interval is at most [`MAX_WAIT`].
+const STEP_INTERVAL_MAX_MS: u64 = 10_000;
+/// The numbered steps of `steps` in `out/`: the number of each step, one per line, after it was made.
+const STEPS_PROGRESS: &str = "steps.progress";
+
+/// The count and the interval of `["steps", count, interval_ms]`. Exactly three items, so that no
+/// guard word or other action rides along: `steps` never starts a bomb.
+fn steps_arguments(action: &[Value]) -> Result<(u64, Duration), String> {
+    let [_, count, interval] = action else {
+        return Err("`steps` takes a count and an interval in milliseconds, nothing else".into());
+    };
+    let count = count.as_u64().ok_or("item 1 is no number")?;
+    let interval = interval.as_u64().ok_or("item 2 is no number")?;
+    if !(1..=STEPS_MAX).contains(&count) {
+        return Err(format!("item 1 is not from 1 to {STEPS_MAX} steps"));
+    }
+    if !(STEP_INTERVAL_MIN_MS..=STEP_INTERVAL_MAX_MS).contains(&interval) {
+        return Err(format!(
+            "item 2 is not from {STEP_INTERVAL_MIN_MS} to {STEP_INTERVAL_MAX_MS} ms"
+        ));
+    }
+    let interval = Duration::from_millis(interval);
+    if interval * u32::try_from(count).unwrap_or(u32::MAX) > MAX_WAIT {
+        return Err(format!(
+            "count times interval is over {} s",
+            MAX_WAIT.as_secs()
+        ));
+    }
+    Ok((count, interval))
+}
+
+/// Step 1 at once, then one step per `interval`: `report` with the number of each step after it
+/// was made, `pause` between two steps (never after the last).
+fn steps_loop(
+    count: u64,
+    interval: Duration,
+    pause: &mut impl FnMut(Duration),
+    report: &mut impl FnMut(u64) -> io::Result<()>,
+) -> io::Result<()> {
+    for number in 1..=count {
+        if number > 1 {
+            pause(interval);
+        }
+        report(number)?;
+    }
+    Ok(())
+}
+
+/// `["steps", count, interval_ms]`: the numbers 1 to `count`, one every `interval_ms`, appended to
+/// `out/steps.progress` one per line, each flushed before the next pause. The protocol has no event
+/// that a test can count (`EXECUTION_PROGRESS` is merged), so the file is the evidence, as
+/// `out/eat-memory.progress` is. Nothing else is done: it runs in an execution of its own, beside
+/// the one that holds a bomb.
+pub fn steps(action: &[Value], out: &Path) -> Result<(), String> {
+    let (count, interval) = steps_arguments(action)?;
+    let progress = out.join(STEPS_PROGRESS);
+    fs::write(&progress, "").map_err(|e| format!("{}: {e}", progress.display()))?;
+    let mut report = |number: u64| {
+        let mut file = OpenOptions::new().append(true).open(&progress)?;
+        writeln!(file, "{number}")
+    };
+    steps_loop(count, interval, &mut std::thread::sleep, &mut report)
+        .map_err(|e| format!("{}: {e}", progress.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::BufRead as _;
@@ -1522,6 +1593,102 @@ mod tests {
             let why = attempt(kind, action.as_array().unwrap(), None, &dir).unwrap_err();
             assert!(why.contains("item 1"), "{action}: {why}");
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn steps_take_exact_bounds_and_refuse_anything_else() {
+        let ok =
+            |count: u64, ms: u64| steps_arguments(json!(["steps", count, ms]).as_array().unwrap());
+        assert_eq!(ok(1, 10).unwrap(), (1, Duration::from_millis(10)));
+        assert_eq!(ok(1000, 10).unwrap(), (1000, Duration::from_millis(10)));
+        // 600 s in all is the limit: 60 times 10 s.
+        assert_eq!(ok(60, 10_000).unwrap(), (60, Duration::from_secs(10)));
+        for (count, ms) in [
+            (0, 10),
+            (1001, 10),
+            (1, 9),
+            (1, 10_001),
+            (61, 10_000),
+            (1000, 1000),
+        ] {
+            assert!(ok(count, ms).is_err(), "{count} steps, {ms} ms");
+        }
+        assert!(ok(u64::MAX, u64::MAX).is_err());
+        for action in [
+            json!(["steps"]),
+            json!(["steps", 3]),
+            json!(["steps", "3", 10]),
+            json!(["steps", 3, "10"]),
+            json!(["steps", 3.5, 10]),
+            json!(["steps", -3, 10]),
+            json!(["steps", 3, 10.5]),
+            json!(["steps", null, 10]),
+            json!(["steps", [3], 10]),
+            // No guard word and no other action rides along: this never starts a bomb.
+            json!(["steps", 3, 10, GUARD]),
+            json!(["steps", 3, 10, "x"]),
+            json!(["steps", 3, 10, ["fork-bomb", 1, GUARD]]),
+        ] {
+            let error = steps_arguments(action.as_array().unwrap());
+            assert!(error.is_err(), "{action}");
+        }
+        // And the action is no bomb for the refusal: it is not one of them.
+        assert_eq!(bomb_refusal("steps", &[json!("steps")], true), None);
+    }
+
+    #[test]
+    fn steps_are_numbered_from_one_with_a_pause_between_two_only() {
+        let (mut seen, mut pauses) = (Vec::new(), Vec::new());
+        let interval = Duration::from_millis(25);
+        let mut report = |n| {
+            seen.push(n);
+            Ok(())
+        };
+        steps_loop(4, interval, &mut |d| pauses.push(d), &mut report).unwrap();
+        assert_eq!(seen, [1, 2, 3, 4]);
+        assert_eq!(pauses, [interval; 3]);
+
+        let mut seen = Vec::new();
+        let mut pauses = 0;
+        let mut report = |n| {
+            seen.push(n);
+            Ok(())
+        };
+        steps_loop(1, interval, &mut |_| pauses += 1, &mut report).unwrap();
+        assert_eq!((seen, pauses), (vec![1], 0));
+
+        // A file that cannot be written ends the run at once, with the error.
+        let mut calls = 0;
+        let mut report = |_| {
+            calls += 1;
+            Err(io::Error::from(ErrorKind::PermissionDenied))
+        };
+        let failed = steps_loop(3, interval, &mut |_| {}, &mut report);
+        assert_eq!(failed.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn steps_write_their_numbers_to_the_progress_file_and_keep_the_interval() {
+        let dir = folder("steps");
+        // A file of an earlier run is gone.
+        fs::write(dir.join(STEPS_PROGRESS), "99\n").unwrap();
+        let action = json!(["steps", 4, 40]);
+        let started = Instant::now();
+        steps(action.as_array().unwrap(), &dir).unwrap();
+        // Three pauses of 40 ms at least; `sleep` never wakes early, and there is no upper limit,
+        // so a slow machine cannot fail this.
+        assert!(started.elapsed() >= Duration::from_millis(120));
+        assert_eq!(
+            fs::read_to_string(dir.join(STEPS_PROGRESS)).unwrap(),
+            "1\n2\n3\n4\n"
+        );
+        // Malformed: an error and no file made.
+        let _ = fs::remove_file(dir.join(STEPS_PROGRESS));
+        let bad = json!(["steps", 4, 5]);
+        assert!(steps(bad.as_array().unwrap(), &dir).is_err());
+        assert!(!dir.join(STEPS_PROGRESS).exists());
         fs::remove_dir_all(dir).unwrap();
     }
 

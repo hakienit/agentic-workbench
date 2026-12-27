@@ -1582,10 +1582,15 @@ fn t11_counting_listener_closes_a_conversation_that_it_was_told_to_close() {
 
 #[test]
 fn t11_counting_listener_gives_its_port_back_when_it_is_dropped() {
-    let origin = Counting::bind("127.0.0.1");
-    let address = origin.address();
-    drop(origin);
-    assert!(TcpStream::connect_timeout(&address, SOON).is_err());
+    // A port that the system gives away may be taken by another program at once: a new listener
+    // for each try, and one clean refusal is the proof.
+    let refused = (0..5).any(|_| {
+        let origin = Counting::bind("127.0.0.1");
+        let address = origin.address();
+        drop(origin);
+        TcpStream::connect_timeout(&address, SOON).is_err()
+    });
+    assert!(refused, "five dropped listeners still answered");
 }
 
 #[test]
@@ -1618,10 +1623,17 @@ fn t11_udp_listener_stays_silent_or_answers() {
     assert_eq!((&buffer[..n], from), (&b"pong"[..], answering.address()));
     assert!(answering.saw(&query));
 
-    let address = silent.address();
+    // The end of the thread and the socket: the port is free again. Another program may take a
+    // port that the system gave away, so a new listener for each try.
     drop(silent);
-    // The port is free again.
-    drop(UdpSocket::bind(address).expect("the port of a dropped listener"));
+    drop(answering);
+    let free = (0..5).any(|_| {
+        let listener = Udp::bind("127.0.0.1", 0, None);
+        let address = listener.address();
+        drop(listener);
+        UdpSocket::bind(address).is_ok()
+    });
+    assert!(free, "the port of a dropped listener was never free");
 }
 
 #[test]
@@ -1779,13 +1791,15 @@ fn t11_gates_written_by_a_command_hold_the_same_file() {
 fn t11_go_gate_is_never_seen_empty() {
     let out = scratch("t11-go-atomic");
     let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let looks = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let looker = {
-        let (out, done) = (out.clone(), Arc::clone(&done));
+        let (out, done, looks) = (out.clone(), Arc::clone(&done), Arc::clone(&looks));
         std::thread::spawn(move || {
             let (mut seen, mut bad) = (0u32, Vec::new());
             while !done.load(Ordering::SeqCst) {
                 if let Ok(text) = std::fs::read_to_string(out.join("go")) {
                     seen += 1;
+                    looks.store(seen, Ordering::SeqCst);
                     if text != "260" {
                         bad.push(text);
                     }
@@ -1794,12 +1808,21 @@ fn t11_go_gate_is_never_seen_empty() {
             (seen, bad)
         })
     };
-    for _ in 0..3000 {
+    // At least 3000 rounds, and on until the looker has seen the file 100 times (at most 200,000
+    // rounds): a test that saw nothing proves nothing.
+    for round in 0..200_000 {
         hello::go_gate(&out, some_limit("260")).unwrap();
         std::fs::remove_file(out.join("go")).unwrap();
+        if round >= 3000 && looks.load(Ordering::SeqCst) >= 100 {
+            break;
+        }
     }
     done.store(true, Ordering::SeqCst);
     let (seen, bad) = looker.join().unwrap();
+    assert!(
+        seen > 0,
+        "the looker never saw the file: nothing was proven"
+    );
     assert!(
         bad.is_empty(),
         "{} bad looks of {seen}: {:?}",
