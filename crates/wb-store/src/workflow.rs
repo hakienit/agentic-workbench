@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use uuid::Uuid;
 use wb_domain::entity::{
-    AdapterImpl, AgentDefinition, WorkflowDefinition, WorkflowRun, WorkflowTask,
+    AdapterImpl, AgentDefinition, MemberRole, WorkflowDefinition, WorkflowRun, WorkflowTask,
 };
 use wb_domain::ids::{
     AgentDefinitionId, AgentExecutionId, OrganizationId, ProjectId, UserId, WorkflowDefinitionId,
@@ -377,6 +377,65 @@ pub async fn lock_workflow_run(tx: &Tx<'_>, id: Uuid) -> Result<Option<WorkflowR
         .await?
         .map(|r| run_from(&r))
         .transpose()
+}
+
+/// The membership roles of the submitter of a run at each level of the chain of its project.
+/// `None`: no row at that level (rows of sibling scopes are never read).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SubmitterScopeRoles {
+    pub organization: Option<MemberRole>,
+    pub workspace: Option<MemberRole>,
+    pub project: Option<MemberRole>,
+}
+
+/// Validating (12B-26): locks the submitter and reads the roles on exactly this chain. The user row
+/// is read `status = 'active' FOR SHARE` (the check of the status is inside the locking statement),
+/// then the memberships of this organization, this workspace and this project `FOR SHARE OF m`. The
+/// two modes conflict with a disable and with a change of a role (both are updates of the row), so
+/// a change that commits first is seen, and one that waits for this transaction lands after it.
+/// `None`: the user is not active (or does not exist). Lock order: the run, then the user, then the
+/// memberships (`docs/p0/05` section 10); never an organization, workspace or project row. An
+/// unknown role string is an `Err`, never a role.
+pub async fn lock_run_submitter(
+    tx: &Tx<'_>,
+    user: Uuid,
+    organization: Uuid,
+    workspace: Uuid,
+    project: Uuid,
+) -> Result<Option<SubmitterScopeRoles>, StoreError> {
+    if tx
+        .query_opt(
+            "SELECT 1 FROM app_user WHERE id = $1 AND status = 'active' FOR SHARE",
+            &[&user],
+        )
+        .await?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let rows = tx
+        .query(
+            "SELECT m.workspace_id, m.project_id, m.role FROM membership m
+             WHERE m.user_id = $1 AND m.organization_id = $2
+               AND ((m.workspace_id IS NULL AND m.project_id IS NULL)
+                 OR (m.workspace_id = $3 AND m.project_id IS NULL)
+                 OR (m.workspace_id = $3 AND m.project_id = $4))
+             FOR SHARE OF m",
+            &[&user, &organization, &workspace, &project],
+        )
+        .await?;
+    let mut roles = SubmitterScopeRoles::default();
+    for r in &rows {
+        let (ws, pr): (Option<Uuid>, Option<Uuid>) = (r.try_get(0)?, r.try_get(1)?);
+        let role: String = r.try_get(2)?;
+        let role: MemberRole = role.parse().map_err(|_| bad("member role"))?;
+        match (ws, pr) {
+            (None, _) => roles.organization = Some(role),
+            (Some(_), None) => roles.workspace = Some(role),
+            (Some(_), Some(_)) => roles.project = Some(role),
+        }
+    }
+    Ok(Some(roles))
 }
 
 /// What a step writes into a locked run. `started` and `ended` stamp the database clock.

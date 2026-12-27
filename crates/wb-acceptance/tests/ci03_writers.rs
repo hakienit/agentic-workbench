@@ -623,7 +623,11 @@ fn ci03_t3c02_the_scan_sees_the_writers_it_guards() {
     for (file, names) in [
         (
             "crates/wb-store/src/workflow.rs",
-            &["insert_workflow_run", "lock_workflow_run"][..],
+            &[
+                "insert_workflow_run",
+                "lock_workflow_run",
+                "lock_run_submitter",
+            ][..],
         ),
         (
             "crates/wb-store/src/executions.rs",
