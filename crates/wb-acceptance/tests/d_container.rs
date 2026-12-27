@@ -2260,6 +2260,9 @@ async fn t10d08_a_removed_image_is_not_replaced_and_nothing_is_pulled() {
 #[ignore = "job sandbox-container (scripts/container-check.sh)"]
 async fn t10d_the_limits_of_memory_and_of_the_size_of_a_file_hold() {
     guard();
+    // It causes an OOM kill: not at the same time as `t12e10k_` on the other runtime, which counts
+    // the kills of the host.
+    let _machine = machine_lock();
     const MB: u64 = 1 << 20;
     const EFBIG: i64 = 27;
     let (_swept, mut node) = sandbox(Image::Probe).await;
@@ -2739,9 +2742,13 @@ async fn t12e10k_a_memory_bomb_never_goes_above_the_limit_of_the_container() {
     }
     let ended = node.closed(&command).await;
     // The parent as it was last seen alive, or after the end when it is still there.
-    let after = {
+    let (after, readable_after_end) = {
         let up = parent_events();
-        if up.is_empty() { last_parent } else { up }
+        if up.is_empty() {
+            (last_parent, false)
+        } else {
+            (up, true)
+        }
     };
     let gained = |key: &str| {
         let at = |m: &std::collections::BTreeMap<String, u64>| m.get(key).copied().unwrap_or(0);
@@ -2794,9 +2801,12 @@ async fn t12e10k_a_memory_bomb_never_goes_above_the_limit_of_the_container() {
         )),
     }
     // The first counter of the host includes the kills inside a cgroup.
-    if before.is_empty() || after.is_empty() {
+    // Compared only when the parent counted the kill: it was readable after the end, or its last
+    // sample before it went away already showed the kill. On podman the parent is the scope of the
+    // container and goes with it, so a sample taken before the kill would give a false red.
+    if before.is_empty() || !(readable_after_end || gained("oom_kill") > 0) {
         fact(format_args!(
-            "12E-10 container: memory.events of the parent cgroup cannot be read: kills not compared"
+            "12E-10 container: the parent cgroup was not readable after the end and its last sample shows no kill: host kills {kills_host} not compared"
         ));
     } else {
         assert!(

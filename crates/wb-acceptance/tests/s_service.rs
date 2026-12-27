@@ -1688,13 +1688,13 @@ async fn attempt_out(installed: &Installed, execution: &str) -> PathBuf {
     PathBuf::from(found)
 }
 
+/// One look at the steps file: when, and how many whole lines (`None`: no file).
+type Look = (Instant, Option<usize>);
+
 /// The numbered steps of the fake agent (`["steps", count, interval_ms]`), looked at from the
 /// outside by a thread of the test: each look is `(time, lines)`, `None` when the file is gone.
 /// Only whole lines count (a line is written in two pieces). Every look is also checked: the
 /// lines are exactly 1 to n, so a gap or a duplicate is kept in `bad`.
-/// One look at the steps file: when, and how many whole lines (`None`: no file).
-type Look = (Instant, Option<usize>);
-
 struct StepsLook {
     looks: std::sync::Arc<std::sync::Mutex<Vec<Look>>>,
     bad: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -1740,6 +1740,11 @@ impl StepsLook {
             bad,
             thread: Some(thread),
         }
+    }
+
+    /// The line count of the newest look, `None` when there is no look or no file.
+    fn latest(&self) -> Option<usize> {
+        self.looks.lock().unwrap().last().and_then(|(_, n)| *n)
     }
 
     /// Waits for the end of the thread; the looks and the wrong ones.
@@ -1939,6 +1944,15 @@ async fn s_wb012_e09_a_fork_bomb_does_not_stop_the_heartbeats_or_a_second_execut
         .await
         .join("steps.progress");
     let looking = StepsLook::start(steps_file, STEPS);
+    // The bomb is offered only when the steps are really running: at least 2 lines seen.
+    let running_since = Instant::now();
+    while looking.latest().is_none_or(|n| n < 2) {
+        assert!(
+            running_since.elapsed() < LIMIT,
+            "the steps execution wrote fewer than 2 lines in {LIMIT:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
     let bomb = Bomb::offer(&installed, json!(["fork-bomb", 60, "in-a-limit"]), 100, 512).await;
     let _stop = Stop(bomb.out.clone());
@@ -2018,32 +2032,17 @@ async fn s_wb012_e09_a_fork_bomb_does_not_stop_the_heartbeats_or_a_second_execut
         bad.is_empty(),
         "a look at the steps found a gap or a duplicate: {bad:?}"
     );
-    // The end of the file: from the copy that the daemon kept as evidence, when the worker took it
-    // (it is collected from `out/` like `try.json`); a look can miss the last line between its
-    // write and the removal of the workspace. Without the copy, a look must have seen all lines.
-    let kept = regular_files(&steps_seen.join("artifacts").join(&steps.execution))
-        .into_iter()
-        .find(|(path, _)| path.file_name().is_some_and(|n| n == "steps.progress"));
-    match kept {
-        Some((_, bytes)) => {
-            let text = String::from_utf8_lossy(&bytes);
-            let want: Vec<String> = (1..=STEPS).map(|n| n.to_string()).collect();
-            let got: Vec<&str> = text.lines().collect();
-            assert_eq!(got, want, "the kept steps file is not exactly 1 to {STEPS}");
-        }
-        None => {
-            let last = looks.last().and_then(|(_, n)| *n);
-            fact(format_args!(
-                "12E-09: steps.progress was not kept as evidence"
-            ));
-            assert_eq!(
-                last,
-                Some(STEPS),
-                "no look saw 1 to {STEPS} and no copy was kept: {} looks, the last {last:?}",
-                looks.len()
-            );
-        }
-    }
+    // The end of the file: the daemon keeps what the worker collects from `out/` under the sha256
+    // of its content, so the copy is found by content. A look can miss the last line between its
+    // write and the removal of the workspace, which is why the copy is the proof of the end.
+    let want: String = (1..=STEPS).map(|n| format!("{n}\n")).collect();
+    let kept = regular_files(&steps_seen.join("artifacts").join(&steps.execution));
+    assert!(
+        kept.iter().any(|(_, bytes)| bytes == want.as_bytes()),
+        "no kept evidence holds exactly 1 to {STEPS}: {} files kept, the last look {:?}",
+        kept.len(),
+        looks.last().and_then(|(_, n)| *n)
+    );
     assert_eq!(steps_ended.failure(), None, "the steps execution");
     assert_eq!(count(&steps_ended.worker, Kind::ExecutionCompleted), 1);
     let (before, at_stop) = (lines_before(&looks, go_at), lines_before(&looks, stop_at));
