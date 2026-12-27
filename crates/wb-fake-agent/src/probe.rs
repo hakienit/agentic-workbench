@@ -287,10 +287,15 @@ fn udp(address: SocketAddr, frame: &[u8], wait: Duration) -> Result<Value, Strin
 }
 
 /// Reads up to the end of the head (`\r\n\r\n`) and not one byte further: what follows stays in
-/// `reader`, where it counts as received.
-fn read_head(reader: &mut impl io::BufRead) -> io::Result<Vec<u8>> {
+/// `reader`, where it counts as received. `before_read` runs before each byte, so the caller can
+/// renew the time-out from the time that is left, or end the read with an error.
+fn read_head(
+    reader: &mut impl io::BufRead,
+    before_read: &mut impl FnMut() -> io::Result<()>,
+) -> io::Result<Vec<u8>> {
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
+        before_read()?;
         let byte = *reader
             .fill_buf()?
             .first()
@@ -361,6 +366,7 @@ fn proxy_conversation(
             .max(Duration::from_millis(1))
     };
     let mut stream = TcpStream::connect_timeout(&address, CONNECT_WAIT.min(wait))?;
+    let timed_out = || io::Error::from(ErrorKind::TimedOut);
     stream.set_write_timeout(Some(left()))?;
     write!(
         stream,
@@ -368,8 +374,21 @@ fn proxy_conversation(
     )?;
     // The one reader of the whole conversation: it keeps what came after the head.
     let mut reader = BufReader::new(stream.try_clone()?);
-    stream.set_read_timeout(Some(left()))?;
-    let status = status_of(&read_head(&mut reader)?)?;
+    // Before each byte of the head: past the deadline is an error, else the time-out is the time
+    // that is left, so a head that trickles in cannot outlast the deadline.
+    let timer = stream.try_clone()?;
+    let mut before_read = || {
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        timer.set_read_timeout(Some(left()))
+    };
+    // A read that runs out of time says `WouldBlock` on Unix; it is a time-out all the same.
+    let head = read_head(&mut reader, &mut before_read).map_err(|e| match e.kind() {
+        ErrorKind::WouldBlock => timed_out(),
+        _ => e,
+    })?;
+    let status = status_of(&head)?;
     let Some(frame) = bytes_to_send.filter(|_| status == 200) else {
         return Ok(json!({"status": status}));
     };
@@ -380,8 +399,14 @@ fn proxy_conversation(
     let mut closed = false;
     let mut at = 0;
     while at < frame.len() {
-        stream.set_write_timeout(Some(left()))?;
+        // A peer that drains slowly makes progress on every call; the deadline ends it anyway.
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        // After a reset macOS refuses the call; the write below reports the reset.
+        let _ = stream.set_write_timeout(Some(left()));
         match stream.write(&frame[at..]) {
+            Ok(0) => return Err(io::Error::from(ErrorKind::WriteZero)),
             Ok(n) => at += n,
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) if peer_closed(&e) => {
@@ -1928,7 +1953,11 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let serve = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            read_head(&mut BufReader::new(stream.try_clone().unwrap())).unwrap();
+            read_head(
+                &mut BufReader::new(stream.try_clone().unwrap()),
+                &mut || Ok(()),
+            )
+            .unwrap();
             stream.write_all(reply).unwrap();
             then(stream);
         });
@@ -1970,6 +1999,58 @@ mod tests {
         assert_eq!(done["status"], 200, "{done}");
         assert_eq!(done["received"], 6, "{done}");
         assert_eq!(done["closed"], true, "{done}");
+        serve.join().unwrap();
+    }
+
+    #[test]
+    fn a_head_that_trickles_in_cannot_outlast_the_deadline() {
+        // One byte per 20 ms, every byte inside any single time-out: only the one deadline ends it.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let serve = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_head(
+                &mut BufReader::new(stream.try_clone().unwrap()),
+                &mut || Ok(()),
+            )
+            .unwrap();
+            let head = format!("HTTP/1.1 200 OK\r\n{}\r\n", "X: y\r\n".repeat(200));
+            for byte in head.bytes() {
+                if stream.write_all(&[byte]).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let start = Instant::now();
+        let error = proxy_conversation(address, "t:1", None, Duration::from_millis(300));
+        assert_eq!(error.unwrap_err().kind(), ErrorKind::TimedOut);
+        assert!(start.elapsed() < secs(3), "{:?}", start.elapsed());
+        serve.join().unwrap();
+    }
+
+    #[test]
+    fn a_slow_drain_of_the_send_cannot_outlast_the_deadline() {
+        // The peer reads 4 KiB per 10 ms: every write call makes progress, none times out alone.
+        // It gives up after 5 s, so a deadline that does not hold ends the test with a reset.
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let over = Arc::clone(&done);
+        let (address, serve) = fake_proxy(b"HTTP/1.1 200 OK\r\n\r\n", move |mut stream| {
+            let start = Instant::now();
+            let mut chunk = [0u8; 4096];
+            while start.elapsed() < secs(5)
+                && !over.load(Ordering::Relaxed)
+                && stream.read(&mut chunk).unwrap_or(0) > 0
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let frame = vec![7u8; 64 * 1024 * 1024];
+        let start = Instant::now();
+        let error = proxy_conversation(address, "t:1", Some(&frame), Duration::from_millis(300));
+        done.store(true, Ordering::Relaxed);
+        assert_eq!(error.unwrap_err().kind(), ErrorKind::TimedOut);
+        assert!(start.elapsed() < secs(3), "{:?}", start.elapsed());
         serve.join().unwrap();
     }
 

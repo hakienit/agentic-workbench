@@ -140,7 +140,7 @@ Each entry names the contract, why it is additive, the hash it changes, and who 
    - Not a contract change: the migration of (b), one nullable column `agent_execution.waiting_reason`. It is outside C6 and gets its number at the merge.
    - Compatibility checks: for (a) `proto_check` against the old baseline first, without re-blessing.
    - Hashes it changes: (a) C1, C2, C3; (b) C5 only. Two planned red windows of the live freeze test, one per item, each until the solution-architect copies the values that the test prints. If another hash differs, stop.
-   - Reviewed by: the solution-architect against 05, 06, 08 and 09. Item (a): the review of the diffs is complete; the code-reviewer read `d1b87be` (yes) and the security-reviewer said yes, both as reported by the EM on 2026-12-27. Pending, for (b) only, which is not built: its diff by the code-reviewer, and its codes by the security-reviewer (no user data).
+   - Reviewed by: the solution-architect against 05, 06, 08 and 09. Item (a): the review of the diffs is complete; the code-reviewer read `d1b87be` (yes) and the security-reviewer said yes, both as reported by the EM on 2026-12-27. Pending: the failure text of `validation.submitter` (no user data), which comes with (b) and has not been read by the security-reviewer (only the code name exists), and, for (b) only, which is not built, its diff by the code-reviewer.
    - Not changed: C4, C6.
 
 ## Review by the owning section

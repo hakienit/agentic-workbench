@@ -42,7 +42,7 @@ git_line=$(git --version 2>&1 | head -n 1) || true
 echo "check.sh: $git_line"
 git_nums=$(printf '%s' "$git_line" | sed -nE 's/^git version ([0-9]+)\.([0-9]+).*/\1 \2/p')
 if [ -z "$git_nums" ]; then
-  echo "check.sh: NOT RUN: no git found; the tests t10i02, t10i04, t10i05, t10i07 and t10i09 need git 2.45 or newer" >&2
+  echo "check.sh: NOT RUN: no git found; the tests t10i02, t10i04, t10i05, t10i07, t10i09, t12e12 and t12e13 need git 2.45 or newer" >&2
   exit 1
 fi
 read -r git_major git_minor <<<"$git_nums"

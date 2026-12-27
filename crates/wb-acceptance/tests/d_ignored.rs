@@ -2502,7 +2502,8 @@ async fn t12e13_no_name_or_mark_of_a_left_out_key_is_in_the_spool_or_the_log() {
     let by_pattern = format!("id_rsa-{}.pem", random12());
     let by_name = format!("deploy-key-{}", random12());
     let folder = format!("keys-{}", random12());
-    let key_in_folder = format!("{folder}/id_ed25519");
+    let inner = format!("key-{}", random12());
+    let key_in_folder = format!("{folder}/{inner}");
     write(
         &source.join(".gitignore"),
         format!("*.pem\n{by_name}\n{folder}/\n").as_bytes(),
@@ -2518,6 +2519,7 @@ async fn t12e13_no_name_or_mark_of_a_left_out_key_is_in_the_spool_or_the_log() {
     seeds.add("the name of the key that a pattern ignores", &by_pattern);
     seeds.add("the name of the key that .gitignore holds", &by_name);
     seeds.add("the name of the folder with a key", &folder);
+    seeds.add("the base name of the key in the folder", &inner);
     write(&source.join("a.txt"), b"kept\n");
     let left_out = ignored_by_git(&home, &source);
     assert_eq!(left_out.len(), 3, "git says {left_out:?}");
@@ -2595,7 +2597,7 @@ async fn t12e13_no_name_or_mark_of_a_left_out_key_is_in_the_spool_or_the_log() {
     let in_log = scan_bytes("the log", &[&log[..], &every].concat(), &seeds);
     for found in [in_spool, in_log] {
         let labels: BTreeSet<_> = found.iter().map(|f| f.label.as_str()).collect();
-        assert_eq!(labels.len(), 6, "{found:?}");
+        assert_eq!(labels.len(), 7, "{found:?}");
     }
 }
 

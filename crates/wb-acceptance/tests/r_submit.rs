@@ -607,11 +607,23 @@ async fn limited(
 async fn t12b23_a_request_above_the_installation_maximum_fails_validation_naming_the_field() {
     let w = relay_world(true).await;
     let t = tenancy(&w, "b23").await;
-    let wall = "limits.wallClockSeconds";
-    let memory = "limits.memoryMb";
-    for (case, field, other, memory_mb, ms) in [
-        ("3,600,001 ms", wall, memory, None, Some(3_600_001)),
-        ("4097 MB", memory, wall, Some(4097), None),
+    // The whole message: the field, who asked, and no user data (no name, id or value).
+    let text = |field: &str, who: &str| {
+        format!("{field} of the {who} is wider than the installation ceiling")
+    };
+    for (case, memory_mb, ms, want) in [
+        (
+            "3,600,001 ms",
+            None,
+            Some(3_600_001),
+            text("limits.wallClockSeconds", "task"),
+        ),
+        (
+            "4097 MB",
+            Some(4097),
+            None,
+            text("limits.memoryMb", "agent"),
+        ),
     ] {
         let key = case.replace([',', ' '], "-");
         let definition = limited(&w, &t, &key, memory_mb, ms).await;
@@ -619,9 +631,7 @@ async fn t12b23_a_request_above_the_installation_maximum_fails_validation_naming
         let answer = submit_raw(&w.admin, &t.project, &key, &request.to_string()).await;
         failed_with(&w, &answer, "validation.policy_ceiling").await;
         let run = body(&answer, 202);
-        let message = run["failure"]["message"].as_str().expect("a message");
-        assert!(message.contains(field), "{case}: {run}");
-        assert!(!message.contains(other), "{case}: {run}");
+        assert_eq!(run["failure"]["message"], want.as_str(), "{case}: {run}");
         // The same run, read again.
         let got = body(&read(&w.admin, &run_url(&id_of(&run))).await, 200);
         assert_eq!(got["state"], "failed", "{case}: {got}");
