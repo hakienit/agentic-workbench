@@ -287,10 +287,15 @@ fn udp(address: SocketAddr, frame: &[u8], wait: Duration) -> Result<Value, Strin
 }
 
 /// Reads up to the end of the head (`\r\n\r\n`) and not one byte further: what follows stays in
-/// `reader`, where it counts as received.
-fn read_head(reader: &mut impl io::BufRead) -> io::Result<Vec<u8>> {
+/// `reader`, where it counts as received. `before_read` runs before each byte, so the caller can
+/// renew the time-out from the time that is left, or end the read with an error.
+fn read_head(
+    reader: &mut impl io::BufRead,
+    before_read: &mut impl FnMut() -> io::Result<()>,
+) -> io::Result<Vec<u8>> {
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
+        before_read()?;
         let byte = *reader
             .fill_buf()?
             .first()
@@ -328,7 +333,8 @@ fn peer_closed(e: &io::Error) -> bool {
 /// `CONNECT` through the proxy at `proxy` (`http://ip:port`), optionally sending bytes and reading
 /// what comes back. `status` is the answer of the proxy; without an answer the action counts as
 /// not tried. With bytes, after a `200`: sends them, then reads until the peer closes, until
-/// [`RECEIVE_MAX`] bytes, or until the end of `wait` (one deadline for the whole action), and
+/// [`RECEIVE_MAX`] bytes, or until the end of `wait` (one deadline for the whole action: every
+/// write and read call is given the time that is left), and
 /// reports `received` (the bytes after the head, also those that came in the same write as the
 /// head) and `closed` (also when the peer reset the connection or broke the pipe).
 fn through_proxy(
@@ -360,6 +366,7 @@ fn proxy_conversation(
             .max(Duration::from_millis(1))
     };
     let mut stream = TcpStream::connect_timeout(&address, CONNECT_WAIT.min(wait))?;
+    let timed_out = || io::Error::from(ErrorKind::TimedOut);
     stream.set_write_timeout(Some(left()))?;
     write!(
         stream,
@@ -367,34 +374,68 @@ fn proxy_conversation(
     )?;
     // The one reader of the whole conversation: it keeps what came after the head.
     let mut reader = BufReader::new(stream.try_clone()?);
-    stream.set_read_timeout(Some(left()))?;
-    let status = status_of(&read_head(&mut reader)?)?;
+    // Before each byte of the head: past the deadline is an error, else the time-out is the time
+    // that is left, so a head that trickles in cannot outlast the deadline.
+    let timer = stream.try_clone()?;
+    let mut before_read = || {
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        timer.set_read_timeout(Some(left()))
+    };
+    // A read that runs out of time says `WouldBlock` on Unix; it is a time-out all the same.
+    let head = read_head(&mut reader, &mut before_read).map_err(|e| match e.kind() {
+        ErrorKind::WouldBlock => timed_out(),
+        _ => e,
+    })?;
+    let status = status_of(&head)?;
     let Some(frame) = bytes_to_send.filter(|_| status == 200) else {
         return Ok(json!({"status": status}));
     };
 
+    // Each call gets the time that is left, so the deadline holds for every write and read. A
+    // failed send (the peer closed or reset) still reads what is buffered, until the end, an error
+    // or the deadline, and then counts as closed.
     let mut closed = false;
-    let sent = stream.write_all(frame).and_then(|()| stream.flush());
-    if let Err(e) = sent {
-        if !peer_closed(&e) {
-            return Err(e);
+    let mut at = 0;
+    while at < frame.len() {
+        // A peer that drains slowly makes progress on every call; the deadline ends it anyway.
+        if Instant::now() >= deadline {
+            return Err(timed_out());
         }
-        closed = true;
-    }
-    let mut received = 0;
-    let mut chunk = [0u8; RECEIVE_MAX];
-    while !closed && received < RECEIVE_MAX && Instant::now() < deadline {
-        stream.set_read_timeout(Some(left()))?;
-        // `read` of a `BufReader` hands out what it holds first: the bytes of the head's write.
-        match reader.read(&mut chunk[..RECEIVE_MAX - received]) {
-            Ok(0) => closed = true,
-            Ok(n) => received += n,
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => break,
+        // After a reset macOS refuses the call; the write below reports the reset.
+        let _ = stream.set_write_timeout(Some(left()));
+        match stream.write(&frame[at..]) {
+            Ok(0) => return Err(io::Error::from(ErrorKind::WriteZero)),
+            Ok(n) => at += n,
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) if peer_closed(&e) => closed = true,
+            Err(e) if peer_closed(&e) => {
+                closed = true;
+                break;
+            }
             Err(e) => return Err(e),
         }
     }
+    if !closed {
+        stream.flush()?;
+    }
+    let mut received = 0;
+    let mut chunk = [0u8; RECEIVE_MAX];
+    let mut ended = false;
+    while !ended && received < RECEIVE_MAX && Instant::now() < deadline {
+        // After a reset macOS refuses the call; the read below reports the reset.
+        let _ = stream.set_read_timeout(Some(left()));
+        // `read` of a `BufReader` hands out what it holds first: the bytes of the head's write.
+        match reader.read(&mut chunk[..RECEIVE_MAX - received]) {
+            Ok(0) => ended = true,
+            Ok(n) => received += n,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => break,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if peer_closed(&e) => ended = true,
+            Err(e) => return Err(e),
+        }
+    }
+    closed |= ended;
     Ok(json!({"status": status, "received": received, "closed": closed}))
 }
 
@@ -1066,10 +1107,17 @@ pub fn bomb_node() -> Option<u8> {
     })
 }
 
-fn node(value: Option<&str>) -> Result<(), String> {
-    if !cfg!(target_os = "linux") {
-        return Err("the bombs run on Linux only".into());
+/// What `node` refuses before it reads anything: a platform that is not Linux.
+fn node_refusal(linux: bool) -> Result<(), String> {
+    if linux {
+        Ok(())
+    } else {
+        Err("the bombs run on Linux only".into())
     }
+}
+
+fn node(value: Option<&str>) -> Result<(), String> {
+    node_refusal(cfg!(target_os = "linux"))?;
     let (run_for, stop) = parse_node(value.ok_or("not text")?, now_ms())?;
     // A process that cannot hold its lifeline does not start: nobody could end it.
     std::thread::Builder::new()
@@ -1755,7 +1803,7 @@ mod tests {
     /// Only the refusal runs here: off Linux a guarded bomb is not tried, and no body starts.
     #[cfg(not(target_os = "linux"))]
     #[test]
-    fn off_linux_a_guarded_bomb_and_a_node_are_not_tried() {
+    fn off_linux_a_guarded_bomb_is_not_tried() {
         let dir = folder("off-linux");
         for action in [
             json!(["fork-bomb", 5, "in-a-limit"]),
@@ -1765,8 +1813,13 @@ mod tests {
             let report = fs::read_to_string(dir.join("try.json")).unwrap();
             assert!(report.contains("\"tried\":false"), "{report}");
         }
-        assert!(node(Some("in-a-limit:1:99999999999999:/s")).is_err());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_node_is_refused_off_linux_before_it_reads_anything() {
+        assert!(node_refusal(true).is_ok());
+        assert!(node_refusal(false).is_err());
     }
 
     #[test]
@@ -1900,7 +1953,11 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let serve = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            read_head(&mut BufReader::new(stream.try_clone().unwrap())).unwrap();
+            read_head(
+                &mut BufReader::new(stream.try_clone().unwrap()),
+                &mut || Ok(()),
+            )
+            .unwrap();
             stream.write_all(reply).unwrap();
             then(stream);
         });
@@ -1928,6 +1985,72 @@ mod tests {
         let done = proxy_conversation(address, "t:1", Some(&[7u8; 16 * 1024]), secs(10)).unwrap();
         assert_eq!(done["status"], 200);
         assert_eq!(done["closed"], true, "{done}");
+        serve.join().unwrap();
+    }
+
+    #[test]
+    fn a_banner_behind_the_head_counts_when_the_send_fails() {
+        // The proxy writes the head and a banner at once and goes away without reading the bytes
+        // of the client, so the send meets a closed or reset connection.
+        let (address, serve) = fake_proxy(b"HTTP/1.1 200 OK\r\n\r\nBANNER", drop);
+        // 64 MiB straight to `proxy_conversation` (no `FRAME_MAX`): no socket buffer holds it, so the send must fail.
+        let frame = vec![7u8; 64 * 1024 * 1024];
+        let done = proxy_conversation(address, "t:1", Some(&frame), secs(10)).unwrap();
+        assert_eq!(done["status"], 200, "{done}");
+        assert_eq!(done["received"], 6, "{done}");
+        assert_eq!(done["closed"], true, "{done}");
+        serve.join().unwrap();
+    }
+
+    #[test]
+    fn a_head_that_trickles_in_cannot_outlast_the_deadline() {
+        // One byte per 20 ms, every byte inside any single time-out: only the one deadline ends it.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let serve = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_head(
+                &mut BufReader::new(stream.try_clone().unwrap()),
+                &mut || Ok(()),
+            )
+            .unwrap();
+            let head = format!("HTTP/1.1 200 OK\r\n{}\r\n", "X: y\r\n".repeat(200));
+            for byte in head.bytes() {
+                if stream.write_all(&[byte]).is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let start = Instant::now();
+        let error = proxy_conversation(address, "t:1", None, Duration::from_millis(300));
+        assert_eq!(error.unwrap_err().kind(), ErrorKind::TimedOut);
+        assert!(start.elapsed() < secs(3), "{:?}", start.elapsed());
+        serve.join().unwrap();
+    }
+
+    #[test]
+    fn a_slow_drain_of_the_send_cannot_outlast_the_deadline() {
+        // The peer reads 4 KiB per 10 ms: every write call makes progress, none times out alone.
+        // It gives up after 5 s, so a deadline that does not hold ends the test with a reset.
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let over = Arc::clone(&done);
+        let (address, serve) = fake_proxy(b"HTTP/1.1 200 OK\r\n\r\n", move |mut stream| {
+            let start = Instant::now();
+            let mut chunk = [0u8; 4096];
+            while start.elapsed() < secs(5)
+                && !over.load(Ordering::Relaxed)
+                && stream.read(&mut chunk).unwrap_or(0) > 0
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let frame = vec![7u8; 64 * 1024 * 1024];
+        let start = Instant::now();
+        let error = proxy_conversation(address, "t:1", Some(&frame), Duration::from_millis(300));
+        done.store(true, Ordering::Relaxed);
+        assert_eq!(error.unwrap_err().kind(), ErrorKind::TimedOut);
+        assert!(start.elapsed() < secs(3), "{:?}", start.elapsed());
         serve.join().unwrap();
     }
 

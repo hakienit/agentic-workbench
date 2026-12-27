@@ -96,7 +96,8 @@ fn baseline(host: &str) -> PolicyLayer {
 /// Installation maximum (12B-23): memoryMb and wallClockSeconds only. The other fields
 /// have no installation maximum: a tier that sets them wider than a default is not fault.
 /// These two fields are checked in both step 2 (request) and step 5 (finished snapshot);
-/// they are excluded from the generic test loops and get explicit tests instead (12B-23).
+/// the generic "wider than a default" loop leaves them out; the "a ceiling grants nothing"
+/// test includes them, and they have explicit tests too (12B-23).
 /// ponytail: applies to every request, personal nodes included (S-2 of WB-012-tasks-2.md); an
 /// exemption for personal nodes loosens a control and is a decision of the PM.
 pub(super) fn installation_maximum() -> LimitsLayer {

@@ -569,3 +569,109 @@ async fn t11a14_a_run_outside_the_membership_is_not_found() {
     }
     w.server.finish().await;
 }
+
+/// A workflow of one task. The agent's own policy asks `memory_mb`, the task's `timeoutMs` is the
+/// wall clock; `None` asks nothing. Its name is unique, so a test may call it again.
+async fn limited(
+    w: &World,
+    t: &Tenancy,
+    name: &str,
+    memory_mb: Option<u64>,
+    ms: Option<u64>,
+) -> String {
+    let mut agent = repo_analyst();
+    agent["name"] = json!(name);
+    if let Some(memory_mb) = memory_mb {
+        agent["defaultPolicy"] = json!({"limits": {"memoryMb": memory_mb}});
+    }
+    let agent = mk_agent(&w.admin, &t.project, agent).await;
+    let mut only = task("analyze", &agent, &[]);
+    if let Some(ms) = ms {
+        only["timeoutMs"] = json!(ms);
+    }
+    let made = post(
+        &w.admin,
+        &workflows_of(&t.project),
+        workflow(name, vec![only]),
+    )
+    .await;
+    id_of(&body(&made, 201))
+}
+
+/// 12B-23: a request above the installation maximum (3,600 s and 4,096 MB) ends the run `failed`
+/// with `validation.policy_ceiling` that names the field, and no execution and no snapshot exist.
+/// Per case: one millisecond above the wall clock (the `timeoutMs` of the task), one MB above the
+/// memory (the policy of the agent). One field in each request: the agent is checked first, so a
+/// request with both would never show the time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t12b23_a_request_above_the_installation_maximum_fails_validation_naming_the_field() {
+    let w = relay_world(true).await;
+    let t = tenancy(&w, "b23").await;
+    // The whole message: the field, who asked, and no user data (no name, id or value).
+    let text = |field: &str, who: &str| {
+        format!("{field} of the {who} is wider than the installation ceiling")
+    };
+    for (case, memory_mb, ms, want) in [
+        (
+            "3,600,001 ms",
+            None,
+            Some(3_600_001),
+            text("limits.wallClockSeconds", "task"),
+        ),
+        (
+            "4097 MB",
+            Some(4097),
+            None,
+            text("limits.memoryMb", "agent"),
+        ),
+    ] {
+        let key = case.replace([',', ' '], "-");
+        let definition = limited(&w, &t, &key, memory_mb, ms).await;
+        let request = json!({"workflowDefinitionId": definition, "inputs": {}});
+        let answer = submit_raw(&w.admin, &t.project, &key, &request.to_string()).await;
+        failed_with(&w, &answer, "validation.policy_ceiling").await;
+        let run = body(&answer, 202);
+        assert_eq!(run["failure"]["message"], want.as_str(), "{case}: {run}");
+        // The same run, read again.
+        let got = body(&read(&w.admin, &run_url(&id_of(&run))).await, 200);
+        assert_eq!(got["state"], "failed", "{case}: {got}");
+        assert_eq!(got["failure"], run["failure"], "{case}");
+    }
+    for table in ["agent_execution", "execution_policy_snapshot"] {
+        let rows = w.count(&format!("SELECT count(*) FROM {table}")).await;
+        assert_eq!(rows, 0, "{table}");
+    }
+    w.server.finish().await;
+}
+
+/// 12B-25a: exactly the maximum is accepted (control of 12B-23): the run is accepted and has an
+/// execution whose frozen snapshot holds the value, and no `validation.policy_ceiling` is written.
+/// Per case: 3,600,000 ms, 4096 MB, both. The maximum is also the baseline, so the snapshot alone
+/// would hold it if the request were dropped: only the stored input of the time case, which holds
+/// the task's `timeoutMs`, shows that the request was read. A dropped memory request cannot be told
+/// from an accepted one here; what proves the memory side is `t12b23_` (4097 refused).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t12b25a_a_request_exactly_at_the_installation_maximum_is_accepted() {
+    let w = relay_world(true).await;
+    let t = tenancy(&w, "b25a").await;
+    for (case, memory_mb, ms) in [
+        ("3,600,000 ms", None, Some(3_600_000)),
+        ("4096 MB", Some(4096), None),
+        ("both", Some(4096), Some(3_600_000)),
+    ] {
+        let key = case.replace([',', ' '], "-");
+        let definition = limited(&w, &t, &key, memory_mb, ms).await;
+        let execution = start(&w, &t, &key, &definition).await;
+        let (input, snapshot) = stored_execution(&w, &execution).await;
+        assert_eq!(snapshot.limits.wall_clock_seconds, 3600, "{case}");
+        assert_eq!(snapshot.limits.memory_mb, 4096, "{case}");
+        if ms.is_some() {
+            assert_eq!(input["timeoutMs"], 3_600_000, "{case}: {input}");
+        }
+        assert_eq!(execution["state"], "queued", "{case}: {execution}");
+    }
+    let sql = "SELECT count(*) FROM workflow_run WHERE failure IS NOT NULL";
+    assert_eq!(w.count(sql).await, 0);
+    assert_eq!(w.count("SELECT count(*) FROM agent_execution").await, 3);
+    w.server.finish().await;
+}

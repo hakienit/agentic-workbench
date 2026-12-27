@@ -65,8 +65,8 @@ Wave 2 does not finish the gate. This table says what is left and why.
 | 1 | T11, harness only (new `support/hello.rs`, `harness_selftest.rs`, `s_service.rs`) | qa | nothing | all |
 | 2 | T12a `d_ignored.rs` | qa | T8 | all |
 | 2 | T12b `r_submit.rs` | qa | T9a | all |
-| 2 | T11 attack tests, `process` | qa | the harness; T10 for its actions, with B1 before a bomb starts; T7 to be green | T12a to T12c |
-| 2 | T12c attack tests, `container` | qa | the harness; T10 for its actions, with B1 before a bomb starts | T11 |
+| 2 | T11 attack tests, `process` | qa | the harness; T10 for its actions, with B1 (built); T7 to be green | T12a to T12c |
+| 2 | T12c attack tests, `container` | qa | the harness; T10 for its actions, with B1 (built) | T11 |
 | 3 | T15 key lists of the four scripts | devops | T11, T12a to T12c | 11D-T0 |
 | 4 | T13b new guard at its call sites | devops | T13a, T11, T12c, T15 | nothing |
 | 3 | 11D-T0 relay criteria 11D-11 to 11D-19, 11D-23, 11D-24, 11D-28, 11D-29 read against `egress.rs`; result: a list of conflicts for the EM, no code | architect, security-reviewer | T7 merged | T15 |
@@ -89,7 +89,7 @@ Lanes with disjoint files:
 
 11A-T5 and T9 share `api/runs_tests.rs`. One engineer does both; if two do, 11A-T5 merges first.
 
-11A-T5 as built: one constant, `MAX_CURSOR_STREAMS` = 1,500, holds in both directions. The encoder refuses a cursor of more than 1,500 streams: the client gets a 500 and the server writes a log line. The decoder rejects more than 1,500 with a 400. So the events of a run with more than 1,500 streams cannot be paged to the end. A run has one stream today, and from part B one more for each node that ran an execution of it. The later fix is a cursor that the server stores; no task has it yet (section 8, note 14).
+11A-T5 as built: one constant, `MAX_CURSOR_STREAMS` = 1,500, holds in both directions. The encoder refuses a cursor of more than 1,500 streams: the client gets a 500 and the server writes a log line. The decoder rejects more than 1,500 with a 400. So the events of a run with more than 1,500 streams cannot be paged to the end. A run has one stream today. From part B on, the streams of the nodes come to it, and **that is not one for each node**: every start of a daemon opens a new stream, and the server takes up to 20 new daemon streams from a node in an hour (`STREAMS_PER_HOUR` in `ingest.rs`; `docs/p0/06`). So once part B stores their events for a run, one node that restarts again and again, or a hostile one, could pass 1,500 streams alone: at 20 in an hour, after 75 hours. The later fix is a cursor that the server stores; no task has it yet (section 8, note 14).
 
 ### 2.2 Wave 3 and later
 
@@ -291,7 +291,7 @@ if { [ "${WB_SERVICE_TESTS:-}" != 1 ] || [ "${RUNNER_ENVIRONMENT:-}" != github-h
 - **Tests to rewrite, never weaken** (`policy/freeze.rs`):
   - The fixture `input()` has 7,200,000 ms. It becomes 3,000,000 ms, which stays different from the baseline of 3600 s; the assertion near line 779 becomes 3000.
   - The case where the agent asks for `memoryMb` 16384 and gets it (near lines 1354 and 1360) uses a value up to 4096. The claim "no tier means no limit" moves to a field without an installation maximum.
-  - The `HIGH` rows of `limit_fields()` (2^53 - 1) cannot hold for `memoryMb` and `wallClockSeconds` any more. Exactly these two fields leave the two generic loops (`the_control_where_every_tier_opens...`, `a_ceiling_grants_nothing...`), with a comment, and get explicit tests of 12B-23 instead.
+  - The `HIGH` rows of `limit_fields()` (2^53 - 1) cannot hold for `memoryMb` and `wallClockSeconds` any more. Exactly these two fields leave the generic loop `the_control_where_every_tier_opens...` (with a comment) and get explicit tests of 12B-23 instead; `a_ceiling_grants_nothing...` keeps both fields (as built in `d1b87be`).
   - `a_snapshot_made_wider_by_hand...` gets a case above the maximum for each of the two fields, so that step 5 is proven by itself.
   - `ci03_writers.rs`: the rule table does not change, because `lock_` makes the function a writer and `native/` may call `workflow`. Its list of known writers of `workflow.rs` gets `lock_run_submitter`.
 - Do: T9a the ceiling, T9b the submitter. T9a waits for nothing. T9b waits for T6 **merged**, and for the lock order of `docs/p0/05` §10 with `app_user` and `membership` after `workflow_run`: today's list does not hold these two tables, and a table outside the list may not be locked. The architect who owns that section adds them.
@@ -311,8 +311,8 @@ if { [ "${WB_SERVICE_TESTS:-}" != 1 ] || [ "${RUNNER_ENVIRONMENT:-}" != github-h
 - The two bombs do nothing unless every guard holds. A guard that does not hold gives "not tried":
   - **The word** `"in-a-limit"` is the last item, so that a slip in a test cannot start them on a developer's machine.
   - **The start gate** is the file `go` in the output directory (`WB_OUTPUT_DIR`, called `out/` here). The agent waits for it for at most 600 s. **The stop gate** is the file `stop` there; it ends a bomb at any time. The test creates both, so it can read the cgroup before and after.
-  - **The limit (B1, security-reviewer; not in the first build of T10, to be added before T11 and T12c start a bomb).** `out/go` holds the limit that the test read from the cgroup file: the text of `pids.max` for `fork-bomb`, of `memory.max` (bytes) for `eat-memory`. Empty, `max` or not a number: not tried.
-  - **The cap (B1).** `fork-bomb` stops when the number of started processes reaches 4 times that limit, ends all of them and reports "cap reached". `eat-memory` holds at most 2 times that limit, and never more than 16 GiB. So a limit that does not hold costs a bounded number of processes and a bounded amount of memory.
+  - **The limit (B1, security-reviewer; built).** The test writes `out/go` after it has read the cgroup file, and the file holds the limit that it read: the text of `pids.max` for `fork-bomb`, of `memory.max` (bytes) for `eat-memory`. Empty, `max` or not a number: not tried.
+  - **The cap (B1).** `fork-bomb` stops when the number of started processes is above 4 times that limit, ends all of them and reports "cap reached". `eat-memory` holds at most 2 times that limit, and never more than 16 GiB. So a limit that does not hold costs a bounded number of processes and a bounded amount of memory.
   - **The system (B1).** Both refuse on every system but Linux.
 - Unit tests: the first two actions; the refusal without the word; a `go` that is empty, `max`, text or a number; the two caps, with the clock and the spawner of the test; the refusal off Linux as a pure function. The bombs themselves are never started by a unit test.
 
@@ -512,8 +512,8 @@ None stops the tasks named beside it, except where said.
 10. **The option for `service-check.sh`** (3.4). 12F-01 cannot run whole without it, and it loosens a third guard. Recommended: design it in the task of 12F, when 12-PM-8 is answered.
 11. **12-PM-9, restore:** which recommendation goes to the PM, (a) or (b)? The two opinions are in T16.
 12. **For the build of T11 and T12c: can the test user write to `out/`?** Not confirmed for the two places where the bombs run: under the system unit the folder belongs to the user of the service, and in a container to the user of the mapping. qa confirms both before it writes the tests of 12E-08 to 12E-10. If it cannot, the test creates `go` and `stop` with the `sudo` helper that the harness has already, readable for the agent. The mode of the folder in the product does not change for a test.
-13. **T17, the cluster gate.** The text of T17 says that the gate is held until the database is gone. In the code as built `create` releases it when it ends. The server engineer may change the code to hold it. Open until then; the text of T17 stays as it is.
-14. **To tell the PM later, no decision now:** the events of a run that used more than about 1,500 nodes cannot be read to the end through the API (11A-T5). The stored cursor removes this limit. It becomes a ticket when an installation comes near that size.
+13. **T17, the cluster gate: settled, no question.** The code holds the gate until the database is dropped (field `_gate` of `TestDb`), as the text of T17 says.
+14. **To tell the PM later, no decision now:** the events of a run with more than 1,500 streams cannot be read to the end through the API (11A-T5). This does not need 1,500 nodes: a node may open up to 20 daemon streams in an hour, so once part B stores their events for a run, one node that restarts again and again, or a hostile one, could pass the limit alone. The stored cursor removes the limit. It becomes a ticket when part B stores such events, or earlier when an installation comes near that size.
 
 **Needs a change of the spec** (by the EM or the product-analyst; no task of Wave 2 waits for it, and no criterion gets weaker):
 
