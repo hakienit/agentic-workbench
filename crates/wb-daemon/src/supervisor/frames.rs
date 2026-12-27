@@ -72,7 +72,6 @@ pub struct Check {
     /// Of the events that passed: at most `maxEvents` and the allowance.
     ids: HashSet<Uuid>,
     paths: HashSet<String>,
-    result_sha256: Option<String>,
 }
 
 impl Check {
@@ -87,7 +86,6 @@ impl Check {
             children: BTreeSet::new(),
             ids: HashSet::new(),
             paths: HashSet::new(),
-            result_sha256: None,
         }
     }
 
@@ -223,9 +221,6 @@ impl Check {
         self.ids.insert(event_id);
         if let Some(p) = &evidence {
             self.paths.insert(p.logical_path.clone());
-            if p.logical_path == RESULT {
-                self.result_sha256 = Some(p.sha256.clone());
-            }
         }
         Ok(Good {
             event,
@@ -258,12 +253,12 @@ impl Check {
             .map_err(|_| Broken::Protocol("an event that redaction broke"))?;
         let out = again(payload.clone())?;
         match payload {
-            // 03 section 3.2: the whole result is in `result.json`.
+            // 03 section 3.2: the whole result is in `result.json`. The key `sha256` is left out
+            // (ADR-0033 point 13): the hash stays in `EVIDENCE_CREATED` and the evidence row.
             EventPayload::ExecutionCompleted(mut completed) if out.encoded_len() > EVENT_MAX => {
                 let mut reference = serde_json::json!({"truncated": true});
-                if let Some(sha256) = &self.result_sha256 {
+                if self.paths.contains(RESULT) {
                     reference["evidencePath"] = RESULT.into();
-                    reference["sha256"] = sha256.as_str().into();
                 }
                 completed.output = reference;
                 again(EventPayload::ExecutionCompleted(completed))
@@ -544,14 +539,17 @@ mod tests {
         assert_eq!(good.evidence.unwrap().logical_path, path);
     }
 
-    /// Redaction makes the event larger than 64 KiB.
-    #[test]
-    fn a_completed_output_that_grows_too_large_becomes_a_reference() {
+    /// Redaction makes the event larger than 64 KiB. `announced`: the worker announced `result.json`.
+    /// Returns the `output` of the event that passed, and the `EVIDENCE_CREATED` of `result.json`.
+    fn grown_completed(announced: bool) -> (Value, Option<pb::PlatformEvent>) {
         let mut events = Events::new();
         let mut check = Check::new(events.entry, 100, 1 << 20);
         feed(&mut check, events.started()).unwrap();
-        let sha256 = "ab".repeat(32);
-        feed(&mut check, events.evidence_of("result.json", &sha256, 1)).unwrap();
+        // The event that `feed` returned, not the one the test built.
+        let evidence = announced.then(|| {
+            let sent = events.evidence_of("result.json", &"ab".repeat(32), 1);
+            feed(&mut check, sent).unwrap().event
+        });
         // A short secret grows into `[REDACTED:a-long-label]`.
         let redactor = Redactor::with_secrets(vec![("l".repeat(200), "abcdefgh".into())]).unwrap();
         let event = events.completed(Value::String("abcdefgh ".repeat(6000)));
@@ -560,10 +558,43 @@ mod tests {
         let Some(pb::platform_event::Payload::ExecutionCompleted(p)) = &good.event.payload else {
             panic!("not completed");
         };
-        let text = serde_json::to_string(&p.output).unwrap();
-        for part in ["truncated", "result.json", &sha256] {
-            assert!(text.contains(part), "{text}");
-        }
+        (serde_json::to_value(&p.output).unwrap(), evidence)
+    }
+
+    #[test]
+    fn a_completed_output_that_grows_too_large_becomes_a_reference() {
+        let (output, evidence) = grown_completed(true);
+        assert_eq!(
+            output,
+            json!({"evidencePath": "result.json", "truncated": true})
+        );
+        // The hash stays in the `EVIDENCE_CREATED` of `result.json`, and only there.
+        let Some(pb::platform_event::Payload::EvidenceCreated(e)) = evidence.unwrap().payload
+        else {
+            panic!("not evidence");
+        };
+        assert_eq!(e.sha256, "ab".repeat(32));
+    }
+
+    #[test]
+    fn a_completed_output_that_stays_small_is_kept() {
+        let mut events = Events::new();
+        let mut check = check(&events);
+        feed(&mut check, events.started()).unwrap();
+        let good = feed(&mut check, events.completed(json!({"text": "done"}))).unwrap();
+        let Some(pb::platform_event::Payload::ExecutionCompleted(p)) = &good.event.payload else {
+            panic!("not completed");
+        };
+        assert_eq!(
+            serde_json::to_value(&p.output).unwrap(),
+            json!({"text": "done"})
+        );
+    }
+
+    /// A control: the old code passes it too.
+    #[test]
+    fn a_grown_output_without_result_json_is_only_truncated() {
+        assert_eq!(grown_completed(false).0, json!({"truncated": true}));
     }
 
     #[test]

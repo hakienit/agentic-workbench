@@ -258,6 +258,8 @@ A timeout above 3600 seconds in a definition is now refused at submit with `vali
 dispatched. Existing definitions with longer timeouts must be updated before the next dispatch. The corresponding
 `memoryMb` maximum is 4096 MB.
 
+After this upgrade (workspace version 0.1.1), build the worker image again (`deploy/worker-image/build.sh`) on every `container` node, or the node reports `version_differs` and the profile `container` is not offered. A rebuild alone is not enough: `daemon.toml` pins the worker image by id and the daemon reads it once at start. Copy the `image = "sha256:..."` line that the build prints into `daemon.toml` (under `[adapters.claude-code]`, as `deploy/worker-image/README.md` says) and restart the daemon; until then the node stays at `version_differs` and refuses the profile.
+
 ### Upgrade that adds the kind and owner of a node (migration 0003)
 
 After this upgrade every node that was enrolled before refuses all work until it is enrolled again, personal

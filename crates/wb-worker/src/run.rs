@@ -328,10 +328,7 @@ async fn execute<A: AgentFrameworkAdapter>(
     let evidence = scan(out_dir, result, transcript, redactor, max_bytes, stop).await;
     // Only now: the run's own deadline bounds the scan too.
     deadline.abort();
-    let result_sha256 = evidence
-        .iter()
-        .find(|e| e.logical_path == RESULT)
-        .map(|e| e.sha256.clone());
+    let result_announced = evidence.iter().any(|e| e.logical_path == RESULT);
     for file in evidence {
         let Evidence {
             logical_path,
@@ -348,7 +345,7 @@ async fn execute<A: AgentFrameworkAdapter>(
             }))
             .await;
     }
-    finish(&events, execution, end, output, result_sha256).await
+    finish(&events, execution, end, output, result_announced).await
 }
 
 /// The evidence, gathered off the one runtime thread: `Cancel` and the end of stdin are heard while
@@ -632,7 +629,7 @@ async fn finish(
     execution: wb_domain::ids::AgentExecutionId,
     end: End,
     output: AgentExecutionOutput,
-    result_sha256: Option<String>,
+    result_announced: bool,
 ) -> i32 {
     match end {
         End::Completed(result) => {
@@ -646,11 +643,11 @@ async fn finish(
                 .emit(execution, SourceType::Worker, completed(result))
                 .await;
             if sent == Err(Refused::TooLarge) {
-                // 03 section 3.2: the whole result is in `result.json`.
+                // 03 section 3.2: the whole result is in `result.json`. The key `sha256` is left out
+                // (ADR-0033 point 13): the hash stays in `EVIDENCE_CREATED` and the evidence row.
                 let mut reference = json!({"truncated": true});
-                if let Some(sha256) = result_sha256 {
+                if result_announced {
                     reference["evidencePath"] = json!(RESULT);
-                    reference["sha256"] = json!(sha256);
                 }
                 let _ = events.runtime(completed(reference)).await;
             } else if sent.is_err() {

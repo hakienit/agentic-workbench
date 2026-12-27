@@ -224,6 +224,10 @@ expected+=("12B=t12b26u_:18")
 # The sandbox halves t12e01p_ to t12e07p_ and t12e22p_ are other keys that scripts/sandbox-check.sh counts.
 expected+=("12E=t12e01_:1" "12E=t12e02_:2" "12E=t12e03_:2" "12E=t12e04_:1" "12E=t12e05_:1" "12E=t12e06_:7" "12E=t12e22_:2")
 expected+=("12E=t12e18_:4" "12E=t12e20_:17" "12E=t12e21_:7")
+# WB-012 part C (12C), the first key (group label 12C-52a-event-part: only the event half of 12C-52 (a), not the criterion) (T19, crates/wb-acceptance/tests/d_result_reference.rs): the three tests of the event half
+# of 12C-52 (a), at least 3: the worker and the daemon write no hash into the result reference, and the adapter spec asks for
+# none outside the evidence. This is all of part C that runs here; 12C-52 is never counted as passed (see the printed lines below).
+expected+=("12C-52a-event-part=t12c52a_:3")
 i=1; while [ "$i" -le 15 ]; do expected+=("11A=t11a$(printf %02d "$i")_:1:1"); i=$((i + 1)); done
 expected+=("CI-01=ci01" "CI-02=ci02" "CI-03=ci03" "CI-06=ci06" "CI-07=ci07" "CI-11=ci11" "CI-05=ci05")
 expected+=("CI-08=t3b26" "CI-08=t3b27" "CI-10=t3c06")
@@ -240,7 +244,7 @@ awk -v expect="${expected[*]}" '
     else if (n ~ /^t9[bc][0-9][0-9]/) seen[substr(n, 1, 5)]++
     else if (n ~ /^t10[abc][0-9][0-9]/) seen[substr(n, 1, 6)]++
     else if (n ~ /^t10i[0-9][0-9]_/) seen[substr(n, 1, 7)]++
-    else if (match(n, /^t1[12][abe][0-9][0-9][a-z]?_/)) seen[substr(n, 1, RLENGTH)]++
+    else if (match(n, /^t1[12][abce][0-9][0-9][a-z]?_/)) seen[substr(n, 1, RLENGTH)]++
     else if (match(n, /^ci[0-9][0-9]_t3c[0-9][0-9]_/)) seen[substr(n, 6, 5)]++
     if (n ~ /^ci[0-9][0-9]/)       seen[substr(n, 1, 4)]++
     else if (bin ~ /^ci[0-9][0-9]_/) seen[substr(bin, 1, 4)]++
@@ -272,7 +276,8 @@ awk -v expect="${expected[*]}" '
     print "    12E-07 (t12e07p_, job sandbox-linux) and 12E-10 (s_wb012_e10_, job service-linux): process half only; the container halves are in the job sandbox-container (keys t12e07k_, t12e10k_)"
     print "    12E-13: PARTIAL: the end-to-end half runs here (t12e13_); the rest waits for 11C-16"
     print "    12E-11, 12E-15 to 12E-17, 12B-24, 12B-25b, 12B-27: NOT RUN: not in this wave, they come with later parts of WB-012 and WB-011"
-    print "    Part 12C and 11E-21: NOT RUN: waits for the WB-011 evidence store"
+    print "    12C-52: PARTIAL: only its event half (a) is proven here (t12c52a_: no hash in the result reference); the columns of (a) wait for WB-011 parts C and E, half (b) waits for the command of WB-012 part C"
+    print "    12C-01 to 12C-51 and 11E-21: NOT RUN: the rest of part C waits for the WB-011 evidence store and the command of WB-012 part C"
     print "    CI-12 (Rust part): shown by the fmt and clippy ==> lines above"
     print "    CI-04 (TS), CI-12 (JS), CI-15, licence check: shown by the web ==> lines below"
     exit bad

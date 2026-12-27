@@ -4,6 +4,7 @@
 use std::ffi::OsString;
 use std::path::Path;
 
+use sha2::Digest as _;
 use wb_domain::adapter::{AdapterHealth, AgentExecutionOutput};
 use wb_domain::event::{EventType, PlatformEvent};
 use wb_domain::ids::AgentExecutionId;
@@ -274,14 +275,45 @@ async fn an_output_above_64_kib_becomes_a_reference_to_result_json() {
         panic!()
     };
     assert_eq!(result.logical_path, "result.json");
+    // The hash is in `EVIDENCE_CREATED` only: the reference has no `sha256` key.
+    let file = std::fs::read(a.temp.path("out/result.json")).unwrap();
+    let hex: String = sha2::Sha256::digest(&file)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(result.sha256, hex);
     assert_eq!(
         p.output,
-        json!({"evidencePath": "result.json", "sha256": result.sha256, "truncated": true})
+        json!({"evidencePath": "result.json", "truncated": true})
     );
     assert_eq!(
         a.result_file()["result"]["text"].as_str().unwrap().len(),
         70000
     );
+}
+
+#[tokio::test]
+async fn an_output_below_64_kib_is_sent_whole() {
+    let a = attempt(r#"printf '{"text":"%060000d"}\n' 0"#);
+    let ran = a.run(None).await;
+    let EventPayload::ExecutionCompleted(p) = ran.last() else {
+        panic!()
+    };
+    assert_eq!(p.output["text"].as_str().unwrap().len(), 60000);
+    assert!(p.output.get("truncated").is_none() && p.output.get("sha256").is_none());
+}
+
+/// A control: the old code passes it too.
+#[tokio::test]
+async fn an_output_above_64_kib_without_result_json_is_only_truncated() {
+    let a = attempt(r#"rm -rf ../out; printf '{"text":"%070000d"}\n' 0"#);
+    let ran = a.run(None).await;
+    assert_eq!(ran.code, COMPLETED);
+    assert_eq!(ran.types(), [ExecutionStarted, ExecutionCompleted]);
+    let EventPayload::ExecutionCompleted(p) = ran.last() else {
+        panic!()
+    };
+    assert_eq!(p.output, json!({"truncated": true}));
 }
 
 /// Agent and child ignore both soft signals: only the SIGKILL of the ladder ends them.
