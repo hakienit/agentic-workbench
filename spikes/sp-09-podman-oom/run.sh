@@ -141,6 +141,18 @@ selftest() {
   expect rss "$(p1_rss 3999)" 101000
   expect gap "$(gap_ms 3999)" 350
   expect gapfirst "$(gap_ms 4001)" "-"
+  # Every function this file calls must be defined in it (a call to a missing one only fails when that phase runs).
+  local self="$here/run.sh" defined w missing=
+  defined=$(grep -oE '^[a-z][a-z0-9_]*\(\) \{' "$self" | sed 's/() {//' | sort -u)
+  for w in $(grep -vE '^[[:space:]]*#' "$self" | grep -oE '(^|;|&&|\|\||\$\(|then|do|else|!) *[a-z]+_[a-z0-9_]+([ ;)]|$)' |
+    sed -E 's/^(then|do|else|!|;|&&|\|\||\$\() *//; s/[ ;)]*$//' | sort -u) say kv num versions arm victims cleanup expect selftest; do
+    printf '%s\n' "$defined" | grep -qx "$w" || missing="$missing $w"
+  done
+  # The two the phases are built from, by name, so that a deleted definition cannot pass as "not a call".
+  for w in podman_phase ctl_phase run_phase finish_phase tally_of start_ctr hold_parent drop_parent read_parent repeat_oom_podman repeat_control repeat_docker; do
+    printf '%s\n' "$defined" | grep -qx "$w" || missing="$missing $w"
+  done
+  if [ -n "$missing" ]; then say "SELFTEST FAIL: called but not defined:$missing"; selftest_fails=$((selftest_fails + 1)); fi
   if [ "$selftest_fails" = 0 ]; then say "SELFTEST ok"; else exit 1; fi
 }
 
@@ -517,6 +529,37 @@ finish_phase() { # <name> <planned> <attempts>
   t=$(tally_of)
   say "PHASE $1 planned=$2 attempts=$3 void=$void $t"
   echo "phase=$1 planned=$2 attempts=$3 void=$void $t" >>"$OUT/tally.txt"
+}
+
+podman_phase() { # <name> <c1|c2> <repeats> <load yes|no>
+  PH=$1
+  SHAPE_SHOWN=0
+  if [ "$4" = yes ]; then start_load; fi
+  run_phase "$2" "$3"
+  stop_load
+  finish_phase "$1" "$3" "$PH_ATTEMPTS"
+}
+
+# ctl_phase <repeats>: the three controls, in turn; one tally line for the verdict
+ctl_phase() {
+  local planned=$1 k v f1 f2 f r line=
+  for k in 1 2 3; do
+    PH=ctl$k
+    run_phase "ctl$k" "$planned"
+    v=0 f1=0 f2=0
+    for f in "$W/rec.$PH."*; do
+      case "$f" in *.late) continue ;; esac
+      [ -r "$f" ] || continue
+      r=$(cat "$f")
+      case "$r" in *valid=1*) ;; *) continue ;; esac
+      v=$((v + 1))
+      case "$r" in *hit1=1*) f1=$((f1 + 1)) ;; esac
+      case "$r" in *hit2=1*) f2=$((f2 + 1)) ;; esac
+    done
+    say "PHASE control $k planned=$planned attempts=$PH_ATTEMPTS valid=$v void=$((PH_ATTEMPTS - v)) false_hits_candidate1=$f1 false_hits_candidate2=$f2"
+    line="$line ctl${k}_valid=$v ctl${k}_f1=$f1 ctl${k}_f2=$f2"
+  done
+  echo "phase=controls$line" >>"$OUT/tally.txt"
 }
 
 : >"$OUT/tally.txt"
