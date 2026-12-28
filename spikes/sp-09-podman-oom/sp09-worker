@@ -1,11 +1,13 @@
 #!/bin/sh
 # SP-09 stand-in for the worker: pid 1 of the container (throwaway). Named so that the kernel log shows it.
 # Gate: wait until the host has armed its observer and creates /sp09/go.
-mode=$1
+mode=${1%%:*}
 while [ ! -e /sp09/go ]; do sleep 0.02; done
+if [ "$mode" != tight ]; then
 # pid 1 holds about 100 MB, so that it is the largest task once the "agent" is dead (see README, "Forcing pid 1 to be a victim").
 # shellcheck disable=SC2034  # the variable is the memory
 P=$(head -c 100000000 /dev/zero | tr '\000' a)
+fi
 case "$mode" in
 oom)
   # The "agent": eats memory without bound, is killed by the kernel (it is the largest task).
@@ -18,6 +20,22 @@ oom)
     i=$((i + 1))
   done
   sleep 60
+  ;;
+tight)
+  # The tight-gap shape: pid 1 stays small (well under 1 MB at start) and never stops asking for new pages. Each step makes the
+  # string longer, so a fresh, larger buffer is mapped and filled each time. When the kernel kills the agent, the worker is
+  # the next one to need a page. "tight:<bytes>" sets the step (default 4096). Gives up after 3000 steps (exit 0: then the repeat is void).
+  step=${1#tight}
+  step=${step#:}
+  [ -n "$step" ] || step=4096
+  chunk=$(head -c "$step" /dev/zero | tr '\000' a)
+  tail -c 4000000000 /dev/zero >/dev/null &
+  a=
+  i=0
+  while [ "$i" -lt 3000 ]; do
+    a="$a$chunk"
+    i=$((i + 1))
+  done
   ;;
 below)
   # About 250 MB in all: below the limit, ends by itself with exit code 0.

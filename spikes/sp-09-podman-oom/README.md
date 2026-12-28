@@ -105,6 +105,36 @@ On the hosted runner only (the script refuses elsewhere). Push the branch, or: `
 and its restart, `dmesg`) as `scripts/container-check.sh` does; they remove only containers and units named `sp09*` and the
 drop-in. Needs: podman, Docker, `python3` 3.9 or newer (inotify through `ctypes`, `os.pidfd_open`), `systemd-run`, `dmesg`.
 
+## Second trial: the tight gap (`smoke-tight`, `t1-idle`, `t1-load`, `t2-load`, controls, `verdict-tight`)
+
+The first run passed, but the two kills were seconds apart (3.4 s for candidate 2, 6.2 s for candidate 1), not the ~1 ms of the
+red production run (kernel log of main run 52224548743: the agent killed at 448.869370, the worker invoked the OOM killer itself
+at 448.870206 and was killed at 448.870544, same scope; the worker held 720 kB, the agent 522 MB). A pass that rests on the
+`watch` read only holds for such gaps. This trial forces the gap under 10 ms.
+
+- **Shape (`sp09-worker tight[:<step bytes>]`).** pid 1 stays small (no 100 MB; well under 1 MB at start). It starts the same agent
+  (`tail`, clearly the largest task) and then loops, making a string longer by one step (4096 bytes by default) each time. Every
+  step maps and fills a fresh, larger buffer, so the worker never stops asking the kernel for new pages. The worker's size
+  grows slowly (a few MB after a second) and stays far below the agent's. When the kernel kills the agent, the worker is the next to
+  need a page, as in production. After 3000 steps it gives up and exits 0 (the repeat is then void).
+- **What it cannot promise.** Whether the kernel kills pid 1 within milliseconds of the agent depends on the agent's pages still being
+  charged when the worker asks. The shape may not force it; the trial then ends VOID. `smoke-tight` tries two step sizes
+  (4096 and 65536 bytes) and prints `YIELD` lines; the full phases use `TIGHT_MODE` (default `tight:4096`, edit it in `run.sh`).
+- **Gap.** `gap_ms` is the kernel timestamp of pid 1's `Killed process` line minus that of the previous kill *in the same container*
+  (a pid named in an `oom-kill:` header line with the container id). A kill with no earlier kill in the container has gap `-`.
+  The tally counts, over all repeats where pid 1 was killed, how many had a gap under 10 ms, 10 to 99 ms, 100 ms or more, and not
+  measurable (`gap_lt10`, `gap_lt100`, `gap_ge100`, `gap_none`).
+- **Valid repeat for this trial.** pid 1 killed in the kernel log, observer armed, AND gap under 10 ms. A phase runs until it has
+  100 valid repeats or 300 attempts, and stops after 60 attempts without one valid repeat.
+- **Phases.** `t1-idle` (100 valid, candidate 1), `t1-load` (100 valid under one busy loop per core, candidate 1), `t2-load` (100 valid
+  under load, candidate 2), controls (the same `controls` phase as before: 50 each, container B hits the limit in the old shape,
+  because only container A is judged). `verdict-tight` applies the first rule with 100 instead of 300: candidate 1 passes with 0 misses
+  in the 200 valid repeats and 0 false hits; else candidate 2 passes with 0 misses in its 100 and 0 false hits; both failing gives
+  "no code, wording to the PM". Fewer than 100 valid in any phase is VOID, never a pass, and the verdict step exits 1. The achieved
+  number of tight-gap repeats is printed per phase, with the gap buckets.
+- **Workflow.** A push runs only this suite. The first suite (`smoke`, `c1-idle`, ... `verdict`) runs only by `workflow_dispatch` with
+  `suite = full`, so it is not repeated.
+
 ## Contract note for the EM
 
 Candidate 2 sets `HostConfig.CgroupParent` to a per-attempt slice (if the `SHAPE` line says the slice needed a holding process, the daemon would need one too). `differs_cgroup_parent` in
