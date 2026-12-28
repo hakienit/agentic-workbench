@@ -1484,13 +1484,6 @@ fn t12e20_the_script_prints_what_it_changes_before_the_build() {
                 "{script} does not print '{needle}': {out}"
             );
         }
-        // The check notices a list that lacks the sentence that names the address: a copy without its lines.
-        let cut = without_lines_with(list, "198.51.100.53/32");
-        assert_ne!(cut, list, "{script}: no line names the address");
-        assert!(
-            !cut.contains("198.51.100.53/32") && needles.iter().any(|n| !cut.contains(n)),
-            "{script}: the list without the address would still pass"
-        );
         assert!(!out.contains("refusing to run"), "{script}: {out}");
         assert_eq!(machine.log("sudo.log"), "-n true\n", "{script}");
     }

@@ -82,9 +82,12 @@ pub fn guard_machine_with(
     );
 }
 
-/// The first statement of every test of `d_sandbox.rs` and `d_container.rs`: nothing is run, read
-/// or written before it. Hosted condition, or the option of WB-012 3.4. `s_service.rs` keeps
-/// `guard()` (hosted only).
+/// The first statement of every ignored test of every `d_*.rs` file (today `d_sandbox.rs` and
+/// `d_container.rs`), except the pairs listed in `NOT_MACHINE_TESTS` (harness_selftest.rs; tests
+/// that change nothing): nothing is run, read or written before it. The scan
+/// `t12e20_every_ignored_test_that_changes_the_machine_starts_with_its_guard` (harness_selftest.rs)
+/// enforces it for each `d_*.rs` it finds, new files too. Hosted condition, or the option of WB-012
+/// 3.4. `s_service.rs` keeps `guard()` (hosted only).
 pub fn guard_machine() {
     let id = |flag: &str| {
         let out = Command::new("/usr/bin/id").arg(flag).output().expect("id");

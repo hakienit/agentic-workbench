@@ -2204,13 +2204,26 @@ fn t12e20_every_ignored_test_that_changes_the_machine_starts_with_its_guard() {
 const CHILD_FLAG: &str = "WB_SELFTEST_GUARD_CHILD";
 const CHILD_NAME: &str = "t12e20_guard_machine_child";
 
+/// The three variables that `guard_machine()` reads. The parent removes them from the child.
+const GUARD_VARIABLES: [&str; 3] = [
+    "WB_SANDBOX_CHECK_MACHINE",
+    "WB_SERVICE_TESTS",
+    "RUNNER_ENVIRONMENT",
+];
+
 /// The body of the child. In a normal run the flag is not set and this does nothing. In the child, the three
 /// variables that the guard reads are removed, so `guard_machine()` must panic; the child prints whether the
-/// helpers were opened and then ends with that panic.
+/// helpers were opened and then ends with that panic. A stray run that has one of the variables set stops first.
 #[test]
 fn t12e20_guard_machine_child() {
     if std::env::var_os(CHILD_FLAG).is_none() {
         return;
+    }
+    for name in GUARD_VARIABLES {
+        assert!(
+            std::env::var_os(name).is_none(),
+            "stray run: {name} is set; only the parent test runs this body"
+        );
     }
     let refused = std::panic::catch_unwind(support::sandbox::guard_machine);
     println!("CHILD accepted={}", support::sandbox::machine_accepted());
@@ -2223,14 +2236,14 @@ fn t12e20_guard_machine_child() {
 #[test]
 fn t12e20_guard_machine_refuses_in_a_child_process() {
     // The child gets none of the variables of the guard, and never the option.
-    let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+    let mut child = std::process::Command::new(std::env::current_exe().expect("this test binary"));
+    child
         .args(["--exact", CHILD_NAME, "--nocapture", "--test-threads=1"])
-        .env(CHILD_FLAG, "1")
-        .env_remove("WB_SANDBOX_CHECK_MACHINE")
-        .env_remove("WB_SERVICE_TESTS")
-        .env_remove("RUNNER_ENVIRONMENT")
-        .output()
-        .expect("the child test process");
+        .env(CHILD_FLAG, "1");
+    for name in GUARD_VARIABLES {
+        child.env_remove(name);
+    }
+    let out = child.output().expect("the child test process");
     let (stdout, stderr) = (
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),

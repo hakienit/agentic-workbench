@@ -220,7 +220,7 @@ expected+=("12B=t12b23_:1:1" "12B=t12b25a_:1:1" "12E=t12e12_:1:1" "12E=t12e13_:1
 # T9b: the 18 server tests of 12B-26 (runs_tests.rs, policy.rs); at least 18, so a removed test cannot hide.
 expected+=("12B=t12b26u_:18")
 # Step 2 of the second wave: the unit tests of the egress proxy (T7, crates/wb-daemon/src/egress.rs; at least as many as exist today:
-# 1, 2, 2, 1, 1, 7 and 2, so a removed test cannot hide; a new test of a key needs its minimum raised here) and the three record tests of g_records.rs (t12e18_ 4 tests, t12e20_ 17, t12e21_ 7; at least that many).
+# 1, 2, 2, 1, 1, 7 and 2, so a removed test cannot hide; a new test of a key needs its minimum raised here) and the record tests (t12e18_ 4 tests, t12e20_ 17, t12e21_ 7; at least that many). The 17 of t12e20_ are 12 in g_records.rs and 5 in harness_selftest.rs; the 5 include the inert child t12e20_guard_machine_child, which runs only inside its parent t12e20_guard_machine_refuses_in_a_child_process, so 16 tests run on their own and the minimum 17 counts the child as one.
 # The sandbox halves t12e01p_ to t12e07p_ and t12e22p_ are other keys that scripts/sandbox-check.sh counts.
 expected+=("12E=t12e01_:1" "12E=t12e02_:2" "12E=t12e03_:2" "12E=t12e04_:1" "12E=t12e05_:1" "12E=t12e06_:7" "12E=t12e22_:2")
 expected+=("12E=t12e18_:4" "12E=t12e20_:17" "12E=t12e21_:7")
