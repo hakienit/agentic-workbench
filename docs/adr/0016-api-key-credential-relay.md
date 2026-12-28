@@ -5,6 +5,13 @@ Ticket: P0 Architecture Deep Dive, review lần 1 (SR-02), review lần 2 (N-4, 
 
 Update 2026-12-25 (WB-010 phần D; không đổi quyết định): giai đoạn tạm của điểm 6 (key trong môi trường worker) không bao giờ được dùng với hồ sơ `container`, vì `inspect` của runtime hiện mọi biến môi trường cho ai dùng được socket đó. Daemon phải từ chối `credentialInjection = env` cho hồ sơ này trước khi key đầu tiên tới được một node; việc này chưa dựng, và trước M4 chưa có key nào. Hệ quả: node dùng chung chỉ chạy `container`, nên cần relay mới chạy được `api-key`.
 
+Update 2026-12-28 (WB-011 phần D, kết quả 11D-T0 và `docs/specs/WB-011-tasks-d.md` 3.1; không đổi quyết định, chưa dựng). Các điểm sau chặt hơn hoặc cụ thể hơn điểm 3. Riêng ba gạch đầu dòng về bảng, query và `HEAD /api/hello` là **đề xuất**, chờ EM và advisor quyết (C6):
+- Bảng (origin, danh sách header, method và path) nằm cố định trong daemon, một mục cho mỗi framework, không do adapter khai báo: mã của adapter chạy trong sandbox, nên không được nói cho daemon biết key đi đâu. Host của bảng phải bằng host mà `wb-server` ghi vào `network.allow`; một test so hai nơi.
+- Query cũng nằm trong bảng: `POST /v1/messages` chỉ nhận không có query hoặc đúng `beta=true`.
+- `HEAD /api/hello` (CLI gọi trước mọi request, SP-02 câu 10) có trong bảng nhưng không bao giờ được gắn key thật; chỉ request này được đến mà không có header xác thực.
+- Luật 5: mọi header lặp đều bị từ chối, không chỉ lặp "bất thường" (11D-15 đã duyệt chặt hơn và được áp dụng); mọi `Transfer-Encoding` trong request cũng vậy.
+- Luật 3: mọi `%` trong request-target bị từ chối, không chỉ `%2e` và `%2f`.
+
 ## Context
 - ADR-0007 và ADR-0011 đặt API key của cả cài đặt vào môi trường worker. Agent bị prompt injection đọc biến môi trường rồi ghi key dưới dạng mã hoá lạ vào báo cáo; redaction chỉ khớp nguyên văn, base64, URL-encoded; event bất biến nên key ở lại vĩnh viễn. Allowlist mạng không chặn được việc gửi dữ liệu lên tài khoản của kẻ tấn công qua chính host của nhà cung cấp.
 - ADR-0007 Consequences đã ghi hướng tăng cường "proxy tự gắn key để key không vào worker"; khả năng ghi đè base URL của CLI là **Chưa xác minh** (không có trong research).

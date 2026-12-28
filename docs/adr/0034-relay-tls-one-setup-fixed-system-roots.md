@@ -3,6 +3,12 @@
 Status: proposed (2026-12-26). The security-reviewer reads it before the relay of WB-011 part D is built. Details ADR-0016 point 3.
 Ticket: WB-011 (11-T-10, 11B-16, 11D-23, 11D-24)
 
+Update 2026-12-28 (WB-011 part D: 11D-T0 and its security read, `docs/specs/WB-011-tasks-d.md`; the decision does not change, nothing is built). This makes point 5 stricter and names what point 2 and point 4 leave to a test:
+- The source test forbids the word `ClientConfig` outside `enroll.rs` and `relay_tls.rs`, not only `ClientConfig::builder`.
+- It also refuses `#[path`, a `cfg_attr` that holds `path =` (`#[cfg_attr(…, path = "…")]`) and `include!` in every file of `src/`, because each could bring in code that the test does not read. A `cfg_attr` without a path, as in `sandbox/mod.rs`, is allowed. One line is the exception: the one in `egress/hello.rs` that includes the test helper, compared as a whole, directly below `#[cfg(test)]`. That helper builds a real ClientHello with `rustls`; it is in `src/` on main, where the test would fail, and it moves to `crates/wb-daemon/tests/shared/`. The test does not skip `#[cfg(test)]` code.
+- The seam replaces the list of point 2, so no test that uses the seam proves the list. A unit test compares the list with the four paths, and shows that the first file that exists decides.
+- The expired certificate of point 5 is tested although 11D-23 does not name it.
+
 ## Context
 - The relay sends the real key to the provider, so its TLS check decides who gets the key. ADR-0016 asks for the CA store of the system and a fixed origin.
 - Tests need a fake upstream with a CA of its own.
