@@ -581,6 +581,17 @@ Các điểm **Chưa xác minh** còn lại trong mục 01 đến 08 không ch�
 - Rủi ro đã nêu rõ cho PM (12-PM-6, 12-PM-7): sau M4, kẻ cướp phiên của node có thể đọc `DISPATCH_TASK`, lấy khoá nhà cung cấp của cả bản cài đặt và làm giả kết quả; cách xử lý là vô hiệu node và đổi khoá.
 - PM có thể đảo quyết định này. Chưa có mã nào được xây từ hai spec này.
 
+**Duyệt lần 52 (PM, 2026-12-28): mở phần B, C của WB-011 và duyệt WB-013.** PM viết nguyên văn: `"11-PM-1: (a)" và "11-PM-1, 403: (i)", "12-PM-1: (a)" hoặc "(b)", và "approve WB-013"`.
+- EM hiểu là ba câu trả lời: "11-PM-1: (a)" (M4 chỉ tính đường thành công và các ca không cần thử lại, hết hạn lease hay lần thử thứ hai; phần còn lại, kể cả AT-03 (e), ghi NOT RUN tới M5); "11-PM-1, 403: (i)" (giữ ca 403 của AT-13, ghi NOT RUN tới khi có vai trò thiếu `evidence.read`; 11E-15a là bài kiểm đơn vị); "approve WB-013" (Gate 1 của màn hình chạy, 86 tiêu chí).
+- 12-PM-1 CHƯA được trả lời: tin nhắn nêu cả (a) và (b). Phần D của WB-012 vẫn chờ một lựa chọn. EM đọc lại cách hiểu này cho PM trong báo cáo cùng ngày.
+
+**Quyết định thay PM (advisor) 25 (2026-12-28): bắt đầu đợt 3 bằng phần B của WB-011 theo bản tách đã có.** Căn cứ: lần 46, 49, 50 và 52; advisor được hỏi sau khi PM trả lời.
+- Thứ tự: 11B-T0, T1, rồi T2 và T3; T4 sau lần đọc bảo mật của mục 3.7; T5 (bài kiểm) sau khi phần chẩn đoán bộ nhớ đã vào `main`. Security-reviewer đọc 3.3, 3.5, 3.7 của `WB-011-tasks-2.md` và ADR-0031 trước T2, T3, T4. Phần A của WB-013 dùng chung `dto.rs`, `openapi.json` và `schema.d.ts` nên đi sau T0. Kiến trúc sư tách phần C của WB-011 và WB-013.
+- Tên cộng thêm được duyệt: trường `waitingReason` cùng danh sách mã đóng của mục 3.3, tên hành động audit `run.dispatch_denied`, công tắc thử `WB_TEST_DISPATCH` (chỉ có trong build `failpoints`). Không có quyền, vai trò, route, loại sự kiện hay mã lỗi HTTP mới.
+- Hai điểm còn treo của quyết định 15 theo phương án khuyên dùng, báo PM vì chúng giới hạn bản cài mặc định: (a) tổ chức chưa đặt chính sách thì không được dùng `process`, và M4 chưa có route đặt chính sách, nên người dùng M4 chỉ có `container`; (b) không bật `WB_API_KEY_TO_PERSONAL_NODES` thì không lần chạy nào tới node cá nhân.
+- Vẫn đóng: 11B-06, 11B-08, 11B-12, 11B-14 và ca [K] của 12A-14 được viết nhưng ghi NOT RUN tới "12-R-1: (a)"; mã của phần D theo H2 đến H5 của `WB-011-tasks-d.md`; phần E; phần D của WB-012; bản nháp podman. Hồ sơ `container` vẫn bị giữ nghiệm thu.
+- PM có thể đảo quyết định này.
+
 **Duyệt lần 51 (PM, 2026-12-28): đẩy thẳng lên `main`, không mở pull request.** PM viết nguyên văn: "đẩy thẳng lên main chứ ko cần PR đâu".
 - EM hiểu là: việc đã xong, đã qua kiểm cục bộ và đọc của security-reviewer và code-reviewer thì đẩy thẳng lên `main`; bằng chứng là run `main` trên đúng cây đó. Không còn PR cho việc của chính repo; PR của người ngoài vẫn cần người duyệt. Đẩy lên `main` hủy run `main` đang chạy, nên đợi run đó xong trước. Không có dòng ghi công AI; quét riêng tư các dòng thêm trước khi đẩy.
 

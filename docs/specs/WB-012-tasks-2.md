@@ -7,7 +7,7 @@ Acceptance is by the list of criteria in section 5, never by "part E" or "part B
 ## 1. Scope
 
 - **Wave 2** needs no answer of the PM. It holds only criteria that no PM question can change and that need no dispatched execution, and one docs task (T16).
-- **Wave 3** is a separate later wave: part B of WB-011 (dispatcher and receipt path) with the WB-012 criteria that live in it. It is written in `WB-011-tasks-2.md` and is **held**: no task of it starts before the PM replies "11-PM-1: (a)" and "11-PM-1, 403: (i)".
+- **Wave 3** is a separate later wave: part B of WB-011 (dispatcher and receipt path) with the WB-012 criteria that live in it. It is written in `WB-011-tasks-2.md` and was held for the reply on 11-PM-1. The PM replied "11-PM-1: (a)" and "11-PM-1, 403: (i)" on 2026-12-28 ("Duyệt lần 52"); decision 25 starts it.
 
 **What can start without an answer of the PM, by criterion:** 12B-23, the submit half of 12B-25, 12B-26, 12E-01 to 12E-10, 12E-12, 12E-13 (partial, section 5), 12E-18, 12E-20 to 12E-22. 12B-13 and 12B-14 (readers of `payload`) are not pulled forward, although one reader exists since the first wave: the spec has them wait for the readers and the ingest of WB-011, and most readers do not exist yet.
 
@@ -15,7 +15,7 @@ Acceptance is by the list of criteria in section 5, never by "part E" or "part B
 - By their text, six criteria need no dispatched execution: 11D-01 to 11D-03, 11D-06, 11D-08, 11D-25. They are not pulled forward: a stored key that nothing can fetch is of no use, and they do not bring the gate nearer.
 - The check of the relay criteria against `egress.rs`, which decision 11 asks for before part D, is a reading. It is task 11D-T0 (architect and security-reviewer), in step 3 of 2.1: it needs no PM answer, only T7 merged, because T7 changes that file.
 
-**No part of B, C or E of WB-011 can be proven free of 11-PM-1.** The spec blocks the three parts as a whole and does not list which ids the answers (c) and (ii) remove. So this plan names none. The 403 part is narrower by its text: the only criterion that names that case is 11E-15a, in part E. So the EM may ask the advisor whether parts B and C can start on "11-PM-1: (a)" alone, with the 403 reply holding back part E only. Until then both replies are needed, as the spec says.
+**No part of B, C or E of WB-011 can be proven free of 11-PM-1.** The spec blocks the three parts as a whole and does not list which ids the answers (c) and (ii) remove. So this plan names none. The 403 part is narrower by its text: the only criterion that names that case is 11E-15a, in part E. So the EM may ask the advisor whether parts B and C can start on "11-PM-1: (a)" alone, with the 403 reply holding back part E only. Decision 15 answered: "11-PM-1: (a)" alone opens B and C. Both replies came on 2026-12-28 ("Duyệt lần 52").
 
 Wave 2 does not finish the gate. This table says what is left and why.
 
@@ -37,7 +37,7 @@ Wave 2 does not finish the gate. This table says what is left and why.
 
 | Reply | Opens |
 |---|---|
-| "11-PM-1: (a)" and "11-PM-1, 403: (i)" | WB-011 part B, then C, then D and E. The largest block |
+| "11-PM-1: (a)" and "11-PM-1, 403: (i)" | WB-011 part B, then C, then D and E. The largest block. **Both answered on 2026-12-28** |
 | "12-R-1: (a)" | the runs of the new path with `failpoints` ([L], [K]) and part F of WB-011 |
 | "12-PM-9: (a)", and "12-PM-9, restore: (a)" or "12-PM-9, restore: (b)" | the command half of WB-012 part C, once the security-reviewer has accepted ADR-0033 |
 | "12-PM-1: (a)" | WB-012 part D. "12-PM-1: (b)" drops it and closes the point |
@@ -93,7 +93,7 @@ Lanes with disjoint files:
 
 ### 2.2 Wave 3 and later
 
-1. Wave 3: WB-011 part B (`WB-011-tasks-2.md`, tasks 11B-T0 to 11B-T5). Starts with the two replies on 11-PM-1. Its [L] and [K] runs of the new path wait for 12-R-1; its other tests do not.
+1. Wave 3: WB-011 part B (`WB-011-tasks-2.md`, tasks 11B-T0 to 11B-T5). Started by the replies on 11-PM-1 of 2026-12-28 (decision 25). Its [L] and [K] runs of the new path wait for 12-R-1; its other tests do not.
 2. Wave 4: WB-011 part C with 12B-13, 12B-14, 12B-16, 12B-17, 12B-19.
 3. Wave 5, two lanes: part D of WB-011 (key and relay, on the result of 11D-T0) with 12B-06 and 12B-07; part E of WB-011 with WB-012 part C. Both touch `node_gateway/service.rs`, so the RPC skeletons come first, in one task. The command half of WB-012 part C (`break_glass.rs` of server and store, one migration) shares no file with part B and may run beside Wave 3 once the conditions of T16 are met.
 4. WB-012 part D: any time after 12-PM-1, but not while a task of WB-011 changes `supervisor/attempt.rs`.

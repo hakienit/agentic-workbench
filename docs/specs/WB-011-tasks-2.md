@@ -7,7 +7,7 @@ Spec: `docs/specs/WB-011.md`, approved by "Quyết định thay PM (advisor) 11"
 | Wave | Tasks | State |
 |---|---|---|
 | 2 | 11A-T5: the event cursor | starts at once |
-| 3 | 11B-T0 to 11B-T5: part B of this spec, with 12A-13 to 12A-15, 12B-08 to 12B-12, 12B-21b, 12B-24, 12B-25b and 12B-27a of WB-012 | **held** until the PM replies "11-PM-1: (a)" and "11-PM-1, 403: (i)" |
+| 3 | 11B-T0 to 11B-T5: part B of this spec, with 12A-13 to 12A-15, 12B-08 to 12B-12, 12B-21b, 12B-24, 12B-25b and 12B-27a of WB-012 | **open** since 2026-12-28: the PM replied "11-PM-1: (a)" ("Duyệt lần 52"), and decision 25 starts it |
 
 Not in these two waves: parts C to G. Part D waits for part B, because `FetchSecret` needs an execution that E3 has assigned. They are ordered in `WB-012-tasks-2.md` 2.2.
 
@@ -143,11 +143,11 @@ Ending an execution with `policy.revoked` stays inside the dispatcher; T3 never 
 - `Heartbeat.running` and `Hello.running` hold the open attempts of the journal.
 - Compaction at the start (11B-15), by the rule of `docs/p0/04` §8.1: written to a new file, `fsync`, rename, `fsync` of the folder. A line without a known acknowledgement stays.
 
-## 4. Tasks of part B (held)
+## 4. Tasks of part B
 
 | Step | Task | Owner | After |
 |---|---|---|---|
-| 1 | 11B-T0 field and migration | backend | the two replies on 11-PM-1; Wave 2 tasks T8 and T9 merged |
+| 1 | 11B-T0 field and migration | backend | nothing: 11-PM-1 is answered (2026-12-28), and Wave 2 tasks T8 and T9 are merged |
 | 2 | 11B-T1 store modules and CI-03 rows | backend | T0 |
 | 3 | 11B-T2 dispatcher and `freeze` | backend (server) | T1 |
 | 3 | 11B-T3 outbox, receipts, leases, two events | backend (server, second engineer) | T1, and the four functions of 3.4 from T2 |
