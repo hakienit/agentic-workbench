@@ -24,24 +24,16 @@ oom)
   exit 3
   ;;
 tight)
-  # The tight-gap shape: pid 1 stays small at the start (well under 1 MB) and never stops asking the kernel for new pages. Each step
-  # stores one more copy of a small chunk in a NEW variable (no copy of what is held already, so the rate stays even). The agent
-  # (tail) is far faster and is the largest task when the limit is hit; when it is killed the worker is the next to need a page.
-  # "tight:<bytes>" sets the chunk (default 4096). The loop is bounded by memory, not by its count: 400000 steps are more than 1.6 GB
-  # even at 4096, so reaching the end means the limit did not hold: that is exit 3, never exit 0.
-  step=${1#tight}
-  step=${step#:}
-  [ -n "$step" ] || step=4096
-  # shellcheck disable=SC2034  # used by the eval below
-  chunk=$(head -c "$step" /dev/zero | tr '\000' a)
-  tail -c 4000000000 /dev/zero >/dev/null &
-  i=0
-  while [ "$i" -lt 400000 ]; do
-    eval "v$i=\$chunk"
-    i=$((i + 1))
-  done
-  echo "sp09-worker: tight loop ended after $i steps without being killed" >&2
-  exit 3
+  # "tight:<cap KiB>:<step KiB>": pid 1 becomes the static program sp09-tight (built by run.sh), which starts the agent and keeps asking
+  # for new pages within a small cap. The program never exits 0 (3 if not killed within 20 s). See sp09-tight.c.
+  rest=${1#tight}
+  rest=${rest#:}
+  cap=${rest%%:*}
+  step=${rest#*:}
+  [ -n "$cap" ] || cap=4096
+  case "$rest" in *:*) ;; *) step=4 ;; esac
+  [ -x /sp09/sp09-tight ] || { echo "sp09-worker: /sp09/sp09-tight is missing (the build failed?)" >&2; exit 2; }
+  exec /sp09/sp09-tight "$cap" "$step" 2000 20
   ;;
 below)
   # About 250 MB in all: below the limit, ends by itself with exit code 0.

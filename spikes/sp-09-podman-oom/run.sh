@@ -49,6 +49,8 @@ gap_ms_in() {
   printf '%s\n' "$OOM" | sed -n 's/^\[ *\([0-9]*\.[0-9]*\)\].*Killed process \([0-9]*\) (.*/\1 \2/p' |
     awk -v p="$1" -v set=" $set " '$2 == p { if (prev != "") printf "%d", (($1 - prev) * 1000) + 0.5; else printf "-"; found = 1 } $2 != p && index(set, " " $2 " ") { prev = $1 } END { if (!found) printf "-" }'
 }
+# agent_rss <container id>: shmem-rss in kB of the sp09-agent kill (the memory the agent held that the OOM reaper cannot free)
+agent_rss() { printf '%s\n' "$OOM" | sed -n 's/.*Killed process [0-9]* (sp09-agent).*shmem-rss:\([0-9]*\)kB.*/\1/p' | head -n 1; }
 # p1_rss <host pid>: anon-rss in kB of that pid when the kernel killed it (to see the sizes the kernel compared)
 p1_rss() { printf '%s\n' "$OOM" | sed -n "s/.*Killed process $1 (.*anon-rss:\([0-9]*\)kB.*/\1/p" | head -n 1; }
 
@@ -158,6 +160,9 @@ selftest() {
   expect victims2 "$(victims nothere 1)" "?"
   expect count "$(oom_lines_of abc123)" 2
   expect rss "$(p1_rss 3999)" 101000
+  OOM="$OOM
+[   12.000000] Memory cgroup out of memory: Killed process 777 (sp09-agent) total-vm:2048000kB, anon-rss:0kB, file-rss:0kB, shmem-rss:480000kB, UID:1001"
+  expect agentrss "$(agent_rss)" 480000
   expect gap "$(gap_ms_in 3999 abc123)" 350
   expect gapfirst "$(gap_ms_in 4001 abc123)" "-"
   expect gapother "$(gap_ms_in 1234 yyy999)" "-"
@@ -193,9 +198,21 @@ selftest() {
     printf '%s\n' "$defined" | grep -qx "$w" || missing="$missing $w"
   done
   # The two the phases are built from, by name, so that a deleted definition cannot pass as "not a call".
-  for w in show_logs tight_phase verdict_core verdict_text verdict_tight_text gap_ms_in podman_phase ctl_phase run_phase finish_phase tally_of start_ctr hold_parent drop_parent read_parent repeat_oom_podman repeat_control repeat_docker; do
+  for w in agent_rss build_tight pick_best show_logs tight_phase verdict_core verdict_text verdict_tight_text gap_ms_in podman_phase ctl_phase run_phase finish_phase tally_of start_ctr hold_parent drop_parent read_parent repeat_oom_podman repeat_control repeat_docker; do
     printf '%s\n' "$defined" | grep -qx "$w" || missing="$missing $w"
   done
+  local tf
+  eval "$(awk '/^pick_best\(\) \{/ { f = 1 } f { print } f && /^}/ { exit }' "$here/run.sh")"
+  tf=$(mktemp)
+  printf 'phase=smokeA planned=5 valid=1 void=4\nphase=smokeB planned=5 valid=4 void=1\nphase=smokeC planned=5 valid=4 void=1\n' >"$tf"
+  expect best "$(pick_best "$tf" smokeA=tight:1:1 smokeB=tight:2:2 smokeC=tight:3:3)" "4 tight:2:2"
+  expect bestnone "$(pick_best "$tf" smokeZ=tight:9:9)" "0 "
+  rm -f "$tf"
+  if command -v cc >/dev/null 2>&1; then
+    [ -z "$(cc -fsyntax-only -Wall -Wextra "$here/sp09-tight.c" 2>&1)" ] || { say "SELFTEST FAIL: sp09-tight.c does not compile cleanly"; selftest_fails=$((selftest_fails + 1)); }
+  else
+    say "SELFTEST note: no C compiler here, sp09-tight.c syntax NOT RUN"
+  fi
   if [ -n "$missing" ]; then say "SELFTEST FAIL: called but not defined:$missing"; selftest_fails=$((selftest_fails + 1)); fi
   if [ "$selftest_fails" = 0 ]; then say "SELFTEST ok"; else exit 1; fi
 }
@@ -305,7 +322,8 @@ start_ctr() {
   rm -rf "$C_GATE"
   mkdir -p "$C_GATE"
   cp "$here/sp09-worker" "$here/sp09-holder" "$C_GATE/"
-  chmod 755 "$C_GATE" "$C_GATE/sp09-worker" "$C_GATE/sp09-holder"
+  [ ! -f "$W/sp09-tight" ] || cp "$W/sp09-tight" "$C_GATE/"
+  chmod -R 755 "$C_GATE"
   # The options of crates/wb-daemon/src/container/options.rs as command line flags: 512 MiB, no extra swap, pids, 1 cpu,
   # no network, no capability, no-new-privileges, read-only root, keep-id user. No oom-kill-disable, no oom_score_adj.
   podman create --name "$C_NAME" --memory 512m --memory-swap 512m --pids-limit 256 --cpus 1 --network none \
@@ -398,10 +416,12 @@ repeat_oom_podman() { # <n> <c1|c2>
   if [ "$TIGHT" = 1 ] && [ "$p1k" = 1 ]; then
     # the tight-gap trial: the second kill must follow the first within 10 ms, else this repeat does not count
     case "$gap" in '' | - | *[!0-9]*) valid=0; why="${why:-gap not measurable}" ;; *) [ "$gap" -lt 10 ] || { valid=0; why="${why:-gap ${gap} ms is not under 10 ms}"; } ;; esac
+    # and the first kill of the container must be the agent (the worker alone being killed is not the shape we want)
+    case "$vic" in *sp09-agent*) ;; *) valid=0; why="${why:-the agent was not killed first (victims $vic)}" ;; esac
   fi
   k0=$(kill_of "$p0")
   hit2=0; case "$k0" in - | 0) ;; *) hit2=1 ;; esac
-  LINE="R$n valid=$valid${why:+($why)} victims=$vic gap_ms=$gap p1rss_kB=${rss:--} scope_oom/kill=$scope ctr_oom/kill=$ctr watch=$watch exit=$exitr gone_ms=$gone p0=$p0 OOMKilled=$oomk exit_code=$ec"
+  LINE="R$n valid=$valid${why:+($why)} victims=$vic gap_ms=$gap p1rss_kB=${rss:--} agent_shmem_kB=$(agent_rss) scope_oom/kill=$scope ctr_oom/kill=$ctr watch=$watch exit=$exitr gone_ms=$gone p0=$p0 OOMKilled=$oomk exit_code=$ec"
   [ "$SHOWOOM" = 1 ] && printf '%s\n' "$OOM" | grep -F "$C_ID" | sed 's/^/OOMLINE /'
   REC="valid=$valid p1k=$p1k hit1=${hit1:-0} hit2=$hit2 exit=$exitr gap=$gap gone=$gone"
   [ "$valid" = 1 ] || show_logs "$name" podman logs --tail 5 "$name"
@@ -539,7 +559,8 @@ OOM_MODE=oom
 TIGHT=0
 CAP_X10=15
 ABORT_AFTER=0
-TIGHT_MODE=${SP09_TIGHT_MODE:-tight:4096}
+TIGHT_MODE=${SP09_TIGHT_MODE:-}
+printf '%s\n' "$TIGHT_MODE" | grep -qE '^tight:[0-9]+:[0-9]+$' || TIGHT_MODE=tight:4096:4
 PH=
 run_phase() {
   local kind=$1 planned=$2 cap n=0 valid=0 f
@@ -640,6 +661,24 @@ ctl_phase() {
   echo "phase=controls$line" >>"$OUT/tally.txt"
 }
 
+# build_tight: the static stand-in for the tight-gap trial, built on the runner (gcc is part of the hosted image)
+build_tight() {
+  command -v gcc >/dev/null 2>&1 || { say "sp-09: gcc not found, so the tight-gap stand-in cannot be built"; return 1; }
+  gcc -O2 -Wall -static -o "$W/sp09-tight" "$here/sp09-tight.c" 2>"$W/gcc.err" || { say "sp-09: build failed: $(head -c 400 "$W/gcc.err")"; return 1; }
+  say "BUILD sp09-tight: $(gcc --version | head -n 1), static"
+}
+# pick_best <tally file> <phase=mode>...: prints "<valid repeats> <mode>" of the phase with the most valid repeats (first wins a tie)
+pick_best() {
+  local f=$1 pair name mode v best='' bv=0
+  shift
+  for pair in "$@"; do
+    name=${pair%%=*}
+    mode=${pair#*=}
+    v=$(num "$(kv "$(grep "^phase=$name " "$f" | head -n 1)" valid)")
+    if [ "$v" -gt "$bv" ]; then bv=$v; best=$mode; fi
+  done
+  printf '%s %s' "$bv" "$best"
+}
 # tight_phase <name> <c1|c2> <valid repeats wanted> <load yes|no>: the tight-gap trial. The worker keeps asking for new pages; a repeat
 # counts only if pid 1 was killed within 10 ms of the agent. Up to 3 times as many attempts; stops after 60 without one valid repeat.
 tight_phase() {
@@ -680,27 +719,36 @@ case "$phase_arg" in
     ;;
   controls) setup_podman || exit 1; versions; ctl_phase "${REP:-50}" ;;
   smoke-tight)
-    # Which shape forces the gap? Two sizes of the worker's steps (3 valid each, at most 15 attempts), then candidate 2 in the default shape.
+    # Which worker setting forces the gap? Three settings, 5 valid repeats wanted from each (at most 25 attempts, 10 without one valid
+    # stops it), then candidate 2 with the best. The best setting is printed and written to best.txt for the later jobs.
     setup_podman || exit 1
+    build_tight || exit 1
     versions
     SHOWOOM=1
-    say "TIGHT default shape: $TIGHT_MODE"
-    saved=$TIGHT_MODE
-    TIGHT_MODE=tight:4096
-    OOM_MODE=$TIGHT_MODE TIGHT=1 CAP_X10=50 ABORT_AFTER=0
-    podman_phase smoketa c1 3 no
-    TIGHT_MODE=tight:65536
-    OOM_MODE=$TIGHT_MODE
-    podman_phase smoketb c1 3 no
-    TIGHT_MODE=$saved
+    settings="smokeA=tight:4096:4 smokeB=tight:16384:4 smokeC=tight:16384:64"
+    for pair in $settings; do
+      TIGHT_MODE=${pair#*=}
+      OOM_MODE=$TIGHT_MODE TIGHT=1 CAP_X10=50 ABORT_AFTER=10
+      say "SETTING ${pair%%=*}: $TIGHT_MODE (cap KiB, step KiB)"
+      podman_phase "${pair%%=*}" c1 5 no
+    done
+    OOM_MODE=oom TIGHT=0 CAP_X10=15 ABORT_AFTER=0
     SHOWOOM=0
-    tight_phase smoketc2 c2 3 no
-    for p in smoketa smoketb; do say "YIELD $p: $(grep "^phase=$p " "$OUT/tally.txt" | tr ' ' '\n' | grep -E '^(attempts|valid|gap_lt10|gap_lt100|gap_ge100|gap_none)=' | tr '\n' ' ')"; done
-    grep -qE "^phase=smoket(a|b) .* valid=[1-9]" "$OUT/tally.txt" || { say "SMOKE-TIGHT VOID: no shape gave a valid tight-gap repeat; the full phases would measure nothing"; exit 1; }
-    say "SMOKE-TIGHT ok: at least one shape gave a tight-gap repeat (the default shape for the full phases is $TIGHT_MODE; edit TIGHT_MODE in run.sh to change it)"
+    for pair in $settings; do
+      say "YIELD ${pair%%=*} (${pair#*=}): $(grep "^phase=${pair%%=*} " "$OUT/tally.txt" | tr ' ' '\n' | grep -E '^(attempts|valid|void|gap_lt10|gap_lt100|gap_ge100|gap_none)=' | tr '\n' ' ')"
+    done
+    # shellcheck disable=SC2086
+    best=$(pick_best "$OUT/tally.txt" $settings)
+    say "BEST valid=${best%% *} setting=${best#* }"
+    if [ "${best%% *}" = 0 ]; then say "SMOKE-TIGHT VOID: no setting gave a valid tight-gap repeat; the full phases would measure nothing"; exit 1; fi
+    TIGHT_MODE=${best#* }
+    printf '%s\n' "$TIGHT_MODE" >"$OUT/best.txt"
+    tight_phase smokeC2 c2 3 no
+    say "YIELD smokeC2 (candidate 2, $TIGHT_MODE): $(grep '^phase=smokeC2 ' "$OUT/tally.txt" | tr ' ' '\n' | grep -E '^(attempts|valid|void|gap_lt10|gap_lt100|gap_ge100|gap_none)=' | tr '\n' ' ')"
+    say "SMOKE-TIGHT ok: the full phases use $TIGHT_MODE"
     ;;
-  t1-idle) setup_podman || exit 1; versions; tight_phase t1idle c1 "${REP:-100}" no ;;
-  t1-load) setup_podman || exit 1; versions; tight_phase t1load c1 "${REP:-100}" yes ;;
-  t2-load) setup_podman || exit 1; versions; tight_phase t2load c2 "${REP:-100}" yes ;;
+  t1-idle) setup_podman || exit 1; build_tight || exit 1; versions; tight_phase t1idle c1 "${REP:-100}" no ;;
+  t1-load) setup_podman || exit 1; build_tight || exit 1; versions; tight_phase t1load c1 "${REP:-100}" yes ;;
+  t2-load) setup_podman || exit 1; build_tight || exit 1; versions; tight_phase t2load c2 "${REP:-100}" yes ;;
 esac
 say "TALLY $(tr '\n' ';' <"$OUT/tally.txt")"

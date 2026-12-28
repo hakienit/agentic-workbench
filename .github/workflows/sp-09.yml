@@ -198,6 +198,8 @@ jobs:
     if: ${{ inputs.suite != 'full' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
+    outputs:
+      mode: ${{ steps.best.outputs.mode }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -213,10 +215,17 @@ jobs:
         run: |
           cat "$RUNNER_TEMP/sp-09.txt"
           { echo '```text'; cat "$RUNNER_TEMP/sp-09.txt"; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
+      # The best worker setting, chosen by the trial (run.sh checks the text again before it uses it).
+      - name: Pass the best setting on
+        id: best
+        if: always()
+        run: echo "mode=$(head -n 1 "$RUNNER_TEMP/sp09-out/best.txt" 2>/dev/null)" >>"$GITHUB_OUTPUT"
 
   t1-idle:
     needs: smoke-tight
     if: ${{ inputs.suite != 'full' }}
+    env:
+      SP09_TIGHT_MODE: ${{ needs.smoke-tight.outputs.mode }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     outputs:
@@ -241,6 +250,8 @@ jobs:
   t1-load:
     needs: smoke-tight
     if: ${{ inputs.suite != 'full' }}
+    env:
+      SP09_TIGHT_MODE: ${{ needs.smoke-tight.outputs.mode }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     outputs:
@@ -265,6 +276,8 @@ jobs:
   t2-load:
     needs: smoke-tight
     if: ${{ inputs.suite != 'full' }}
+    env:
+      SP09_TIGHT_MODE: ${{ needs.smoke-tight.outputs.mode }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     outputs:

@@ -112,23 +112,33 @@ red production run (kernel log of main run 52224548743: the agent killed at 448.
 at 448.870206 and was killed at 448.870544, same scope; the worker held 720 kB, the agent 522 MB). A pass that rests on the
 `watch` read only holds for such gaps. This trial forces the gap under 10 ms.
 
-- **Shape (`sp09-worker tight[:<step bytes>]`).** pid 1 stays small at the start (well under 1 MB). It starts the same agent (`tail`,
-  clearly the largest task) and then loops, storing one more copy of a small chunk (4096 bytes by default) in a NEW shell variable
-  each time. There is no copy of what is held already, so the rate stays even and the worker never stops asking the kernel for
-  new pages. The loop has 400000 steps, which is more than 1.6 GB even at 4096, so it cannot end before the limit. If it ends
-  anyway, or any other mode of the worker survives its end, the worker prints a line to stderr and exits 3, never 0.
-  (The first version of this loop had 3000 steps of one chunk, 12 MB in all: it ended in a few ms with exit 0 and the container
-  ended with it. That was the cause of the void `smoke-tight` of run 52240526709, not a kernel result.)
+- **Why the second kill follows within milliseconds (the idea).** The OOM reaper frees only private anonymous memory of the killed
+  agent; shared memory (shmem, mapped files) is freed when the process exits, some milliseconds later. The reaper then marks the
+  agent as skipped. If the worker asks the kernel for a new page in that window, the cgroup is still full, the agent is no
+  longer a candidate, and the only task left to kill is the worker. This is a guess that matches the production log (agent 522 MB,
+  worker 720 kB); the trial tests it.
+- **Shape (`sp09-worker tight:<cap KiB>:<step KiB>`).** `sp09-worker` waits for the gate and then becomes `sp09-tight`, a static
+  C program (`sp09-tight.c`, built on the runner with `gcc -static`, so it runs in any image). Pid 1 forks the agent
+  (`sp09-agent`), which maps 2000 MiB of shared anonymous memory and touches it page by page until the kernel kills it (it is far
+  the largest task, hundreds of MB). At the same moment pid 1 loops: map a chunk of `step` KiB, touch every page, unmap the oldest
+  chunk, never holding more than `cap` KiB (a few MB), so it always asks for fresh pages and stays small. If pid 1 is not killed
+  within 20 s it prints to stderr and exits 3, never 0. (Versions that failed: 3000 steps of one chunk exited 0 after 12 MB; then a
+  loop of shell variables grew to the limit and was itself the largest task, so the agent was never killed.)
+- **Choosing the setting.** `smoke-tight` tries three settings, 5 valid repeats wanted each: A `tight:4096:4` (cap 4 MiB, step 4 KiB),
+  B `tight:16384:4` (cap 16 MiB, step 4 KiB), C `tight:16384:64` (cap 16 MiB, step 64 KiB). It prints a `YIELD` line for each and
+  `BEST valid=<n> setting=<mode>` (the most valid repeats; the first wins a tie), writes the setting to `best.txt`, and the job passes
+  it to `t1-idle`, `t1-load` and `t2-load` as `SP09_TIGHT_MODE`. No valid repeat at all: `SMOKE-TIGHT VOID` and the later jobs do not start.
+  A repeat line shows `agent_shmem_kB`, the shared memory of the agent when it was killed.
 - **Logs of a void repeat.** Every invalid repeat prints the last 5 lines the container itself printed (`LOG[<name>] ...`,
   `podman logs --tail 5` or the Docker equivalent) before the container is removed.
-- **What it cannot promise.** Whether the kernel kills pid 1 within milliseconds of the agent depends on the agent's pages still being
-  charged when the worker asks. The shape may not force it; the trial then ends VOID. `smoke-tight` tries two step sizes
-  (4096 and 65536 bytes) and prints `YIELD` lines; the full phases use `TIGHT_MODE` (default `tight:4096`, edit it in `run.sh`).
+- **What it cannot promise.** Whether the kernel kills pid 1 within milliseconds of the agent depends on the shared memory of the agent
+  still being charged when the worker asks, which is the guess above. The shape may not force it; the trial then ends VOID.
 - **Gap.** `gap_ms` is the kernel timestamp of pid 1's `Killed process` line minus that of the previous kill *in the same container*
   (a pid named in an `oom-kill:` header line with the container id). A kill with no earlier kill in the container has gap `-`.
   The tally counts, over all repeats where pid 1 was killed, how many had a gap under 10 ms, 10 to 99 ms, 100 ms or more, and not
   measurable (`gap_lt10`, `gap_lt100`, `gap_ge100`, `gap_none`).
-- **Valid repeat for this trial.** pid 1 killed in the kernel log, observer armed, AND gap under 10 ms. A phase runs until it has
+- **Valid repeat for this trial.** pid 1 killed in the kernel log, observer armed, the agent (`sp09-agent`) killed first in the same
+  container, AND gap under 10 ms. A phase runs until it has
   100 valid repeats or 300 attempts, and stops after 60 attempts without one valid repeat.
 - **Phases.** `t1-idle` (100 valid, candidate 1), `t1-load` (100 valid under one busy loop per core, candidate 1), `t2-load` (100 valid
   under load, candidate 2), controls (the same `controls` phase as before: 50 each, container B hits the limit in the old shape,
