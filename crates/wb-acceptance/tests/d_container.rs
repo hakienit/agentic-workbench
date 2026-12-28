@@ -2833,8 +2833,9 @@ async fn t12e10k_a_memory_bomb_never_goes_above_the_limit_of_the_container() {
     let progress = out.join("eat-memory.progress");
     let (mut lowest, mut held_mib, mut peak) = (available_before, 0u64, None);
     let (mut events, mut reached) = (std::collections::BTreeMap::new(), None::<Instant>);
-    // A witness that outlives the container: the host counter `oom_kill` at every sample (the last
-    // value is kept), and the last samples of all counters, for the messages.
+    // The host counter `oom_kill` outlives the container; it is the witness, and it is read after the
+    // end. Here it is only sampled (the last value is kept), with the last samples of all counters,
+    // for the messages. A sample decides nothing.
     let (started_at, mut kills_sampled) = (Instant::now(), 0u64);
     let mut samples = std::collections::VecDeque::new();
     let end = Instant::now() + std::time::Duration::from_secs(35);
@@ -2904,10 +2905,9 @@ async fn t12e10k_a_memory_bomb_never_goes_above_the_limit_of_the_container() {
         let at = |m: &std::collections::BTreeMap<String, u64>| m.get(key).copied().unwrap_or(0);
         at(&after).saturating_sub(at(&before))
     };
-    // The counter only grows: the sample of the loop is a floor for the reading after the end.
-    let kills_host = vmstat_counter("oom_kill")
-        .saturating_sub(kills_before)
-        .max(kills_sampled);
+    // The decision reads the counter once more after the end. The sample of the loop (`kills_sampled`)
+    // is only printed: the counter never falls, so a later reading is never below it.
+    let kills_host = vmstat_counter("oom_kill").saturating_sub(kills_before);
     let diag = format!(
         "ends {:?}; daemon failure {:?}; worker exit {:?}; host oom_kill +{kills_host} (last sample in the loop +{kills_sampled}); \
          leaf memory.events {events:?}; parent memory.events {before:?} then {after:?}; last samples {samples:?}; \

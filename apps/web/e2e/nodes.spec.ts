@@ -129,8 +129,9 @@ const fieldHolds = (page: Page, token: string) =>
  * Counts the API requests of a page and tracks the ones still open. Open requests are kept by
  * identity: added on `request`, removed on `requestfinished` or `requestfailed`. A counter went
  * to -1 once (Firefox, 8E-11): an end event came for a request whose start this page had not
- * counted (one begun before the listeners, or a second end event for the same request). Removing
- * an unknown or already removed request does nothing here.
+ * counted (one begun before the listeners, or a second end event for the same request). The likely
+ * cause is a request that started before the listeners were attached (unproven: the flake was
+ * seen once and not reproduced). Removing an unknown or already removed request does nothing here.
  */
 function watchRequests(page: Page) {
   const seen = { api: 0, nodes: 0, posts: 0 };
