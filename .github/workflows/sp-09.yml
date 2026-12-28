@@ -224,18 +224,25 @@ jobs:
   t1-idle:
     needs: smoke-tight
     if: ${{ inputs.suite != 'full' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     env:
       SP09_TIGHT_MODE: ${{ needs.smoke-tight.outputs.mode }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    # One output per shard, each set only by its own shard (an empty one is "missing" for the verdict).
     outputs:
-      tally: ${{ steps.tally.outputs.tally }}
+      tally_1: ${{ steps.tally.outputs.tally_1 }}
+      tally_2: ${{ steps.tally.outputs.tally_2 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Run the phase
-        timeout-minutes: 80
+      # A fixed 300 attempts per shard (SP09_REPEATS, if set by hand, replaces the 300).
+      - name: Run the phase (shard ${{ matrix.shard }})
+        timeout-minutes: 100
         run: spikes/sp-09-podman-oom/run.sh t1-idle >"$RUNNER_TEMP/sp-09.txt" 2>&1
       - name: Show the result
         if: always()
@@ -245,23 +252,38 @@ jobs:
       - name: Pass the counts on
         id: tally
         if: always()
-        run: echo "tally=$(grep '^phase=' "$RUNNER_TEMP/sp09-out/tally.txt" | tail -n 1)" >>"$GITHUB_OUTPUT"
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: echo "tally_$SHARD=$(grep '^phase=' "$RUNNER_TEMP/sp09-out/tally.txt" 2>/dev/null | tail -n 1)" >>"$GITHUB_OUTPUT"
 
   t1-load:
     needs: smoke-tight
     if: ${{ inputs.suite != 'full' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 140
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     env:
       SP09_TIGHT_MODE: ${{ needs.smoke-tight.outputs.mode }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    # One output per shard, each set only by its own shard (an empty one is "missing" for the verdict).
     outputs:
-      tally: ${{ steps.tally.outputs.tally }}
+      tally_1: ${{ steps.tally.outputs.tally_1 }}
+      tally_2: ${{ steps.tally.outputs.tally_2 }}
+      tally_3: ${{ steps.tally.outputs.tally_3 }}
+      tally_4: ${{ steps.tally.outputs.tally_4 }}
+      tally_5: ${{ steps.tally.outputs.tally_5 }}
+      tally_6: ${{ steps.tally.outputs.tally_6 }}
+      tally_7: ${{ steps.tally.outputs.tally_7 }}
+      tally_8: ${{ steps.tally.outputs.tally_8 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Run the phase
-        timeout-minutes: 110
+      # A fixed 300 attempts per shard (SP09_REPEATS, if set by hand, replaces the 300).
+      - name: Run the phase (shard ${{ matrix.shard }})
+        timeout-minutes: 130
         run: spikes/sp-09-podman-oom/run.sh t1-load >"$RUNNER_TEMP/sp-09.txt" 2>&1
       - name: Show the result
         if: always()
@@ -271,23 +293,38 @@ jobs:
       - name: Pass the counts on
         id: tally
         if: always()
-        run: echo "tally=$(grep '^phase=' "$RUNNER_TEMP/sp09-out/tally.txt" | tail -n 1)" >>"$GITHUB_OUTPUT"
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: echo "tally_$SHARD=$(grep '^phase=' "$RUNNER_TEMP/sp09-out/tally.txt" 2>/dev/null | tail -n 1)" >>"$GITHUB_OUTPUT"
 
   t2-load:
     needs: smoke-tight
     if: ${{ inputs.suite != 'full' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 140
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     env:
       SP09_TIGHT_MODE: ${{ needs.smoke-tight.outputs.mode }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    # One output per shard, each set only by its own shard (an empty one is "missing" for the verdict).
     outputs:
-      tally: ${{ steps.tally.outputs.tally }}
+      tally_1: ${{ steps.tally.outputs.tally_1 }}
+      tally_2: ${{ steps.tally.outputs.tally_2 }}
+      tally_3: ${{ steps.tally.outputs.tally_3 }}
+      tally_4: ${{ steps.tally.outputs.tally_4 }}
+      tally_5: ${{ steps.tally.outputs.tally_5 }}
+      tally_6: ${{ steps.tally.outputs.tally_6 }}
+      tally_7: ${{ steps.tally.outputs.tally_7 }}
+      tally_8: ${{ steps.tally.outputs.tally_8 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Run the phase
-        timeout-minutes: 110
+      # A fixed 300 attempts per shard (SP09_REPEATS, if set by hand, replaces the 300).
+      - name: Run the phase (shard ${{ matrix.shard }})
+        timeout-minutes: 130
         run: spikes/sp-09-podman-oom/run.sh t2-load >"$RUNNER_TEMP/sp-09.txt" 2>&1
       - name: Show the result
         if: always()
@@ -297,7 +334,9 @@ jobs:
       - name: Pass the counts on
         id: tally
         if: always()
-        run: echo "tally=$(grep '^phase=' "$RUNNER_TEMP/sp09-out/tally.txt" | tail -n 1)" >>"$GITHUB_OUTPUT"
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: echo "tally_$SHARD=$(grep '^phase=' "$RUNNER_TEMP/sp09-out/tally.txt" 2>/dev/null | tail -n 1)" >>"$GITHUB_OUTPUT"
 
   tcontrols:
     needs: smoke-tight
@@ -329,9 +368,24 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
-      TALLY_T1_IDLE: ${{ needs.t1-idle.outputs.tally }}
-      TALLY_T1_LOAD: ${{ needs.t1-load.outputs.tally }}
-      TALLY_T2_LOAD: ${{ needs.t2-load.outputs.tally }}
+      TALLY_T1_IDLE_1: ${{ needs.t1-idle.outputs.tally_1 }}
+      TALLY_T1_IDLE_2: ${{ needs.t1-idle.outputs.tally_2 }}
+      TALLY_T1_LOAD_1: ${{ needs.t1-load.outputs.tally_1 }}
+      TALLY_T1_LOAD_2: ${{ needs.t1-load.outputs.tally_2 }}
+      TALLY_T1_LOAD_3: ${{ needs.t1-load.outputs.tally_3 }}
+      TALLY_T1_LOAD_4: ${{ needs.t1-load.outputs.tally_4 }}
+      TALLY_T1_LOAD_5: ${{ needs.t1-load.outputs.tally_5 }}
+      TALLY_T1_LOAD_6: ${{ needs.t1-load.outputs.tally_6 }}
+      TALLY_T1_LOAD_7: ${{ needs.t1-load.outputs.tally_7 }}
+      TALLY_T1_LOAD_8: ${{ needs.t1-load.outputs.tally_8 }}
+      TALLY_T2_LOAD_1: ${{ needs.t2-load.outputs.tally_1 }}
+      TALLY_T2_LOAD_2: ${{ needs.t2-load.outputs.tally_2 }}
+      TALLY_T2_LOAD_3: ${{ needs.t2-load.outputs.tally_3 }}
+      TALLY_T2_LOAD_4: ${{ needs.t2-load.outputs.tally_4 }}
+      TALLY_T2_LOAD_5: ${{ needs.t2-load.outputs.tally_5 }}
+      TALLY_T2_LOAD_6: ${{ needs.t2-load.outputs.tally_6 }}
+      TALLY_T2_LOAD_7: ${{ needs.t2-load.outputs.tally_7 }}
+      TALLY_T2_LOAD_8: ${{ needs.t2-load.outputs.tally_8 }}
       TALLY_TCONTROLS: ${{ needs.tcontrols.outputs.tally }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
