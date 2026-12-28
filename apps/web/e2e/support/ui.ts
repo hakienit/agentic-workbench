@@ -51,7 +51,7 @@ export async function reveal(scope: Locator, target: Locator) {
  * Diagnostics for a test that failed once with "Target page, context or browser has been closed"
  * and nothing else to go on (5A-34 on webkit, hosted linux). Call first in the test, before any
  * `goto`; it returns `step(name)`. Every line goes to stdout, which reaches report.json. The
- * 5A-64 scan reads it only when Playwright passes (check-web.sh stops on a failing run first) and
+ * 5A-64 scan reads it after a passed and after a failed run and
  * matches whole seeds only, so the lines are kept clean here, not by the scan: a line holds a step
  * name, a time, a URL path (never its query, see `where`), an event name and the text of the
  * page's own error. That text is masked first (a `?query` and any run of 32 or more token

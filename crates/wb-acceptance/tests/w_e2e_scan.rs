@@ -1,11 +1,12 @@
 //! WB-005 part A, 5A-64 (task Q-03; docs/specs/WB-005-tasks.md 2.8; CI-10, WS-08): the seed scan of the
 //! e2e run.
 //!
-//! Both tests are `#[ignore]`: they read the output of a finished Playwright run and only
+//! The tests of a run are `#[ignore]`: they read the output of a finished Playwright run and only
 //! `scripts/check-web.sh` (step "e2e output scan") runs them, with
 //! `WB_E2E_DIR=$PWD/target/e2e cargo test -p wb-acceptance --test w_e2e_scan -- --ignored`.
 //! A plain `cargo test` shows them as ignored and never calls them. That is why 5A-64 has no key in the
-//! 3C-09 summary of `scripts/check.sh`: an ignored test never prints `ok` there.
+//! 3C-09 summary of `scripts/check.sh`: an ignored test never prints `ok` there. The one test on a
+//! temp directory is not ignored; its name has no criterion prefix, so the summary does not count it.
 //!
 //! The launcher of the e2e run (`apps/web/e2e/global-setup.ts`) writes, in `WB_E2E_DIR`:
 //! - `seeds.txt`: one secret per line (the admin password first), mode 600;
@@ -104,6 +105,26 @@ fn scanned_file_count(dir: &Path) -> usize {
     n
 }
 
+/// The findings of the files and of the dump. A dump that cannot be scanned is a finding too: it
+/// fails the test without hiding a leak already found in a file.
+fn run_problems(dir: &Path, seeds: &Seeds) -> Vec<String> {
+    let mut problems = scan_files(dir, seeds);
+    match std::fs::read_to_string(dir.join(DUMP_FILE)) {
+        Err(e) => problems.push(format!(
+            "cannot read {DUMP_FILE}: {e} (the global teardown writes the pg_dump)"
+        )),
+        Ok(dump) if !dump.contains("COPY ") => problems.push(format!(
+            "{DUMP_FILE} holds no table data: the dump is empty or is not a data-only pg_dump"
+        )),
+        Ok(dump) => problems.extend(
+            scan::scan_dump(&dump, seeds)
+                .iter()
+                .map(|f| format!("database {f}")),
+        ),
+    }
+    problems
+}
+
 /// 5A-64: Given the whole e2e run, when the seed scan reads the server logs, the Playwright output and
 /// a `pg_dump`, then it finds neither the test password nor any session cookie value. Passes with no
 /// finding; a finding is listed by label and place.
@@ -119,28 +140,11 @@ fn t5a64_the_e2e_output_holds_no_seed() {
         "no file to scan under {}: the servers wrote no log and Playwright no report",
         dir.display()
     );
-    let mut problems = scan_files(&dir, &seeds);
-
-    let dump_path = dir.join(DUMP_FILE);
-    let dump = std::fs::read_to_string(&dump_path).unwrap_or_else(|e| {
-        panic!(
-            "cannot read {}: {e} (the global teardown writes the pg_dump)",
-            dump_path.display()
-        )
-    });
-    assert!(
-        dump.contains("COPY "),
-        "{DUMP_FILE} holds no table data: the dump is empty or is not a data-only pg_dump"
-    );
-    problems.extend(
-        scan::scan_dump(&dump, &seeds)
-            .iter()
-            .map(|f| format!("database {f}")),
-    );
+    let problems = run_problems(&dir, &seeds);
 
     assert!(
         problems.is_empty(),
-        "5A-64: the e2e run leaked a secret ({files} files and the dump scanned):\n{}",
+        "5A-64: the e2e output scan failed ({files} files and the dump):\n{}",
         problems.join("\n")
     );
 }
@@ -174,18 +178,10 @@ fn t8e44_the_e2e_output_holds_no_enrollment_token() {
 
     let files = scanned_file_count(&dir);
     assert!(files > 0, "no file to scan under {}", dir.display());
-    let mut problems = scan_files(&dir, &seeds);
-    let dump = std::fs::read_to_string(dir.join(DUMP_FILE))
-        .unwrap_or_else(|e| panic!("cannot read {DUMP_FILE}: {e}"));
-    assert!(dump.contains("COPY "), "{DUMP_FILE} holds no table data");
-    problems.extend(
-        scan::scan_dump(&dump, &seeds)
-            .iter()
-            .map(|f| format!("database {f}")),
-    );
+    let problems = run_problems(&dir, &seeds);
     assert!(
         problems.is_empty(),
-        "8E-44: the e2e run leaked a token ({files} files and the dump scanned):\n{}",
+        "8E-44: the e2e output scan failed ({files} files and the dump):\n{}",
         problems.join("\n")
     );
 }
@@ -262,4 +258,31 @@ fn t5a64_a_seed_appended_to_a_log_is_found_and_named() {
         shown.iter().all(|f| !f.contains(&planted)),
         "a finding must not print the seed value"
     );
+}
+
+/// No e2e run needed: given a throwaway seed leaked in a log, and a dump that is missing, then
+/// empty, the findings name both the log line and the dump, and never the value.
+#[test]
+fn a_leak_in_a_log_is_listed_when_the_dump_is_unusable() {
+    const SEED: &str = "throwaway-scan-seed";
+    let temp = Tmp(std::env::temp_dir().join(format!("wb-w-e2e-dump-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&temp.0);
+    std::fs::create_dir_all(&temp.0).unwrap();
+    std::fs::write(temp.0.join("server.log"), format!("debug: {SEED}\n")).unwrap();
+    let seeds = Seeds::new();
+    seeds.add("throwaway", SEED);
+
+    for (dump, expected) in [
+        (None, "cannot read db.sql: "),
+        (Some(""), "db.sql holds no table data"),
+    ] {
+        if let Some(text) = dump {
+            std::fs::write(temp.0.join(DUMP_FILE), text).unwrap();
+        }
+        let shown = run_problems(&temp.0, &seeds);
+        assert_eq!(shown.len(), 2, "{shown:?}");
+        assert_eq!(shown[0], "seed `throwaway` found at server.log:1");
+        assert!(shown[1].starts_with(expected), "{shown:?}");
+        assert!(shown.iter().all(|f| !f.contains(SEED)));
+    }
 }

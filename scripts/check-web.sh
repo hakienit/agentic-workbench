@@ -105,10 +105,32 @@ for var in WB_SERVER_BIN WB_TEST_OWNER_DATABASE_URL WB_TEST_APP_DATABASE_URL; do
   fi
 done
 [ -x "$WB_SERVER_BIN" ] || { echo "check-web.sh: WB_SERVER_BIN is not an executable file: $WB_SERVER_BIN" >&2; exit 1; }
-npm run test:e2e
+# No file of an earlier run may stand in for one that this run did not write.
+rm -f target/e2e/{seeds.txt,db.sql,report.json}
+# A failed run prints the most, so it is scanned too: keep both exit codes and judge them after the scan.
+e2e_rc=0
+npm run test:e2e || e2e_rc=$?
+# ^C or SIGTERM that npm turned into an exit code: stop here, do not go on to cargo.
+case "$e2e_rc" in 130 | 143) exit "$e2e_rc" ;; esac
 
 step "e2e output scan (5A-64)"
-WB_E2E_DIR="$PWD/target/e2e" cargo test -q -p wb-acceptance --test w_e2e_scan -- --ignored
+missing=""
+for f in seeds.txt db.sql report.json; do [ -s "target/e2e/$f" ] || missing="$missing $f"; done
+scan_rc=0
+WB_E2E_DIR="$PWD/target/e2e" cargo test -q -p wb-acceptance --test w_e2e_scan -- --ignored || scan_rc=$?
+if [ "$e2e_rc" -ne 0 ] || [ "$scan_rc" -ne 0 ]; then
+  if [ -n "$missing" ]; then verdict="INCOMPLETE, NOT a pass (missing:$missing; cargo test exit $scan_rc)"
+    [ "$scan_rc" -eq 0 ] || verdict="$verdict, a leak may be listed above"
+  elif [ "$scan_rc" -ne 0 ]; then verdict="FAILED or incomplete (cargo test exit $scan_rc, see above)"
+  else verdict="no recorded seed found; NOT a 5A-64 pass, because a failed run records only part"
+  fi
+  # No summary of a failed run: its report may be absent or cut short, and these lines must come last.
+  echo "check-web.sh: web summary (5A-10) NOT RUN" >&2
+  echo "check-web.sh: e2e run: exit $e2e_rc" >&2
+  echo "check-web.sh: e2e output scan (5A-64): $verdict" >&2
+  [ "$scan_rc" -eq 0 ] || exit "$scan_rc"
+  exit "$e2e_rc"
+fi
 
 step "web summary (5A-10)"
 node scripts/web/summary.mjs --vitest target/web/vitest.json --playwright target/e2e/report.json

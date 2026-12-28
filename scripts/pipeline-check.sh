@@ -696,6 +696,41 @@ chk_worker_split() {  # chk_worker_split <check.sh>
   ! grep -Eq 'cargo (test|build|clippy)[^|#]*--workspace[^|#]*--features' "$1" || { reason="$1 switches a feature on for the whole workspace"; return 1; }
 }
 
+# 5A-64 (WB-005): check-web.sh, the web half of check.sh, scans the e2e output after the run also when the run failed,
+# and a failed run or scan stays a failure. The block from the rm before the e2e run to its closing fi is compared with
+# these exact lines (comments and empty lines ignored): a change to it is made here too.
+e2e_scan_expected() {
+  cat <<'EOF'
+rm -f target/e2e/{seeds.txt,db.sql,report.json}
+e2e_rc=0
+npm run test:e2e || e2e_rc=$?
+case "$e2e_rc" in 130 | 143) exit "$e2e_rc" ;; esac
+step "e2e output scan (5A-64)"
+missing=""
+for f in seeds.txt db.sql report.json; do [ -s "target/e2e/$f" ] || missing="$missing $f"; done
+scan_rc=0
+WB_E2E_DIR="$PWD/target/e2e" cargo test -q -p wb-acceptance --test w_e2e_scan -- --ignored || scan_rc=$?
+if [ "$e2e_rc" -ne 0 ] || [ "$scan_rc" -ne 0 ]; then
+  if [ -n "$missing" ]; then verdict="INCOMPLETE, NOT a pass (missing:$missing; cargo test exit $scan_rc)"
+    [ "$scan_rc" -eq 0 ] || verdict="$verdict, a leak may be listed above"
+  elif [ "$scan_rc" -ne 0 ]; then verdict="FAILED or incomplete (cargo test exit $scan_rc, see above)"
+  else verdict="no recorded seed found; NOT a 5A-64 pass, because a failed run records only part"
+  fi
+  echo "check-web.sh: web summary (5A-10) NOT RUN" >&2
+  echo "check-web.sh: e2e run: exit $e2e_rc" >&2
+  echo "check-web.sh: e2e output scan (5A-64): $verdict" >&2
+  [ "$scan_rc" -eq 0 ] || exit "$scan_rc"
+  exit "$e2e_rc"
+fi
+EOF
+}
+chk_e2e_scan() {  # chk_e2e_scan <check-web.sh>
+  chk_file "$1" || return 1
+  local d
+  d=$(diff <(e2e_scan_expected) <(awk '/^rm -f target\/e2e\// { on = 1 } on && !/^[[:space:]]*(#|$)/ { print } on && /^fi$/ { exit }' "$1")) && return 0
+  reason="$1: the e2e run and scan block differs from the expected lines (< expected, > found): $(head -n 4 <<<"$d" | tr '\n' ';')"
+  return 1
+}
 # 9A-10: a systemd unit of deploy/service/, compared with the exact set of its lines, as the plist is. Every line that
 # is not a comment or empty, with its section, must be in the set, and every line of the set must be there: so a new
 # directive of any kind (hardening, an environment, a secret, OOMScoreAdjust, ...) fails, and so does a missing or
@@ -1787,6 +1822,27 @@ s_service() {
   sed 's/cargo test --workspace --exclude wb-worker --no-fail-fast/cargo test --workspace --features failpoints --no-fail-fast/' "$root/scripts/check.sh" >"$fx/split-workspace.sh"
   for k in noexclude nocount nofeature workspace; do st_bad chk_worker_split "$fx/split-$k.sh"; done
   crit 4A-13 worker-split chk_worker_split "$root/scripts/check.sh"
+  # the seed scan of check-web.sh also runs after a failed e2e run
+  local web="$root/scripts/check-web.sh"
+  st_reset
+  st_ok chk_e2e_scan "$web"
+  # shellcheck disable=SC2016 # the text of the script is matched, not expanded
+  {
+    sed 's/^npm run test:e2e || e2e_rc=\$?$/npm run test:e2e/' "$web" >"$fx/scan-nocapture.sh"
+    awk 'NR == FNR { if (/--test w_e2e_scan .*scan_rc/) s = $0; next } /--test w_e2e_scan .*scan_rc/ { next } /^npm run test:e2e/ { print s } { print }' "$web" "$web" >"$fx/scan-before.sh"
+    grep -vF -- '--test w_e2e_scan' "$web" >"$fx/scan-none.sh" || true
+    grep -vF -- 'exit "$e2e_rc"' "$web" >"$fx/scan-green.sh" || true
+    awk '/--test w_e2e_scan .*scan_rc/ { print "if [ \"$e2e_rc\" -eq 0 ]; then"; print; print "fi"; next } { print }' "$web" >"$fx/scan-skipped.sh"
+    awk '/^step "e2e output scan/ { print "[ \"$e2e_rc\" -eq 0 ] || exit \"$e2e_rc\"" } { print }' "$web" >"$fx/scan-early.sh"
+    sed 's/^WB_E2E_DIR=[^ ]* cargo test /echo cargo test /' "$web" >"$fx/scan-echo.sh"
+    grep -vF -- '|| exit "$scan_rc"' "$web" >"$fx/scan-leakgreen.sh" || true
+  }
+  for k in nocapture before none green skipped early echo leakgreen; do
+    ! cmp -s "$web" "$fx/scan-$k.sh" || st_msg="${st_msg:+$st_msg; }bad fixture equals the original: scan-$k.sh"
+    st_bad chk_e2e_scan "$fx/scan-$k.sh"
+  done
+  st_bad chk_e2e_scan "$fx/nosuchfile"
+  crit 4A-13 e2e-scan-after-failure chk_e2e_scan "$web"
   # the one list of test-only texts, used by the three scripts that need it
   for j in check check-extra sandbox-check container-check; do
     st_reset
@@ -3017,7 +3073,7 @@ run_static() {
   s_ignored
   s_chrome
   s_web_image
-  finish 105
+  finish 106
 }
 
 run_msrv() {
