@@ -2295,11 +2295,30 @@ async fn t10d_the_limits_of_memory_and_of_the_size_of_a_file_hold() {
     );
     assert_eq!(ends(&ended), ["completed"], "control: below the limits");
 
-    let command = run(&node, json!([["alloc", 512 * MB]]));
+    // The agent waits, so that the container and its cgroup are known before it takes memory.
+    let steps = json!([["wait", "/work/tmp/go"], ["alloc", 512 * MB]]);
+    let command = run(&node, steps);
     node.dispatch(&command);
+    let worker = node
+        .worker_sent(&command, Kind::AgentStarted)
+        .await
+        .worker_id;
+    let seen = container_of(&worker);
+    let leaf = container_cgroup(pid_of(&seen));
+    let mut evidence = KillEvidence::new("10D limits, memory", leaf, &seen);
+    let kills_before = evidence.mark();
+    std::fs::write(node.workspace(&command).join("tmp/go"), "").expect("release");
     let ended = node.closed(&command).await;
+    let kills_host = vmstat_counter("oom_kill").saturating_sub(kills_before);
     ran_contained(&ended);
     assert_eq!(ends(&ended), ["limit.memory"]);
+    // One kill is the container's; more must all be shown to be of its scope.
+    if !evidence.every_kill_is_ours(kills_host) {
+        assert!(
+            kills_host <= 1,
+            "the host killed {kills_host} processes, not all shown to be of this container"
+        );
+    }
 }
 
 // ---- WB-010: files that git ignores (I-1, I-3) ----
@@ -2621,15 +2640,411 @@ fn oom_lines(text: &str, last: usize) -> String {
     )
 }
 
-/// The OOM lines of what `sudo -n <args>` prints, the last `last` of them (`oom_lines`). No guard, so
-/// that it can run in a drop; the test that calls it is behind `guard_machine()`. When `sudo` is not
-/// available the text says so.
-fn sudo_tail(args: &[&str], last: usize) -> String {
-    match Command::new("sudo").arg("-n").args(args).output() {
-        Ok(out) if out.status.success() => oom_lines(&String::from_utf8_lossy(&out.stdout), last),
-        Ok(out) => format!("not available: sudo {args:?} ended with {}", out.status),
-        Err(why) => format!("not available: sudo {args:?}: {why}"),
+/// The whole kernel log (`sudo -n dmesg`). Never printed whole: the job log is public. No `sudo` is
+/// started unless `guard_machine()` accepted this machine; an error, not a panic, so that it can run
+/// in a drop.
+fn kernel_log() -> Result<String, String> {
+    if !machine_accepted() {
+        return Err("refused: guard_machine() did not accept this machine".to_owned());
     }
+    match Command::new("sudo").args(["-n", "dmesg"]).output() {
+        Ok(out) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+        Ok(out) => Err(format!("sudo dmesg ended with {}", out.status)),
+        Err(why) => Err(format!("sudo dmesg: {why}")),
+    }
+}
+
+/// The message of a kernel line, after its time stamp; `None` for a line without one.
+fn kernel_message(line: &str) -> Option<&str> {
+    Some(line.strip_prefix('[')?.split_once("] ")?.1)
+}
+
+/// The lines of `log` behind the line `marker`; `None` when `marker` is not a line with a time stamp
+/// or the log no longer holds it.
+fn since_marker(log: &str, marker: &str) -> Option<String> {
+    kernel_message(marker)?;
+    let lines: Vec<&str> = log.lines().collect();
+    let at = lines.iter().rposition(|line| *line == marker)?;
+    Some(lines[at + 1..].join("\n"))
+}
+
+/// The pid of an `oom-kill:` line. The name of the process stands before it and the process chooses
+/// that name, so the pid is read from the fixed end of the line: `,pid=<n>,uid=<n>`.
+fn victim_pid(fields: &str) -> Option<u64> {
+    let (rest, uid) = fields.rsplit_once(",uid=")?;
+    uid.parse::<u64>().ok()?;
+    rest.rsplit_once(",pid=")?.1.parse().ok()
+}
+
+/// Whether the limit that was hit is the one of `scope`, exactly. Only `constraint` and `oom_memcg`
+/// decide, and only the part of the line before the first `task=` is read.
+fn limit_of_scope(fields: &str, scope: &str) -> bool {
+    // A directory name can also hold `,task=`, which would end the part that is read too early: a line
+    // with `,task_memcg=` twice is nobody's. A process name with that text only loses its kill.
+    if fields.matches(",task_memcg=").count() != 1 {
+        return false;
+    }
+    fields
+        .split_once("task=")
+        .and_then(|(head, _)| head.strip_prefix("constraint=CONSTRAINT_MEMCG,"))
+        // Cut before `task_memcg`: its value is a path that does not decide. The last one: a
+        // directory name in the path of `oom_memcg` could hold the same text.
+        .and_then(|head| head.rsplit_once(",task_memcg="))
+        .and_then(|(head, _)| head.split_once(",oom_memcg="))
+        .is_some_and(|(_, cgroup)| cgroup == scope)
+}
+
+/// The OOM kills of a piece of the kernel log, as one scope sees them.
+#[derive(Debug, Default)]
+struct Kills<'a> {
+    ours: u64,
+    /// Kills of another limit, of the whole machine, or without their `oom-kill:` line.
+    unattributed: u64,
+    /// The lines of `ours`, which alone may be printed: the `oom-kill:` line, the `Killed process`
+    /// line, and the `invoked oom-killer` line before them.
+    lines: Vec<&'a str>,
+}
+
+/// Each `Killed process` line is one kill, paired by pid with the latest `oom-kill:` line, which is
+/// good for that one kill. Any doubt lowers the attribution, never raises it.
+fn kills_of<'a>(log: &'a str, scope: &str) -> Kills<'a> {
+    let mut kills = Kills::default();
+    // The `invoked oom-killer` line that no `oom-kill:` line has followed yet; and the latest
+    // `oom-kill:` line: the pid that it names and, when it is of `scope`, the lines to keep.
+    let (mut invoked, mut latest) = (None, None);
+    for line in log.lines() {
+        let Some(message) = kernel_message(line) else {
+            continue;
+        };
+        if let Some(fields) = message.strip_prefix("oom-kill:") {
+            let before = invoked.take();
+            let ours = limit_of_scope(fields, scope).then_some((before, line));
+            latest = victim_pid(fields).map(|pid| (pid, ours));
+        } else if message.contains(" invoked oom-killer: ") {
+            invoked = Some(line);
+        } else if let Some((prefix, rest)) = message.split_once("Killed process ") {
+            let pid = rest
+                .split_once(" (")
+                .and_then(|(pid, _)| pid.parse::<u64>().ok());
+            match latest.take() {
+                Some((named, Some((before, cause))))
+                    if Some(named) == pid && prefix == "Memory cgroup out of memory: " =>
+                {
+                    kills.ours += 1;
+                    kills.lines.extend(before.into_iter().chain([cause, line]));
+                }
+                _ => kills.unattributed += 1,
+            }
+        }
+    }
+    kills
+}
+
+/// Whether the kernel log may stand in for the limit of one host kill: it was readable, every kill
+/// since the marker is of the scope, and their number is the growth of the host's `oom_kill`.
+fn stands_in(kills: Option<&Kills>, host_growth: u64) -> bool {
+    kills.is_some_and(|k| k.unattributed == 0 && k.ours == host_growth)
+}
+
+/// What may be printed of the kernel log since the marker: the lines of the kills of the scope, at
+/// most 60, and the numbers. Other kills are a number only: the job log is public.
+fn kill_report(since: &str, scope: &str) -> String {
+    let kills = kills_of(since, scope);
+    // A process chooses its name: no control character goes out, and no `##[`, which the runner of
+    // the job reads as a command anywhere in a line.
+    let shown: Vec<String> = kills
+        .lines
+        .iter()
+        .map(|line| line.escape_debug().to_string().replace("##[", "## ["))
+        .collect();
+    format!(
+        "kills since the marker: {} of this scope, {} not attributed to it\n{}",
+        kills.ours,
+        kills.unattributed,
+        oom_lines(&shown.join("\n"), 60)
+    )
+}
+
+/// The cgroup named `name`, at `cgroup` or above it, as the kernel writes it in `oom_memcg`.
+fn scope_path(cgroup: &Path, name: &str) -> Option<String> {
+    let scope = cgroup
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == name))?;
+    let below = scope.strip_prefix("/sys/fs/cgroup").ok()?;
+    Some(format!("/{}", below.to_str()?))
+}
+
+/// Made-up kernel lines, in the format of the real ones.
+const SCOPE: &str = "/user.slice/user-1001.slice/user@1001.service/user.slice/libpod-aa.scope";
+
+fn cause_line(constraint: &str, limit: &str, name: &str, pid: u64) -> String {
+    format!(
+        "[  448.869344] oom-kill:constraint={constraint},nodemask=(null),cpuset=container,\
+         mems_allowed=0,{limit},task_memcg={SCOPE}/container,task={name},pid={pid},uid=1001"
+    )
+}
+
+fn scope_kill(name: &str, pid: u64) -> String {
+    let limit = format!("oom_memcg={SCOPE}");
+    cause_line("CONSTRAINT_MEMCG", &limit, name, pid)
+}
+
+fn killed_line(name: &str, pid: u64) -> String {
+    format!(
+        "[  448.869370] Memory cgroup out of memory: Killed process {pid} ({name}) \
+         total-vm:528784kB, anon-rss:521960kB, UID:1001 oom_score_adj:200"
+    )
+}
+
+/// The same line as the kernel writes it for a kill of the whole machine.
+fn machine_killed_line(name: &str, pid: u64) -> String {
+    killed_line(name, pid).replace("Memory cgroup out of memory: ", "Out of memory: ")
+}
+
+#[test]
+fn two_kills_of_the_scope_are_ours_and_their_lines_are_printed() {
+    let log = [
+        "[  448.869000] wb-worker invoked oom-killer: gfp_mask=0xcc0".to_owned(),
+        scope_kill("claude-code", 45691),
+        killed_line("claude-code", 45691),
+        scope_kill("wb-worker", 45600),
+        killed_line("wb-worker", 45600),
+    ]
+    .join("\n");
+    let kills = kills_of(&log, SCOPE);
+    assert_eq!((kills.ours, kills.unattributed), (2, 0));
+    assert!(stands_in(Some(&kills), 2));
+    assert!(
+        !stands_in(Some(&kills), 1),
+        "more lines than the host counted"
+    );
+    assert!(!stands_in(Some(&kills), 3), "a kill that the log lacks");
+    assert!(!stands_in(None, 0), "a log that cannot be read");
+    let said = kill_report(&log, SCOPE);
+    assert!(said.contains("invoked oom-killer"), "{said}");
+    assert!(said.contains("Killed process 45600"), "{said}");
+}
+
+#[test]
+fn a_kill_of_another_limit_is_a_number_only() {
+    // Another scope, the child of this one, a cgroup deeper that copies its name, and the whole
+    // machine with a process of this scope.
+    let child = format!("oom_memcg={SCOPE}/container");
+    let copy = format!("oom_memcg=/other.slice{SCOPE}");
+    let another = format!("oom_memcg={}", SCOPE.replace("-aa.", "-bb."));
+    let causes = [
+        cause_line("CONSTRAINT_MEMCG", &another, "secret-job", 7),
+        cause_line("CONSTRAINT_MEMCG", &child, "secret-job", 7),
+        cause_line("CONSTRAINT_MEMCG", &copy, "secret-job", 7),
+        cause_line("CONSTRAINT_NONE", "global_oom", "secret-job", 7),
+        // Not the limit of a cgroup, whatever else the line says.
+        cause_line(
+            "CONSTRAINT_MEMORY_POLICY",
+            &format!("oom_memcg={SCOPE}"),
+            "secret-job",
+            7,
+        ),
+    ];
+    for cause in causes {
+        let log = [
+            scope_kill("claude-code", 45691),
+            killed_line("claude-code", 45691),
+            "[  448.869380] secret-job invoked oom-killer: gfp_mask=0xcc0".to_owned(),
+            cause.clone(),
+            if cause.contains("CONSTRAINT_NONE") {
+                machine_killed_line("secret-job", 7)
+            } else {
+                killed_line("secret-job", 7)
+            },
+        ]
+        .join("\n");
+        let kills = kills_of(&log, SCOPE);
+        assert_eq!((kills.ours, kills.unattributed), (1, 1), "{cause}");
+        assert!(!stands_in(Some(&kills), 2), "{cause}");
+        // Also when the host counted only the kill that is ours.
+        assert!(!stands_in(Some(&kills), 1), "{cause}");
+        let said = kill_report(&log, SCOPE);
+        assert!(said.contains("1 of this scope, 1 not attributed"), "{said}");
+        assert!(said.contains("Killed process 45691"), "{said}");
+        assert!(!said.contains("secret-job"), "{said}");
+    }
+    // A scope that was not found owns nothing.
+    let log = [scope_kill("claude-code", 1), killed_line("claude-code", 1)].join("\n");
+    assert_eq!(kills_of(&log, "").ours, 0);
+}
+
+#[test]
+fn a_kill_without_its_oom_kill_line_is_not_attributed() {
+    let log = [
+        scope_kill("claude-code", 45691),
+        killed_line("claude-code", 45691),
+        // The same pid again: one line is good for one kill.
+        killed_line("claude-code", 45691),
+        killed_line("wb-worker", 45600),
+    ]
+    .join("\n");
+    let kills = kills_of(&log, SCOPE);
+    assert_eq!((kills.ours, kills.unattributed), (1, 2));
+    assert!(!stands_in(Some(&kills), 3));
+    // A line that does not have the fixed end attributes nothing.
+    let cut_off = scope_kill("claude-code", 9).replace(",uid=1001", "");
+    let log = [cut_off, killed_line("claude-code", 9)].join("\n");
+    assert_eq!(kills_of(&log, SCOPE).ours, 0);
+}
+
+#[test]
+fn an_old_oom_kill_line_pairs_with_no_later_kill() {
+    let other = format!("oom_memcg={}", SCOPE.replace("-aa.", "-bb."));
+    let log = [
+        scope_kill("claude-code", 45691),
+        cause_line("CONSTRAINT_MEMCG", &other, "secret-job", 7),
+        // The pid of the first line again.
+        killed_line("claude-code", 45691),
+    ]
+    .join("\n");
+    let kills = kills_of(&log, SCOPE);
+    assert_eq!((kills.ours, kills.unattributed), (0, 1));
+}
+
+#[test]
+fn a_kill_of_the_whole_machine_is_not_ours_whatever_the_line_before_it_says() {
+    let log = [
+        scope_kill("claude-code", 45691),
+        machine_killed_line("claude-code", 45691),
+    ]
+    .join("\n");
+    let kills = kills_of(&log, SCOPE);
+    assert_eq!((kills.ours, kills.unattributed), (0, 1));
+}
+
+#[test]
+fn the_invoked_line_is_printed_only_directly_before_our_oom_kill_line() {
+    let invoked = |name: &str| format!("[  448.869000] {name} invoked oom-killer: gfp_mask=0xcc0");
+    let stats = "[  448.869100] Memory cgroup stats for /x:".to_owned();
+    let other = format!("oom_memcg={}", SCOPE.replace("-aa.", "-bb."));
+    let report = |lines: &[String]| kill_report(&lines.join("\n"), SCOPE);
+    let (ours, killed) = (scope_kill("wb-worker", 9), killed_line("wb-worker", 9));
+    // With the stats lines between, which are not printed.
+    let said = report(&[invoked("wb-worker"), stats, ours.clone(), killed.clone()]);
+    assert!(said.contains("wb-worker invoked oom-killer"), "{said}");
+    assert!(!said.contains("stats"), "{said}");
+    // Only the latest one.
+    let said = report(&[
+        invoked("secret-job"),
+        invoked("wb-worker"),
+        ours.clone(),
+        killed.clone(),
+    ]);
+    assert!(!said.contains("secret-job"), "{said}");
+    // Another `oom-kill:` line between.
+    let said = report(&[
+        invoked("secret-job"),
+        cause_line("CONSTRAINT_MEMCG", &other, "secret-job", 7),
+        ours,
+        killed,
+    ]);
+    assert!(!said.contains("secret-job"), "{said}");
+    assert!(said.contains("Killed process 9"), "{said}");
+}
+
+#[test]
+fn a_process_name_prints_no_command_and_no_control_character() {
+    let name = "##[error]\r\u{1b}";
+    let log = [
+        scope_kill(name, 7),
+        killed_line(name, 7),
+        "##[warning] not a kernel line: Killed process".to_owned(),
+    ]
+    .join("\n");
+    let said = kill_report(&log, SCOPE);
+    assert!(said.contains("## [error]"), "{said}");
+    assert!(!said.contains("##["), "{said}");
+    assert!(!said.contains(['\r', '\u{1b}']), "{said:?}");
+    assert!(!said.contains("not a kernel line"), "{said}");
+}
+
+#[test]
+fn the_kernel_log_is_refused_without_the_guard() {
+    // A plain run never calls the guard; a run of the ignored tests in one process may have.
+    if machine_accepted() {
+        return;
+    }
+    // The value is never formatted: it would be the whole log.
+    assert!(
+        kernel_log().is_err_and(|why| why.starts_with("refused")),
+        "a kernel log was read without the guard"
+    );
+}
+
+#[test]
+fn a_name_that_a_process_chose_forges_no_field() {
+    let other = format!("oom_memcg={}", SCOPE.replace("-aa.", "-bb."));
+    let forged = format!("x,oom_memcg={SCOPE},task_memcg=/,task=y");
+    // A kill of another scope whose name claims this one.
+    let log = [
+        cause_line("CONSTRAINT_MEMCG", &other, &forged, 7),
+        killed_line(&forged, 7),
+    ]
+    .join("\n");
+    let kills = kills_of(&log, SCOPE);
+    assert_eq!((kills.ours, kills.unattributed), (0, 1));
+    // The whole machine, with the same claim in the name.
+    let log = [
+        cause_line("CONSTRAINT_NONE", "global_oom", &forged, 7),
+        machine_killed_line(&forged, 7),
+    ]
+    .join("\n");
+    assert_eq!(kills_of(&log, SCOPE).ours, 0);
+    // A limit whose path continues behind the text `,task_memcg=` is not the path of the scope.
+    let longer = format!("oom_memcg={SCOPE},task_memcg=/deeper");
+    let log = [
+        cause_line("CONSTRAINT_MEMCG", &longer, "claude-code", 7),
+        killed_line("claude-code", 7),
+    ]
+    .join("\n");
+    assert_eq!(kills_of(&log, SCOPE).ours, 0);
+    // The same with `,task=` in the directory name, which moves the first `task=` into the path.
+    let forged = format!("oom_memcg={SCOPE},task_memcg=x,task=y");
+    let log = [
+        cause_line("CONSTRAINT_MEMCG", &forged, "claude-code", 7),
+        killed_line("claude-code", 7),
+    ]
+    .join("\n");
+    assert_eq!(kills_of(&log, SCOPE).ours, 0);
+    // A name with `task=` and another pid: the kill stays paired by the real pid.
+    let name = "a,task=b,pid=1";
+    let log = [scope_kill(name, 7), killed_line(name, 7)].join("\n");
+    assert_eq!(kills_of(&log, SCOPE).ours, 1);
+    let log = [scope_kill(name, 7), killed_line("claude-code", 1)].join("\n");
+    assert_eq!(kills_of(&log, SCOPE).ours, 0, "the pid of the name");
+}
+
+#[test]
+fn a_log_that_lost_the_marker_is_unreadable() {
+    let marker = "[  400.000001] last line before the release";
+    let log = format!("[  1.0] boot\n{marker}\n[  448.0] one\n[  449.0] two");
+    assert_eq!(
+        since_marker(&log, marker).as_deref(),
+        Some("[  448.0] one\n[  449.0] two")
+    );
+    assert_eq!(since_marker("[  448.0] one\n[  449.0] two", marker), None);
+    assert_eq!(since_marker(&log, ""), None, "an empty log before");
+    assert_eq!(since_marker("no stamp\nx", "no stamp"), None);
+}
+
+#[test]
+fn the_scope_of_a_container_is_found_at_or_above_its_cgroup() {
+    let podman = Path::new("/sys/fs/cgroup/user.slice/libpod-aa.scope/container");
+    assert_eq!(
+        scope_path(podman, "libpod-aa.scope").as_deref(),
+        Some("/user.slice/libpod-aa.scope")
+    );
+    let docker = Path::new("/sys/fs/cgroup/system.slice/docker-aa.scope");
+    assert_eq!(
+        scope_path(docker, "docker-aa.scope").as_deref(),
+        Some("/system.slice/docker-aa.scope")
+    );
+    assert_eq!(scope_path(docker, "docker-a.scope"), None);
 }
 
 #[test]
@@ -2685,11 +3100,66 @@ fn cgroup_snapshot(dir: &Path) -> String {
 }
 
 /// Prints, when the test panics, what the kernel says about the kills: the cgroup files of the
-/// container's leaf and of its parent as far as they are readable, `dmesg` and the kernel journal.
-/// It only prints; it decides nothing.
+/// container's leaf and of its parent as far as they are readable, and the `dmesg` lines of this
+/// scope's kills behind the marker (`kill_report`). The drop only prints; `every_kill_is_ours` reads the same log
+/// for the limit of one host kill.
 struct KillEvidence {
+    test: &'static str,
     leaf: PathBuf,
     parent: PathBuf,
+    /// The scope of the container as `oom_memcg` names it; `None`: no kill is attributed.
+    scope: Option<String>,
+    /// The last kernel line before the release, and the host's `oom_kill` then (`mark`).
+    marker: Option<String>,
+    kills_before: Option<u64>,
+}
+
+impl KillEvidence {
+    /// For the container `seen`, whose first process is in the cgroup `leaf`.
+    fn new(test: &'static str, leaf: PathBuf, seen: &Value) -> Self {
+        let kind = if podman() { "libpod" } else { "docker" };
+        let name = format!("{kind}-{}.scope", text_of_field(&seen["Id"]));
+        Self {
+            test,
+            parent: leaf.parent().expect("a parent cgroup").to_owned(),
+            scope: scope_path(&leaf, &name),
+            leaf,
+            marker: None,
+            kills_before: None,
+        }
+    }
+
+    /// Just before the agent is released: keeps the last kernel line and gives the host's `oom_kill`.
+    /// A log that cannot be read leaves no marker; it fails nothing by itself.
+    fn mark(&mut self) -> u64 {
+        self.marker = kernel_log()
+            .ok()
+            .and_then(|log| log.lines().last().map(str::to_owned));
+        let before = vmstat_counter("oom_kill");
+        self.kills_before = Some(before);
+        before
+    }
+
+    /// The kernel log behind the marker, or why it is unreadable.
+    fn since(&self) -> Result<String, String> {
+        let marker = self
+            .marker
+            .as_deref()
+            .ok_or("no marker: the log was not read before the release")?;
+        since_marker(&kernel_log()?, marker)
+            .ok_or_else(|| "the log no longer holds the marker".to_owned())
+    }
+
+    /// `stands_in` for this container and the growth of the host's `oom_kill` since `mark`.
+    fn every_kill_is_ours(&self, host_growth: u64) -> bool {
+        let since = self.since();
+        let kills = since
+            .as_deref()
+            .ok()
+            .zip(self.scope.as_deref())
+            .map(|(log, scope)| kills_of(log, scope));
+        stands_in(kills.as_ref(), host_growth)
+    }
 }
 
 impl Drop for KillEvidence {
@@ -2698,15 +3168,22 @@ impl Drop for KillEvidence {
         if !std::thread::panicking() {
             return;
         }
+        let growth = self
+            .kills_before
+            .map(|before| vmstat_counter("oom_kill").saturating_sub(before));
+        let kernel = match self.since() {
+            Ok(since) => kill_report(&since, self.scope.as_deref().unwrap_or_default()),
+            Err(why) => format!("not available: {why}"),
+        };
         let _ = writeln!(
             std::io::stderr(),
-            "12E-10 container, FAILED. leaf {}: {}\nparent {}: {}\nsudo dmesg, OOM lines only, last 60:\n{}\nsudo journalctl -k --no-pager, OOM lines only, last 60:\n{}",
+            "{}, FAILED. leaf {}: {}\nparent {}: {}\nscope {:?}; host oom_kill since the marker {growth:?}\nsudo dmesg behind the marker, lines of this scope's kills only, at most 60:\n{kernel}",
+            self.test,
             self.leaf.display(),
             cgroup_snapshot(&self.leaf),
             self.parent.display(),
             cgroup_snapshot(&self.parent),
-            sudo_tail(&["dmesg"], 60),
-            sudo_tail(&["journalctl", "-k", "--no-pager"], 60),
+            self.scope,
         );
     }
 }
@@ -2758,13 +3235,13 @@ fn container_cgroup(pid: u64) -> PathBuf {
 /// P9: `memory.swap.max` of the container is read before `go` and printed; a runtime that does not
 /// give 0 is named in the log, not hidden.
 ///
-/// Observed once on podman (main run 52104227392; four earlier podman runs and every docker run
-/// passed): the worker was killed too and the attempt ended `worker.crashed`, not `limit.memory`;
-/// the host counted 2 `oom_kill`, the last `memory.peak` was 509 MiB of 512, and no `memory.events`
-/// sample showed a kill. The cause is UNCONFIRMED. The test keeps requiring `limit.memory`: the end
+/// Seen on podman (main runs 52104227392 and 52224548743; in `t10d`, run 52244171949): the worker
+/// was killed too and the attempt ended `worker.crashed`, not `limit.memory`. The cause, a kernel
+/// kill of the agent and then of the worker, is confirmed from the kernel log for run 52224548743
+/// and inferred for 52104227392 and 52244171949. The test keeps requiring `limit.memory`: the end
 /// code is the report of the product, and it is not accepted as `worker.crashed`. The end code is
 /// asserted first, so that it is not hidden behind "the limit was never reached", and on a failure
-/// the test prints the cgroup files, `dmesg` and the kernel journal (`KillEvidence`).
+/// the test prints the cgroup files and the kernel lines of its own kills (`KillEvidence`).
 #[tokio::test]
 #[ignore = "job sandbox-container (scripts/container-check.sh)"]
 async fn t12e10k_a_memory_bomb_never_goes_above_the_limit_of_the_container() {
@@ -2805,10 +3282,7 @@ async fn t12e10k_a_memory_bomb_never_goes_above_the_limit_of_the_container() {
     );
     let swap = cgroup.text("memory.swap.max");
     let parent = leaf.parent().expect("a parent cgroup").to_owned();
-    let _evidence = KillEvidence {
-        leaf: leaf.clone(),
-        parent: parent.clone(),
-    };
+    let mut evidence = KillEvidence::new("12E-10 container", leaf.clone(), &seen);
     let parent_events = || {
         let cgroup = hello::Cgroup(|file: &str| std::fs::read_to_string(parent.join(file)).ok());
         cgroup.events("memory.events")
@@ -2824,7 +3298,7 @@ async fn t12e10k_a_memory_bomb_never_goes_above_the_limit_of_the_container() {
     // leaf's `max` stays 0 and nothing can be read after the end.
     let mut last_parent = before.clone();
     let ceiling_mib = (limit.value().saturating_mul(2) / (1024 * 1024)).min(16 * 1024);
-    let (kills_before, available_before) = (vmstat_counter("oom_kill"), mem_available_bytes());
+    let (kills_before, available_before) = (evidence.mark(), mem_available_bytes());
 
     // Step 2: the start gate.
     gate(&out, limit);
@@ -2982,11 +3456,14 @@ async fn t12e10k_a_memory_bomb_never_goes_above_the_limit_of_the_container() {
         fact(format_args!(
             "12E-10 container: the parent cgroup was not readable after the end and its last sample shows no kill: host kills {kills_host} not compared"
         ));
-        // Not compared is not unlimited: one kill is the container's, a second is the host's.
-        assert!(
-            kills_host <= 1,
-            "the host killed {kills_host} processes, and the parent cgroup could not count them"
-        );
+        // Not compared is not unlimited: one kill is the container's, a second is the host's, unless
+        // the kernel log shows that every one of them is of the container's scope.
+        if !evidence.every_kill_is_ours(kills_host) {
+            assert!(
+                kills_host <= 1,
+                "the host killed {kills_host} processes, and the parent cgroup could not count them"
+            );
+        }
     } else {
         assert!(
             kills_host <= gained("oom_kill"),

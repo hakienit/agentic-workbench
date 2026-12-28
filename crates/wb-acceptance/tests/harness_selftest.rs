@@ -1888,7 +1888,8 @@ const CHANGES_THE_MACHINE: &[&str] = &[
     "sudo(",
     "\"sudo\"",
     "sudo_ok",
-    "sudo_tail",
+    "kernel_log",
+    "KillEvidence",
     "Restore::new",
     "host_entry(",
     "host_name(",
@@ -1924,8 +1925,14 @@ fn every_ignored_test_is_a_machine_test(file: &str) -> bool {
 const NAMED_MACHINE_FILES: &[&str] = &["d_sandbox.rs", "d_container.rs", "s_service.rs"];
 
 /// (file, test): changes nothing. By the pair, so a new test of the same name elsewhere is not excused.
-const NOT_MACHINE_TESTS: &[(&str, &str)] =
-    &[("d_sandbox.rs", "the_probe_agent_reports_error_numbers")];
+const NOT_MACHINE_TESTS: &[(&str, &str)] = &[
+    ("d_sandbox.rs", "the_probe_agent_reports_error_numbers"),
+    // Calls `kernel_log` to prove that it starts no `sudo` without the guard.
+    (
+        "d_container.rs",
+        "the_kernel_log_is_refused_without_the_guard",
+    ),
+];
 
 struct TestFn<'a> {
     name: &'a str,
@@ -2102,10 +2109,10 @@ fn t12e20_the_scan_for_the_guard_finds_a_test_without_it() {
     // The helpers of `d_container.rs` that call `sudo`, by call and as a value, in an ignored test and in
     // a test that is not ignored. A definition (`fn sudo_ok`) is no test and is not scanned.
     let by_call = "#[ignore = \"j\"]\nasync fn t_call() {\n    sudo_ok(&[\"id\"]);\n}\n";
-    let by_tail = "#[ignore = \"j\"]\nasync fn t_tail() {\n    sudo_tail(&[\"dmesg\"], 1);\n}\n";
+    let by_tail = "#[ignore = \"j\"]\nasync fn t_tail() {\n    kernel_log();\n}\n";
     let by_value = "#[ignore = \"j\"]\nasync fn t_value() {\n    f(sudo_ok);\n}\n";
     let plain_ok = "#[test]\nfn t_plain_ok() {\n    sudo_ok(&[\"id\"]);\n}\n";
-    let plain_tail = "#[test]\nfn t_plain_tail() {\n    sudo_tail(&[\"id\"], 1);\n}\n";
+    let plain_tail = "#[test]\nfn t_plain_tail() {\n    kernel_log();\n}\n";
     let definition = "fn sudo_ok(args: &[&str]) -> bool {\n    true\n}\n";
     assert_eq!(unguarded("e_x.rs", by_call), ["e_x.rs:2 t_call"]);
     assert_eq!(unguarded("e_x.rs", by_tail), ["e_x.rs:2 t_tail"]);
@@ -2124,6 +2131,7 @@ fn t12e20_the_scan_for_the_guard_finds_a_test_without_it() {
     // gate; it also covers `go_gate(` and `stop_gate(`; `gate_with(` covers the variants that take a runner), each in an ignored test and in one that is not.
     for (word, call) in [
         ("read_out", "read_out(&p);"),
+        ("evidence", "let _e = KillEvidence::new(t, p, &s);"),
         ("stop_guard", "let _s = StopGate(p);"),
         ("gate", "gate(&out, limit);"),
         ("go_gate", "hello::go_gate(&out, limit);"),
