@@ -1898,6 +1898,7 @@ const CHANGES_THE_MACHINE: &[&str] = &[
     "read_out(",
     "StopGate(",
     "gate(",
+    "gate_with(",
 ];
 
 // What this scan is, and is not. It is a TEXT scan of `tests/*.rs`, a net against a forgotten guard, not a proof
@@ -2120,13 +2121,15 @@ fn t12e20_the_scan_for_the_guard_finds_a_test_without_it() {
     assert!(unguarded("d_container.rs", definition).is_empty());
     // The other helpers of `d_container.rs` that act on the machine for the bomb: `read_out(` (reads a file
     // of the attempt as root), `StopGate(` (writes the stop gate when it drops) and `gate(` (writes the start
-    // gate; it also covers `go_gate(` and `stop_gate(`), each in an ignored test and in one that is not.
+    // gate; it also covers `go_gate(` and `stop_gate(`; `gate_with(` covers the variants that take a runner), each in an ignored test and in one that is not.
     for (word, call) in [
         ("read_out", "read_out(&p);"),
         ("stop_guard", "let _s = StopGate(p);"),
         ("gate", "gate(&out, limit);"),
         ("go_gate", "hello::go_gate(&out, limit);"),
         ("stop_gate", "hello::stop_gate(&out);"),
+        ("go_gate_with", "hello::go_gate_with(&out, limit, run);"),
+        ("stop_gate_with", "hello::stop_gate_with(&out, run);"),
     ] {
         let ignored = format!("#[ignore = \"j\"]\nasync fn t_{word}() {{\n    {call}\n}}\n");
         let plain = format!("#[test]\nfn t_{word}() {{\n    {call}\n}}\n");
