@@ -1,0 +1,30 @@
+#!/bin/sh
+# SP-09 stand-in for the worker: pid 1 of the container (throwaway). Named so that the kernel log shows it.
+# Gate: wait until the host has armed its observer and creates /sp09/go.
+mode=$1
+while [ ! -e /sp09/go ]; do sleep 0.02; done
+# pid 1 holds about 100 MB, so that it is the largest task once the "agent" is dead (see README, "Forcing pid 1 to be a victim").
+# shellcheck disable=SC2034  # the variable is the memory
+P=$(head -c 100000000 /dev/zero | tr '\000' a)
+case "$mode" in
+oom)
+  # The "agent": eats memory without bound, is killed by the kernel (it is the largest task).
+  tail -c 4000000000 /dev/zero >/dev/null &
+  wait $!
+  # The second process: many small holders keep touching new pages. None is larger than pid 1, so the next kill is pid 1.
+  i=0
+  while [ "$i" -lt 40 ]; do
+    /sp09/sp09-holder &
+    i=$((i + 1))
+  done
+  sleep 60
+  ;;
+below)
+  # About 250 MB in all: below the limit, ends by itself with exit code 0.
+  head -c 150000000 /dev/zero | tail -c 150000000 >/dev/null
+  sleep 0.3
+  ;;
+idle)
+  sleep 60
+  ;;
+esac

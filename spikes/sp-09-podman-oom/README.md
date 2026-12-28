@@ -1,0 +1,117 @@
+# SP-09: proof of a kernel memory kill on podman (throwaway)
+
+Throwaway spike code, not product code, not a workspace member. The number SP-09 was free (`spikes/` held 01 to 03,
+branch `wip/sp-08-linux-sandbox` holds 08, no SP-09 in `docs/p0/10` §4). Section 4 of that document has no SP-09 entry yet;
+this branch does not edit it.
+
+**Never merge this folder or `.github/workflows/sp-09.yml` to `main`.** The workflow runs only for pushes of the branch
+`wip/sp-09-podman-oom`. `workflow_dispatch` does nothing while the file is absent from the default branch, so the push is the
+real trigger.
+
+## Question
+
+In the `container` profile on rootless podman (cgroup v2, runner of the job `sandbox-container`), after an agent exceeds the
+memory limit, can the daemon's side get reliable proof that the kernel OOM-killed that container, when the worker (pid 1) is
+killed too (main run 52224548743: the agent, then the worker about 1 ms later)? Podman's own `OOMKilled` mark is recorded
+for each repeat but is not a candidate.
+
+- **Candidate 1.** Arm a watch on the host and read `memory.events` of the scope (`oom`, `oom_kill`) on every wake. The wake
+  sources are inotify on `memory.events` of the scope and of its `container` child, and a pidfd of pid 1. Record whether the last
+  successful read saw `oom_kill > 0` before the scope was removed (`watch.py`).
+- **Candidate 2.** A parent slice per attempt outlives the container (`--cgroup-parent`; the slice is started empty with `systemctl --user start`, so the parent is empty of processes
+  after the container ends; if the runner refuses that, a transient service holds it and the `SHAPE` line says so).
+  Read the parent's `memory.events` after the container is gone, at 0 s and at 10 s.
+
+## Method
+
+One container per repeat, with the options of `crates/wb-daemon/src/container/options.rs` as command line flags: memory 512 MiB,
+memory plus swap 512 MiB (no extra swap), 256 pids, 1 cpu, no network, all capabilities dropped, `no-new-privileges`, read-only
+root, `--userns keep-id`, a numeric user. No `oom-kill-disable`, no `oom_score_adj`. The image is the pinned Debian digest of the
+`Dockerfile`. The host's cgroup parent is the podman default (`user.slice` below the user manager), as the daemon leaves it.
+
+Pid 1 is `sp09-worker`. It waits for a gate file, holds about 100 MB, starts `tail -c 4000000000 /dev/zero` (the "agent", the
+largest task, killed first), waits for it, then starts 40 `sp09-holder` processes of 12 MB each (the "second process" that keeps
+touching new pages). The next kill must be pid 1, because the kernel kills the largest task and pid 1 is larger than any holder.
+
+### Forcing pid 1 to be a victim, and why it is not exactly the wording of the task
+
+A single second process that touches pages would be the largest task and would be killed instead of pid 1. So the second
+process is a stream of small holders, each smaller than pid 1. The gap between the two kills is not 1 ms and is not known before the run: each line prints `gap_ms`
+(the kernel log's own clock, previous `Killed process` line to pid 1's), and the tally keeps the minimum. The sizes are an estimate (a shell variable); `p1rss_kB` in each line shows what the kernel compared. A repeat where pid 1
+was not killed is void (below), never a pass.
+
+### Arming is after `start`, not before
+
+The scope and its `memory.events` do not exist before the container starts. So the gate stands in for "before the worker runs":
+`podman start`, read the host pid and the cgroup of pid 1 (`/proc/<pid>/cgroup`, never a built path), arm the observer (inotify
+watches, pidfd, a first read), and only then the observer creates the gate file. The worker has done nothing before that. A real
+daemon would have this same window (it learns the pid after `start`). Only the shape of the first repeat is printed (`SHAPE`);
+a pid 1 whose cgroup is not `libpod-<id>.scope` (with or without `/container`) is void.
+
+### Validity
+
+A repeat is valid only if the kernel log shows `Memory cgroup out of memory: Killed process <host pid of pid 1>` (read with
+`sudo dmesg` after the repeat; only the lines with `Killed process` and `oom-kill:` are looked at, and only in the smoke phase
+are the lines of the container printed, as `OOMLINE`). The names in `victims=` come from the `oom-kill:` header lines that name
+the container id (`?` if the kernel rate-limited the header); pid 1 is marked `[1]`. Observer failures (not armed) are void too.
+A phase runs until it has the planned number of valid repeats or 1.5 times as many attempts. Fewer valid than planned is VOID, and `run.sh verdict` then exits non-zero.
+
+### Output of a repeat
+
+`R<n> valid= victims= gap_ms= p1rss_kB= scope_oom/kill= ctr_oom/kill= watch= exit= gone_ms= p0= OOMKilled= exit_code= p10=`
+
+- `scope_oom/kill`, `ctr_oom/kill`: `oom` and `oom_kill` of the last successful read of each level (`-`: never readable).
+- `watch`: `HIT` if a read after an inotify wake saw `oom_kill > 0`. `exit`: the read taken when pid 1's pidfd fired:
+  `HIT`, `NONE` (read worked, `oom_kill` 0) or `GONE` (the scope could not be read any more).
+- `gone_ms`: milliseconds from the death of pid 1 until the scope directory is gone (`-1`: still there after 10 s).
+- `p0`, `p10`: `memory.events` of the parent slice (candidate 2) at the moment the scope is gone and 10 s later
+  (`gone`: the slice is removed; `nofile`: no `memory.events`). For candidate 1, `-`. The line of a candidate 2 repeat is
+  printed when its 10 s have passed.
+
+Candidate 1 hit: any last successful read has `oom_kill > 0` (the `hit=` field of `watch.py`). Candidate 2 hit: the parent shows
+`oom_kill > 0` at 0 s. A miss is a valid repeat without a hit. A pass of candidate 1 that rests on the `watch` read holds only for gaps at or above the
+observed minimum; the `exit` read (taken when pid 1 dies) does not depend on the gap, so the tally also keeps `exit_miss`
+(valid repeats whose `exit` read was not `HIT`), `gap_min` and `gone_min`. `unstable` in a tally counts valid repeats whose 10 s value
+disagrees with the 0 s value.
+
+## Phases (one job each, one runner each)
+
+| Phase | Repeats | Observer for the verdict |
+|---|---|---|
+| `smoke` | 3 + 3 + 2 docker + 1 of each control | none; fails the run (and the other jobs do not start) if a kind has no valid repeat |
+| `c1-idle` | 300 valid | candidate 1 |
+| `c1-load` | 300 valid, one busy loop per core | candidate 1 |
+| `c2-load` | 300 valid, under load, parent slice per attempt | candidate 2 |
+| `docker` | 50 valid, rootful Docker of the runner | the `OOMKilled` mark (confirmation, not in the verdict) |
+| `controls` | 50 valid each | both candidates, parent slice shape |
+
+Controls (container A is observed; there must be no memory verdict for A): 1, a container below the limit (about 250 MB, ends with
+code 0); 2, SIGKILL of pid 1 without OOM; 3, the same SIGKILL of A while a second container B in another scope hits the limit
+(A is killed when B's `memory.current` passes 450 MB). A control is valid only if the kernel log shows no OOM for A (and, for 3,
+shows B's pid 1 killed) and A ended as the control says (exit 0, or 137). A false hit is a valid control where candidate 1's
+observer has `hit=1` or the parent of A shows `oom_kill > 0`. Controls use the parent slice shape; both observers run in them.
+
+## Verdict rule (`run.sh verdict`, from the tallies of the jobs)
+
+- Candidate 1 passes with 0 misses in 600 valid repeats (300 idle, 300 load) and 0 false hits.
+- If candidate 1 has any miss or false hit, candidate 2 passes with 0 misses in 300 valid repeats and 0 false hits.
+- If both fail: "no code, wording to the PM".
+- Fewer valid repeats than planned (in a phase, or in a control) is VOID, never a pass. A run with `repeats` set by hand is VOID.
+
+## Run
+
+On the hosted runner only (the script refuses elsewhere). Push the branch, or: `spikes/sp-09-podman-oom/run.sh selftest` anywhere
+(parsing and verdict on canned text, no container). The phase jobs use sudo (lingering, a delegation drop-in for the user manager
+and its restart, `dmesg`) as `scripts/container-check.sh` does; they remove only containers and units named `sp09*` and the
+drop-in. Needs: podman, Docker, `python3` 3.9 or newer (inotify through `ctypes`, `os.pidfd_open`), `systemd-run`, `dmesg`.
+
+## Contract note for the EM
+
+Candidate 2 sets `HostConfig.CgroupParent` to a per-attempt slice (if the `SHAPE` line says the slice needed a holding process, the daemon would need one too). `differs_cgroup_parent` in
+`crates/wb-daemon/src/container/inspect.rs` expects `user.slice` for podman, so adopting it changes that comparison and the
+daemon would own the slice's life (create before, remove after the last read). This spike changes no product file.
+
+## Not covered
+
+`bollard` and the API socket (the CLI is used with the same options), the real agent CLI, `Init`, the `/work` binds and tmpfs of the
+daemon's options, IPC mode on podman (`--ipc none` is passed to Docker only), Docker Desktop and podman machine, hosts other than the hosted Ubuntu 24.04 runner.

@@ -1,0 +1,5 @@
+#!/bin/sh
+# SP-09: one small holder of memory (about 12 MB), then it stops itself and keeps the memory.
+# shellcheck disable=SC2034  # the variable is the memory
+x=$(head -c 12000000 /dev/zero | tr '\000' a)
+kill -STOP $$

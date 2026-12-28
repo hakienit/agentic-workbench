@@ -1,0 +1,181 @@
+# Spike SP-09, how the daemon learns that the kernel OOM-killed a container on podman (throwaway; see spikes/sp-09-podman-oom/README.md).
+# It lives on the branch wip/sp-09-podman-oom only. NEVER MERGE THIS FILE TO main.
+# Hosted runners only (never self-hosted). No secret, no cache, no artifact: the result is in the job logs and the step
+# summaries. A red run with findings is normal. workflow_dispatch does nothing while this file is not on the default branch;
+# the push trigger is the real one.
+name: sp-09
+
+on:
+  push:
+    branches: [wip/sp-09-podman-oom]
+  workflow_dispatch:
+    inputs:
+      repeats:
+        description: "Trial size for every phase (empty = the full counts). Any value gives a VOID verdict."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  SP09_REPEATS: ${{ inputs.repeats }}
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Self-check of the parsing and the verdict
+        run: spikes/sp-09-podman-oom/run.sh selftest
+      # To a file, not a pipe: a helper process that outlives the script cannot hang the step.
+      - name: Run the trial
+        timeout-minutes: 20
+        run: spikes/sp-09-podman-oom/run.sh smoke >"$RUNNER_TEMP/sp-09.txt" 2>&1
+      - name: Show the result
+        if: always()
+        run: |
+          cat "$RUNNER_TEMP/sp-09.txt"
+          { echo '```text'; cat "$RUNNER_TEMP/sp-09.txt"; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
+
+  c1-idle:
+    needs: smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      tally: ${{ steps.tally.outputs.tally }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the phase
+        timeout-minutes: 110
+        run: spikes/sp-09-podman-oom/run.sh c1-idle >"$RUNNER_TEMP/sp-09.txt" 2>&1
+      - name: Show the result
+        if: always()
+        run: |
+          cat "$RUNNER_TEMP/sp-09.txt"
+          { echo '```text'; cat "$RUNNER_TEMP/sp-09.txt"; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
+      - name: Pass the counts on
+        id: tally
+        if: always()
+        run: echo "tally=$(grep '^phase=' "$RUNNER_TEMP/sp09-out/tally.txt" | tail -n 1)" >>"$GITHUB_OUTPUT"
+
+  c1-load:
+    needs: smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    outputs:
+      tally: ${{ steps.tally.outputs.tally }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the phase
+        timeout-minutes: 140
+        run: spikes/sp-09-podman-oom/run.sh c1-load >"$RUNNER_TEMP/sp-09.txt" 2>&1
+      - name: Show the result
+        if: always()
+        run: |
+          cat "$RUNNER_TEMP/sp-09.txt"
+          { echo '```text'; cat "$RUNNER_TEMP/sp-09.txt"; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
+      - name: Pass the counts on
+        id: tally
+        if: always()
+        run: echo "tally=$(grep '^phase=' "$RUNNER_TEMP/sp09-out/tally.txt" | tail -n 1)" >>"$GITHUB_OUTPUT"
+
+  c2-load:
+    needs: smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    outputs:
+      tally: ${{ steps.tally.outputs.tally }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the phase
+        timeout-minutes: 140
+        run: spikes/sp-09-podman-oom/run.sh c2-load >"$RUNNER_TEMP/sp-09.txt" 2>&1
+      - name: Show the result
+        if: always()
+        run: |
+          cat "$RUNNER_TEMP/sp-09.txt"
+          { echo '```text'; cat "$RUNNER_TEMP/sp-09.txt"; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
+      - name: Pass the counts on
+        id: tally
+        if: always()
+        run: echo "tally=$(grep '^phase=' "$RUNNER_TEMP/sp09-out/tally.txt" | tail -n 1)" >>"$GITHUB_OUTPUT"
+
+  docker:
+    needs: smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    outputs:
+      tally: ${{ steps.tally.outputs.tally }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the phase
+        timeout-minutes: 30
+        run: spikes/sp-09-podman-oom/run.sh docker >"$RUNNER_TEMP/sp-09.txt" 2>&1
+      - name: Show the result
+        if: always()
+        run: |
+          cat "$RUNNER_TEMP/sp-09.txt"
+          { echo '```text'; cat "$RUNNER_TEMP/sp-09.txt"; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
+      - name: Pass the counts on
+        id: tally
+        if: always()
+        run: echo "tally=$(grep '^phase=' "$RUNNER_TEMP/sp09-out/tally.txt" | tail -n 1)" >>"$GITHUB_OUTPUT"
+
+  controls:
+    needs: smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    outputs:
+      tally: ${{ steps.tally.outputs.tally }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the phase
+        timeout-minutes: 90
+        run: spikes/sp-09-podman-oom/run.sh controls >"$RUNNER_TEMP/sp-09.txt" 2>&1
+      - name: Show the result
+        if: always()
+        run: |
+          cat "$RUNNER_TEMP/sp-09.txt"
+          { echo '```text'; cat "$RUNNER_TEMP/sp-09.txt"; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
+      - name: Pass the counts on
+        id: tally
+        if: always()
+        run: echo "tally=$(grep '^phase=' "$RUNNER_TEMP/sp09-out/tally.txt" | tail -n 1)" >>"$GITHUB_OUTPUT"
+
+  verdict:
+    needs: [c1-idle, c1-load, c2-load, docker, controls]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      TALLY_C1_IDLE: ${{ needs.c1-idle.outputs.tally }}
+      TALLY_C1_LOAD: ${{ needs.c1-load.outputs.tally }}
+      TALLY_C2_LOAD: ${{ needs.c2-load.outputs.tally }}
+      TALLY_DOCKER: ${{ needs.docker.outputs.tally }}
+      TALLY_CONTROLS: ${{ needs.controls.outputs.tally }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Exits 1 on VOID, so that a void run is never green.
+      - name: Apply the verdict rule
+        run: spikes/sp-09-podman-oom/run.sh verdict >"$RUNNER_TEMP/verdict.txt"
+      - name: Show the verdict
+        if: always()
+        run: |
+          cat "$RUNNER_TEMP/verdict.txt"
+          { echo '```text'; cat "$RUNNER_TEMP/verdict.txt"; echo '```'; } >>"$GITHUB_STEP_SUMMARY"
