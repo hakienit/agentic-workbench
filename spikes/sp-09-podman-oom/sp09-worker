@@ -20,22 +20,28 @@ oom)
     i=$((i + 1))
   done
   sleep 60
+  echo "sp09-worker: still alive 60 s after the holders" >&2
+  exit 3
   ;;
 tight)
-  # The tight-gap shape: pid 1 stays small (well under 1 MB at start) and never stops asking for new pages. Each step makes the
-  # string longer, so a fresh, larger buffer is mapped and filled each time. When the kernel kills the agent, the worker is
-  # the next one to need a page. "tight:<bytes>" sets the step (default 4096). Gives up after 3000 steps (exit 0: then the repeat is void).
+  # The tight-gap shape: pid 1 stays small at the start (well under 1 MB) and never stops asking the kernel for new pages. Each step
+  # stores one more copy of a small chunk in a NEW variable (no copy of what is held already, so the rate stays even). The agent
+  # (tail) is far faster and is the largest task when the limit is hit; when it is killed the worker is the next to need a page.
+  # "tight:<bytes>" sets the chunk (default 4096). The loop is bounded by memory, not by its count: 400000 steps are more than 1.6 GB
+  # even at 4096, so reaching the end means the limit did not hold: that is exit 3, never exit 0.
   step=${1#tight}
   step=${step#:}
   [ -n "$step" ] || step=4096
+  # shellcheck disable=SC2034  # used by the eval below
   chunk=$(head -c "$step" /dev/zero | tr '\000' a)
   tail -c 4000000000 /dev/zero >/dev/null &
-  a=
   i=0
-  while [ "$i" -lt 3000 ]; do
-    a="$a$chunk"
+  while [ "$i" -lt 400000 ]; do
+    eval "v$i=\$chunk"
     i=$((i + 1))
   done
+  echo "sp09-worker: tight loop ended after $i steps without being killed" >&2
+  exit 3
   ;;
 below)
   # About 250 MB in all: below the limit, ends by itself with exit code 0.
@@ -44,5 +50,9 @@ below)
   ;;
 idle)
   sleep 60
+  ;;
+*)
+  echo "sp09-worker: unknown mode '$1'" >&2
+  exit 2
   ;;
 esac

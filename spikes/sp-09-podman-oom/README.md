@@ -112,11 +112,15 @@ red production run (kernel log of main run 52224548743: the agent killed at 448.
 at 448.870206 and was killed at 448.870544, same scope; the worker held 720 kB, the agent 522 MB). A pass that rests on the
 `watch` read only holds for such gaps. This trial forces the gap under 10 ms.
 
-- **Shape (`sp09-worker tight[:<step bytes>]`).** pid 1 stays small (no 100 MB; well under 1 MB at start). It starts the same agent
-  (`tail`, clearly the largest task) and then loops, making a string longer by one step (4096 bytes by default) each time. Every
-  step maps and fills a fresh, larger buffer, so the worker never stops asking the kernel for new pages. The worker's size
-  grows slowly (a few MB after a second) and stays far below the agent's. When the kernel kills the agent, the worker is the next to
-  need a page, as in production. After 3000 steps it gives up and exits 0 (the repeat is then void).
+- **Shape (`sp09-worker tight[:<step bytes>]`).** pid 1 stays small at the start (well under 1 MB). It starts the same agent (`tail`,
+  clearly the largest task) and then loops, storing one more copy of a small chunk (4096 bytes by default) in a NEW shell variable
+  each time. There is no copy of what is held already, so the rate stays even and the worker never stops asking the kernel for
+  new pages. The loop has 400000 steps, which is more than 1.6 GB even at 4096, so it cannot end before the limit. If it ends
+  anyway, or any other mode of the worker survives its end, the worker prints a line to stderr and exits 3, never 0.
+  (The first version of this loop had 3000 steps of one chunk, 12 MB in all: it ended in a few ms with exit 0 and the container
+  ended with it. That was the cause of the void `smoke-tight` of run 52240526709, not a kernel result.)
+- **Logs of a void repeat.** Every invalid repeat prints the last 5 lines the container itself printed (`LOG[<name>] ...`,
+  `podman logs --tail 5` or the Docker equivalent) before the container is removed.
 - **What it cannot promise.** Whether the kernel kills pid 1 within milliseconds of the agent depends on the agent's pages still being
   charged when the worker asks. The shape may not force it; the trial then ends VOID. `smoke-tight` tries two step sizes
   (4096 and 65536 bytes) and prints `YIELD` lines; the full phases use `TIGHT_MODE` (default `tight:4096`, edit it in `run.sh`).

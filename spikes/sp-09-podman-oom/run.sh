@@ -193,7 +193,7 @@ selftest() {
     printf '%s\n' "$defined" | grep -qx "$w" || missing="$missing $w"
   done
   # The two the phases are built from, by name, so that a deleted definition cannot pass as "not a call".
-  for w in tight_phase verdict_core verdict_text verdict_tight_text gap_ms_in podman_phase ctl_phase run_phase finish_phase tally_of start_ctr hold_parent drop_parent read_parent repeat_oom_podman repeat_control repeat_docker; do
+  for w in show_logs tight_phase verdict_core verdict_text verdict_tight_text gap_ms_in podman_phase ctl_phase run_phase finish_phase tally_of start_ctr hold_parent drop_parent read_parent repeat_oom_podman repeat_control repeat_docker; do
     printf '%s\n' "$defined" | grep -qx "$w" || missing="$missing $w"
   done
   if [ -n "$missing" ]; then say "SELFTEST FAIL: called but not defined:$missing"; selftest_fails=$((selftest_fails + 1)); fi
@@ -331,6 +331,13 @@ wait_gate() { # <gate dir>: until the observer has armed and opened the gate (at
   done
   return 1
 }
+# show_logs <name> <command that prints the logs>: the last 5 lines the container itself printed (the stand-in prints no secret)
+show_logs() {
+  local name=$1 out
+  shift
+  out=$("$@" 2>&1 | tail -n 5 | cut -c1-300)
+  if [ -n "$out" ]; then printf '%s\n' "$out" | sed "s/^/LOG[$name] /"; else say "LOG[$name] (the container printed nothing)"; fi
+}
 # arm <gate dir> <scope> <pid> <result file>: the observer of candidate 1 (arms, then opens the gate itself)
 arm() { timeout 100 python3 -I "$here/watch.py" "$2" "$3" "$1/go" "$4" & HP=$!; }
 
@@ -360,6 +367,7 @@ repeat_oom_podman() { # <n> <c1|c2>
   if ! start_ctr "$name" "$OOM_MODE" "$parent"; then
     LINE="R$n void: $C_NAME did not start as expected"
     REC="valid=0"
+    show_logs "$name" podman logs --tail 5 "$name"
     podman rm -f "$name" >/dev/null 2>&1
     [ "$shape" = c2 ] && drop_parent "$n"
     return
@@ -396,6 +404,7 @@ repeat_oom_podman() { # <n> <c1|c2>
   LINE="R$n valid=$valid${why:+($why)} victims=$vic gap_ms=$gap p1rss_kB=${rss:--} scope_oom/kill=$scope ctr_oom/kill=$ctr watch=$watch exit=$exitr gone_ms=$gone p0=$p0 OOMKilled=$oomk exit_code=$ec"
   [ "$SHOWOOM" = 1 ] && printf '%s\n' "$OOM" | grep -F "$C_ID" | sed 's/^/OOMLINE /'
   REC="valid=$valid p1k=$p1k hit1=${hit1:-0} hit2=$hit2 exit=$exitr gap=$gap gone=$gone"
+  [ "$valid" = 1 ] || show_logs "$name" podman logs --tail 5 "$name"
   podman rm -f "$name" >/dev/null 2>&1
   if [ "$shape" = c2 ]; then
     # 10 s later, in the background: the parent again, then the line is printed (one line per repeat).
@@ -481,6 +490,7 @@ repeat_control() { # <n> <1|2|3>
   esac
   LINE="C$kind.$n valid=$valid${why:+($why)} victims(A)=none watch=$(kv "$line" watch) exit=$(kv "$line" exit) hit1=${hit1:-?} scope_oom/kill=$(kv "$line" scope) ctr_oom/kill=$(kv "$line" ctr) gone_ms=$(kv "$line" gone_ms) p0=$p0 OOMKilled=$oomk exit_code=$ec${vic:+ B_victims=$vic}"
   REC="valid=$valid hit1=${hit1:-0} hit2=$hit2"
+  [ "$valid" = 1 ] || show_logs "$nameA" podman logs --tail 5 "$nameA"
   podman rm -f "$nameA" >/dev/null 2>&1
   (
     sleep 10
@@ -506,7 +516,7 @@ repeat_docker() { # <n>
   $DOCKER start "$name" >/dev/null 2>&1
   pid=$($DOCKER inspect -f '{{.State.Pid}}' "$name" 2>/dev/null)
   id=$($DOCKER inspect -f '{{.Id}}' "$name" 2>/dev/null)
-  case "$pid" in '' | *[!0-9]* | 0) LINE="R$n void: no pid"; REC="valid=0"; $DOCKER rm -f "$name" >/dev/null 2>&1; return ;; esac
+  case "$pid" in '' | *[!0-9]* | 0) LINE="R$n void: no pid"; REC="valid=0"; show_logs "$name" $DOCKER logs --tail 5 "$name"; $DOCKER rm -f "$name" >/dev/null 2>&1; return ;; esac
   : >"$gate/go"
   ec=$(timeout 100 $DOCKER wait "$name" 2>/dev/null)
   oomk=$($DOCKER inspect -f '{{.State.OOMKilled}}' "$name" 2>/dev/null)
@@ -516,6 +526,7 @@ repeat_docker() { # <n>
   rss=$(p1_rss "$pid")
   LINE="R$n valid=$valid${why:+($why)} victims=$vic p1rss_kB=${rss:--} OOMKilled=$oomk exit_code=$ec"
   REC="valid=$valid hit1=0 hit2=0 dockermark=$oomk"
+  [ "$valid" = 1 ] || show_logs "$name" $DOCKER logs --tail 5 "$name"
   $DOCKER rm -f "$name" >/dev/null 2>&1
 }
 
