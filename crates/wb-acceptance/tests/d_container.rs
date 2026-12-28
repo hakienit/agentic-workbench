@@ -2746,6 +2746,12 @@ fn stands_in(kills: Option<&Kills>, host_growth: u64) -> bool {
     kills.is_some_and(|k| k.unattributed == 0 && k.ours == host_growth)
 }
 
+/// Whether the kernel log proves that the limit of the scope was reached: it killed at least once, and
+/// every kill since the marker is its own. No kill proves nothing.
+fn limit_killed(kills: Option<&Kills>, host_growth: u64) -> bool {
+    host_growth > 0 && stands_in(kills, host_growth)
+}
+
 /// What may be printed of the kernel log since the marker: the lines of the kills of the scope, at
 /// most 60, and the numbers. Other kills are a number only: the job log is public.
 fn kill_report(since: &str, scope: &str) -> String {
@@ -3020,6 +3026,19 @@ fn a_name_that_a_process_chose_forges_no_field() {
 }
 
 #[test]
+fn only_a_kill_of_this_scope_proves_that_the_limit_was_reached() {
+    let one = [scope_kill("claude-code", 7), killed_line("claude-code", 7)].join("\n");
+    let foreign = one.replace(SCOPE, &SCOPE.replace("-aa.", "-bb."));
+    assert_ne!(one, foreign);
+    let proves = |log: &str, growth| limit_killed(Some(&kills_of(log, SCOPE)), growth);
+    assert!(proves(&one, 1));
+    assert!(!proves("", 0), "no kill");
+    assert!(!proves(&foreign, 1), "a kill of another scope");
+    assert!(!proves(&one, 2), "a kill that the log does not show");
+    assert!(!limit_killed(None, 1), "an unreadable log");
+}
+
+#[test]
 fn a_log_that_lost_the_marker_is_unreadable() {
     let marker = "[  400.000001] last line before the release";
     let log = format!("[  1.0] boot\n{marker}\n[  448.0] one\n[  449.0] two");
@@ -3152,13 +3171,22 @@ impl KillEvidence {
 
     /// `stands_in` for this container and the growth of the host's `oom_kill` since `mark`.
     fn every_kill_is_ours(&self, host_growth: u64) -> bool {
+        self.judge(host_growth, stands_in)
+    }
+
+    /// `limit_killed` for this container and the growth of the host's `oom_kill` since `mark`.
+    fn the_limit_killed(&self, host_growth: u64) -> bool {
+        self.judge(host_growth, limit_killed)
+    }
+
+    fn judge(&self, host_growth: u64, rule: fn(Option<&Kills>, u64) -> bool) -> bool {
         let since = self.since();
         let kills = since
             .as_deref()
             .ok()
             .zip(self.scope.as_deref())
             .map(|(log, scope)| kills_of(log, scope));
-        stands_in(kills.as_ref(), host_growth)
+        rule(kills.as_ref(), host_growth)
     }
 }
 
@@ -3230,7 +3258,9 @@ fn container_cgroup(pid: u64) -> PathBuf {
 /// daemon then removes the container and the workspace, so nothing of the leaf is read after the
 /// end: the verdict is the end code `limit.memory` of the attempt, the progress file of the agent
 /// (it held less than its own ceiling of twice the limit), and the difference of `memory.events`
-/// of the parent cgroup, which counts its descendants and outlives the container.
+/// of the parent cgroup, which counts its descendants and outlives the container. When the counters
+/// went away with the container before a sample saw the hit, the kernel log takes their place: every
+/// kill since the start was caused by the limit of this scope (`limit_killed`).
 ///
 /// P9: `memory.swap.max` of the container is read before `go` and printed; a runtime that does not
 /// give 0 is named in the log, not hidden.
@@ -3417,8 +3447,13 @@ async fn t12e10k_a_memory_bomb_never_goes_above_the_limit_of_the_container() {
         held_mib < ceiling_mib,
         "the limit did not hold: the agent holds {held_mib} MiB, its ceiling is {ceiling_mib}"
     );
+    // The counters are sampled every 50 ms and go away with the container, so the last sample can be
+    // older than the hit (main run 52281200422). Then the kernel log decides: it names this limit as the
+    // cause of every kill.
     assert!(
-        events.get("max").copied().unwrap_or(0) > 0 || gained("max") > 0,
+        events.get("max").copied().unwrap_or(0) > 0
+            || gained("max") > 0
+            || evidence.the_limit_killed(kills_host),
         "the limit was never reached: {diag}"
     );
     if let Some(peak) = peak {
