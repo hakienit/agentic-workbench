@@ -6,7 +6,7 @@ import type { Locator, Page } from "@playwright/test";
 import { messages } from "../src/messages";
 import { unique, type Api, type Role } from "./support/api";
 import { expect, test } from "./support/fixtures";
-import { openAs, reveal, signOutButton } from "./support/ui";
+import { diagnose, openAs, reveal, signOutButton } from "./support/ui";
 
 declare global {
   interface Window {
@@ -163,14 +163,16 @@ test("5A-34 a walk through the page leaves the three created audit records @engi
   api,
   admin,
   seed,
-}) => {
+}, testInfo) => {
   test.setTimeout(180_000);
+  const step = diagnose(page, testInfo);
   const suffix = unique();
   const orgName = `Walk Org ${suffix}`;
   const wsName = `Walk WS ${suffix}`;
   const projectName = `Walk Project ${suffix}`;
   const idAt = (pattern: RegExp) => pattern.exec(new URL(page.url()).pathname)?.[1] ?? "";
 
+  step("sign in");
   await page.goto("/login");
   await page.getByLabel(messages.login.email).fill(admin.email);
   await page.getByLabel(messages.login.password, { exact: true }).fill(admin.password);
@@ -179,6 +181,7 @@ test("5A-34 a walk through the page leaves the three created audit records @engi
   const cookie = (await page.context().cookies()).find((c) => c.name === "wb_session");
   if (cookie) seed(cookie.value);
 
+  step("create the organization");
   await page.getByRole("button", { name: messages.org.new }).click();
   let dialog = dialogOf(page, messages.org.new);
   await fillDialog(dialog, {
@@ -188,11 +191,14 @@ test("5A-34 a walk through the page leaves the three created audit records @engi
   await submitOf(dialog).click();
   const region = page.getByRole("region", { name: messages.org.listTitle, exact: true });
   const orgLink = region.getByRole("link", { name: orgName, exact: true });
+  step("find the organization row (reveal)");
   await reveal(region, orgLink);
+  step("open the organization");
   await orgLink.click();
   await expect(page).toHaveURL(/\/organizations\/[^/]+$/);
   const orgId = idAt(/^\/organizations\/([^/]+)$/);
 
+  step("create the workspace");
   await page.getByRole("button", { name: messages.ws.new }).click();
   dialog = dialogOf(page, messages.ws.new);
   await fillDialog(dialog, {
@@ -203,10 +209,12 @@ test("5A-34 a walk through the page leaves the three created audit records @engi
   const wsLink = page
     .getByRole("list", { name: messages.ws.listTitle })
     .getByRole("link", { name: wsName, exact: true });
+  step("open the workspace");
   await wsLink.click();
   await expect(page).toHaveURL(/\/organizations\/[^/]+\/workspaces\/[^/]+$/);
   const wsId = idAt(/^\/organizations\/[^/]+\/workspaces\/([^/]+)$/);
 
+  step("create the project");
   await page.getByRole("button", { name: messages.project.new }).click();
   dialog = dialogOf(page, messages.project.new);
   await fillDialog(dialog, {
@@ -214,6 +222,7 @@ test("5A-34 a walk through the page leaves the three created audit records @engi
     [messages.field.name]: projectName,
   });
   await submitOf(dialog).click();
+  step("open the project");
   await page
     .getByRole("list", { name: messages.project.listTitle })
     .getByRole("link", { name: projectName, exact: true })
@@ -221,6 +230,7 @@ test("5A-34 a walk through the page leaves the three created audit records @engi
   await expect(page).toHaveURL(/\/projects\/[^/]+$/);
   const projectId = idAt(/^\/projects\/([^/]+)$/);
 
+  step("sign out");
   await signOutButton(page).click();
   await expect(page.getByRole("heading", { level: 1, name: messages.login.title })).toBeVisible();
 
@@ -238,6 +248,7 @@ test("5A-34 a walk through the page leaves the three created audit records @engi
   const found = new Set<string>();
   let cursor: string | undefined;
   for (let n = 0; n < 20 && found.size < 3; n += 1) {
+    step(`read audit records, page ${String(n + 1)}`);
     const query = new URLSearchParams({ limit: "200", ...(cursor ? { cursor } : {}) });
     const answer = await api.call<{ items: AuditRecord[]; nextCursor?: string }>(
       "GET",
@@ -256,6 +267,7 @@ test("5A-34 a walk through the page leaves the three created audit records @engi
     cursor = answer.nextCursor;
     if (cursor === undefined) break;
   }
+  step("done");
   expect([...found].sort()).toEqual(Object.keys(wanted).sort());
 });
 

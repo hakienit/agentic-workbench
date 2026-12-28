@@ -1,7 +1,7 @@
 // Helpers shared by the e2e specs (a spec cannot import another spec). Behaviour is the one the
 // specs had before they were moved here; nothing in this file holds a secret.
 import AxeBuilder from "@axe-core/playwright";
-import type { Locator, Page, Route } from "@playwright/test";
+import type { Locator, Page, Route, TestInfo } from "@playwright/test";
 import { messages } from "../../src/messages";
 import type { Api, Credentials } from "./api";
 import { expect } from "./fixtures";
@@ -45,6 +45,77 @@ export async function reveal(scope: Locator, target: Locator) {
     }
   }
   await expect(target).toBeVisible({ timeout: 1_000 });
+}
+
+/**
+ * Diagnostics for a test that failed once with "Target page, context or browser has been closed"
+ * and nothing else to go on (5A-34 on webkit, hosted linux). Call first in the test, before any
+ * `goto`; it returns `step(name)`. Every line goes to stdout, which reaches report.json. The
+ * 5A-64 scan reads it only when Playwright passes (check-web.sh stops on a failing run first) and
+ * matches whole seeds only, so the lines are kept clean here, not by the scan: a line holds a step
+ * name, a time, a URL path (never its query, see `where`), an event name and the text of the
+ * page's own error. That text is masked first (a `?query` and any run of 32 or more token
+ * characters are replaced) and then cut to 300 characters. `step(name)` prints its argument
+ * verbatim, so a name must be a constant, never a value from the page, an API or a secret.
+ *
+ * Read the last "start" line without a later "end": that step was running when the target died.
+ * "crash" is a page crash; "browser disconnected" is a dead browser process (every page of the
+ * worker goes with it); "page closed" or "context closed" without "browser disconnected" means
+ * only the page or its context closed. These events print only while the body still runs: not
+ * after step("done") (the last call of the test) and not once the body has thrown (the teardown
+ * of a failed assertion closes the page too).
+ * Each prints once.
+ */
+export function diagnose(page: Page, testInfo: TestInfo): (name: string) => void {
+  const t0 = Date.now();
+  const worker = `w${String(testInfo.workerIndex)}r${String(testInfo.repeatEachIndex)}`;
+  const tag = `[diag ${testInfo.project.name} ${testInfo.title.slice(0, 5)} ${worker}]`;
+  let current: { name: string; at: number } | null = null;
+  const said = new Set<string>();
+  let finished = false;
+  // Mask before the cut: a cut inside a token would leave a part that no longer looks like one.
+  const cap = (text: string) =>
+    text
+      .replace(/\?[^\s"')]+/g, "?[query]")
+      .replace(/[\w.-]{32,}/g, "[long value]")
+      .replace(/\s+/g, " ")
+      .slice(0, 300);
+  const where = () => {
+    try {
+      return new URL(page.url()).pathname;
+    } catch {
+      return "?";
+    }
+  };
+  const say = (line: string) => console.log(`${tag} +${String(Date.now() - t0)}ms ${line}`);
+  // Prints the first time only; `abnormal` events print only while the test body still runs.
+  const once = (event: string, text: () => string, abnormal: boolean) => {
+    if (said.has(event) || (abnormal && (finished || testInfo.errors.length > 0))) return;
+    said.add(event);
+    say(`${event} during step "${current?.name ?? "none yet"}" at ${where()}: ${text()}`);
+  };
+  const browser = page.context().browser();
+  page.on("crash", () => once("page crash", () => "the renderer crashed", true));
+  // "page closed" without "browser disconnected" means only the page or its context closed.
+  page.on("close", () => once("page closed", () => "the page is closed", true));
+  page.on("pageerror", (e) => once("pageerror", () => cap(e.message), false));
+  // One slot: WebKit's known "Refused to apply a stylesheet" line (see watchCsp) must not take it.
+  page.on("console", (m) => {
+    if (m.type() === "error" && !/^Refused to apply a stylesheet\b/.test(m.text()))
+      once("console error", () => cap(m.text()), false);
+  });
+  page.context().on("close", () => once("context closed", () => "the context is closed", true));
+  browser?.on("disconnected", () =>
+    once("browser disconnected", () => "the browser is gone", true),
+  );
+
+  return (name) => {
+    finished = name === "done";
+    const now = Date.now();
+    if (current) say(`end "${current.name}" after ${String(now - current.at)}ms`);
+    current = { name, at: now };
+    say(`start "${name}"`);
+  };
 }
 
 /** Every request of `method` to `pathname` waits for release(); others pass. */
