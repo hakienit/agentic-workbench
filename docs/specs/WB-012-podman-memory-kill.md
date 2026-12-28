@@ -1,8 +1,8 @@
 # WB-012 addition: `limit.memory` on podman when the kernel also kills the worker
 
-Status: **DRAFT, not approved. No product code may start from this file.** Written by the solution-architect, 2026-12-28; changed the same day after the read of the security-reviewer.
+Status: **open since 2026-12-28 for candidate 1** (advisor decision 26 in `docs/p0/00-gaps.md`; the security-reviewer read this file with the result of the third trial and accepts it with the changes of step 3 below). Written by the solution-architect, 2026-12-28. P7 stays closed. The hold on the `container` profile stays until section 6, P8, is done.
 
-It opens when both are there:
+It opened because both are there:
 1. A recorded decision that takes over the criteria of section 2 and the text changes of section 3: an advisor decision under approvals 46 and 50, or the PM. Decision 24 in `docs/p0/00-gaps.md` says "wait for the PM if no approved spec covers it", and none does. An advisor decision must therefore replace that sentence by name.
 2. An SP-09 result for the candidate that is built, which
    - is not VOID, and is in the shape of the red run (kills a few ms apart). A verdict "passes only for gaps of ..., the production gap is not covered" does not open this draft;
@@ -21,6 +21,7 @@ What SP-09 has shown so far:
 |---|---|---|
 | 1, run 52232981975 | seconds between the kills | candidate 1: 600 of 600; candidate 2: 300 of 300; no false verdict in 150 controls. Not the production shape |
 | 2, run 52247209728 | 1 to 9 ms between the kills | **VOID**: 84, 52 and 48 valid repeats, 100 needed in each phase. No miss among them, no false verdict in 150 controls |
+| 3, run 52266766625 | 0.8 to 10 ms between the kills | **Valid. Both candidates pass**: 0 misses in 631 repeats (candidate 1) and 366 (candidate 2), 0 false hits. The numbers for the shortest gaps are in section 5 |
 
 Both trials used a looser rule than section 2: `oom_kill` above 0 was enough for a hit, `oom` was not asked for. So these numbers are not results under the rule of this draft. Neither candidate has passed in the production shape. Reading only when pid 1 dies missed 26 of 52 under load in trial 2, so it is not usable alone.
 
@@ -85,16 +86,16 @@ Common to both candidates:
 ### Candidate 1: a watch in the launcher mode
 
 1. **When.** In `launcher::run`, after `started()` and before the thread that forwards stdin. There the launcher mode asks the runtime for the pid of the container and opens a pidfd. The worker starts no agent before it gets `Start` over stdin, so no agent memory is taken before the watch stands.
-2. **Which cgroup.** It reads the cgroup path of that pid. The level is the ancestor whose last path component is exactly `libpod-<full id>.scope` and whose own `memory.max` equals the limit that was asked for. The child `container` below it has the same `memory.max` and a path that also holds the id, but there `oom` stays 0: it is never used. No such ancestor, more than one, or any other shape: no evidence. Then the pidfd must say that the process still lives, so a reused pid is never followed.
-3. **Reading.** It keeps `memory.events` of the scope open, sets the event watch, and reads once after arming. It reads again at each event and once more when the pidfd reports the end. The first read that is kernel evidence is kept. Counters of two reads are never combined.
-4. **A failed step.** The attempt still runs, there is no kernel evidence, and one log line names the step with a fixed word (criterion C). It never returns `End::Failed`: that is code 71, which says "sandbox not built" and withdraws the profile. After `started()` a panic is code 72, as today. A failure to arm is written before stdin is forwarded, so before any output of the agent. A line about a later failure can be lost: the daemon passes on only the first MiB of this stream (`STDERR_MAX`), and the container's output shares it. The container can also write the same words. Both are harmless, because the line only informs the operator.
-5. **The channel.** After the container is seen as ended, the launcher mode waits until the watch has done its last read, with a fixed time limit. Only then does it choose the code. If the limit passes, evidence already kept counts; otherwise there is none. **Proposed limit: 1 s**, and it waits only when the container ended with 137 and a watch was armed.
+2. **Which cgroup.** It reads the cgroup path of that pid. The level is the ancestor whose last path component is exactly `libpod-<full id>.scope` and whose own `memory.max` equals the limit that was asked for. The child `container` below it has the same `memory.max` and a path that also holds the id, but there `oom` stays 0: its counters are never used. No such ancestor, more than one, or any other shape: no evidence. Then the pidfd must say that the process still lives, so a reused pid is never followed.
+3. **Reading.** It keeps `memory.events` of the scope open and sets two inotify watches, on `memory.events` of the scope and on that of its child `container`, as the observer of SP-09 did; the trial does not cover a design with one watch. The child only wakes the reader: its counters are never read and are never evidence. Each wake reads the scope. If either watch cannot be set, that is a failed arming. It reads once after arming. It reads again at each event and once more when the pidfd reports the end. The first read that is kernel evidence is kept. Counters of two reads are never combined.
+4. **A failed step.** The attempt still runs, there is no kernel evidence, and one log line names the step with a fixed word (criterion C). It never returns `End::Failed`: that is code 71, which says "sandbox not built" and withdraws the profile. After `started()` a panic is code 72, as today, and the daemon then ends a healthy attempt; so the watch has no path that panics, its thread is started with `Builder`, and a thread that does not start is a failed arming. A failure to arm is written before stdin is forwarded, so before any output of the agent. A line about a later failure can be lost: the daemon passes on only the first MiB of this stream (`STDERR_MAX`), and the container's output shares it. The container can also write the same words. Both are harmless, because the line only informs the operator.
+5. **The channel.** After the container is seen as ended, the launcher mode waits until the watch has done its last read, with a fixed time limit. Only then does it choose the code. If the limit passes, evidence already kept counts; otherwise there is none. **Proposed limit: 1 s**, and it waits only when the container ended with 137 and a watch was armed. The wait has a time limit of its own and is never a plain `join`. A shutdown that arrives inside this second gives `node.shutdown`; that is accepted.
    - Normally the wait is almost nothing: pid 1 is dead before the runtime says "ended", so the last read is already due.
    - It breaks no clock of the daemon. The drain time (1 s) starts only when the launcher mode itself has ended. A worker that sent its end event has 10 s to exit before it counts as hung, and 1 s fits in there. An attempt without an end event has only the clocks for hello, wall clock and stop; if one of them runs out during the wait, the daemon kills the launcher mode as today and its own reason wins (criterion D).
    - It adds at most 1 s to the end of an attempt whose worker was killed, and nothing to any other.
 
    When the container ended with 137 and there is evidence, the launcher mode exits with a new internal code, proposed 73. `ending()` maps a container's own 73 to 70, as it does for 71 and 72, so the code can only come from the launcher mode. Not used as a channel: stderr (it carries the container's output) and the attempt directory (the agent writes there).
-6. **The daemon** turns 73 into `SIGKILL` before it decides, in every case, also when a guard wins or the state does not fit. So 73 reaches no event, and without a match the reason is `signal`, as today.
+6. **The daemon** turns 73 into `SIGKILL` before it decides, in every case, also when a guard wins or the state does not fit. So 73 reaches no event, and without a match the reason is `signal`, as today. The log line of the raw exit status in `supervisor/attempt.rs` shows the mapped value too, or the engineer says why it stays.
 7. A launcher mode that the daemon killed sends no code, so the daemon's own kill gives no evidence.
 8. The probe arms no watch: it runs no agent, and its verdicts stay as they are.
 
@@ -108,7 +109,7 @@ Cost: one more runtime call before `Hello` (`RUNTIME_CALLS` 7 to 8, so the hello
 - Criterion C changes: the case "code 72" would then have evidence.
 - It needs an ADR (layout of the cgroups on the node, cleaning) and a new read by the security-reviewer.
 
-**Choice: open.** Candidate 1 is preferred if it passes, because it changes no option of the container. If it misses once in the valid run, candidate 2 is taken if it passed. If neither passes, nothing is built, and the wording of 12E-11 for podman goes to the PM.
+**Choice: candidate 1** (decision 26, 2026-12-28), because it passed and changes no option of the container. If the product test of A (P4) misses once on podman, that is recorded and not repeated, and candidate 2, which also passed, is taken through its ADR (P7). If neither passes, nothing is built, and the wording of 12E-11 for podman goes to the PM.
 
 ## 5. What stays unsolved
 
@@ -118,15 +119,18 @@ Cost: one more runtime call before `Hello` (`RUNTIME_CALLS` 7 to 8, so the hello
   - No miss in N valid repeats bounds the miss rate at about 3/N (95%). That holds only for the mix of gaps in that sample. The red run had a gap of about 1.2 ms, so what counts for production is the group of repeats under 2.5 ms, with the bound from **its own** count.
   - The running trial asks for at least 20 valid repeats in that group under load. With no miss in exactly 20, the miss rate there can still be about 14%. A bound of 5% needs about 59 repeats without a miss, 1% about 299.
   - The trial uses its own observer, not the launcher mode. A pass says that the counters can be read in time from outside. It does not say that our code does it as fast.
-- **Numbers of the running trial** (to be filled in from its `VERDICT` line and gap groups, not from the colour of the run; nothing here is a result yet):
+- **Numbers of the third trial** (read from its `VERDICT` and `SUMMARY` lines, not from the colour of the run):
 
 | Phase | Valid | Misses | Valid under 2.5 ms | Misses under 2.5 ms | 95% bound under 2.5 ms, from its own count |
 |---|---|---|---|---|---|
-| Candidate 1, idle | open | open | open | open | open |
-| Candidate 1, load | open | open | open | open | open |
-| Candidate 2, load | open | open | open | open | open |
+| Candidate 1, idle | 252 | 0 | 87 | 0 | 3.4% |
+| Candidate 1, load | 379 | 0 | 77 | 0 | 3.8% |
+| Candidate 2, load | 366 | 0 | 54 | 0 | 5.4% |
 
-  Run: open. False hits in the controls: open. Verdict: open.
+  Run: 52266766625. False hits in the controls: 0. Verdict: candidate 1 passes (0 misses in 631 valid repeats); candidate 2 passes too. Smallest gap 800 microseconds under load; the red run had 1174.
+  - At the gap of production (under 1.5 ms, under load) candidate 1 has 30 hits in 30 repeats. So the miss rate there can still be about 9.5% (95%), not the 0.5% of the whole sample. A miss gives the code of today, `worker.crashed`.
+  - The read at the death of pid 1 alone missed 186 of 379 under load. Only the watch that is armed before counts.
+  - The column "misses of candidate 2" in the shards of candidate 1 is not a result: the parent cgroup exists only in the phase of candidate 2.
 - Other podman versions, an ordinary Linux machine and arm64 are not measured.
 
 ## 6. Tasks
@@ -142,6 +146,7 @@ P1 and P2 change no product code and are not blocked by this draft. P3 to P7 wai
 | P5 New keys and the count of the job | devops-engineer | `scripts/container-check.sh`, and `scripts/pipeline-check.sh` if its fixtures need it | mechanical | yes |
 | P6 The text changes of section 3 | solution-architect | every document in the table of section 3 | standard | yes |
 | P7 Candidate 2 instead of P3, only if chosen: ADR first, then a new split | solution-architect | `docs/adr/` (next free number) | critical | yes |
+| P8 The tight shape of SP-09 through the launcher of the product, on the throwaway branch, after P3 and P4: 0 misses in at least 59 valid repeats under 2.5 ms (a bound of about 5%) | devops-engineer | the spike and its workflow, on the throwaway branch only | standard | yes |
 
 **P1 in detail.** Hits, misses and false hits of both candidates follow the rule of section 2. `oom` and `oom_kill` of the scope and of the child are printed; the child never makes a hit. A VOID verdict ends the job red. Nothing of trials 1 and 2 is added to the new sample.
 
@@ -157,7 +162,7 @@ P1 and P2 change no product code and are not blocked by this draft. P3 to P7 wai
 - **Printing:** only on a failure, only filtered OOM lines, only since the marker, at most 60 lines in all, behind `guard_machine()`. Kills outside the scope are printed as a number only. `KillEvidence` prints more than this today (60 lines from each of two sources, without a marker) and is narrowed for both tests.
 - Both tests run under `machine_lock()`. Unit tests with made-up log text, on every system: a forged name with `oom_memcg=` or `pid=` in it, a missing `oom-kill:` line, a kill in another scope, a kill of the whole machine, a lost marker.
 
-**P3 in detail.** Covers A to I. Unit tests:
+**P3 in detail.** Covers A to I. Unit tests (also: a wake of the child alone leads to a read of the scope; a watch that cannot be set on the child is a failed arming):
 - both levels with the same `memory.max`: the scope is taken, and evidence only in the child gives none;
 - a path without the scope, with the id in another component, with two such components, with a wrong `memory.max`; a process that is dead before arming;
 - `oom` or `oom_kill` alone, and each of them in a different read; missing, malformed and later unreadable `memory.events`;
@@ -167,7 +172,10 @@ P1 and P2 change no product code and are not blocked by this draft. P3 to P7 wai
 - the order started, arm, read, forward stdin, with the line of a failed arming before the first byte of stdin; the call count against `RUNTIME_CALLS`; the probe arms nothing.
 
 **P4 in detail.** Uses the scripted worker that `d_container.rs` already runs in its own test image, with a new step: a child takes memory, and after its death pid 1 goes on taking it. This makes the worker the victim without a test switch in the product.
-- On podman B, E and F are only worth something if the watch stood. Docker has no watch, so there they run without this proof. On podman each proves it in the same test, before the kill: from outside, the launcher process holds `memory.events` of exactly this scope open and has a watch on that file (`/proc/<pid>/fd` and `fdinfo`). E proves it for both containers. If it is not seen, the test fails; it is not skipped. If P3 chooses another kind of event than inotify, P3 and P4 agree first on how it is seen from outside.
+- **A proves its own shape.** The test asserts from the kernel log, with the helpers of P2, exactly two kills in this scope, first the child and then the worker by its host pid; and `SIGKILL` in `WORKER_EXITED` with no end event of the worker. Without this it can pass when only one process was killed.
+- A does not prove the tight timing: the kill of the child gives the evidence long before the worker dies. P8 measures that. The hold on the `container` profile ends with P4 and P8 passed and `t10d` and `t12e10k_` green on podman, by a recorded decision.
+- In `t12e10k_` a stale sample of the parent can show one kill when two happened, and then the branch "the parent counted" fails although both kills are ours. P4 enters that branch only when the parent was readable after the end.
+- On podman B, E and F are only worth something if the watch stood. Docker has no watch, so there they run without this proof. On podman each proves it in the same test, before the kill: from outside, the launcher process holds `memory.events` of exactly this scope open and has a watch on that file and on that of its child (`/proc/<pid>/fd` and `fdinfo`). E proves it for both containers. If it is not seen, the test fails; it is not skipped. If P3 chooses another kind of event than inotify, P3 and P4 agree first on how it is seen from outside.
 - B: SIGKILL through the runtime. E: two containers. F: each forgery, then a real SIGKILL from outside, so that the container ends with 137; exit code 73 is a case of its own. H: on Docker.
 - C, D, G and I are proven by unit tests. G has no hosted proof, because no test may exhaust the runner's memory.
 
